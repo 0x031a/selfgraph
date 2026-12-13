@@ -1394,6 +1394,7 @@ CODE_IGNORE_CASES = [
         ["docs/x/y.md", "o/docs/y.md", "p/tmp/", "vendor/", "vendor/x", "a/b"],
     ],
     [[["f[0-9]\n[!a]b\n[]x]\n[a-]\n[ab\n[z-a]\n[a&&b]", ""]], ["f3", "fx", "cb", "ab", "]", "-", "[ab", "&", "z"]],
+    [[["\ufeffvendor_stuff/\n*.log", ""]], ["vendor_stuff/", "s/vendor_stuff/", "a.log", "app.py"]],
     [
         [["\\#h\n\\!b\na\\*b\nt\\ \n# c\n?.py\r\n", ""]],
         ["#h", "!b", "a*b", "axb", "t ", "a.py", "\U0001f600.py", "ab.py"],
