@@ -56,7 +56,7 @@ import {
 import {
   asSchema,
   type ContradictionMode,
-  canonicalizeTypes,
+  canonicalizeStoredTypes,
   dropOffSchema,
   enforceSchema,
   type ParsedSchema,
@@ -436,7 +436,13 @@ export class Insert {
         await ops.lockKeys(tx, ns, [ids.sourceNodeId(source.source_id)]);
       }
       const missing: string[] | undefined = placeholders ? [] : undefined;
-      const canonical = await ops.validateFacts(tx, ns, facts, (o) => canonicalizeTypes(o, activeSchema), missing);
+      const canonical = await ops.validateFacts(
+        tx,
+        ns,
+        facts,
+        (o) => canonicalizeStoredTypes(tx, ns, o, activeSchema),
+        missing,
+      );
       const stamped = {
         ...canonical,
         relations: canonical.relations.map((r) => ({ ...r, event_time: r.event_time ?? source.default_event_time })),

@@ -1148,7 +1148,7 @@ export async function missingEntity(runner: Runner, ns: string, eid: string): Pr
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param given (ParsedExtraction): the facts to check.
- * @param rewrite ((facts: ParsedExtraction) => ParsedExtraction | undefined): applied after id canonicalization and before the reference checks, such as the schema's type alias canonicalization, so references in either form resolve.
+ * @param rewrite ((facts: ParsedExtraction) => Promise<ParsedExtraction> | undefined): applied after id canonicalization and before the reference checks, such as the schema's type alias canonicalization, so references in either form resolve.
  * @param placeholders (string[] | undefined): receives each entity reference that is neither in the facts nor in the graph, in the order first seen, instead of failing on it; undefined to fail.
  * @return (ParsedExtraction): the facts with canonical entity ids.
  */
@@ -1156,7 +1156,7 @@ export async function validateFacts(
   runner: Runner,
   ns: string,
   given: ParsedExtraction,
-  rewrite?: (facts: ParsedExtraction) => ParsedExtraction,
+  rewrite?: (facts: ParsedExtraction) => Promise<ParsedExtraction>,
   placeholders?: string[],
 ): Promise<ParsedExtraction> {
   let facts = canonicalRefs(given);
@@ -1164,7 +1164,7 @@ export async function validateFacts(
   let entityIds = idsOf(facts);
   for (const [i, ent] of facts.entities.entries()) validateEntityIdentity(entityIds[i], ent.type, ent.name);
   if (rewrite) {
-    facts = rewrite(facts);
+    facts = await rewrite(facts);
     entityIds = idsOf(facts);
   }
   for (const [i, ent] of facts.entities.entries()) requireIdMatchesType(entityIds[i]!, ent.type);

@@ -1263,7 +1263,7 @@ async def validate_facts(
     runner: Any,
     ns: str,
     facts: Extraction,
-    rewrite: Callable[[Extraction], Extraction] | None = None,
+    rewrite: Callable[[Extraction], Awaitable[Extraction]] | None = None,
     placeholders: list[str] | None = None,
 ) -> Extraction:
     """Check every reference in facts before any write so a bad reference fails atomically.
@@ -1274,8 +1274,9 @@ async def validate_facts(
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param facts (Extraction): the facts whose references are checked.
-    @param rewrite (Callable[[Extraction], Extraction] | None): applied after id canonicalization and before the
-        reference checks, such as the schema's type alias canonicalization, so references in either form resolve.
+    @param rewrite (Callable[[Extraction], Awaitable[Extraction]] | None): applied after id canonicalization and
+        before the reference checks, such as the schema's type alias canonicalization, so references in either form
+        resolve.
     @param placeholders (list[str] | None): receives each entity reference that is neither in the facts nor in the
         graph, in the order first seen, instead of failing on it; None to fail.
     @return (Extraction): the facts with canonical entity ids; raises ValidationError on the first unresolved
@@ -1294,7 +1295,7 @@ async def validate_facts(
     for eid, ent in zip(entity_ids, facts.entities, strict=True):
         _validate_entity_identity(eid, ent.type, ent.name)
     if rewrite is not None:
-        facts = rewrite(facts)
+        facts = await rewrite(facts)
         entity_ids = [ent.id or _ids.entity_id(ent.type, ent.name) for ent in facts.entities]
     for eid, ent in zip(entity_ids, facts.entities, strict=True):
         _require_id_matches_type(eid, ent.type)

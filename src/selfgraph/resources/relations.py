@@ -11,7 +11,7 @@ from .._serde import now, to_iso
 from ..errors import NotFoundError
 from ..ids import _canonical_id, normalize_rel_type
 from ..models import DeleteResult, Evidence, EvidenceInput, JsonValue, Page, Relation, _NoOptions, check_options
-from ..schema import ContradictionMode, canonical_relation_type, relation_type_forms
+from ..schema import ContradictionMode, alias_refs, canonical_relation_type, relation_type_forms
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
 
 __all__ = ["Relations"]
@@ -63,7 +63,8 @@ class Relations(Resource):
         check_options(
             "relations.create", options, ["id", "properties", "event_time", "evidence", "contradiction", "placeholders"]
         )
-        await self._c._ensure_ready()
+        reader, ns = await self._c._reader(), self._c.namespace
+        from_entity, to_entity = await alias_refs(reader, ns, [from_entity, to_entity], self._c.schema)
         return await self._c._create_relation(
             contradiction,
             from_entity=from_entity,

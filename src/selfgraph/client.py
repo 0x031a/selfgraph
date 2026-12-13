@@ -112,7 +112,7 @@ from .schema import (
     Schema,
     SchemaMode,
     as_schema,
-    canonicalize_types,
+    canonicalize_stored_types,
     contradiction_caps,
     drop_off_schema,
     enforce_schema,
@@ -1608,7 +1608,11 @@ class SelfGraph:
                 await _ops.lock_keys(tx, ns, [source_node_id(source_id)])
             missing: list[str] | None = [] if placeholders else None
             canonical = await _ops.validate_facts(
-                tx, ns, facts, rewrite=lambda o: canonicalize_types(o, active_schema), placeholders=missing
+                tx,
+                ns,
+                facts,
+                rewrite=partial(canonicalize_stored_types, tx, ns, schema=active_schema),
+                placeholders=missing,
             )
             resolution = None
             if active_resolver is not None:

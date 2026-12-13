@@ -922,7 +922,7 @@ class KuzuStore(AutoCommitStore):
         deleted on the way, so the index never grows stale.
 
         @param ns (str): namespace.
-        @param keys (Iterable[str]): the match keys, as resolution.match_keys derives them.
+        @param keys (Iterable[str]): the match keys, as resolution.lookup_keys derives them.
         @return (list[dict]): the matching entities' properties.
         """
         hits: list[tuple[str, str, str]] = []

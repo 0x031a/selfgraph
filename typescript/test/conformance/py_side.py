@@ -5817,6 +5817,7 @@ async def entity_lookup(graph):
         ("\u00c9cole", "Place", ["Stra\u00dfe"]),
         ("Jonathan Smithers", "Person", []),
         ("Project 12", "Project", []),
+        ("Acme Inc", "Company", []),
         ("Gone", "Thing", ["Ann"]),
     ]:
         await g.entities.create(name, etype, aliases=aliases)
@@ -5837,6 +5838,9 @@ async def entity_lookup(graph):
                 found(await g.entities.find("annie")),
                 found(await g.entities.find("STRASSE")),
                 found(await g.entities.find("\u00e9cole")),
+                found(await g.entities.find("Ecole")),
+                found(await g.entities.find("Acme Incorporated", type="Company")),
+                found(await g.entities.find("Acme")),
                 found(await g.entities.find("Jonathon Smithers")),
                 found(await g.entities.find("Jonathon Smithers", fuzzy=True)),
                 found(await g.entities.find("Project 13", fuzzy=True)),

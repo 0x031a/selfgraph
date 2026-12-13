@@ -178,7 +178,7 @@ export function fold(text: string): string {
  * @param text (string): the text to fold.
  * @return (string): the NFC-normalized, casefolded text without accents on its Latin letters.
  */
-function plain(text: string): string {
+export function plain(text: string): string {
   return normalizeText(fold(text).normalize("NFD").replace(ACCENT, "$1"));
 }
 
@@ -258,6 +258,16 @@ export function nameTokens(text: string): Set<string> {
  */
 function stemSet(words: Iterable<string>): Set<string> {
   return new Set([...words].map(stem));
+}
+
+/**
+ * The content runs of a text that carry accents, as written but casefolded, for stores that match names as stored.
+ *
+ * @param text (string): the text to tokenize.
+ * @return (Set<string>): the distinct runs whose accent-free form differs.
+ */
+function accentedRuns(text: string): Set<string> {
+  return new Set(runs(fold(text)).filter((t) => plain(t) !== t));
 }
 
 /**
@@ -637,6 +647,7 @@ export function selectSeeds(entities: Entity[], queryTokens: Set<string>, k: num
  * @param valid (Preference[] | null): the preference versions valid at asOf.
  * @param keep (((e: Entity) => boolean) | null): score only the entities it accepts, or null for all.
  * @param index (Map | null): the graph's seed index cache by namespace, or null to stream every page.
+ * @param accented (Set<string>): the query's accented runs as written, also sent to seedCandidates.
  * @return (Array<[Entity, number]>): seed entities with their scores, best first.
  */
 async function scanSeeds(
@@ -649,6 +660,7 @@ async function scanSeeds(
   valid: Preference[] | null,
   keep: ((e: Entity) => boolean) | null = null,
   index: Map<string, readonly [string | null, SeedDoc[] | null]> | null = null,
+  accented: Set<string> = new Set(),
 ): Promise<Array<[Entity, number]>> {
   const entries = asOf !== null || index === null ? null : await seedIndex(store, ns, index);
   if (entries !== null) {
@@ -666,7 +678,7 @@ async function scanSeeds(
   let firstDocs: EntityDoc[] | null = null;
   let pagesRead = 0;
   let queryStems: Set<string> = new Set();
-  const terms = new Set([...queryTokens, ...exact]);
+  const terms = new Set([...queryTokens, ...exact, ...accented]);
   for await (const page of entityPages(store, ns, asOf, valid, keep, terms)) {
     let docs: EntityDoc[] | null;
     [stats, docs] = seedCorpus(page, queryTokens, stats, kept !== null);
@@ -930,7 +942,7 @@ async function embeddingSeeds(
   const model = typeof embedder.model === "string" ? embedder.model : null;
   const cacheKey = (eid: string): string => JSON.stringify([ns, eid]);
   let best: Array<[Entity, number]> = [];
-  const terms = new Set([...tokens(query), ...shortTokens(query)]);
+  const terms = new Set([...tokens(query), ...shortTokens(query), ...accentedRuns(query)]);
   for await (const page of entityPages(store, ns, asOf, valid, keep, terms)) {
     const texts = new Map(page.map((e) => [e.id, entityText(e)]));
     const keys = new Map(page.map((e) => [e.id, embeddingKey(model, texts.get(e.id)!)]));
@@ -1023,7 +1035,9 @@ async function seed(
     tier = "synonyms";
   }
   let scored =
-    found.size || exact.size ? await scanSeeds(store, ns, found, k, exact, asOf, valid, keep, graph.seedIndex) : [];
+    found.size || exact.size
+      ? await scanSeeds(store, ns, found, k, exact, asOf, valid, keep, graph.seedIndex, accentedRuns(query))
+      : [];
   if (seeds === "embeddings" && graph.tiers.embedder !== null) {
     scored = fuse([scored, await embeddingSeeds(graph, store, query, k, asOf, valid, keep)], k);
     tier = "embeddings";

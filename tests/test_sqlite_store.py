@@ -15,7 +15,7 @@ from helpers import AB_FACTS, extracting_llm, run
 
 from selfgraph import SelfGraph, SQLiteStore
 from selfgraph.errors import StoreError, TransientError
-from selfgraph.stores.sqlite import _PROPERTY_INDEXES, _SCHEMA
+from selfgraph.stores.sqlite import _KEY_SCHEMA, _PROPERTY_INDEXES, _SCHEMA
 
 
 def test_sqlite_store_persists_a_graph_across_reopen(tmp_path):
@@ -247,7 +247,7 @@ def test_sqlite_store_opens_a_new_file_while_another_process_creates_it_and_keep
             g = SelfGraph(store=SQLiteStore(path), namespace="sq")
             listed = asyncio.create_task(g.entities.list())
             await asyncio.sleep(0.3)
-            sql(*_SCHEMA, *_PROPERTY_INDEXES, "COMMIT", "BEGIN IMMEDIATE")
+            sql(*_SCHEMA, *_PROPERTY_INDEXES, *_KEY_SCHEMA, "COMMIT", "BEGIN IMMEDIATE")
             try:
                 return (await listed).items
             finally:
@@ -441,6 +441,29 @@ def test_sqlite_store_reads_a_read_only_file_made_before_the_property_indexes(tm
         run(g.close())
     finally:
         os.chmod(path, 0o600)
+
+
+def test_sqlite_find_reads_the_entity_key_table_instead_of_every_entity(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    people = [{"type": "Person", "name": f"Person {i}"} for i in range(30)]
+    run(g.insert.facts({"entities": [*people, {"type": "Person", "name": "José Müller", "aliases": ["Pepe"]}]}))
+    scans = []
+    read = g.store.match_nodes
+    g.store.match_nodes = lambda ns, label, **kw: scans.append(label) or read(ns, label, **kw)
+    for name in ("pepe", "Jose Muller", "Person 7"):
+        assert len(run(g.entities.find(name))) == 1
+    assert "Entity" not in scans
+    run(g.entities.update("person:josé-müller", remove_aliases=["Pepe"]))
+    assert run(g.entities.find("pepe")) == []
+    run(g.entities.delete("person:person-7"))
+    run(g.close())
+    with sqlite3.connect(path) as conn:
+        assert not conn.execute("SELECT 1 FROM entity_keys WHERE id = 'person:person-7'").fetchall()
+        conn.executescript("DROP TRIGGER nodes_drop_keys; DROP TABLE entity_keys")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    assert [m.entity.id for m in run(g.entities.find("Jose Muller"))] == ["person:josé-müller"]
+    run(g.close())
 
 
 def test_sqlite_read_only_setting_refuses_writes_and_keeps_reads(tmp_path):

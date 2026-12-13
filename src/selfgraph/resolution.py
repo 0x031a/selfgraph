@@ -61,7 +61,7 @@ from .models import (
     UnmergeResult,
 )
 from .protocols import LLMClient
-from .retrieval import _fold, _name_tokens
+from .retrieval import _fold, _name_tokens, _plain
 from .schema import Schema, _entity_index, _lineage, _require_mode, canonical_entity_type
 
 __all__ = [
@@ -363,6 +363,20 @@ def match_keys(name: str, aliases: Sequence[str], external_ids: Mapping[str, str
     return frozenset((*forms, *(f"xid:{_dumps([k, v])}" for k, v in external_ids.items())))
 
 
+def lookup_keys(eid: str, name: str, aliases: Sequence[str], external_ids: Mapping[str, str]) -> frozenset[str]:
+    """The keys a store indexes an entity under: its match keys, and its accent-free forms and id name for lookups.
+
+    @param eid (str): the entity id.
+    @param name (str): the name.
+    @param aliases (Sequence[str]): the aliases.
+    @param external_ids (Mapping[str, str]): the external ids.
+    @return (frozenset[str]): the keys.
+    """
+    forms = _folded_forms(name, tuple(aliases)) | _folded_forms(name, tuple(aliases), False)
+    plain = {f"plain:{_plain(f)}" for f in (*forms, eid.partition(":")[2])}
+    return match_keys(name, aliases, external_ids) | plain
+
+
 def _surface_match(candidate: EntityInput, ent: Entity) -> bool:
     """Report whether any of the candidate's name and aliases matches the entity's name or one of its aliases.
 
@@ -494,24 +508,42 @@ class DefaultResolver:
         return ResolutionDecision(target_id=target, confidence=confidence, reason=reason)
 
 
-def _lookup_score(name: str, form: str, ent: Entity, fuzzy: bool) -> tuple[float, str] | None:
-    """Score one entity as a match for a looked up name, by the default resolver's alias and similarity signals.
+def _lookup_score(name: str, form: str, plain: str, ent: Entity, fuzzy: bool) -> tuple[float, str] | None:
+    """Score one entity as a match for a looked up name, by the default resolver's id, alias and similarity signals.
 
     @param name (str): the cleaned name looked up.
     @param form (str): its folded form.
+    @param plain (str): its folded form without accents.
     @param ent (Entity): the stored entity.
     @param fuzzy (bool): also score similar names, as a fuzzy merge would.
     @return (tuple[float, str] | None): the score and what matched, or None when nothing does.
     """
-    if _fold(ent.name.strip()) == form:
+    forms = _folded_forms(ent.name, tuple(ent.aliases), False)
+    eid = _ids.entity_id(ent.type, name)
+    if _fold(ent.name.strip()) == form or eid == ent.id:
         return 1.0, "name"
-    if form in _folded_forms(ent.name, tuple(ent.aliases), False):
+    if form in forms:
         return 1.0, "alias"
+    if _plain(ent.name) == plain or _plain(eid) == _plain(ent.id):
+        return _ALIAS_CONFIDENCE, "name"
+    if plain in {_plain(f) for f in forms}:
+        return _ALIAS_CONFIDENCE, "alias"
     if fuzzy and not distinct_names(name, ent.name):
         similarity = name_similarity(name, ent.name)
         if similarity >= _DEFAULT_THRESHOLD:
             return similarity, "similarity"
     return None
+
+
+def _lookup_index(name: str, type: str | None) -> list[str]:
+    """The index keys a name lookup reads: the folded and accent-free name, and the id names it derives.
+
+    @param name (str): the cleaned name looked up.
+    @param type (str | None): the schema type it derives ids under, or None for the plain and organisation rules.
+    @return (list[str]): the keys.
+    """
+    slugs = {_ids._canonical_name(t, name) for t in (("", "company") if type is None else (type,))}
+    return sorted({f"form:{_fold(name)}", *(f"plain:{_plain(s)}" for s in (name, *slugs))})
 
 
 async def find_entities(
@@ -542,16 +574,17 @@ async def find_entities(
     """
     if external_id is not None:
         system, value = external_id
-        index = f"xid:{_dumps([system, value])}"
+        index = [f"xid:{_dumps([system, value])}"]
 
         def score(ent: Entity) -> tuple[float, str] | None:
             return (1.0, "external_id") if ent.external_ids.get(system) == value else None
     else:
-        form = _fold(name)
-        index = f"form:{form}"
+        assert name is not None
+        form, plain = _fold(name), _plain(name)
+        index = _lookup_index(name, None if type is None else (canonical or str)(type))
 
         def score(ent: Entity) -> tuple[float, str] | None:
-            return _lookup_score(name, form, ent, fuzzy)
+            return _lookup_score(name, form, plain, ent, fuzzy)
 
     key = partial(_ops.entity_type_key, canonical=canonical)
     wanted = None if type is None else key(type)
@@ -559,7 +592,7 @@ async def find_entities(
     async def candidates() -> AsyncIterator[list[dict[str, Any]]]:
         lookup = getattr(runner, "entities_matching", None)
         if lookup is not None and not fuzzy:
-            yield await lookup(ns, [index])
+            yield await lookup(ns, index)
             return
         async for rows in _ops.scan_nodes(runner, ns, L_ENTITY):
             yield rows

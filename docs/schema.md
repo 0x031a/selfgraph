@@ -119,6 +119,9 @@ is derived. This applies on insert and in `entities.create` and
   `WORKS_AT`.
 - References in the same insert may use `org:acme` or `company:acme`. An
   explicit ID using a type alias is rewritten the same way. See [IDs](resources.md#ids).
+- Later calls find it by either ID too: `entities.get("org:acme")`,
+  `relations.create`, and insert references read `company:acme`, unless the
+  graph holds an entity stored as `org:acme`, such as one written before the alias.
 - Entity types match names and aliases ignoring case, and an exact match wins, so
   `person` becomes `Person`. Relation types match after UPPER_SNAKE
   normalization.

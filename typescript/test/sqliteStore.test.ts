@@ -685,6 +685,32 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     }
   });
 
+  it("finds entities through the entity key table instead of reading every entity", async () => {
+    const path = join(dir, "entity-keys.sqlite");
+    let g = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+    const people = Array.from({ length: 30 }, (_, i) => ({ type: "Person", name: `Person ${i}` }));
+    await g.insert.facts({ entities: [...people, { type: "Person", name: "José Müller", aliases: ["Pepe"] }] });
+    const scans: string[] = [];
+    const read = g.store.matchNodes.bind(g.store);
+    g.store.matchNodes = (ns, label, options) => {
+      scans.push(label);
+      return read(ns, label, options);
+    };
+    for (const name of ["pepe", "Jose Muller", "Person 7"]) expect(await g.entities.find(name)).toHaveLength(1);
+    expect(scans).not.toContain("Entity");
+    await g.entities.update("person:josé-müller", { remove_aliases: ["Pepe"] });
+    expect(await g.entities.find("pepe")).toEqual([]);
+    await g.entities.delete("person:person-7");
+    await g.close();
+    const db = new sqlite!.DatabaseSync(path);
+    expect(db.prepare("SELECT 1 FROM entity_keys WHERE id = 'person:person-7'").all()).toEqual([]);
+    db.exec("DROP TRIGGER nodes_drop_keys; DROP TABLE entity_keys");
+    db.close();
+    g = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+    expect((await g.entities.find("Jose Muller")).map((m) => m.entity.id)).toEqual(["person:josé-müller"]);
+    await g.close();
+  });
+
   it("refuses writes and keeps reads under the read_only setting", async () => {
     const path = join(dir, "read-only-setting.sqlite");
     let g = SelfGraph.connect({ store: "sqlite", uri: path, namespace: "sq" });

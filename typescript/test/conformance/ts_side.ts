@@ -6173,6 +6173,7 @@ async function entityLookup(graph: SelfGraph): Promise<unknown> {
     ["\u00c9cole", "Place", ["Stra\u00dfe"]],
     ["Jonathan Smithers", "Person", []],
     ["Project 12", "Project", []],
+    ["Acme Inc", "Company", []],
     ["Gone", "Thing", ["Ann"]],
   ];
   for (const [name, type, aliases] of entities) await g.entities.create(name, type, { aliases });
@@ -6190,6 +6191,9 @@ async function entityLookup(graph: SelfGraph): Promise<unknown> {
       found(await g.entities.find("annie")),
       found(await g.entities.find("STRASSE")),
       found(await g.entities.find("\u00e9cole")),
+      found(await g.entities.find("Ecole")),
+      found(await g.entities.find("Acme Incorporated", { type: "Company" })),
+      found(await g.entities.find("Acme")),
       found(await g.entities.find("Jonathon Smithers")),
       found(await g.entities.find("Jonathon Smithers", { fuzzy: true })),
       found(await g.entities.find("Project 13", { fuzzy: true })),
