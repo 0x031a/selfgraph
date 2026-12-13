@@ -158,6 +158,7 @@ _USAGE_CODES = frozenset(
         "embedder_required",
         "schema_required",
         "schema_violation",
+        "schema_outdated",
         "immutable_identity",
         "unknown_reference",
         "relation_certified",

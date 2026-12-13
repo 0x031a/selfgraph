@@ -123,6 +123,15 @@ A relation over its `max_count` is a [contradiction](schema.md#contradictions).
 When the newer fact replaces the older one, contradiction mode `supersede`
 retires the older relation instead of failing.
 
+#### `schema_outdated`
+
+A newer schema version is stored in the namespace, and this graph's older schema would replace it, so the write was refused. Open the graph with the stored schema or a newer version of it, or without a schema to use the stored one. Ask the user before lowering the stored schema's version.
+
+A write stores the graph's schema in its namespace. When both versions are
+dotted numbers, such as `"2"` or `"1.4.0"`, a schema with a lower `version`
+than the stored one never replaces it, and the write raises instead. See
+[Schema versions](schema.md#schema-versions).
+
 #### `missing_package`
 
 An optional package is not installed. Run the install command in the message, or

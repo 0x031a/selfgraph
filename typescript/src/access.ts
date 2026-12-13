@@ -28,9 +28,11 @@ import {
   type ContradictionMode,
   contradictionCaps,
   enforceSchema,
+  outdatedSchema,
   type ParsedSchema,
   requireContradictionMode,
   requireSchemaForMode,
+  requireSchemaNotOlder,
   type SchemaMode,
 } from "./schema.js";
 import { clamp, type Level, type RerankTier, requireTier, type SeedTier } from "./tiers.js";
@@ -223,9 +225,13 @@ export class GraphAccess {
    * Adopt the namespace's stored schema when none was passed, warning when the passed one differs.
    */
   async loadSchema(): Promise<void> {
-    const stored = asSchema(await this.readNow((store, ns) => storedSchema(store, ns)));
+    const document = await this.readNow((store, ns) => storedSchema(store, ns));
+    const stored = asSchema(document);
+    const outdated = this.schema === null ? null : outdatedSchema(this.namespace, this.schema, document);
     if (this.schema === null) {
       this.schema = stored;
+    } else if (outdated !== null) {
+      log(`${outdated}; this graph's writes fail with schema_outdated`);
     } else if (stored !== null && !deepEqual(stored, this.schema)) {
       log(
         `namespace ${pyRepr(this.namespace)} stores a different schema; this graph uses the one passed and stores it on its next write`,
@@ -319,13 +325,15 @@ export class GraphAccess {
   }
 
   /**
-   * Store the graph's schema when it differs from the stored one or the namespace no longer stores one.
+   * Store the graph's schema when it differs from the stored one, refusing to replace a higher version.
    *
    * @param tx (GraphPrimitives): the write's transaction.
    */
   private async saveSchema(tx: GraphPrimitives): Promise<void> {
     if (this.schema === null) return;
-    if (this.schemaUnsaved || (await storedSchema(tx, this.namespace)) === null) {
+    const stored = await storedSchema(tx, this.namespace);
+    if (this.schemaUnsaved || stored === null) {
+      requireSchemaNotOlder(this.namespace, this.schema, stored);
       await storeSchema(tx, this.namespace, this.schema);
     }
   }

@@ -148,7 +148,7 @@ import {
   TOOL_PROFILES,
   toolsSetting,
 } from "../../src/runtime.js";
-import { asSchema, Schema, validateAgainstSchema } from "../../src/schema.js";
+import { asSchema, type ParsedSchema, requireSchemaNotOlder, Schema, validateAgainstSchema } from "../../src/schema.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
@@ -589,6 +589,36 @@ function llmPrefixErrors(): unknown[] {
     } catch (exc) {
       if (!(exc instanceof ValidationError)) throw exc;
       return [exc.code, exc.field, surfaceHint(exc.message)];
+    }
+  });
+}
+
+const SCHEMA_VERSION_PAIRS: [string | null, string][] = [
+  ["1.9", "1.10"],
+  ["1.10", "1.9"],
+  ["10", "9"],
+  ["2.0", "2"],
+  ["1.0.1", "1"],
+  ["007", "7"],
+  ["2", "beta"],
+  ["v2", "1"],
+  [null, "1"],
+  ["99999999999999999999", "99999999999999999998"],
+];
+
+/**
+ * Check a passed schema version against a stored one for each pair.
+ *
+ * @return (unknown[]): "accepted", or the error code, field, and message, per stored and passed version pair.
+ */
+function schemaVersionErrors(): unknown[] {
+  return SCHEMA_VERSION_PAIRS.map(([stored, passed]) => {
+    try {
+      requireSchemaNotOlder("ns", asSchema({ version: passed }) as ParsedSchema, { version: stored });
+      return "accepted";
+    } catch (exc) {
+      if (!(exc instanceof ValidationError)) throw exc;
+      return [exc.code, exc.field ?? null, exc.message];
     }
   });
 }
@@ -1077,6 +1107,7 @@ export function schemaWarnings(): {
   llm_config_errors: unknown[];
   llm_endpoint_aliases: unknown[];
   deep_property_errors: unknown[];
+  schema_version_errors: unknown[];
   llm_setting_errors: unknown[];
   llm_task_settings: unknown[];
   mcp_read_only: {
@@ -1346,6 +1377,7 @@ export function schemaWarnings(): {
     llm_config_errors: llmConfigErrors(),
     llm_endpoint_aliases: llmEndpointAliases(),
     deep_property_errors: deepPropertyErrors(),
+    schema_version_errors: schemaVersionErrors(),
     llm_setting_errors: llmSettingErrors(),
     llm_task_settings: llmTaskSettings(),
     mcp_read_only: mcpReadOnly(),

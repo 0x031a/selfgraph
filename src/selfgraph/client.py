@@ -116,9 +116,11 @@ from .schema import (
     drop_off_schema,
     enforce_schema,
     log_schema_warnings,
+    outdated_schema,
     require_contradiction_mode,
     require_schema_for_mode,
     require_schema_mode,
+    require_schema_not_older,
     suggest_from_graph,
 )
 
@@ -608,9 +610,13 @@ class SelfGraph:
 
         @return (None): nothing.
         """
-        stored = as_schema(await _ops.stored_schema(self.store, self.namespace))
+        document = await _ops.stored_schema(self.store, self.namespace)
+        stored = as_schema(document)
+        outdated = None if self._schema is None else outdated_schema(self.namespace, self._schema, document)
         if self._schema is None:
             self._schema = stored
+        elif outdated is not None:
+            _log.warning("%s; this graph's writes fail with schema_outdated", outdated)
         elif stored is not None and stored != self._schema:
             _log.warning(
                 "namespace %r stores a different schema; "
@@ -1314,14 +1320,16 @@ class SelfGraph:
         return await self._in_tx(lambda tx: drop_rows(tx, self.namespace), bump=False)
 
     async def _save_schema(self, tx: Any) -> None:
-        """Store the graph's schema when it differs from the stored one or the namespace no longer stores one.
+        """Store the graph's schema when it differs from the stored one, refusing to replace a higher version.
 
         @param tx (Any): the write's transaction.
         @return (None): nothing.
         """
         if self._schema is None:
             return
-        if self._schema_unsaved or await _ops.stored_schema(tx, self.namespace) is None:
+        stored = await _ops.stored_schema(tx, self.namespace)
+        if self._schema_unsaved or stored is None:
+            require_schema_not_older(self.namespace, self._schema, stored)
             await _ops.store_schema(tx, self.namespace, self._schema)
 
     async def _in_tx(self, fn: Callable[[Any], Awaitable[Any]], *, bump: bool = True) -> Any:

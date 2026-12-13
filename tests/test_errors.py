@@ -395,6 +395,9 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     llm = LLMConfig(provider="openai", model="gpt-4o-mini")
     strict = {"schema": {"entities": [{"name": "Person"}]}, "schema_mode": "strict"}
     bare = SelfGraph(store=g.store, namespace=unique_ns("bare"), schema_mode="strict")
+    versioned = unique_ns("versioned")
+    run(SelfGraph(store=g.store, namespace=versioned, schema={"version": "2"}).entities.create("Ann", "Person"))
+    outdated = SelfGraph(store=g.store, namespace=versioned, schema={"version": "1"})
     triggers = {
         "credential_in_project": lambda: plan_install(
             ["cursor"],
@@ -413,6 +416,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "embedder_required": lambda: SelfGraph(store=g.store, seeds="embeddings"),
         "schema_required": lambda: bare.entities.list(),
         "schema_violation": lambda: g.insert.facts({"entities": [{"name": "Bo", "type": "Robot"}]}, **strict),
+        "schema_outdated": lambda: outdated.entities.create("Bo", "Person"),
         "immutable_identity": lambda: g.entities.update("person:ada", type="Robot"),
         "unknown_reference": lambda: g.relations.create("person:ada", "KNOWS", "person:nobody"),
         "external_id_conflict": lambda: g.insert.facts(
