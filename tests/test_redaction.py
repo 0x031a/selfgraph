@@ -112,6 +112,12 @@ def test_redact_false_or_extra_patterns_per_call_and_on_the_graph():
     assert "ACME-654321" not in json.dumps(stored(g), default=str) and not leaks(stored(g))
 
 
+def test_extra_patterns_may_reuse_a_group_name():
+    rules = redactor([r"(?P<v>ACME-\d+)", r"(?P<v>CORP-\d+)"])
+    assert rules is not None
+    assert rules.mask("ACME-1 and CORP-2") == ("[redacted] and [redacted]", 2, 0)
+
+
 @pytest.mark.parametrize(
     ("value", "message"),
     [
