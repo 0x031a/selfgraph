@@ -5,7 +5,7 @@ import { locate, readChanges } from "./code/changes.js";
 import { readAtCommit } from "./code/git.js";
 import { constructs } from "./code/languages.js";
 import { type ContextFormat, type ContextRenderer, fitContext, promptLine, validateContextFormat } from "./context.js";
-import { NotFoundError, ValidationError } from "./errors.js";
+import { ValidationError } from "./errors.js";
 import { canonicalEntityId, contentHash, embeddingKey, normalizeText, profileId, wordRuns } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { loads } from "./internal/json.js";
@@ -178,7 +178,7 @@ export function fold(text: string): string {
  * @param text (string): the text to fold.
  * @return (string): the NFC-normalized, casefolded text without accents on its Latin letters.
  */
-function plain(text: string): string {
+export function plain(text: string): string {
   return normalizeText(fold(text).normalize("NFD").replace(ACCENT, "$1"));
 }
 
@@ -258,6 +258,16 @@ export function nameTokens(text: string): Set<string> {
  */
 function stemSet(words: Iterable<string>): Set<string> {
   return new Set([...words].map(stem));
+}
+
+/**
+ * The content runs of a text that carry accents, as written but casefolded, for stores that match names as stored.
+ *
+ * @param text (string): the text to tokenize.
+ * @return (Set<string>): the distinct runs whose accent-free form differs.
+ */
+function accentedRuns(text: string): Set<string> {
+  return new Set(runs(fold(text)).filter((t) => plain(t) !== t));
 }
 
 /**
@@ -637,6 +647,7 @@ export function selectSeeds(entities: Entity[], queryTokens: Set<string>, k: num
  * @param valid (Preference[] | null): the preference versions valid at asOf.
  * @param keep (((e: Entity) => boolean) | null): score only the entities it accepts, or null for all.
  * @param index (Map | null): the graph's seed index cache by namespace, or null to stream every page.
+ * @param accented (Set<string>): the query's accented runs as written, also sent to seedCandidates.
  * @return (Array<[Entity, number]>): seed entities with their scores, best first.
  */
 async function scanSeeds(
@@ -649,6 +660,7 @@ async function scanSeeds(
   valid: Preference[] | null,
   keep: ((e: Entity) => boolean) | null = null,
   index: Map<string, readonly [string | null, SeedDoc[] | null]> | null = null,
+  accented: Set<string> = new Set(),
 ): Promise<Array<[Entity, number]>> {
   const entries = asOf !== null || index === null ? null : await seedIndex(store, ns, index);
   if (entries !== null) {
@@ -666,7 +678,7 @@ async function scanSeeds(
   let firstDocs: EntityDoc[] | null = null;
   let pagesRead = 0;
   let queryStems: Set<string> = new Set();
-  const terms = new Set([...queryTokens, ...exact]);
+  const terms = new Set([...queryTokens, ...exact, ...accented]);
   for await (const page of entityPages(store, ns, asOf, valid, keep, terms)) {
     let docs: EntityDoc[] | null;
     [stats, docs] = seedCorpus(page, queryTokens, stats, kept !== null);
@@ -930,7 +942,7 @@ async function embeddingSeeds(
   const model = typeof embedder.model === "string" ? embedder.model : null;
   const cacheKey = (eid: string): string => JSON.stringify([ns, eid]);
   let best: Array<[Entity, number]> = [];
-  const terms = new Set([...tokens(query), ...shortTokens(query)]);
+  const terms = new Set([...tokens(query), ...shortTokens(query), ...accentedRuns(query)]);
   for await (const page of entityPages(store, ns, asOf, valid, keep, terms)) {
     const texts = new Map(page.map((e) => [e.id, entityText(e)]));
     const keys = new Map(page.map((e) => [e.id, embeddingKey(model, texts.get(e.id)!)]));
@@ -1023,7 +1035,9 @@ async function seed(
     tier = "synonyms";
   }
   let scored =
-    found.size || exact.size ? await scanSeeds(store, ns, found, k, exact, asOf, valid, keep, graph.seedIndex) : [];
+    found.size || exact.size
+      ? await scanSeeds(store, ns, found, k, exact, asOf, valid, keep, graph.seedIndex, accentedRuns(query))
+      : [];
   if (seeds === "embeddings" && graph.tiers.embedder !== null) {
     scored = fuse([scored, await embeddingSeeds(graph, store, query, k, asOf, valid, keep)], k);
     tier = "embeddings";
@@ -1769,7 +1783,7 @@ async function assemble(
     id: string,
     text: string,
     labels: ContextLabel[] = [],
-  ): ContextRecord => ({ kind, id, text, labels, n: null });
+  ): ContextRecord => ({ kind, id, text, labels, n: null, source_id: null, source_version: null, source_ids: [] });
   let records = Array.from(passages, ([text, id]) => record("passage", id, text));
 
   const distOf = distanceIn(dist);
@@ -1830,6 +1844,50 @@ async function assemble(
 
   const prompt = lines.length || first === null ? lines.join("\n") : truncate(first, budgetTokens, countTokens);
   return [prompt, selected];
+}
+
+/**
+ * Set each record's sources: a passage's source and version, else the sources of its evidence quotable at asOf.
+ *
+ * @param store (GraphPrimitives): the graph to read.
+ * @param ns (string): the namespace to read.
+ * @param records (ContextRecord[]): the admitted records, updated in place.
+ * @param asOf (AsOf | null): the point in time read, or null for now.
+ * @return (Promise<void>): the records carry source_id, source_version, and source_ids.
+ */
+async function attachSources(
+  store: GraphPrimitives,
+  ns: string,
+  records: ContextRecord[],
+  asOf: ops.AsOf | null,
+): Promise<void> {
+  const facts = records.filter((r) => r.kind !== "passage").map((r) => r.id);
+  const rows = facts.length ? await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", facts) : [];
+  const versionOf = (id: string): string => id.slice(0, id.lastIndexOf(":chunk:"));
+  const chunked = records.filter((r) => r.kind === "passage").map((r) => versionOf(r.id));
+  const wanted = [...new Set([...chunked, ...rows.map((row) => row.source_version as string)])];
+  const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, wanted);
+  const sources = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const version = versions.get(row.source_version as string);
+    if (
+      (version === undefined || quotable(version, asOf)) &&
+      (asOf === null || ops.knownBy(fromIso(row.created_at), asOf.known))
+    ) {
+      const found = sources.get(row.target_id as string) ?? new Set<string>();
+      sources.set(row.target_id as string, found.add(row.source_id as string));
+    }
+  }
+  for (const record of records) {
+    if (record.kind === "passage") {
+      record.source_version = versionOf(record.id);
+      const version = versions.get(record.source_version);
+      record.source_ids = version ? [version.source_id as string] : [];
+    } else {
+      record.source_ids = [...(sources.get(record.id) ?? [])].sort(comparePy);
+    }
+    record.source_id = record.source_ids[0] ?? null;
+  }
 }
 
 /**
@@ -2027,11 +2085,9 @@ function firstNumber(numbered: unknown): number {
 async function idSeeds(store: GraphPrimitives, ns: string, entityIds: readonly string[]): Promise<[Entity, number][]> {
   const known = new Map<string, Entity>();
   await load(store, ns, known, entityIds);
-  return entityIds.map((eid) => {
-    const entity = known.get(eid);
-    if (entity === undefined) throw new NotFoundError("Entity", eid);
-    return [entity, 1];
-  });
+  const missing = entityIds.find((eid) => !known.has(eid));
+  if (missing !== undefined) throw await ops.missingEntity(store, ns, missing);
+  return entityIds.map((eid) => [known.get(eid) as Entity, 1]);
 }
 
 /**
@@ -2145,8 +2201,9 @@ async function run(
     seedIds,
     new Set(conflicts.flatMap((c) => c.relations)),
   );
+  await attachSources(store, ns, admitted, asOf);
   const [context, records] = fitContext(format, { subgraph, records: admitted }, prompt, budgetTokens, countTokens);
-  const evidence = records.flatMap(({ n, kind, id, text }) => (n === null ? [] : [{ n, kind, id, text }]));
+  const evidence = records.flatMap(({ labels: _, n, ...rest }) => (n === null ? [] : [{ n, ...rest }]));
 
   const reason = records.length
     ? null
@@ -2461,7 +2518,7 @@ function* steps(
  */
 async function endpoint(store: GraphPrimitives, ns: string, eid: string): Promise<Entity> {
   const entity = await ops.getEntity(store, ns, eid);
-  if (entity === null) throw new NotFoundError("Entity", eid);
+  if (entity === null) throw await ops.missingEntity(store, ns, eid);
   return entity;
 }
 

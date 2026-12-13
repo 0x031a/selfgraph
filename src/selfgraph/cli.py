@@ -21,9 +21,11 @@ from ._context import CONTEXT_FORMATS
 from ._diagram import DIAGRAM_FORMATS, neighbors_dot, neighbors_mermaid
 from ._diff import timeline_view
 from ._install import (
+    _ARG_SETTINGS,
     AGENTS,
     HYDRADB_INSTALL_WARNING,
     Change,
+    _secret,
     apply_changes,
     apply_hooks,
     install_llm,
@@ -49,6 +51,7 @@ from .errors import (
     surface_hint,
 )
 from .extraction.chunking import CHUNKINGS
+from .ids import _has_surrogate
 from .llm.base import summarize_error
 from .mcp.server import bounded_sync
 from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent, did_you_mean, suggest_key
@@ -140,7 +143,7 @@ _OBJECT_TYPES = {
 _CONTRADICTION_HELP = "how to handle a contradicting relation; llm also judges with no max_count (default warn)"
 _RETIRED_HINT = "use relation versions or relation list --include-invalidated"
 _NEO4J_KEYS = ("node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes")
-_LOGGED_WARNINGS = ("basic_extraction", "ner_extraction", "caseless_script")
+_LOGGED_WARNINGS = ("basic_extraction", "ner_extraction", "caseless_script", "extraction_partial_failure")
 _SCHEMA_HELP = """schema: print the active schema (--schema FILE), or null
 schema import [--from neo4j] FILE: convert a Neo4j graph schema
 schema codegen FILE: generate Python models from schema JSON
@@ -260,6 +263,7 @@ class _Parser(argparse.ArgumentParser):
         parsed, extras = self.parse_known_args(args, namespace)
         cut = extras.index("--") if "--" in extras else len(extras)
         options, rest = extras[:cut], extras[:cut] + extras[cut + 1 :]
+        _reject_undecodable(self, parsed)
         if not rest:
             return parsed
         leaf, words = _subcommand(self, parsed)
@@ -272,6 +276,20 @@ class _Parser(argparse.ArgumentParser):
             f"unknown option {flag!r}{did_you_mean(suggest_key(flag, flags))}",
             field=flag.lstrip("-").replace("-", "_"),
         )
+
+
+def _reject_undecodable(parser: argparse.ArgumentParser, parsed: argparse.Namespace) -> None:
+    """Reject an argument holding bytes that are not UTF-8, which Python decodes to lone surrogates.
+
+    @param parser (argparse.ArgumentParser): the CLI parser.
+    @param parsed (argparse.Namespace): the parsed command.
+    @return (None): nothing; raises ValidationError naming the first such argument.
+    """
+    for key, value in vars(parsed).items():
+        for text in value if isinstance(value, list) else [value]:
+            if isinstance(text, str) and _has_surrogate(text):
+                _FAILED_COMMAND[0] = " ".join(_subcommand(parser, parsed)[1])
+                raise ValidationError(f"{key} is not valid UTF-8", field=key)
 
 
 def _unquote_choices(choices: str) -> str:
@@ -698,13 +716,22 @@ async def _import_snapshot(graph, args):
     return {"file": args.file, **await graph.import_snapshot(rows)}
 
 
-async def _drop_namespace(graph):
-    """Drop the active namespace.
+async def _drop_namespace(graph, args):
+    """Drop the active namespace, or count what it holds with --dry-run, asking for its name on a terminal.
 
     @param graph (SelfGraph): the open graph.
-    @return (dict): the namespace and the nodes deleted.
+    @param args (argparse.Namespace): the parsed command, with yes, dry_run, and confirm.
+    @return (DropNamespaceResult): the namespace and what was deleted, or would be.
     """
-    return {"namespace": graph.namespace, **await graph.drop_namespace()}
+    confirm = args.confirm
+    if not args.dry_run and not args.yes:
+        raise ValidationError(
+            "drop-namespace needs --yes to drop the namespace, or --dry-run to count what it holds", field="yes"
+        )
+    if not args.dry_run and confirm is None and sys.stdin.isatty():
+        print(f"type the namespace name to drop {graph.namespace!r}: ", end="", file=sys.stderr, flush=True)
+        confirm = sys.stdin.readline().strip()
+    return await graph.drop_namespace(dry_run=args.dry_run, confirm=confirm)
 
 
 _VAULT_MANIFEST = ".selfgraph-export.json"
@@ -787,7 +814,7 @@ def _seconds(value: str) -> float:
     except ValueError:
         seconds = math.nan
     if not seconds > 0 or math.isinf(seconds):
-        raise argparse.ArgumentTypeError(f"--watch expects a positive number of seconds, got {value!r}")
+        raise argparse.ArgumentTypeError(f"--watch-interval expects a positive number of seconds, got {value!r}")
     return seconds
 
 
@@ -839,11 +866,21 @@ def _changed_line(status: str, name: str, diff: SourceDiff | None) -> str:
     return f"{status} {name}{counts}"
 
 
+def _check_watch(args) -> None:
+    """Refuse --watch-interval without --watch.
+
+    @param args (argparse.Namespace): the parsed sync or code index command.
+    @return (None): returns when the flags agree; raises ValidationError otherwise.
+    """
+    if args.watch_interval is not None and not args.watch:
+        raise ValidationError("--watch-interval needs --watch", field="watch_interval")
+
+
 async def _watch(graph, args) -> AsyncIterator[str]:
     """Sync a folder, then poll it and sync each file whose mtime or size changed, yielding a line per change.
 
     @param graph (SelfGraph): the open graph.
-    @param args (argparse.Namespace): the parsed sync command; watch holds the seconds between polls.
+    @param args (argparse.Namespace): the parsed sync command; watch_interval holds the poll seconds or None.
     @return (AsyncIterator[str]): one line per source each sync added, updated, removed, or failed.
     """
     folder = Path(args.directory)
@@ -859,7 +896,7 @@ async def _watch(graph, args) -> AsyncIterator[str]:
                 result = await _sync_files(graph, args, folder, scan, changed)
             except Exception as exc:  # noqa: BLE001
                 logging.getLogger("selfgraph").warning("sync failed: %s", summarize_error(exc))
-                await asyncio.sleep(args.watch)
+                await asyncio.sleep(args.watch_interval or 2.0)
                 continue
             if seen is not None and any(source.status == "failed" for source in result.sources):
                 found = seen | found
@@ -869,7 +906,7 @@ async def _watch(graph, args) -> AsyncIterator[str]:
         if seen is not None and scan.unreadable:
             found = seen | found
         seen = found
-        await asyncio.sleep(args.watch)
+        await asyncio.sleep(args.watch_interval or 2.0)
 
 
 async def _sync(graph, args):
@@ -883,7 +920,8 @@ async def _sync(graph, args):
     folder = Path(args.directory)
     if not folder.is_dir():
         raise ValidationError(f"{args.directory!r} is not a directory", field="directory")
-    if args.watch is None:
+    _check_watch(args)
+    if not args.watch:
         scan = scan_folder(folder, [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS])
         result = await _sync_files(graph, args, folder, scan, scan.found.keys())
         return bounded_sync(to_jsonable(result), args.full_result)
@@ -949,7 +987,7 @@ async def _code_watch(graph, args) -> AsyncIterator[str]:
     """Index code, then poll its directories and index again when a file changes, yielding a line per changed file.
 
     @param graph (SelfGraph): the open graph.
-    @param args (argparse.Namespace): the parsed code index command; watch holds the seconds between polls.
+    @param args (argparse.Namespace): the parsed code index command; watch_interval holds the poll seconds or None.
     @return (AsyncIterator[str]): one line per file each run added, updated, or removed.
     """
     seen: dict[str, tuple[int, int]] | None = None
@@ -960,7 +998,7 @@ async def _code_watch(graph, args) -> AsyncIterator[str]:
                 if entry.status != "unchanged":
                     yield _changed_line(entry.status, entry.path, entry.source_diff)
             seen = found
-        await asyncio.sleep(args.watch)
+        await asyncio.sleep(args.watch_interval or 2.0)
 
 
 def _code_impact(graph, args):
@@ -974,7 +1012,7 @@ def _code_impact(graph, args):
         raise ValidationError("code impact takes an id, --diff, or --since, exactly one of them", field="id")
     options = {
         "direction": "out" if args.out else "in",
-        "types": args.type,
+        "types": _relation_types(args, "code impact"),
         "max_depth": args.depth,
         "limit": args.limit,
         "as_of": args.as_of,
@@ -1009,9 +1047,10 @@ async def _code_index(graph, args):
     @param args (argparse.Namespace): the parsed code index command.
     @return (CodeIndexResult | None): the result, or None with --watch.
     """
-    if args.watch is not None and any(remote_name(root) is not None for root in args.directories):
+    _check_watch(args)
+    if args.watch and any(remote_name(root) is not None for root in args.directories):
         raise ValidationError("watch requires local code roots", field="watch")
-    if args.watch is None:
+    if not args.watch:
         return _inserted(await graph.code.index(args.directories, **_code_options(args)))
     async for line in _code_watch(graph, args):
         print(line, flush=True)
@@ -1081,8 +1120,23 @@ def _window(a: argparse.Namespace) -> dict[str, Any]:
     return {"valid_from": a.valid_from, "valid_to": a.valid_to, "valid_mode": a.valid_mode}
 
 
+def _add_relation_type(p: argparse.ArgumentParser, text: str) -> None:
+    """Add --relation-type with this help text, and --type as its deprecated alias."""
+    p.add_argument("--relation-type", action="append", help=text)
+    p.add_argument("--type", action="append", help="deprecated alias of --relation-type")
+
+
+def _relation_types(a: argparse.Namespace, command: str) -> list[str] | None:
+    """Return the --relation-type values and those of its deprecated --type alias, warning when --type was given."""
+    if a.type:
+        print(
+            f"warning: {command} --type filters relation types and is deprecated; use --relation-type", file=sys.stderr
+        )
+    return (a.relation_type or []) + (a.type or []) or None
+
+
 def _add_walk(p: argparse.ArgumentParser) -> None:
-    """Add the flags a graph walk takes: --direction, --type, --as-of, --known-at, and --format.
+    """Add the flags a graph walk takes: --direction, --relation-type, --as-of, --known-at, and --format.
 
     @param p (argparse.ArgumentParser): the parser to add them to.
     @return (None): nothing.
@@ -1093,7 +1147,7 @@ def _add_walk(p: argparse.ArgumentParser) -> None:
         default="both",
         help="out follows relations the way they point, in against it, both either way (default both)",
     )
-    p.add_argument("--type", action="append", help="follow only relations of this type (repeatable)")
+    _add_relation_type(p, "follow only relations of this type (repeatable)")
     p.add_argument("--as-of", type=_time("as_of"), help=f"walk the graph as of this time ({_ISO})")
     p.add_argument("--known-at", type=_time("known_at"), help=f"walk only what the graph held at this time ({_ISO})")
     p.add_argument(
@@ -1266,6 +1320,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN, else a random one printed on "
         "stderr)",
     )
+    mcp.add_argument(
+        "--allowed-host",
+        action="append",
+        metavar="HOST",
+        help="on a loopback host, also accept this Host or Origin name, such as a reverse proxy's public name "
+        "(repeatable; default $SELFGRAPH_MCP_ALLOWED_HOSTS, comma-separated)",
+    )
     mcp.add_argument("--read-only", action="store_true", default=None, help=_READ_ONLY_HELP)
     mcp.add_argument("--pin-namespace", action=argparse.BooleanOptionalAction, default=None, help=_PIN_HELP)
     mcp.add_argument("--allow-remote-code", action="store_true", default=None, help=_REMOTE_CODE_HELP)
@@ -1298,7 +1359,10 @@ def build_parser() -> argparse.ArgumentParser:
     enable = llm.add_parser("enable", help="install the LLM extra and merge settings into existing agent entries")
     enable.add_argument("model", help="provider/model")
     enable.add_argument("agents", nargs="*", metavar="AGENT")
-    enable.add_argument("--api-key-env", default="SELFGRAPH_LLM_KEY", help="environment variable holding the key")
+    enable.add_argument(
+        "--api-key-env",
+        help="environment variable holding the key (default: the provider's own, such as OPENAI_API_KEY)",
+    )
     enable.add_argument("--global", dest="user", action="store_true")
     enable.add_argument("--dry-run", action="store_true")
     enable.set_defaults(func=None)
@@ -1340,8 +1404,12 @@ def build_parser() -> argparse.ArgumentParser:
         "drop-namespace",
         help="delete everything the active namespace stores, history, tombstones, and schema included",
     )
-    dn.add_argument("--yes", action="store_true", required=True, help="confirm the drop, which cannot be undone")
-    dn.set_defaults(func=lambda g, a: _drop_namespace(g))
+    dn.add_argument("--yes", action="store_true", help="confirm the drop, which cannot be undone")
+    dn.add_argument("--dry-run", action="store_true", help="count what the drop would delete and write nothing")
+    dn.add_argument(
+        "--confirm", metavar="NAME", help="the namespace name, which must match the active one (asked on a terminal)"
+    )
+    dn.set_defaults(func=_drop_namespace)
     mg = sub.add_parser(
         "migrate",
         help="copy every namespace of a Kuzu or SQLite graph file, history included, into this project's HydraDB "
@@ -1498,7 +1566,7 @@ def build_parser() -> argparse.ArgumentParser:
                 a.id,
                 depth=a.depth,
                 direction=a.direction,
-                types=a.type,
+                types=_relation_types(a, "neighbors"),
                 limit=a.limit,
                 as_of=a.as_of,
                 known_at=a.known_at,
@@ -1522,7 +1590,7 @@ def build_parser() -> argparse.ArgumentParser:
                 a.to_id,
                 max_depth=a.max_depth,
                 direction=a.direction,
-                types=a.type,
+                types=_relation_types(a, "path"),
                 as_of=a.as_of,
                 known_at=a.known_at,
             ),
@@ -1711,11 +1779,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sy.add_argument(
         "--watch",
-        nargs="?",
-        const=2.0,
+        action="store_true",
+        help="keep polling DIRECTORY and sync what changed, until interrupted",
+    )
+    sy.add_argument(
+        "--watch-interval",
         type=_seconds,
         metavar="SECONDS",
-        help="keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
+        help="seconds between --watch polls (default 2)",
     )
     sy.add_argument(
         "--full-result",
@@ -1753,11 +1824,14 @@ def build_parser() -> argparse.ArgumentParser:
         ci.add_argument(flag, dest=f"limit_{key}", type=int, metavar="N", help=f"{key} limit (default {default})")
     ci.add_argument(
         "--watch",
-        nargs="?",
-        const=2.0,
+        action="store_true",
+        help="keep polling the directories and index again when a file changes, until interrupted",
+    )
+    ci.add_argument(
+        "--watch-interval",
         type=_seconds,
         metavar="SECONDS",
-        help="keep polling the directories every SECONDS (default 2) and index again when a file changes",
+        help="seconds between --watch polls (default 2)",
     )
     ci.set_defaults(func=_code_index)
     cm = code.add_parser(
@@ -1770,7 +1844,7 @@ def build_parser() -> argparse.ArgumentParser:
     cm.add_argument("--since", metavar="REF", help="start from the declarations changed since REF: --diff REF...HEAD")
     cm.add_argument("--out", action="store_true", help="follow what it reaches instead of what reaches it")
     cm.add_argument("--depth", type=int, help="most hops (default: until nothing new is reached)")
-    cm.add_argument("--type", action="append", help="follow this relation type instead (repeatable)")
+    _add_relation_type(cm, "follow this relation type instead (repeatable)")
     cm.add_argument("--limit", type=int, default=500, help="most entities to return (default 500)")
     cm.add_argument("--as-of", type=_time("as_of"), help=f"walk the graph as of this time ({_ISO})")
     cm.add_argument("--known-at", type=_time("known_at"), help=f"walk only what the graph held at this time ({_ISO})")
@@ -2209,7 +2283,10 @@ def _install(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
         remove=args.remove,
         command=command,
         args=server_args,
-        settings={key: value for key, value in given.items() if key not in ("tools", "read_only")},
+        settings={
+            **_env_store(given, settings),
+            **{key: value for key, value in given.items() if key not in ("tools", "read_only")},
+        },
         cwd=Path.cwd(),
         home=Path.home(),
         tools=settings.tools if args.tools is not None else None,
@@ -2234,6 +2311,26 @@ def _install(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
 
 
 _CHECKED_STORES = ("sqlite", "kuzu")
+
+
+def _env_store(given: Mapping[str, str], settings: GraphSettings) -> dict[str, str]:
+    """The store settings set as SELFGRAPH_* variables and not as flags, which install writes as it writes flags.
+
+    @param given (Mapping[str, str]): the settings given as flags that the store does not ignore.
+    @param settings (GraphSettings): the effective settings, with the ignored ones unset.
+    @return (dict[str, str]): each store, uri, database, or namespace setting the environment sets, as typed; one
+        that holds a credential is left for the environment to supply.
+    """
+    return {
+        key: value
+        for key in _ARG_SETTINGS
+        if key not in given
+        and getattr(settings, key) is not None
+        and (value := os.environ.get(f"SELFGRAPH_{key.upper()}"))
+        and _secret({key: value}) is None
+    }
+
+
 _INHERITED_KEYS = ("store", "uri", "database", "read_only")
 
 
@@ -2339,9 +2436,11 @@ def _enable_llm(args: argparse.Namespace, settings: dict[str, str]) -> int:
     provider, separator, model = args.model.partition("/")
     if not provider or not separator or not model:
         raise ValidationError("model must be provider/model", field="model")
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.api_key_env):
+    if args.api_key_env is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.api_key_env):
         raise ValidationError("api_key_env must be an environment variable name", field="api_key_env")
-    settings = {**settings, "llm_provider": provider, "llm_model": model, "llm_api_key_env": args.api_key_env}
+    settings = {**settings, "llm_provider": provider, "llm_model": model}
+    if args.api_key_env is not None:
+        settings["llm_api_key_env"] = args.api_key_env
     command, server_args = server_command()
     changes = plan_install(
         args.agents,
@@ -2365,19 +2464,20 @@ def _enable_llm(args: argparse.Namespace, settings: dict[str, str]) -> int:
     return 0
 
 
-def _code_hook(args: argparse.Namespace, settings: dict[str, str]) -> int:
+def _code_hook(args: argparse.Namespace, given: dict[str, str], settings: GraphSettings) -> int:
     """Add or remove the git hooks that index code on commit, merge, and checkout, and print one line per hook.
 
     @param args (argparse.Namespace): the parsed code hook install command.
-    @param settings (dict[str, str]): the settings given as flags that the store does not ignore.
+    @param given (dict[str, str]): the settings given as flags that the store does not ignore.
+    @param settings (GraphSettings): the effective settings, with the ignored ones unset.
     @return (int): the process exit code.
     """
-    command, server_args = server_command()
+    command, server_args = server_command(bare=False)
     changes = plan_hooks(
         args.directories,
         remove=args.remove,
         command=[command, *server_args[:-1]],
-        settings=settings,
+        settings={**_env_store(given, settings), **given},
         commits=args.commits,
     )
     lines = apply_hooks(changes)
@@ -2471,7 +2571,14 @@ def main(argv: list[str] | None = None) -> int:
             given = {"maintenance_every": args.maintenance_every, "maintenance_prune": args.maintenance_prune}
             schedule = {key: value for key, value in given.items() if value is not None}
             if args.transport == "http":
-                run_http(settings, host=args.host, port=args.port, token=args.token, **schedule)
+                run_http(
+                    settings,
+                    host=args.host,
+                    port=args.port,
+                    token=args.token,
+                    allowed_hosts=args.allowed_host,
+                    **schedule,
+                )
             else:
                 run_stdio(settings, **schedule)
             return 0
@@ -2480,7 +2587,7 @@ def main(argv: list[str] | None = None) -> int:
             with _diagnostics():
                 return _enable_llm(args, given) if args.command == "llm" else _install(args, given, settings)
         if args.command == "code" and args.action == "hook":
-            return _code_hook(args, given)
+            return _code_hook(args, given, settings)
         return asyncio.run(_run_with_diagnostics(args, settings))
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())

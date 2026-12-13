@@ -29,8 +29,10 @@ HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"))
 
 Neo4j and Memgraph are tested on Bolt.
 
-`SelfGraph.close()`, or leaving `async with`, closes the store you passed in.
-Build a new store for each `SelfGraph` ([errors](errors.md#messages)).
+`SelfGraph.close()`, or leaving `async with`, closes the store you passed in
+once no other open `SelfGraph` uses it. Several graphs, one per namespace, can
+share one store; it stays open until the last of them closes. A closed store
+cannot be reused, so build a new one after that ([errors](errors.md#messages)).
 `close()` waits up to 30 seconds for writes that are already running before it
 closes the store, and still closes it when the wait is cancelled. That covers
 the whole of `insert.text`, `insert.facts`, `insert.sync`, `code.index` and
@@ -511,7 +513,7 @@ when it uses ASCII letters, digits, `_`, `.`, or `-`.
 | Namespace | `n.ns` | `n.ns` | `n.ns` |
 | Other fields | properties such as `n.type`, `n.name`, `n.properties_json` | JSON in `n.doc`, read with `json_extract(n.doc, 'name')` | scalar properties such as `n.type`, `n.name`; the full record as JSON in `n.doc` |
 | Relation | the relation type, e.g. `[r:WORKS_AT]` | table `R`; type in `r.etype` | `[r:RELATES]`; type in `r.etype` |
-| `MATCH (n:Person)` | matches | error, no such table | matches; a type that is not a valid HydraDB label, such as `Big Co`, is rejected as a label, so filter on `n.type` |
+| `MATCH (n:Person)` | matches | error, no such table; match `(n:N)` and filter on `json_extract(n.doc, 'type') = '"Person"'` | matches; a type that is not a valid HydraDB label, such as `Big Co`, is rejected as a label, so filter on `n.type` |
 
 - Relations keep every version. Add `r.is_current = true` to read only the
   current one.
@@ -641,8 +643,11 @@ every page; other stores page by id.
 
 A store that cannot list every entity may implement `seed_candidates(ns, terms)`
 (`seedCandidates` in TypeScript). It returns the stored properties of the entities
-whose names hold one of the query words. `retrieve` and `search` then rank only
-those candidates with BM25, instead of reading every entity page.
+whose names hold one of the query words. The words are accent-free, and a word
+the query writes with accents is also sent as written, so a store that matches
+names as stored finds `José` for a query that spells it so. `retrieve` and
+`search` then rank only those candidates with BM25, instead of reading every
+entity page.
 `check_answerable` without `as_of` judges those candidates and the entities within
 `depth` hops of them, and sets `truncated` to true on its report, which leaves
 `truncated` out when it is false.

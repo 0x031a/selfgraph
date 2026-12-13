@@ -15,7 +15,7 @@ import {
   checkRunLimits,
   cypherRowsError,
 } from "./internal/cypherGuard.js";
-import { pyStrip } from "./internal/py.js";
+import { isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, now } from "./internal/time.js";
 import {
   neighborsAttributes,
@@ -26,7 +26,16 @@ import {
 } from "./internal/tracing.js";
 import { L_EVIDENCE } from "./labels.js";
 import { buildEmbedder, type EmbedderArg, type LLMArg, resolveLlm } from "./llm/index.js";
-import { checkLlmTasks, type LLMTasks, PASSES, resolvedPasses, taskCap, taskDefault, taskModel } from "./llm/tasks.js";
+import {
+  checkLlmTasks,
+  type LLMTasks,
+  PASSES,
+  resolvedPasses,
+  taskCap,
+  taskDefault,
+  taskLlm,
+  taskModel,
+} from "./llm/tasks.js";
 import { indexLint, inspect, scanEntities, scanRelations } from "./maintenance.js";
 import {
   type AnswerabilityReport,
@@ -35,6 +44,7 @@ import {
   type CitationReport,
   type CypherResult,
   type DateTimeInput,
+  type DropNamespaceResult,
   type Evidence,
   type Extraction,
   ExtractionInstructions,
@@ -142,6 +152,13 @@ export interface SuggestSchemaOptions {
 }
 
 const SUGGEST_KEYS = keysOf<SuggestSchemaOptions>({ extend: true, min_count: true });
+
+export interface DropNamespaceOptions {
+  dry_run?: boolean;
+  confirm?: string | null;
+}
+
+const DROP_KEYS = keysOf<DropNamespaceOptions>({ dry_run: true, confirm: true });
 
 export interface SelfGraphOptions {
   llm?: LLMArg;
@@ -269,8 +286,8 @@ export class SelfGraph {
     const sharedEmbedder = embedderArg != null && maxTier === "max" ? buildEmbedder(embedderArg) : null;
     const embedder = taskModel(tasks.seeds, maxTier, buildEmbedder, sharedEmbedder);
     const rerankEmbedder = taskModel(tasks.rerank, maxTier, buildEmbedder, sharedEmbedder);
-    const judgeLlm = taskModel(tasks.contradiction, maxTier, resolveLlm, llm);
-    const resolverLlm = taskModel(tasks.resolution, maxTier, resolveLlm, llm);
+    const judgeLlm = taskModel(tasks.contradiction, maxTier, (model) => taskLlm(model, options.llm), llm);
+    const resolverLlm = taskModel(tasks.resolution, maxTier, (model) => taskLlm(model, options.llm), llm);
     const reranker = options.reranker ?? null;
     if (reranker !== null && typeof (reranker as { score?: unknown }).score !== "function") {
       throw new ValidationError(`reranker must have a score method, got ${typeName(reranker)}`);
@@ -283,7 +300,7 @@ export class SelfGraph {
       extraction = llm !== null || PASSES.some((name) => tasks[name]?.enabled === true) ? "llm" : preset.extraction;
     }
     if (extraction !== null) extraction = clamp("extraction", extraction, maxTier);
-    const models = extraction === "llm" && extractor === null ? resolvedPasses(tasks, llm) : undefined;
+    const models = extraction === "llm" && extractor === null ? resolvedPasses(tasks, llm, options.llm) : undefined;
     if (extraction === "llm" && extractor !== null && llm === null && !Object.keys(tasks).length) {
       throw needsLlm("extraction 'llm'");
     }
@@ -414,7 +431,7 @@ export class SelfGraph {
   }
 
   /**
-   * Close the store connection; later calls fail with StoreError rather than reopening it.
+   * Wait for running writes, then close the store unless another open SelfGraph uses it; later calls fail with StoreError.
    */
   async close(): Promise<void> {
     await this.graph.close();
@@ -727,10 +744,32 @@ export class SelfGraph {
   /**
    * Delete all rows of the namespace, tombstones and schema included, in one transaction on transactional stores.
    *
-   * @return ({ nodes: number }): the nodes deleted.
+   * @param options (DropNamespaceOptions): dry_run counts what the drop would delete and writes nothing; confirm, when given, must equal this graph's namespace.
+   * @return (DropNamespaceResult): the nodes deleted, or that would be, with the counts by kind.
    */
-  async dropNamespace(): Promise<{ nodes: number }> {
-    return await this.graph.write((tx, ns) => dropRows(tx, ns), false);
+  async dropNamespace(options: DropNamespaceOptions = {}): Promise<DropNamespaceResult> {
+    if (!isPlainObject(options)) {
+      throw new ValidationError(`drop_namespace options must be an object, got ${typeName(options)}`, {
+        field: "options",
+      });
+    }
+    checkOptions("drop_namespace", options, DROP_KEYS);
+    const dryRun = options.dry_run === undefined ? false : options.dry_run;
+    const confirm = options.confirm ?? null;
+    requireBool("dry_run", dryRun);
+    if (confirm !== null && typeof confirm !== "string") {
+      throw new ValidationError(`confirm must be a string, got ${typeName(confirm)}`, { field: "confirm" });
+    }
+    if (confirm !== null && confirm !== this.namespace) {
+      throw new ValidationError(
+        `confirm ${pyRepr(confirm)} does not match the active namespace ${pyRepr(this.namespace)}; nothing was dropped`,
+        { field: "confirm" },
+      );
+    }
+    const counts = dryRun
+      ? await this.graph.read((store, ns) => dropRows(store, ns, true))
+      : await this.graph.write((tx, ns) => dropRows(tx, ns), false);
+    return { namespace: this.namespace, ...counts };
   }
 
   /**

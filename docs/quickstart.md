@@ -50,7 +50,9 @@ These entities derive the ids `person:jane-doe` and `company:acme` from their
 - `async with` initializes the store on entry and closes it on exit.
 - Without `async with`, the store initializes on first use. Call
   `await graph.close()` yourself.
-- `namespace=` (default `default`) keeps several graphs in one store.
+- `namespace=` (default `default`) keeps several graphs in one store. You can
+  pass the same store object to one `SelfGraph` per namespace; `close()` closes
+  the store when the last of them closes.
   `await graph.namespaces()` lists the ones that hold data, with entity and
   relation counts.
 

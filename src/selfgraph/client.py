@@ -59,13 +59,14 @@ from .ids import (
 )
 from .insert import Insert
 from .llm.base import EmbedderArg, LLMArg, build_embedder, resolve_llm
-from .llm.tasks import PASSES, LLMTasks, check_llm_tasks, resolved_passes, task_tier
+from .llm.tasks import PASSES, LLMTasks, check_llm_tasks, resolved_passes, task_llm, task_tier
 from .models import (
     AnswerabilityReport,
     CitationReport,
     CypherResult,
     DecisionTrace,
     DecisionTraceInput,
+    DropNamespaceResult,
     Extraction,
     ExtractionInstructions,
     ExtractionPrompts,
@@ -112,7 +113,7 @@ from .schema import (
     Schema,
     SchemaMode,
     as_schema,
-    canonicalize_types,
+    canonicalize_stored_types,
     contradiction_caps,
     drop_off_schema,
     enforce_schema,
@@ -135,6 +136,29 @@ _LEXICAL_NOTE = "the check is lexical; embedding seeds may still find what the m
 
 _log = logging.getLogger("selfgraph")
 _UNISOLATED_WARNED: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+_STORE_HOLDS: dict[int, int] = {}
+
+
+def _hold_store(store: Any) -> None:
+    """Count one more open graph on a store, forgetting the count once the store is garbage collected."""
+    key = id(store)
+    if key not in _STORE_HOLDS:
+        try:
+            weakref.finalize(store, _STORE_HOLDS.pop, key, None)
+        except TypeError:
+            return
+    _STORE_HOLDS[key] = _STORE_HOLDS.get(key, 0) + 1
+
+
+async def release_store(store: Any, every: bool = False) -> None:
+    """Drop one graph's hold on a store, or every hold when its owner shuts down, and close it once none is left."""
+    held = _STORE_HOLDS.pop(id(store), 0)
+    if held > 1 and not every:
+        _STORE_HOLDS[id(store)] = held - 1
+        return
+    close = getattr(store, "close", None)
+    if close is not None and (held > 0 or not every):
+        await close()
 
 
 @cache
@@ -393,15 +417,16 @@ class SelfGraph:
             extraction = "llm" if opted_in else preset["extraction"]
         self._extraction = None if extraction is None else tiers.clamp("extraction", extraction, max_tier)
         self._llm = default_llm
-        self._passes = resolved_passes(tasks, default_llm) if self._extraction == "llm" and extractor is None else {}
+        extracts = self._extraction == "llm" and extractor is None
+        self._passes = resolved_passes(tasks, default_llm, llm) if extracts else {}
         if self._extraction == "llm" and extractor is not None and default_llm is None and not tasks:
             raise needs_llm("extraction 'llm'")
 
         shared_embedder = build_embedder(embedder) if embedder is not None and max_tier == "max" else None
         self._embedder = self._task_model("seeds", build_embedder, shared_embedder)
         self._rerank_embedder = self._task_model("rerank", build_embedder, shared_embedder)
-        self._judge_llm = self._task_model("contradiction", resolve_llm, default_llm)
-        self._resolver_llm = self._task_model("resolution", resolve_llm, default_llm)
+        self._judge_llm = self._task_model("contradiction", lambda model: task_llm(model, llm), default_llm)
+        self._resolver_llm = self._task_model("resolution", lambda model: task_llm(model, llm), default_llm)
         if seeds is None:
             seeds = self._task_default("seeds", preset["seeds"])
             if seeds == "embeddings" and self._embedder is None and tasks.get("seeds", {}).get("enabled") is not True:
@@ -450,6 +475,7 @@ class SelfGraph:
         self.insert = Insert(self)
         self.content = self.insert
         self.code = Code(self)
+        _hold_store(store)
 
     def _task_model(self, name, resolve, fallback):
         """Resolve the configured model for an available task.
@@ -676,7 +702,7 @@ class SelfGraph:
         return await _ops.read_at(reader, self.namespace, at)
 
     async def close(self) -> None:
-        """Wait up to 30 seconds for running writes, then close the underlying store; later calls raise StoreError."""
+        """Wait for running writes, close the store if no other open SelfGraph holds it; later calls fail."""
         if self._closed:
             return
         self._closed = True
@@ -685,9 +711,7 @@ class SelfGraph:
                 await asyncio.wait(set(self._writes), timeout=_CLOSE_WAIT)
         finally:
             self._abandoned = bool(self._writes)
-            close = getattr(self.store, "close", None)
-            if close is not None:
-                await close()
+            await release_store(self.store)
 
     async def __aenter__(self) -> SelfGraph:
         """Initialize the store and return the graph for use in an async with block, closing it when that fails."""
@@ -1320,12 +1344,29 @@ class SelfGraph:
         return written
 
     @_store_call
-    async def drop_namespace(self) -> dict[str, int]:
+    async def drop_namespace(
+        self, *, dry_run: bool = False, confirm: str | None = None, **options: Unpack[_NoOptions]
+    ) -> DropNamespaceResult:
         """Delete all rows of the namespace, tombstones and schema included, in one transaction on transactional stores.
 
-        @return (dict[str, int]): the nodes deleted.
+        @param dry_run (bool): count what the drop would delete and write nothing.
+        @param confirm (str | None): the namespace name, which must equal this graph's namespace when given.
+        @return (DropNamespaceResult): the nodes deleted, or that would be, with the counts by kind.
         """
-        return await self._in_tx(lambda tx: drop_rows(tx, self.namespace), bump=False)
+        check_options("drop_namespace", options, ["dry_run", "confirm"])
+        _ops._require_bool("dry_run", dry_run)
+        if confirm is not None and not isinstance(confirm, str):
+            raise ValidationError(f"confirm must be a string, got {type_name(confirm)}", field="confirm")
+        if confirm is not None and confirm != self.namespace:
+            raise ValidationError(
+                f"confirm {confirm!r} does not match the active namespace {self.namespace!r}; nothing was dropped",
+                field="confirm",
+            )
+        if dry_run:
+            counts = await drop_rows(await self._reader(), self.namespace, dry_run=True)
+        else:
+            counts = await self._in_tx(lambda tx: drop_rows(tx, self.namespace), bump=False)
+        return DropNamespaceResult(namespace=self.namespace, **counts)
 
     async def _save_schema(self, tx: Any) -> None:
         """Store the graph's schema when it differs from the stored one, refusing to replace a higher version.
@@ -1585,7 +1626,11 @@ class SelfGraph:
                 await _ops.lock_keys(tx, ns, [source_node_id(source_id)])
             missing: list[str] | None = [] if placeholders else None
             canonical = await _ops.validate_facts(
-                tx, ns, facts, rewrite=lambda o: canonicalize_types(o, active_schema), placeholders=missing
+                tx,
+                ns,
+                facts,
+                rewrite=partial(canonicalize_stored_types, tx, ns, schema=active_schema),
+                placeholders=missing,
             )
             resolution = None
             if active_resolver is not None:

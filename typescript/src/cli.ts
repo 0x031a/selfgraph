@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, normalize, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import type { Command, OptionValues } from "@commander-js/extra-typings";
 import { Command as CommanderCommand, CommanderError, Option as CommanderOption } from "commander";
@@ -36,6 +37,7 @@ import {
   AGENTS,
   applyChanges,
   applyHooks,
+  ENTRY_SETTINGS,
   HYDRADB_INSTALL_WARNING,
   hookCommand,
   installLlm,
@@ -44,6 +46,7 @@ import {
   planInstall,
   SERVER_ARGS,
   SERVER_COMMAND,
+  secretOf,
 } from "./install.js";
 import { log, setLogger } from "./internal/log.js";
 import { comparePy, isPlainObject, pyJsonDumps, pyRepr } from "./internal/py.js";
@@ -57,6 +60,7 @@ import {
   type CodeIndexResult,
   DEFAULT_STANCE,
   DEFAULT_STATUS,
+  type DropNamespaceResult,
   type EvidenceInput,
   type FactsInput,
   type InsertResult,
@@ -164,7 +168,7 @@ const USAGE_CODES: ReadonlySet<string> = new Set([
   "invalid_prompt_template",
 ]);
 const NEO4J_KEYS = ["node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes"];
-const LOGGED_WARNINGS = ["basic_extraction", "ner_extraction", "caseless_script"];
+const LOGGED_WARNINGS = ["basic_extraction", "ner_extraction", "caseless_script", "extraction_partial_failure"];
 const QUERY_EXAMPLES = `
 examples, scoped to one namespace (stored property names differ per backend):
   Neo4j, Memgraph, FalkorDB:
@@ -232,7 +236,7 @@ type GlobalOptions = {
   startLocal?: boolean;
 };
 
-const collect = (value: string, prev: string[]): string[] => [...prev, value];
+const collect = (value: string, prev: string[] = []): string[] => [...prev, value];
 
 class Text {
   constructor(readonly text: string) {}
@@ -439,6 +443,13 @@ const EVIDENCE_HELP =
   "evidence as JSON: {source_id, chunk_id?, quote?, start_offset?, end_offset?, confidence?} or an array of them (repeatable)";
 
 const listOrNull = (items: string[]): string[] | null => (items.length ? items : null);
+/** Return the --relation-type values and those of its deprecated --type alias, warning when --type was given. */
+const relationTypes = (o: { relationType: string[]; type: string[] }, command: string): string[] | null => {
+  if (o.type.length) {
+    process.stderr.write(`warning: ${command} --type filters relation types and is deprecated; use --relation-type\n`);
+  }
+  return listOrNull([...o.relationType, ...o.type]);
+};
 
 const checkedSettings = new WeakMap<object, GraphSettings>();
 
@@ -501,6 +512,29 @@ function givenSettings(
     (key) => typeof value(key) === "string" && settings[key as keyof GraphSettings] !== null,
   );
   return Object.fromEntries(keys.map((key) => [key, value(key) as string]));
+}
+
+/**
+ * The store settings set as SELFGRAPH_* variables and not as flags, which install writes as it writes flags.
+ *
+ * @param given (Record<string, string>): the settings given as flags that the store does not ignore.
+ * @param settings (GraphSettings): the effective settings, with the ignored ones unset.
+ * @return (Record<string, string>): each store, uri, database, or namespace setting the environment sets, as typed; one
+ *   that holds a credential is left for the environment to supply.
+ */
+function envStore(given: Record<string, string>, settings: GraphSettings): Record<string, string> {
+  const found: Record<string, string> = {};
+  for (const key of ENTRY_SETTINGS) {
+    const value = process.env[`SELFGRAPH_${key.toUpperCase()}`];
+    if (
+      !(key in given) &&
+      settings[key as keyof GraphSettings] !== null &&
+      value &&
+      secretOf({ [key]: value }) === undefined
+    )
+      found[key] = value;
+  }
+  return found;
 }
 
 /**
@@ -640,6 +674,37 @@ async function emit(cmd: { optsWithGlobals(): GlobalOptions }, call: (graph: Sel
 }
 
 /**
+ * Drop the active namespace, or count what it holds with --dry-run, asking for its name on a terminal.
+ *
+ * @param graph (SelfGraph): the open graph.
+ * @param opts ({ yes?: true; dryRun?: true; confirm?: string }): the command's options.
+ * @return (Promise<DropNamespaceResult>): the namespace and what was deleted, or would be.
+ */
+async function dropNamespace(
+  graph: SelfGraph,
+  opts: { yes?: true; dryRun?: true; confirm?: string },
+): Promise<DropNamespaceResult> {
+  const dryRun = opts.dryRun ?? false;
+  let confirm = opts.confirm ?? null;
+  if (!dryRun && !opts.yes) {
+    throw new ValidationError("drop-namespace needs --yes to drop the namespace, or --dry-run to count what it holds", {
+      field: "yes",
+    });
+  }
+  if (!dryRun && confirm === null && process.stdin.isTTY) {
+    const prompt = createInterface({ input: process.stdin, output: process.stderr });
+    try {
+      confirm = (await prompt.question(`type the namespace name to drop ${pyRepr(graph.namespace)}: `)).trim();
+    } catch {
+      confirm = "";
+    } finally {
+      prompt.close();
+    }
+  }
+  return graph.dropNamespace({ dry_run: dryRun, confirm });
+}
+
+/**
  * Delete a database file and its WAL sidecars, skipping any that are missing.
  *
  * @param path (string): the database file.
@@ -672,6 +737,16 @@ function isSqlite(path: string): boolean {
     );
   } finally {
     closeSync(fd);
+  }
+}
+
+/** Run one call on a namespace of a store through a graph closed after it, leaving the store open. */
+async function inNamespace<T>(store: GraphStore, namespace: string, call: (g: SelfGraph) => Promise<T>): Promise<T> {
+  const g = new SelfGraph(store, { namespace });
+  try {
+    return await call(g);
+  } finally {
+    await g.close();
   }
 }
 
@@ -717,16 +792,16 @@ async function copyGraph(
       });
     }
     const undo = async () => {
-      for (const ns of written) await new SelfGraph(target, { namespace: ns }).dropNamespace().catch(() => {});
+      for (const ns of written) await inNamespace(target, ns, (g) => g.dropNamespace()).catch(() => {});
     };
     const copied: Record<string, unknown>[] = [];
     process.on("SIGINT", stop);
     try {
       for (const ns of names) {
         if (signal) break;
-        const rows = await new SelfGraph(source, { namespace: ns }).exportSnapshot();
+        const rows = await inNamespace(source, ns, (g) => g.exportSnapshot());
         written.push(ns);
-        copied.push({ namespace: ns, ...(await new SelfGraph(target, { namespace: ns }).importSnapshot(rows)) });
+        copied.push({ namespace: ns, ...(await inNamespace(target, ns, (g) => g.importSnapshot(rows))) });
       }
     } catch (exc) {
       process.off("SIGINT", stop);
@@ -842,7 +917,8 @@ type SyncFlags = {
   glob: string[];
   removeMissing?: true;
   force?: true;
-  watch?: number | true;
+  watch?: true;
+  watchInterval?: number;
   fullResult?: true;
   resolver?: string;
   contradiction?: string;
@@ -858,10 +934,23 @@ type SyncFlags = {
 const secondsArg = (value: string) => {
   const n = Number(value);
   if (value.trim() === "" || !(n > 0) || !Number.isFinite(n)) {
-    throw new ValidationError(`--watch expects a positive number of seconds, got ${pyRepr(value)}`, { field: "watch" });
+    throw new ValidationError(`--watch-interval expects a positive number of seconds, got ${pyRepr(value)}`, {
+      field: "watch_interval",
+    });
   }
   return n;
 };
+
+/**
+ * Refuse --watch-interval without --watch.
+ *
+ * @param o (SyncFlags | CodeFlags): the sync or code index command's flags.
+ */
+function checkWatch(o: { watch?: true; watchInterval?: number }): void {
+  if (o.watchInterval !== undefined && o.watch === undefined) {
+    throw new ValidationError("--watch-interval needs --watch", { field: "watch_interval" });
+  }
+}
 
 /**
  * Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
@@ -909,12 +998,12 @@ function changedLine(status: string, name: string, diff: SourceDiff | null): str
  *
  * @param graph (SelfGraph): the open graph.
  * @param folder (string): the synced folder.
- * @param o (SyncFlags): the sync command's flags; watch holds the seconds between polls, or true for 2.
+ * @param o (SyncFlags): the sync command's flags; watchInterval holds the seconds between polls, or undefined for 2.
  * @return (AsyncGenerator<string>): one line per source each sync added, updated, removed, or failed.
  */
 export async function* watchFolder(graph: SelfGraph, folder: string, o: SyncFlags): AsyncGenerator<string> {
   const globs = (o.glob.length ? o.glob : SYNC_GLOBS).map(globPattern);
-  const seconds = o.watch === true || o.watch === undefined ? 2 : o.watch;
+  const seconds = o.watchInterval ?? 2;
   let seen: Map<string, string> | null = null;
   for (;;) {
     const scan = scanFolder(folder, globs);
@@ -955,6 +1044,7 @@ async function syncCommand(cmd: { optsWithGlobals(): GlobalOptions }, directory:
     isDirectory = statSync(directory).isDirectory();
   } catch {}
   if (!isDirectory) throw new ValidationError(`${pyRepr(directory)} is not a directory`, { field: "directory" });
+  checkWatch(o);
   if (o.watch === undefined) {
     const globs = (o.glob.length ? o.glob : SYNC_GLOBS).map(globPattern);
     return emit(cmd, async (g) => {
@@ -977,7 +1067,8 @@ type CodeFlags = {
   language: string[];
   ignore: string[];
   keepMissing?: true;
-  watch?: number | true;
+  watch?: true;
+  watchInterval?: number;
 } & Record<string, unknown>;
 
 /**
@@ -1040,11 +1131,11 @@ export function codeStamps(roots: string[], patterns: string[]): Map<string, str
  *
  * @param graph (SelfGraph): the open graph.
  * @param directories (string[]): the roots.
- * @param o (CodeFlags): the command's flags; watch holds the seconds between polls, or true for 2.
+ * @param o (CodeFlags): the command's flags; watchInterval holds the seconds between polls, or undefined for 2.
  * @return (AsyncGenerator<string>): one line per file each run added, updated, or removed.
  */
 export async function* watchCode(graph: SelfGraph, directories: string[], o: CodeFlags): AsyncGenerator<string> {
-  const seconds = o.watch === true || o.watch === undefined ? 2 : o.watch;
+  const seconds = o.watchInterval ?? 2;
   let seen: Map<string, string> | null = null;
   for (;;) {
     const found = codeStamps(directories, o.ignore);
@@ -1066,6 +1157,7 @@ export async function* watchCode(graph: SelfGraph, directories: string[], o: Cod
  * @param o (CodeFlags): the command's flags.
  */
 async function codeCommand(cmd: { optsWithGlobals(): GlobalOptions }, directories: string[], o: CodeFlags) {
+  checkWatch(o);
   if (o.watch !== undefined && directories.some((root) => remoteName(root) !== null)) {
     throw new ValidationError("watch requires local code roots", { field: "watch" });
   }
@@ -1743,6 +1835,12 @@ export function buildParser(): Command<[], GlobalOptions> {
       "bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN, else a random one printed on stderr)",
     )
     .option(
+      "--allowed-host <host>",
+      "on a loopback host, also accept this Host or Origin name, such as a reverse proxy's public name " +
+        "(repeatable; default $SELFGRAPH_MCP_ALLOWED_HOSTS, comma-separated)",
+      collect,
+    )
+    .option(
       "--read-only",
       "serve only the read tools and list_namespaces, plus use_namespace with --no-pin-namespace (default " +
         "$SELFGRAPH_READ_ONLY)",
@@ -1773,9 +1871,18 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .configureHelp({ showGlobalOptions: true })
     .action(
-      async (o: { transport?: string; host?: string; port?: string; token?: string } & MaintenanceOptions, cmd) => {
+      async (
+        o: {
+          transport?: string;
+          host?: string;
+          port?: string;
+          token?: string;
+          allowedHost?: string[];
+        } & MaintenanceOptions,
+        cmd,
+      ) => {
         if (o.transport !== "http") return runStdio(connectSettings(cmd), o);
-        const server = await runHttp(connectSettings(cmd), o);
+        const server = await runHttp(connectSettings(cmd), { ...o, allowedHosts: o.allowedHost });
         const signal = await interrupted();
         await server.close();
         process.kill(process.pid, signal);
@@ -1809,7 +1916,7 @@ export function buildParser(): Command<[], GlobalOptions> {
         remove: o.remove === true,
         command: SERVER_COMMAND,
         args: SERVER_ARGS,
-        settings: given,
+        settings: { ...envStore(given, settings), ...given },
         cwd: process.cwd(),
         home: homedir(),
         tools: o.tools === undefined ? null : settings.tools,
@@ -1826,20 +1933,23 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description("configure LLM extraction")
     .command("enable <model> [AGENT...]")
     .description("install the LLM extra and merge settings into existing agent entries")
-    .option("--api-key-env <name>", "environment variable holding the key", "SELFGRAPH_LLM_KEY")
+    .option(
+      "--api-key-env <name>",
+      "environment variable holding the key (default: the provider's own, such as OPENAI_API_KEY)",
+    )
     .option("--global", "write the user-level config")
     .option("--dry-run", "print what would change and write nothing")
     .action(async (model, agents: string[], o, cmd) => {
       const separator = model.indexOf("/");
       if (separator < 1 || separator === model.length - 1)
         throw new ValidationError("model must be provider/model", { field: "model" });
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(o.apiKeyEnv))
+      if (o.apiKeyEnv !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(o.apiKeyEnv))
         throw new ValidationError("api_key_env must be an environment variable name", { field: "api_key_env" });
       const settings = {
         ...givenSettings(cmd),
         llm_provider: model.slice(0, separator),
         llm_model: model.slice(separator + 1),
-        llm_api_key_env: o.apiKeyEnv,
+        ...(o.apiKeyEnv === undefined ? {} : { llm_api_key_env: o.apiKeyEnv }),
       };
       const changes = planInstall(agents, {
         user: o.global === true,
@@ -1970,8 +2080,10 @@ export function buildParser(): Command<[], GlobalOptions> {
   program
     .command("drop-namespace")
     .description("delete everything the active namespace stores, history, tombstones, and schema included")
-    .requiredOption("--yes", "confirm the drop, which cannot be undone")
-    .action((_o, cmd) => emit(cmd, async (g) => ({ namespace: g.namespace, ...(await g.dropNamespace()) })));
+    .option("--yes", "confirm the drop, which cannot be undone")
+    .option("--dry-run", "count what the drop would delete and write nothing")
+    .option("--confirm <NAME>", "the namespace name, which must match the active one (asked on a terminal)")
+    .action((o, cmd) => emit(cmd, (g) => dropNamespace(g, o)));
   program
     .command("migrate")
     .description(
@@ -2275,7 +2387,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description("list the entities within --depth hops of an entity, nearest first")
     .option("--depth <n>", `hops to walk, 1 to ${MAX_DEPTH}`, intArg("--depth"), NEIGHBORS_DEFAULTS.depth)
     .addOption(directionOption())
-    .option("--type <type>", "follow only relations of this type (repeatable)", collect, [])
+    .option("--relation-type <type>", "follow only relations of this type (repeatable)", collect, [])
+    .option("--type <type>", "deprecated alias of --relation-type", collect, [])
     .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
     .option("--valid-from <iso>", `inclusive start of an event-time range (${ISO})`, timeArg("valid_from"))
@@ -2290,7 +2403,7 @@ export function buildParser(): Command<[], GlobalOptions> {
           await g.neighbors(id, {
             depth: o.depth,
             direction: o.direction,
-            types: listOrNull(o.type),
+            types: relationTypes(o, "neighbors"),
             limit: o.limit,
             as_of: o.asOf,
             known_at: o.knownAt,
@@ -2308,7 +2421,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description("find one shortest path between two entities")
     .option("--max-depth <n>", `most hops, 1 to ${MAX_DEPTH}`, intArg("--max-depth"), PATH_DEFAULTS.max_depth)
     .addOption(directionOption())
-    .option("--type <type>", "follow only relations of this type (repeatable)", collect, [])
+    .option("--relation-type <type>", "follow only relations of this type (repeatable)", collect, [])
+    .option("--type <type>", "deprecated alias of --relation-type", collect, [])
     .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
     .addOption(formatOption())
@@ -2318,7 +2432,7 @@ export function buildParser(): Command<[], GlobalOptions> {
           await g.findPath(fromId, toId, {
             max_depth: o.maxDepth,
             direction: o.direction,
-            types: listOrNull(o.type),
+            types: relationTypes(o, "path"),
             as_of: o.asOf,
             known_at: o.knownAt,
           }),
@@ -2411,11 +2525,8 @@ export function buildParser(): Command<[], GlobalOptions> {
       "retire the sources of files gone since an earlier sync of DIRECTORY, whatever --glob matches: relations only they stated are invalidated",
     )
     .option("--force", "extract every file again, even when its text and extraction settings are unchanged")
-    .option(
-      "--watch [SECONDS]",
-      "keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
-      secondsArg,
-    )
+    .option("--watch", "keep polling DIRECTORY and sync what changed, until interrupted")
+    .option("--watch-interval <SECONDS>", "seconds between --watch polls (default 2)", secondsArg)
     .option(
       "--full-result",
       "print each insert result in full instead of the first 50 ids of each list and their counts",
@@ -2443,11 +2554,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     code.option(`${flag} <N>`, `${key} limit (default ${value})`, intArg(flag));
   }
   code
-    .option(
-      "--watch [SECONDS]",
-      "keep polling the directories every SECONDS (default 2) and index again when a file changes",
-      secondsArg,
-    )
+    .option("--watch", "keep polling the directories and index again when a file changes, until interrupted")
+    .option("--watch-interval <SECONDS>", "seconds between --watch polls (default 2)", secondsArg)
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
   codeGroup
     .command("impact [id]")
@@ -2456,7 +2564,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--since <REF>", "start from the declarations changed since REF: --diff REF...HEAD")
     .option("--out", "follow what it reaches instead of what reaches it")
     .option("--depth <n>", "most hops (default: until nothing new is reached)", intArg("--depth"))
-    .option("--type <type>", "follow this relation type instead (repeatable)", collect, [])
+    .option("--relation-type <type>", "follow this relation type instead (repeatable)", collect, [])
+    .option("--type <type>", "deprecated alias of --relation-type", collect, [])
     .option("--limit <n>", "most entities to return", intArg("--limit"), IMPACT_DEFAULTS.limit)
     .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
@@ -2470,7 +2579,7 @@ export function buildParser(): Command<[], GlobalOptions> {
         }
         const options: CodeImpactOptions = {
           direction: o.out === true ? "out" : "in",
-          types: listOrNull(o.type),
+          types: relationTypes(o, "code impact"),
           max_depth: o.depth ?? null,
           limit: o.limit,
           as_of: o.asOf,
@@ -2518,11 +2627,13 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--commits", "also record the roots' commits with code commits")
     .configureHelp({ showGlobalOptions: true })
     .action(async (directories: string[], o, cmd) => {
+      const settings = connectSettings(cmd);
+      const given = givenSettings(cmd, settings);
       const changes = planHooks(directories, {
         remove: o.remove === true,
         commits: o.commits === true,
         command: hookCommand(process.argv[1] ?? ""),
-        settings: givenSettings(cmd),
+        settings: { ...envStore(given, settings), ...given },
       });
       const lines = applyHooks(changes);
       if (lines.length) await writeOut(`${lines.join("\n")}\n`);

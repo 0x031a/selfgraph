@@ -56,7 +56,7 @@ import {
 import {
   asSchema,
   type ContradictionMode,
-  canonicalizeTypes,
+  canonicalizeStoredTypes,
   dropOffSchema,
   enforceSchema,
   type ParsedSchema,
@@ -165,6 +165,7 @@ export interface SyncOptions {
   redact?: Redact | null;
 }
 
+const STOPS_SYNC = new Set(["llm_auth_failed", "llm_model_not_found", "missing_package"]);
 const SYNC_KEYS = keysOf<SyncOptions>({
   remove_missing: true,
   folder: true,
@@ -435,7 +436,13 @@ export class Insert {
         await ops.lockKeys(tx, ns, [ids.sourceNodeId(source.source_id)]);
       }
       const missing: string[] | undefined = placeholders ? [] : undefined;
-      const canonical = await ops.validateFacts(tx, ns, facts, (o) => canonicalizeTypes(o, activeSchema), missing);
+      const canonical = await ops.validateFacts(
+        tx,
+        ns,
+        facts,
+        (o) => canonicalizeStoredTypes(tx, ns, o, activeSchema),
+        missing,
+      );
       const stamped = {
         ...canonical,
         relations: canonical.relations.map((r) => ({ ...r, event_time: r.event_time ?? source.default_event_time })),
@@ -889,10 +896,11 @@ export class Insert {
    * longer yields is retired. An empty text, or one of only whitespace, retires its source as replace_source would
    * retire it (invalidated_at set, nothing deleted). With remove_missing, every other source an earlier sync with the
    * same folder wrote is retired the same way. A source that throws is reported as failed with a source_failed
-   * warning, the rest still run, and remove_missing then retires nothing. With a path, remove_missing also retires
-   * nothing, with a folder_conflict warning, while a source it would retire was synced from another directory that
-   * still exists. Sources whose text is unchanged but whose extraction settings changed add one
-   * extraction_settings_changed warning.
+   * warning, the rest still run, and remove_missing then retires nothing. An LLM error every source would hit
+   * (llm_auth_failed, llm_model_not_found, missing_package) stops the sync and is thrown once. With a path,
+   * remove_missing also retires nothing, with a folder_conflict warning, while a source it would retire was synced
+   * from another directory that still exists. Sources whose text is unchanged but whose extraction settings changed
+   * add one extraction_settings_changed warning.
    *
    * @param sources (Record<string, string | null>): each source id with its full text, empty to retire it; null leaves that source as it is.
    * @param options (SyncOptions): remove_missing, the folder that scopes it (null is a folder of its own), the path of the directory the sources were read from, force to extract every given source again, and the extraction, schema, resolver, contradiction, and chunking options of insert.text.
@@ -952,6 +960,7 @@ export class Insert {
     const synced: SyncedSource[] = [];
     const warnings: InsertWarning[] = [];
     const changed: string[] = [];
+    let stop: SelfGraphError | null = null;
     const given = Object.keys(sources)
       .filter((sourceId) => sources[sourceId] != null)
       .sort(comparePy);
@@ -984,6 +993,10 @@ export class Insert {
           rules,
         );
       } catch (exc) {
+        if (exc instanceof SelfGraphError && STOPS_SYNC.has(exc.code)) {
+          stop = exc;
+          break;
+        }
         synced.push({ source_id: sourceId, status: "failed", source_version: null, source_diff: null, result: null });
         const message = `${sourceId} failed: ${summarizeError(exc)}`;
         warnings.push({ ...insertWarning("source_failed", message), source_id: sourceId });
@@ -1006,6 +1019,7 @@ export class Insert {
     for (const source of synced.filter((s) => s.status !== "removed")) {
       await this.graph.write((tx, ns) => ops.markSynced(tx, ns, source.source_id, key, path));
     }
+    if (stop !== null) throw stop;
     if (removeMissing && !synced.some((s) => s.status === "failed")) {
       const stored = await this.graph.read((store, ns) => ops.syncedSources(store, ns, key));
       const missing = [...stored.keys()].filter((sourceId) => !Object.hasOwn(sources, sourceId));

@@ -127,6 +127,27 @@ describe("explicit entity alias references", () => {
     expect(decision.alternative_entities).toEqual(["company:42"]);
     expect(decision.steps.map((s) => s.relation_id)).toEqual([relation.id]);
   });
+
+  it("alias-prefixed ids read and link entities created earlier", async () => {
+    const graph = fresh({
+      schema: {
+        entities: [
+          { name: "Person", aliases: ["contact"] },
+          { name: "Company", aliases: ["org"] },
+        ],
+        relations: [{ type: "WORKS_AT" }, { type: "KNOWS" }],
+      },
+    });
+    expect((await graph.entities.create("Bob", "contact", { id: "contact:bob" })).id).toBe("person:bob");
+    await graph.entities.create("Acme", "org", { id: "org:acme" });
+    expect((await graph.entities.get("contact:bob"))?.id).toBe("person:bob");
+    const rel = await graph.relations.create("contact:bob", "WORKS_AT", "org:acme");
+    expect([rel.from_entity, rel.to_entity]).toEqual(["person:bob", "company:acme"]);
+    const res = await graph.insert.facts({
+      relations: [{ from_entity: "org:acme", type: "KNOWS", to_entity: "contact:bob" }],
+    });
+    expect(res.relations.map((r) => [r.from_entity, r.to_entity])).toEqual([["company:acme", "person:bob"]]);
+  });
 });
 
 describe("endpoint types", () => {
@@ -450,7 +471,8 @@ describe("validateAgainstSchema", () => {
     const spec = { entities: [{ name: "Event", properties: [{ name: "at", type: "datetime" }] }] };
     const codes = (value: unknown) =>
       check(spec, { entities: [{ type: "Event", name: "E", properties: { at: value } }] }).map((w) => w.code);
-    expect(["2024-01-02", "2024-01-02T03:04:05Z", "2024-01-02T03:04:05+05:30"].map(codes)).toEqual([[], [], []]);
+    const good = ["2024-01-02", "2024-01-02T03:04:05Z", "2024-01-02T03:04:05+05:30", "2024", "2024-03"];
+    expect(good.map(codes)).toEqual(Array(5).fill([]));
     expect(["yesterday", "", "2024-13-01", 5].map(codes)).toEqual(Array(4).fill(["property_type_mismatch"]));
   });
 });

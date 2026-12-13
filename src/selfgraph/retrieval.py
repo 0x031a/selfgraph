@@ -32,7 +32,7 @@ from ._serde import (
     preference_edge_type,
 )
 from ._unicode import WORD_CLASS, LazyPattern, casefold
-from .errors import NotFoundError, ValidationError
+from .errors import ValidationError
 from .extraction.chunking import count_tokens
 from .ids import _word_runs, content_hash, embedding_key, normalize_text, profile_id
 from .models import (
@@ -335,6 +335,15 @@ def _short_tokens(text: str) -> set[str]:
     @return (set[str]): the distinct casefolded one-character tokens.
     """
     return {t for t in _word_runs(_CLITIC.sub("", _plain(text))) if len(t) == 1}
+
+
+def _accented_runs(text: str) -> set[str]:
+    """The content runs of a text that carry accents, as written but casefolded, for stores that match names as stored.
+
+    @param text (str): the text to tokenize.
+    @return (set[str]): the distinct runs whose accent-free form differs.
+    """
+    return {t for t in _runs(_fold(text)) if _plain(t) != t}
 
 
 def _code_words(text: str) -> str:
@@ -679,6 +688,7 @@ async def _scan_seeds(
     as_of: AsOf | None,
     valid: list[Preference] | None,
     keep: Callable[[Entity], bool] | None = None,
+    accented: set[str] | frozenset[str] = frozenset(),
 ) -> list[tuple[Entity, float]]:
     """Rank every entity as a seed, as _select_seeds does, streaming id-ordered pages.
 
@@ -690,6 +700,7 @@ async def _scan_seeds(
     @param as_of (AsOf | None): score only the entities visible at this time, or None for all.
     @param valid (list[Preference] | None): the preference versions valid at as_of.
     @param keep (Callable[[Entity], bool] | None): score only the entities it accepts, or None for all.
+    @param accented (set[str] | frozenset[str]): the query's accented runs as written, also sent to seed_candidates.
     @return (list[tuple[Entity, float]]): seed entities with their scores, best first.
     """
     entries = None if as_of is not None else await _seed_index(graph, ns)
@@ -702,7 +713,7 @@ async def _scan_seeds(
     first_docs: list[tuple[str, list[str]]] | None = None
     pages_read = 0
     query_stems: set[str] | None = None
-    terms = query_tokens | exact
+    terms = query_tokens | exact | accented
     async for page in _entity_pages(graph, ns, as_of, valid, keep, terms):
         stats, docs = _seed_corpus(page, query_tokens, stats, retain=kept is not None)
         pages_read += 1
@@ -908,7 +919,9 @@ async def _embedding_seeds(
     model = getattr(embedder, "model", None)
     model = model if isinstance(model, str) else None
     best: list[tuple[Entity, float]] = []
-    async for page in _entity_pages(graph, ns, as_of, valid, keep, _tokens(query) | _short_tokens(query)):
+    async for page in _entity_pages(
+        graph, ns, as_of, valid, keep, _tokens(query) | _short_tokens(query) | _accented_runs(query)
+    ):
         texts = {e.id: _entity_text(e) for e in page}
         keys = {eid: embedding_key(model, text) for eid, text in texts.items()}
         found = {e.id: cache[(ns, e.id)][1] for e in page if cache.get((ns, e.id), ("", []))[0] == keys[e.id]}
@@ -973,7 +986,11 @@ async def _seed(
     tokens, exact, tier = _tokens(_code_words(query) if code else query), _short_tokens(query), "bm25"
     if seeds != "bm25" and graph.schema is not None:
         tokens, tier = expand_tokens(tokens, graph.schema, _tokens), "synonyms"
-    scored = await _scan_seeds(graph, ns, tokens, k, exact, as_of, valid, keep) if tokens or exact else []
+    scored = (
+        await _scan_seeds(graph, ns, tokens, k, exact, as_of, valid, keep, _accented_runs(query))
+        if tokens or exact
+        else []
+    )
     if seeds == "embeddings" and graph._embedder is not None:
         scored = _fuse([scored, await _embedding_seeds(graph, ns, query, k, as_of, valid, keep)], k)
         tier = "embeddings"
@@ -1685,6 +1702,37 @@ async def _assemble(
     return prompt, selected
 
 
+async def _attach_sources(graph: SelfGraph, ns: str, records: list[ContextRecord], as_of: AsOf | None) -> None:
+    """Set each record's sources: a passage's source and version, else the sources of its evidence quotable at as_of.
+
+    @param graph (SelfGraph): the open graph to read.
+    @param ns (str): the namespace to read.
+    @param records (list[ContextRecord]): the admitted records, updated in place.
+    @param as_of (AsOf | None): the point in time read, or None for now.
+    @return (None): the records carry source_id, source_version, and source_ids.
+    """
+    facts = [r.id for r in records if r.kind != "passage"]
+    rows = await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", facts) if facts else []
+    chunked = [r.id.rpartition(":chunk:")[0] for r in records if r.kind == "passage"]
+    wanted = _ops._dedup_list([*chunked, *(row["source_version"] for row in rows)])
+    versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, wanted)
+    sources: dict[str, set[str]] = {}
+    for row in rows:
+        version = versions.get(row["source_version"])
+        if (version is None or _quotable(version, as_of)) and (
+            as_of is None or _ops._known_by(from_iso(row.get("created_at")), as_of.known)
+        ):
+            sources.setdefault(row["target_id"], set()).add(row["source_id"])
+    for record in records:
+        if record.kind == "passage":
+            record.source_version = record.id.rpartition(":chunk:")[0]
+            version = versions.get(record.source_version)
+            record.source_ids = [version["source_id"]] if version else []
+        else:
+            record.source_ids = sorted(sources.get(record.id, ()))
+        record.source_id = record.source_ids[0] if record.source_ids else None
+
+
 def _truncate(text: str, budget: int) -> str:
     """Cut text to its longest prefix, in characters, whose token count fits the budget.
 
@@ -1729,7 +1777,7 @@ async def _id_seeds(graph: SelfGraph, ns: str, entity_ids: list[str]) -> list[tu
     await _load(graph, ns, known, entity_ids)
     for eid in entity_ids:
         if eid not in known:
-            raise NotFoundError("Entity", eid)
+            raise await _ops.missing_entity(graph.store, ns, eid)
     return [(known[eid], 1.0) for eid in entity_ids]
 
 
@@ -1881,12 +1929,13 @@ async def retrieve(
         seed_ids,
         {rid for c in conflicts for rid in c.relations},
     )
+    await _attach_sources(graph, ns, records, as_of)
     subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)
     context, records = fit_context(
         context_format, ContextData(subgraph=subgraph, records=records), prompt, budget_tokens
     )
     evidence = (
-        [ContextEvidence(n=r.n, kind=r.kind, id=r.id, text=r.text) for r in records if r.n is not None]
+        [ContextEvidence.model_validate(r.model_dump(exclude={"labels"})) for r in records if r.n is not None]
         if numbered
         else None
     )
@@ -2087,7 +2136,7 @@ async def _endpoint(graph: SelfGraph, ns: str, eid: str) -> Entity:
     """
     entity = await _ops.get_entity(graph.store, ns, eid)
     if entity is None:
-        raise NotFoundError("Entity", eid)
+        raise await _ops.missing_entity(graph.store, ns, eid)
     return entity
 
 

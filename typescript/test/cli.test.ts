@@ -56,6 +56,13 @@ describe("built CLI against Kuzu", () => {
     expect(result.err).not.toContain("Usage:");
   });
 
+  it("prints a dropped basic extraction item once", () => {
+    const text = "The United States Department Of Health And Human Services Office sent Ann a letter.";
+    const result = cli(["--store", "kuzu", "--uri", join(dir, "dropped.kuzu"), "insert", "text", text]);
+    expect(result.code).toBe(0);
+    expect(result.err.split("extraction_partial_failure: dropped an extracted entity")).toHaveLength(2);
+  });
+
   const kuzu = ["--store", "kuzu", "--uri", join(dir, "cli.kuzu")];
   const seed = (ns: string[], ...names: string[]) => {
     for (const name of names) cli([...kuzu, ...ns, "entity", "create", "--name", name, "--type", "T"]);
@@ -651,7 +658,6 @@ describe("built CLI against Kuzu", () => {
       [["relation", "certify"], "the following arguments are required: id, --by", "relation certify"],
       [["check-answerable"], "the following arguments are required: question", "check-answerable"],
       [["code", "index"], "the following arguments are required: DIRECTORY", "code index"],
-      [["drop-namespace"], "the following arguments are required: --yes", "drop-namespace"],
       [["entity", "list", "--limit"], "expected one argument", "entity list", "limit"],
       [["entity", "create", "--name", "--type", "T"], "expected one argument", "entity create", "name"],
       [["relation", "list", "--", "extra"], "unexpected argument 'extra'", "relation list"],

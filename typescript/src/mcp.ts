@@ -4,6 +4,7 @@ import { statSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { isIPv4, isIPv6 } from "node:net";
 import { z } from "zod";
+import { releaseStore } from "./access.js";
 import { CHUNKINGS } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { buildGraph, SelfGraph } from "./client.js";
@@ -165,6 +166,99 @@ const newestFirst = z.boolean().default(true);
 const contradiction = z.enum(CONTRADICTION_MODES).nullish();
 const schemaMode = z.enum(SCHEMA_MODES).nullish();
 const evidence = z.array(z.record(z.string(), z.any())).nullish();
+type JsonSchema = Record<string, unknown>;
+
+/** A described JSON schema. @param kind (string): type. @param description (string): text. @return (JsonSchema): schema. */
+const described = (kind: string, description: string, extra: JsonSchema = {}): JsonSchema => ({
+  type: kind,
+  description,
+  ...extra,
+});
+
+/** A described list of closed objects. @param required (string[]): needed keys. @return (JsonSchema): schema. */
+const items = (description: string, required: string[], properties: JsonSchema): JsonSchema =>
+  described("array", description, {
+    items: { type: "object", properties, required, additionalProperties: false },
+  });
+
+/** An entity reference: an id or {type, name}. @param description (string): text. @return (JsonSchema): schema. */
+const ref = (description: string): JsonSchema => ({
+  description,
+  anyOf: [
+    { type: "string" },
+    {
+      type: "object",
+      properties: { type: { type: "string" }, name: { type: "string" } },
+      required: ["type", "name"],
+      additionalProperties: false,
+    },
+  ],
+});
+
+const TEXT = { type: "string" };
+const PROPS = described("object", "JSON properties.");
+const WHEN = described("string", "When it became true, ISO 8601.");
+export const FACTS_SCHEMA: JsonSchema = {
+  type: "object",
+  description:
+    "Facts to upsert. Reference an entity by id ('type:name') or by {type, name}, as in " +
+    "{'type': 'Person', 'name': 'Ann'}, which resolves as an entity of that type and name in these facts would.",
+  properties: {
+    entities: items("Entities.", ["name"], {
+      id: described("string", "Entity id 'type:name'; omit to derive it from type and name."),
+      type: described("string", "Entity type, such as Person; may be left out when id is given."),
+      name: described("string", "Entity name."),
+      aliases: described("array", "Other names of the entity.", { items: TEXT }),
+      external_ids: described("object", "Ids in other systems, by system.", { additionalProperties: TEXT }),
+      properties: PROPS,
+    }),
+    relations: items("Relations between entities.", ["from_entity", "type", "to_entity"], {
+      id: described("string", "Relation id; omit to derive it."),
+      from_entity: ref("Source entity."),
+      type: described("string", "Relation type, such as WORKS_AT."),
+      to_entity: ref("Target entity."),
+      properties: PROPS,
+      event_time: WHEN,
+      evidence: items("Where the relation is stated.", ["source_id"], {
+        source_id: described("string", "Source id."),
+        chunk_id: described("string", "Chunk id in the source."),
+        quote: described("string", "Quoted text."),
+        start_offset: described("integer", "Start offset of the quote."),
+        end_offset: described("integer", "End offset of the quote."),
+        confidence: described("number", "Confidence from 0 to 1."),
+      }),
+      certifications: items("Who vouched for the relation.", ["by", "at"], {
+        by: described("string", "Who certified it."),
+        at: described("string", "When, ISO 8601."),
+        until: described("string", "Valid until, ISO 8601."),
+      }),
+    }),
+    preferences: items("Preferences an entity holds.", ["subject_entity", "key", "value_entity"], {
+      id: described("string", "Preference id; omit to derive it."),
+      subject_entity: ref("Who holds the preference."),
+      stance: described("string", "preference or disinterest.", { enum: [...Stance.options] }),
+      key: described("string", "What the preference is about, such as employer."),
+      value_entity: ref("The preferred entity."),
+      about_entity: ref("The entity the preference is about."),
+      strength: described("number", "Strength from 0 to 1."),
+      properties: PROPS,
+      event_time: WHEN,
+    }),
+    decisions: items("Decision traces.", ["title"], {
+      id: described("string", "Decision id; omit to derive it."),
+      title: described("string", "Decision title."),
+      steps: described("array", "Ids of the relations the decision followed.", { items: TEXT }),
+      actor_entity: ref("Who decided."),
+      summary: described("string", "Summary."),
+      rationale: described("string", "Why."),
+      outcome_entity: ref("The chosen entity."),
+      alternative_entities: described("array", "Entities not chosen.", { items: ref("An alternative.") }),
+      status: described("string", "active, completed or reversed.", { enum: [...Status.options] }),
+      event_time: WHEN,
+    }),
+  },
+  additionalProperties: false,
+};
 const SCHEMA_ARGS =
   " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call." +
   " Below the admin tool profile, schema_mode cannot be looser than the server's, schema is refused when the server" +
@@ -579,7 +673,7 @@ export const TOOLS: Tool[] = [
       "citations, pass it with these facts to insert_text." +
       INSERT_REPLY,
     input: {
-      facts: z.record(z.string(), z.any()),
+      facts: z.record(z.string(), z.any()).meta(FACTS_SCHEMA),
       source_id: optStr,
       event_time: optStr,
       resolver,
@@ -1174,7 +1268,8 @@ export const TOOLS: Tool[] = [
       "walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds. " +
       "context_format can be prompt (default), compact, markdown, or json. " +
       "numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id, " +
-      "text}, continuing from the last number of this session, so cite records as [n] and check with check_citations. " +
+      "text, source_id, source_version, source_ids}, continuing from the last number of this session, so cite records as " +
+      "[n] and check with check_citations. " +
       "The result holds context, seeds as {id, score}, hubs, conflicts, tiers, and reason, so its size follows budget_tokens. " +
       "include_subgraph also returns subgraph (every collected record, bounded by max_nodes, not by budget_tokens), " +
       "each seed's entity, and context_records.",
@@ -1533,9 +1628,12 @@ export async function configure(value: GraphSettings | null = null): Promise<voi
   await close();
 }
 
-/** Close the cached graph, if one is open, so an embedding process can exit; the next tool call reopens it. */
+/** Close the cached graph and its store, if one is open, so an embedding process can exit; the next tool call reopens it. */
 export async function close(): Promise<void> {
-  await graph.release((g) => g.close().catch(() => undefined));
+  await graph.release(async (g) => {
+    await g.close().catch(() => undefined);
+    await releaseStore(g.store, true).catch(() => undefined);
+  });
 }
 
 /**
@@ -1749,15 +1847,15 @@ export function servedTools(readOnly: boolean, tools = "core", pinned = false): 
 }
 
 /**
- * The error for a tool the server does not serve, naming the served tool or larger profile that has it.
+ * The error for a tool the server does not serve, naming the served tool, larger profile, or flag that has it.
  *
  * @param name (string): the tool name the client called.
  * @param readOnly (boolean): whether the server is read-only.
  * @param tools (string): the server's tool profile.
  * @param pinned (boolean): whether the server keeps to its starting namespace.
- * @return (ValidationError): the invalid_argument error.
+ * @return (ValidationError): the invalid_argument error, or tool_not_served when read-only or pinning hides it.
  */
-function unknownTool(name: string, readOnly: boolean, tools: string, pinned: boolean): ValidationError {
+export function unknownTool(name: string, readOnly: boolean, tools: string, pinned: boolean): ValidationError {
   const serves = (profile: string, tool: string) => servedTools(readOnly, profile, pinned).some((t) => t.name === tool);
   const original = name.replace("upsert_", "insert_");
   if (ALIASES.includes(name) && serves(tools, original)) {
@@ -1769,6 +1867,22 @@ function unknownTool(name: string, readOnly: boolean, tools: string, pinned: boo
       return new ValidationError(
         `unknown tool ${pyRepr(name)}; the ${profile} profile serves it: pass --tools ${profile} (or SELFGRAPH_TOOLS=${profile})`,
         { field: "tools" },
+      );
+    }
+  }
+  if (TOOLS.some((t) => t.name === name)) {
+    const need = profiles[Math.max(profiles.indexOf(tools), profileRank(original))];
+    const also = need === tools ? "" : ` and with --tools ${need} (or SELFGRAPH_TOOLS=${need})`;
+    if (pinned && NAMESPACE_ESCAPES.includes(name)) {
+      return new ValidationError(
+        `tool ${pyRepr(name)} is not served: this server is pinned to its namespace; restart it with --no-pin-namespace (or SELFGRAPH_PIN_NAMESPACE=0)${also} to switch`,
+        { code: "tool_not_served", field: "pin_namespace" },
+      );
+    }
+    if (readOnly) {
+      return new ValidationError(
+        `tool ${pyRepr(name)} is not served: this server is read-only; restart it without --read-only (or SELFGRAPH_READ_ONLY)${also} to write`,
+        { code: "tool_not_served", field: "read_only" },
       );
     }
   }
@@ -2031,6 +2145,42 @@ export interface HttpOptions extends MaintenanceOptions {
   host?: string;
   port?: number | string;
   token?: string | null;
+  allowedHosts?: string[] | null;
+}
+
+/**
+ * The names a loopback server accepts in Host and Origin besides loopback ones, such as a reverse proxy's.
+ *
+ * @param given (string[] | null | undefined): the names, or none to read SELFGRAPH_MCP_ALLOWED_HOSTS, a comma-separated list.
+ * @return (Set<string>): the names in lower case, without IPv6 brackets.
+ */
+export function allowedHosts(given?: string[] | null): Set<string> {
+  const names =
+    given ?? (process.env.SELFGRAPH_MCP_ALLOWED_HOSTS ?? "").split(",").filter((name) => pyStrip(name) !== "");
+  const allowed = new Set<string>();
+  for (const name of names) {
+    const bare = pyStrip(name).toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
+    if (!isIPv6(bare) && !/^[a-z0-9_.-]+$/.test(bare)) {
+      throw new ValidationError(
+        `allowed host ${pyRepr(name)} must be a host name or IP address without a scheme, port, or path, such as ` +
+          "graph.example.com",
+        { code: "invalid_setting", field: "allowed_hosts" },
+      );
+    }
+    allowed.add(bare);
+  }
+  return allowed;
+}
+
+/**
+ * Whether a Host or Origin host name is loopback or one of the allowed names.
+ *
+ * @param name (string | undefined): the name, with or without IPv6 brackets.
+ * @param allowed (ReadonlySet<string>): the allowed names from allowedHosts.
+ * @return (boolean): true when the name may reach a loopback server.
+ */
+function hostAllowed(name: string | undefined, allowed: ReadonlySet<string>): boolean {
+  return isLoopback(name) || allowed.has((name ?? "").toLowerCase().replace(/^\[/, "").replace(/\]$/, ""));
 }
 
 /**
@@ -2079,22 +2229,25 @@ export function httpOptions(options: HttpOptions): { host: string; port: number;
 }
 
 /**
- * Why the HTTP server refuses a request: a Host or Origin that is not loopback on a loopback server, or no token.
+ * Why the HTTP server refuses a request: a Host or Origin a loopback server does not accept, or no token.
  *
  * @param headers (IncomingHttpHeaders): the request headers.
  * @param loopback (boolean): whether the server is bound to a loopback host.
  * @param token (string | null): the bearer token the server needs, or null.
+ * @param allowed (ReadonlySet<string>): the names from --allowed-host or SELFGRAPH_MCP_ALLOWED_HOSTS.
  * @return ([number, string] | null): the status and message, or null to serve the request.
  */
 export function httpRefusal(
   headers: IncomingHttpHeaders,
   loopback: boolean,
   token: string | null,
+  allowed: ReadonlySet<string> = new Set(),
 ): [number, string] | null {
-  if (loopback && !isLoopback(headerHost(headers.host ?? "")))
-    return [403, "the Host header must name a loopback address"];
-  if (loopback && headers.origin !== undefined && !isLoopback(originHost(headers.origin)))
-    return [403, "the Origin header must name a loopback address"];
+  const proxied = "; behind a reverse proxy, pass its public name to --allowed-host (or SELFGRAPH_MCP_ALLOWED_HOSTS)";
+  if (loopback && !hostAllowed(headerHost(headers.host ?? ""), allowed))
+    return [403, `the Host header must name a loopback address${proxied}`];
+  if (loopback && headers.origin !== undefined && !hostAllowed(originHost(headers.origin), allowed))
+    return [403, `the Origin header must name a loopback address${proxied}`];
   const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
   const sent = digest(Buffer.from((headers.authorization ?? "").replace(/^bearer /i, "Bearer "), "latin1"));
   if (token !== null && !timingSafeEqual(sent, digest(Buffer.from(`Bearer ${token}`))))
@@ -2146,6 +2299,7 @@ interface HttpSession {
  * @param value (GraphSettings | null): the backend settings, or null to read the environment.
  * @param options (HttpOptions): the address to bind, default 127.0.0.1:8765, and the bearer token every request must send;
  *   with none and no SELFGRAPH_MCP_TOKEN on a loopback host, a random token is made and printed once on stderr;
+ *   allowedHosts are names a loopback server also accepts in Host and Origin, default SELFGRAPH_MCP_ALLOWED_HOSTS;
  *   maintenanceEvery and maintenancePrune as for runStdio.
  * @param limits (SessionLimits): how long a session may sit idle and how many may be open, as the Python server's mcp package sets them.
  * @return (Promise<{url: string; close(): Promise<void>}>): resolves once listening, with the endpoint and a close function.
@@ -2157,6 +2311,7 @@ export async function runHttp(
 ): Promise<{ url: string; close(): Promise<void> }> {
   const checked = checkSettings(value ?? settingsFromEnv());
   const { host, port, token: given } = httpOptions(options);
+  const allowed = allowedHosts(options.allowedHosts);
   const plan = maintenanceSchedule(checked, options);
   const [token, auth] = httpToken(given);
   const { StreamableHTTPServerTransport } = await loadOptional<{
@@ -2195,7 +2350,7 @@ export async function runHttp(
     });
   };
   const serve = async (req: IncomingMessage, res: ServerResponse) => {
-    const refusal = httpRefusal(req.headers, loopback, token);
+    const refusal = httpRefusal(req.headers, loopback, token, allowed);
     if (refusal !== null) {
       const [status, error] = refusal;
       process.stderr.write(

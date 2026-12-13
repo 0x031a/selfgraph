@@ -182,7 +182,8 @@ def test_code_commits_from_the_cli(repo, capsys):
 def test_the_hook_records_commits_after_indexing_when_asked():
     block = hook_block(["selfgraph"], {}, ["src", "a b"], "", True)
     assert block.splitlines()[1] == (
-        "(selfgraph code index src 'a b' && selfgraph code commits src 'a b') </dev/null >/dev/null 2>&1 &"
+        "(selfgraph code index src 'a b' && selfgraph code commits src 'a b') </dev/null "
+        '>"$(git rev-parse --git-dir)/selfgraph-hook.log" 2>&1 &'
     )
     assert "code commits" not in hook_block(["selfgraph"], {}, [], "")
 

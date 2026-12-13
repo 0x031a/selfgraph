@@ -22,7 +22,7 @@ from typing import Annotated, Any, Literal, get_args, get_type_hints
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
-from pydantic import BeforeValidator, Field, StrictBool, create_model
+from pydantic import BeforeValidator, Field, StrictBool, WithJsonSchema, create_model
 from pydantic import ValidationError as PydanticValidationError
 from pydantic_core import PydanticCustomError, core_schema
 
@@ -31,10 +31,10 @@ from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits
 from .._diff import timeline_view
 from .._ops import parse_interval
 from ..citations import check_citations as _check_citations
-from ..client import SelfGraph
+from ..client import SelfGraph, release_store
 from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, internal_error, surface_hint
 from ..extraction.chunking import Chunking
-from ..ids import MAX_SAFE_INTEGER, _has_control, _require_namespace, type_name
+from ..ids import MAX_SAFE_INTEGER, _has_control, _has_surrogate, _require_namespace, type_name
 from ..llm.base import summarize_error
 from ..models import ContextEvidence, Stance, Status, check_options, validation_error
 from ..resolution import ResolverMode
@@ -280,6 +280,102 @@ Fraction = Annotated[float, Field(ge=0, le=1), BeforeValidator(_json_number)]
 DUPLICATE_SCAN_PAIRS = 1_000_000
 
 
+def _described(kind: str, description: str, **extra: Any) -> dict[str, Any]:
+    """A described JSON schema. @param kind (str): type. @param description (str): text. @return (dict): schema."""
+    return {"type": kind, "description": description, **extra}
+
+
+def _items(description: str, required: list[str], **properties: dict[str, Any]) -> dict[str, Any]:
+    """A described list of closed objects. @param required (list[str]): needed keys. @return (dict): schema."""
+    item = {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+    return _described("array", description, items=item)
+
+
+def _ref(description: str) -> dict[str, Any]:
+    """An entity reference: an id or {type, name}. @param description (str): text. @return (dict): schema."""
+    named = {"type": "object", "properties": {"type": {"type": "string"}, "name": {"type": "string"}}}
+    by_name = {**named, "required": ["type", "name"], "additionalProperties": False}
+    return {"description": description, "anyOf": [{"type": "string"}, by_name]}
+
+
+_TEXT = {"type": "string"}
+_PROPS = _described("object", "JSON properties.")
+_WHEN = _described("string", "When it became true, ISO 8601.")
+FACTS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": "Facts to upsert. Reference an entity by id ('type:name') or by {type, name}, as in "
+    "{'type': 'Person', 'name': 'Ann'}, which resolves as an entity of that type and name in these facts would.",
+    "properties": {
+        "entities": _items(
+            "Entities.",
+            ["name"],
+            id=_described("string", "Entity id 'type:name'; omit to derive it from type and name."),
+            type=_described("string", "Entity type, such as Person; may be left out when id is given."),
+            name=_described("string", "Entity name."),
+            aliases=_described("array", "Other names of the entity.", items=_TEXT),
+            external_ids=_described("object", "Ids in other systems, by system.", additionalProperties=_TEXT),
+            properties=_PROPS,
+        ),
+        "relations": _items(
+            "Relations between entities.",
+            ["from_entity", "type", "to_entity"],
+            id=_described("string", "Relation id; omit to derive it."),
+            from_entity=_ref("Source entity."),
+            type=_described("string", "Relation type, such as WORKS_AT."),
+            to_entity=_ref("Target entity."),
+            properties=_PROPS,
+            event_time=_WHEN,
+            evidence=_items(
+                "Where the relation is stated.",
+                ["source_id"],
+                source_id=_described("string", "Source id."),
+                chunk_id=_described("string", "Chunk id in the source."),
+                quote=_described("string", "Quoted text."),
+                start_offset=_described("integer", "Start offset of the quote."),
+                end_offset=_described("integer", "End offset of the quote."),
+                confidence=_described("number", "Confidence from 0 to 1."),
+            ),
+            certifications=_items(
+                "Who vouched for the relation.",
+                ["by", "at"],
+                by=_described("string", "Who certified it."),
+                at=_described("string", "When, ISO 8601."),
+                until=_described("string", "Valid until, ISO 8601."),
+            ),
+        ),
+        "preferences": _items(
+            "Preferences an entity holds.",
+            ["subject_entity", "key", "value_entity"],
+            id=_described("string", "Preference id; omit to derive it."),
+            subject_entity=_ref("Who holds the preference."),
+            stance=_described("string", "preference or disinterest.", enum=list(get_args(Stance))),
+            key=_described("string", "What the preference is about, such as employer."),
+            value_entity=_ref("The preferred entity."),
+            about_entity=_ref("The entity the preference is about."),
+            strength=_described("number", "Strength from 0 to 1."),
+            properties=_PROPS,
+            event_time=_WHEN,
+        ),
+        "decisions": _items(
+            "Decision traces.",
+            ["title"],
+            id=_described("string", "Decision id; omit to derive it."),
+            title=_described("string", "Decision title."),
+            steps=_described("array", "Ids of the relations the decision followed.", items=_TEXT),
+            actor_entity=_ref("Who decided."),
+            summary=_described("string", "Summary."),
+            rationale=_described("string", "Why."),
+            outcome_entity=_ref("The chosen entity."),
+            alternative_entities=_described("array", "Entities not chosen.", items=_ref("An alternative.")),
+            status=_described("string", "active, completed or reversed.", enum=list(get_args(Status))),
+            event_time=_WHEN,
+        ),
+    },
+    "additionalProperties": False,
+}
+Facts = Annotated[dict, WithJsonSchema(FACTS_SCHEMA)]
+
+
 async def configure(settings: GraphSettings | None = None) -> None:
     """Set the backend for the tools, closing any cached or pending graph.
 
@@ -295,7 +391,7 @@ async def configure(settings: GraphSettings | None = None) -> None:
 
 
 async def close() -> None:
-    """Close the cached graph, cancelling and closing one still opening; the next tool call reopens it.
+    """Close the cached graph and its store, cancelling and closing one still opening; the next tool call reopens it.
 
     @return (None): nothing.
     """
@@ -310,6 +406,7 @@ async def close() -> None:
             await opening.result().close()
     if graph is not None:
         await graph.close()
+        await release_store(graph.store, every=True)
 
 
 def _opened(opening: asyncio.Future[SelfGraph]) -> bool:
@@ -670,7 +767,7 @@ async def insert_text(
 
 
 async def insert_facts(
-    facts: dict,
+    facts: Facts,
     source_id: str | None = None,
     event_time: str | None = None,
     resolver: ResolverMode | None = None,
@@ -1308,7 +1405,8 @@ async def retrieve(
     find_entities) instead of query to start from those entities as the seeds.
     context_format can be prompt (default), compact, markdown, or json.
     numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id,
-    text}, continuing from the last number of this session, so cite records as [n] and check with check_citations.
+    text, source_id, source_version, source_ids}, continuing from the last number of this session, so cite records as
+    [n] and check with check_citations.
     The result holds context, seeds as {id, score}, hubs, conflicts, tiers, and reason, so its size follows
     budget_tokens. include_subgraph also returns subgraph (every collected record, bounded by max_nodes, not by
     budget_tokens), each seed's entity, and context_records."""
@@ -1812,13 +1910,13 @@ def _served_tools(read_only: bool, tools: str = "core", pinned: bool = False) ->
 
 
 def _unknown_tool(name: str, read_only: bool, tools: str, pinned: bool) -> ValidationError:
-    """The error for a tool the server does not serve, naming the served tool or larger profile that has it.
+    """The error for a tool the server does not serve, naming the served tool, larger profile, or flag that has it.
 
     @param name (str): the tool name the client called.
     @param read_only (bool): whether the server is read-only.
     @param tools (str): the server's tool profile.
     @param pinned (bool): whether the server keeps to its starting namespace.
-    @return (ValidationError): the invalid_argument error.
+    @return (ValidationError): the invalid_argument error, or tool_not_served when read-only or pinning hides it.
     """
 
     def serves(profile: str, tool: str) -> bool:
@@ -1834,6 +1932,23 @@ def _unknown_tool(name: str, read_only: bool, tools: str, pinned: bool) -> Valid
                 f"unknown tool {name!r}; the {profile} profile serves it: pass --tools {profile} "
                 f"(or SELFGRAPH_TOOLS={profile})",
                 field="tools",
+            )
+    if any(fn.__name__ == name for fn in TOOLS):
+        need = TOOL_PROFILES[max(TOOL_PROFILES.index(tools), _profile_rank(original))]
+        also = "" if need == tools else f" and with --tools {need} (or SELFGRAPH_TOOLS={need})"
+        if pinned and name in _NAMESPACE_ESCAPES:
+            return ValidationError(
+                f"tool {name!r} is not served: this server is pinned to its namespace; restart it with "
+                f"--no-pin-namespace (or SELFGRAPH_PIN_NAMESPACE=0){also} to switch",
+                code="tool_not_served",
+                field="pin_namespace",
+            )
+        if read_only:
+            return ValidationError(
+                f"tool {name!r} is not served: this server is read-only; restart it without --read-only "
+                f"(or SELFGRAPH_READ_ONLY){also} to write",
+                code="tool_not_served",
+                field="read_only",
             )
     return ValidationError(f"unknown tool {name!r}")
 
@@ -1896,7 +2011,7 @@ def _check_arguments(server: Any, name: str, hinted: set[str]) -> None:
 
 
 def _check_tool_name(server: Any, hinted: set[str], refuse: Callable[[str], ValidationError]) -> None:
-    """Answer an unknown tool with an invalid_argument error result, and keep hints and evidence per client session.
+    """Answer a tool this server does not serve with a coded error, and keep hints and evidence per session.
 
     @param server (Any): the MCP server holding the tools.
     @param hinted (set[str]): the codes seen by calls made without a client session.
@@ -2048,6 +2163,81 @@ async def _until_interrupted(serve: Callable[[], Awaitable[Any]]) -> None:
     os._exit(130)
 
 
+def _unparsed_request_id(item: Any) -> str | int | None:
+    """The id of a request line the transport could not parse because it holds a lone surrogate escape.
+
+    @param item (Any): an item read from the transport: a message, or the error it raised for a line.
+    @return (str | int | None): the request id, or None for anything else.
+    """
+    if not isinstance(item, PydanticValidationError) or not item.error_count():
+        return None
+    line = item.errors()[0].get("input")
+    try:
+        message = json.loads(line) if isinstance(line, str) else None
+    except ValueError:
+        return None
+    if not isinstance(message, dict) or "method" not in message:
+        return None
+    request_id = message.get("id")
+    if isinstance(request_id, bool) or not isinstance(request_id, (str, int)) or _has_surrogate(str(request_id)):
+        return None
+    return request_id if _has_surrogate(json.dumps(message, ensure_ascii=False)) else None
+
+
+class _AnsweringReader:
+    def __init__(self, inner: Any, write: Any) -> None:
+        self._inner, self._write = inner, write
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __aiter__(self) -> _AnsweringReader:
+        return self
+
+    async def __aenter__(self) -> _AnsweringReader:
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc: Any) -> Any:
+        return await self._inner.__aexit__(*exc)
+
+    async def receive(self) -> Any:
+        return await self._next(self._inner.receive)
+
+    async def __anext__(self) -> Any:
+        return await self._next(self._inner.__anext__)
+
+    async def _next(self, take: Callable[[], Awaitable[Any]]) -> Any:
+        """Read the next item, answering each request line that holds a lone surrogate with an invalid_argument error.
+
+        @param take (Callable[[], Awaitable[Any]]): reads one item from the transport.
+        @return (Any): the next item the server should handle.
+        """
+        from mcp.shared.message import SessionMessage
+        from mcp.types import INVALID_PARAMS, ErrorData, JSONRPCError
+
+        item = await take()
+        while (request_id := _unparsed_request_id(item)) is not None:
+            exc = ValidationError("request cannot contain unpaired surrogate characters")
+            error = ErrorData(code=INVALID_PARAMS, message=str(exc), data=exc.to_dict())
+            await self._write.send(SessionMessage(JSONRPCError(jsonrpc="2.0", id=request_id, error=error)))
+            item = await take()
+        return item
+
+
+async def _serve_stdio(server: Any) -> None:
+    """Serve over stdio until stdin closes, answering request lines the transport cannot parse instead of dropping them.
+
+    @param server (MCPServer | FastMCP): the server.
+    @return (None): nothing.
+    """
+    from mcp.server.stdio import stdio_server
+
+    lowlevel = getattr(server, "_lowlevel_server", None) or server._mcp_server
+    async with stdio_server() as (read, write):
+        await lowlevel.run(_AnsweringReader(read, write), write, lowlevel.create_initialization_options())
+
+
 def run_stdio(
     settings: GraphSettings | None = None,
     *,
@@ -2065,7 +2255,8 @@ def run_stdio(
     checked = check_settings(settings or settings_from_env())
     schedule = _schedule(checked, maintenance_every, maintenance_prune)
     asyncio.run(configure(checked))
-    asyncio.run(_until_interrupted(functools.partial(_maintained, build_server().run_stdio_async, schedule)))
+    serve = functools.partial(_serve_stdio, build_server())
+    asyncio.run(_until_interrupted(functools.partial(_maintained, serve, schedule)))
 
 
 def _is_loopback(name: str | None) -> bool:
@@ -2136,30 +2327,70 @@ def _http_options(host: str, port: int | str, token: str | None) -> tuple[str, i
     return host, number, token
 
 
-def _http_refusal(headers: dict[str, str], loopback: bool, token: str | None) -> tuple[int, str] | None:
-    """Why the HTTP server refuses a request: a Host or Origin that is not loopback on a loopback server, or no token.
+def _allowed_hosts(given: list[str] | None) -> frozenset[str]:
+    """The names a loopback server accepts in Host and Origin besides loopback ones, such as a reverse proxy's.
+
+    @param given (list[str] | None): the names, or None to read SELFGRAPH_MCP_ALLOWED_HOSTS, a comma-separated list.
+    @return (frozenset[str]): the names in lower case, without IPv6 brackets.
+    """
+    if given is None:
+        given = [name for name in os.environ.get("SELFGRAPH_MCP_ALLOWED_HOSTS", "").split(",") if name.strip()]
+    allowed = set()
+    for name in given:
+        bare = name.strip().lower().removeprefix("[").removesuffix("]")
+        try:
+            ipaddress.IPv6Address(bare)
+        except ValueError:
+            if re.fullmatch(r"[a-z0-9_.-]+", bare) is None:
+                raise ValidationError(
+                    f"allowed host {name!r} must be a host name or IP address without a scheme, port, or path, such "
+                    "as graph.example.com",
+                    code="invalid_setting",
+                    field="allowed_hosts",
+                ) from None
+        allowed.add(bare)
+    return frozenset(allowed)
+
+
+def _host_allowed(name: str | None, allowed: frozenset[str]) -> bool:
+    """Whether a Host or Origin host name is loopback or one of the allowed names.
+
+    @param name (str | None): the name, with or without IPv6 brackets.
+    @param allowed (frozenset[str]): the allowed names from _allowed_hosts.
+    @return (bool): True when the name may reach a loopback server.
+    """
+    return _is_loopback(name) or (name or "").lower().removeprefix("[").removesuffix("]") in allowed
+
+
+def _http_refusal(
+    headers: dict[str, str], loopback: bool, token: str | None, allowed: frozenset[str] = frozenset()
+) -> tuple[int, str] | None:
+    """Why the HTTP server refuses a request: a Host or Origin a loopback server does not accept, or no token.
 
     @param headers (dict[str, str]): the request headers, keys in lower case.
     @param loopback (bool): whether the server is bound to a loopback host.
     @param token (str | None): the bearer token the server needs, or None.
+    @param allowed (frozenset[str]): the names from --allowed-host or SELFGRAPH_MCP_ALLOWED_HOSTS.
     @return (tuple[int, str] | None): the status and message, or None to serve the request.
     """
-    if loopback and not _is_loopback(_header_host(headers.get("host", ""))):
-        return 403, "the Host header must name a loopback address"
-    if loopback and "origin" in headers and not _is_loopback(urlsplit(headers["origin"]).hostname):
-        return 403, "the Origin header must name a loopback address"
+    proxied = "; behind a reverse proxy, pass its public name to --allowed-host (or SELFGRAPH_MCP_ALLOWED_HOSTS)"
+    if loopback and not _host_allowed(_header_host(headers.get("host", "")), allowed):
+        return 403, f"the Host header must name a loopback address{proxied}"
+    if loopback and "origin" in headers and not _host_allowed(urlsplit(headers["origin"]).hostname, allowed):
+        return 403, f"the Origin header must name a loopback address{proxied}"
     sent = re.sub(r"^bearer ", "Bearer ", headers.get("authorization", ""), flags=re.IGNORECASE).encode("latin-1")
     if token is not None and not hmac.compare_digest(sent, f"Bearer {token}".encode()):
         return 401, "a valid bearer token is required"
     return None
 
 
-def _guarded(app: Any, loopback: bool, token: str) -> Any:
+def _guarded(app: Any, loopback: bool, token: str, allowed: frozenset[str]) -> Any:
     """Wrap an ASGI app so each HTTP request passes the Host, Origin, and token checks first, logging each refusal.
 
     @param app (Any): the MCP ASGI app.
     @param loopback (bool): whether the server is bound to a loopback host.
     @param token (str): the bearer token the server needs.
+    @param allowed (frozenset[str]): the names from --allowed-host or SELFGRAPH_MCP_ALLOWED_HOSTS.
     @return (Any): the guarded ASGI app.
     """
     from starlette.responses import JSONResponse
@@ -2167,7 +2398,7 @@ def _guarded(app: Any, loopback: bool, token: str) -> Any:
     async def guarded(scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] == "http":
             headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
-            refusal = _http_refusal(headers, loopback, token)
+            refusal = _http_refusal(headers, loopback, token, allowed)
             if refusal is not None:
                 status, message = refusal
                 client = (scope.get("client") or ("unknown",))[0]
@@ -2204,7 +2435,12 @@ def _http_banner(host: str, port: int, token: str | None) -> tuple[str, str]:
 
 
 async def _serve_http(
-    settings: GraphSettings, host: str, port: int, token: str | None, schedule: tuple[float, dict[str, Any]] | None
+    settings: GraphSettings,
+    host: str,
+    port: int,
+    token: str | None,
+    allowed: frozenset[str],
+    schedule: tuple[float, dict[str, Any]] | None,
 ) -> None:
     """Serve the tools over streamable HTTP at /mcp until interrupted, announcing the endpoint once on stderr.
 
@@ -2212,6 +2448,7 @@ async def _serve_http(
     @param host (str): the address to bind.
     @param port (int): the port.
     @param token (str | None): the bearer token the server needs, or None to make one.
+    @param allowed (frozenset[str]): the names from --allowed-host or SELFGRAPH_MCP_ALLOWED_HOSTS.
     @param schedule (tuple[float, dict[str, Any]] | None): the background maintenance, or None.
     @return (None): nothing.
     """
@@ -2221,7 +2458,7 @@ async def _serve_http(
     token, line = _http_banner(host, port, token)
     await configure(settings)
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
-    app = _guarded(build_server().streamable_http_app(transport_security=security), _is_loopback(host), token)
+    app = _guarded(build_server().streamable_http_app(transport_security=security), _is_loopback(host), token, allowed)
     try:
         server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
         print(line, file=sys.stderr, flush=True)
@@ -2236,6 +2473,7 @@ def run_http(
     host: str = "127.0.0.1",
     port: int | str = 8765,
     token: str | None = None,
+    allowed_hosts: list[str] | None = None,
     maintenance_every: str | None = None,
     maintenance_prune: str | None = None,
 ) -> None:
@@ -2246,10 +2484,13 @@ def run_http(
     @param port (int | str): the port.
     @param token (str | None): the bearer token every request must send, or None to read SELFGRAPH_MCP_TOKEN; with
         neither on a loopback host, a random token is made and printed once on stderr.
+    @param allowed_hosts (list[str] | None): names a loopback server also accepts in Host and Origin, such as a
+        reverse proxy's public name, or None to read SELFGRAPH_MCP_ALLOWED_HOSTS.
     @param maintenance_every (str | None): as for run_stdio.
     @param maintenance_prune (str | None): as for run_stdio.
     """
     checked = check_settings(settings or settings_from_env())
     host, number, token = _http_options(host, port, token)
+    allowed = _allowed_hosts(allowed_hosts)
     schedule = _schedule(checked, maintenance_every, maintenance_prune)
-    asyncio.run(_serve_http(checked, host, number, token, schedule))
+    asyncio.run(_serve_http(checked, host, number, token, allowed, schedule))

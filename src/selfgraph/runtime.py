@@ -200,7 +200,7 @@ class GraphSettings:
 
 
 SETTING_KEYS = tuple(f.name for f in fields(GraphSettings))
-_ENV_KEYS = (*SETTING_KEYS, "mcp_token", "maintenance_every", "maintenance_prune")
+_ENV_KEYS = (*SETTING_KEYS, "mcp_token", "mcp_allowed_hosts", "maintenance_every", "maintenance_prune")
 _KEY_SETTINGS = ("llm_api_key", "llm_api_key_env")
 
 
@@ -395,14 +395,25 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
     edge = getattr(graph.store, "relation_edge", None)
     advice = f"match [r:{edge}] and filter on r.etype"
     physical = {*LABELS, *EDGE_TYPES, *PREFERENCE_EDGE_TYPES, *getattr(graph.store, "query_labels", ())}
+    type_match = getattr(graph.store, "type_match", None) or ""
+    type_label = getattr(graph.store, "type_label", None)
+    entity_types = sorted({e.type for e in entities})
+    unlabeled = {
+        t for t in entity_types if type_match and t not in physical and not (type_label and type_label.fullmatch(t))
+    }
     notes = []
     for kind, used, stored in (
-        ("label", labels, sorted({e.type for e in entities})),
+        ("label", labels, entity_types),
         ("relationship type", types, sorted({r.type for r in relations})),
     ):
         listed = ", ".join(stored[:_LISTED_NAMES]) or "none"
         for name in used:
             on_edge = kind != "label" and edge and name != edge
+            if kind == "label" and name in unlabeled:
+                notes.append(
+                    f"label {name!r} is an entity type, not a label in this store; {type_match.replace('{}', name)}"
+                )
+                continue
             if name in physical or name in stored:
                 if on_edge:
                     notes.append(f"{kind} {name!r} is not an edge type in this store; {advice} = {name!r}")
@@ -426,7 +437,8 @@ async def checked_cypher(graph: SelfGraph, query: str, params: Mapping[str, Any]
     A note names each label or relationship type the namespace never stored (internal ones and the store's own
     physical names count as stored) and each name literal no entity has exactly while one differs only by letter
     case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to
-    match that type and filter on r.etype. Notes go in the result's warnings, or are appended to the StoreError of a
+    match that type and filter on r.etype, and on a store that keeps an entity type out of labels, such as Kuzu, a
+    note says how to match that type. Notes go in the result's warnings, or are appended to the StoreError of a
     failed query. The checks read every entity and relation, so they run only then.
 
     @param graph (SelfGraph): the open graph.
@@ -866,6 +878,15 @@ _DUMP = (
 )
 
 
+async def _in_namespace(store: GraphStore, ns: str, call: Callable[..., Awaitable[Any]], *args: Any) -> Any:
+    """Run one SelfGraph method on a namespace of a store through a graph closed after it, leaving the store open."""
+    graph = SelfGraph(store=store, namespace=ns)
+    try:
+        return await call(graph, *args)
+    finally:
+        await graph.close()
+
+
 @asynccontextmanager
 async def _read_store(source: GraphStore) -> AsyncIterator[_Reading]:
     """Read a store's namespaces, those holding only deletion records, and each namespace's snapshot.
@@ -877,7 +898,7 @@ async def _read_store(source: GraphStore) -> AsyncIterator[_Reading]:
         names = [info.namespace for info in await reader.namespaces()]
         runner: Any = source
         skipped = sorted(set(await runner.count_nodes_by_ns(L_TOMBSTONE)) - set(names))
-        yield names, skipped, lambda ns: SelfGraph(store=source, namespace=ns).export_snapshot()
+        yield names, skipped, lambda ns: _in_namespace(source, ns, SelfGraph.export_snapshot)
 
 
 def dump_graph(path: str) -> None:
@@ -960,11 +981,11 @@ async def _copy_graph(source: GraphStore | str, target: GraphStore, to: str, hin
             for ns in names:
                 rows = await export(ns)
                 written.append(ns)
-                copied.append({"namespace": ns, **await SelfGraph(store=target, namespace=ns).import_snapshot(rows)})
+                copied.append({"namespace": ns, **await _in_namespace(target, ns, SelfGraph.import_snapshot, rows)})
         except BaseException:
             for ns in written:
                 with suppress(Exception):
-                    await SelfGraph(store=target, namespace=ns).drop_namespace()
+                    await _in_namespace(target, ns, SelfGraph.drop_namespace)
             raise
     return copied
 

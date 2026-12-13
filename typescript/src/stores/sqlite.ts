@@ -4,6 +4,7 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { errorMessage, maskUri, STORE_KUZU_HINT, StoreError, splitScheme, TransientError } from "../errors.js";
 import { pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
+import { L_ENTITY } from "../labels.js";
 import type { CypherResult, CypherRow } from "../models.js";
 import {
   type CountEdgesOptions,
@@ -18,7 +19,14 @@ import {
   type Props,
   type UpsertNodeOptions,
 } from "../protocols.js";
-import { AutoCommitStore, quoteLabel, requireIdentifier, requireKeys, sortedEntries } from "./cypherPrimitives.js";
+import {
+  AutoCommitStore,
+  entityKeys,
+  quoteLabel,
+  requireIdentifier,
+  requireKeys,
+  sortedEntries,
+} from "./cypherPrimitives.js";
 import { docs, edgeRow, firstDoc, mergedCurrentEdge } from "./docRows.js";
 import { databasePath } from "./kuzu.js";
 
@@ -32,6 +40,13 @@ const SCHEMA = [
   "CREATE INDEX IF NOT EXISTS edges_from ON edges(ns, from_id, etype)",
   "CREATE INDEX IF NOT EXISTS edges_to ON edges(ns, to_id, etype)",
 ];
+const KEY_SCHEMA = [
+  "CREATE TABLE IF NOT EXISTS entity_keys(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, " +
+    "PRIMARY KEY(ns, key, id)) WITHOUT ROWID",
+  "CREATE INDEX IF NOT EXISTS entity_keys_id ON entity_keys(ns, id)",
+  "CREATE TRIGGER IF NOT EXISTS nodes_drop_keys AFTER DELETE ON nodes " +
+    "BEGIN DELETE FROM entity_keys WHERE ns = old.ns AND id = old.id; END",
+];
 const EDGES =
   "SELECT r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, r.from_id AS fa, r.to_id AS tb, r.etype AS et";
 const NODES = "SELECT n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns";
@@ -40,7 +55,10 @@ const INDEXED = ["source_id", "target_id"];
 const PROPERTY_INDEXES = INDEXED.map(
   (key) => `CREATE INDEX IF NOT EXISTS nodes_${key} ON nodes(label, json_extract(doc, '$.${key}'))`,
 );
-const SCHEMA_NAMES = Array.from([...SCHEMA, ...PROPERTY_INDEXES].join(" ").matchAll(/EXISTS (\w+)/g), (m) => m[1]);
+const SCHEMA_NAMES = Array.from(
+  [...SCHEMA, ...PROPERTY_INDEXES, ...KEY_SCHEMA].join(" ").matchAll(/EXISTS (\w+)/g),
+  (m) => m[1],
+);
 const READONLY = "attempt to write a readonly database";
 const BATCH = 500;
 const BUSY_MS = 5000;
@@ -153,6 +171,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   private readonly db: DatabaseSync;
   private inTransaction = false;
   private indexed: ReadonlySet<string> = new Set();
+  private keyed = false;
 
   /**
    * Open a SQLite store on a file path, or ":memory:" for a database that lives only in this store.
@@ -326,7 +345,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Create any missing tables and indexes, skipping the property indexes on a read-only file.
+   * Create any missing tables and indexes, skipping optional ones on a read-only file, and key earlier entities.
    *
    * @return (Set<unknown>): the table and index names, read without the write lock when none is missing.
    */
@@ -336,11 +355,22 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const stmt of SCHEMA) this.write(stmt);
-      for (const stmt of PROPERTY_INDEXES) {
+      for (const stmt of [...PROPERTY_INDEXES, ...KEY_SCHEMA]) {
         try {
           this.write(stmt);
         } catch (exc) {
           if (!(exc instanceof StoreError && exc.code === "read_only_store")) throw exc;
+        }
+      }
+      if (!names.has("entity_keys") && this.schemaNames().has("nodes_drop_keys")) {
+        for (const row of this.rows("SELECT ns, id, doc FROM nodes WHERE label = ?", [L_ENTITY])) {
+          let props: Props;
+          try {
+            props = JSON.parse(row.doc as string) as Props;
+          } catch {
+            continue;
+          }
+          this.writeKeys(row.ns as string, row.id as string, props);
         }
       }
       this.db.exec("COMMIT");
@@ -352,11 +382,26 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
+   * Replace the key rows of one entity, one per lookup key, so entitiesMatching reads it without a scan.
+   *
+   * @param ns (string): namespace.
+   * @param id (string): the entity id.
+   * @param props (Props): the encoded entity properties.
+   */
+  private writeKeys(ns: string, id: string, props: Props): void {
+    this.write("DELETE FROM entity_keys WHERE ns = ? AND id = ?", [ns, id]);
+    for (const key of [...entityKeys(props)].sort()) {
+      this.write("INSERT INTO entity_keys(ns, key, id) VALUES (?, ?, ?)", [ns, key, id]);
+    }
+  }
+
+  /**
    * Set up the schema, rechecking it between lock attempts so processes opening a new file at once pass.
    */
   async initialize(): Promise<void> {
     const names = await this.retry(() => this.ensureSchema());
     this.indexed = new Set(INDEXED.filter((key) => names.has(`nodes_${key}`)));
+    this.keyed = names.has("nodes_drop_keys");
   }
 
   async close(): Promise<void> {
@@ -409,6 +454,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
             "ON CONFLICT(ns, id) DO UPDATE SET label = excluded.label, doc = excluded.doc",
           [ns, id, label, jv(props)],
         );
+        if (this.keyed && label === L_ENTITY) this.writeKeys(ns, id, props);
       }
     });
   }
@@ -475,6 +521,29 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     const from = nodesFrom(this.indexed, options.equals, options.any_of);
     const sql = `${NODES} FROM ${from} WHERE ${where.join(" AND ")} ORDER BY n.id LIMIT ? OFFSET ?`;
     return docs(await this.read(sql, [...params, options.limit ?? DEFAULT_MATCH_LIMIT, options.skip ?? 0]));
+  }
+
+  /**
+   * Read the entities sharing a lookup key with some keys, through the key table instead of a scan.
+   *
+   * @param ns (string): namespace.
+   * @param keys (Iterable<string>): the keys, as lookupKeys derives them.
+   * @return (Promise<Props[]>): the matching entities' properties, or every entity on a read-only file without the table.
+   */
+  async entitiesMatching(ns: string, keys: Iterable<string>): Promise<Props[]> {
+    if (!this.keyed)
+      return docs(await this.read(`${NODES} FROM nodes n WHERE n.ns = ? AND n.label = ?`, [ns, L_ENTITY]));
+    const unique = [...new Set(keys)].sort();
+    const found = new Map<string, Props>();
+    for (let i = 0; i < unique.length; i += BATCH) {
+      const batch = unique.slice(i, i + BATCH);
+      const sql =
+        `${NODES} FROM nodes n WHERE n.ns = ? AND n.label = ? AND n.id IN ` +
+        `(SELECT k.id FROM entity_keys k WHERE k.ns = ? AND k.key IN (${marks(batch)}))`;
+      for (const props of docs(await this.read(sql, [ns, L_ENTITY, ns, ...batch])))
+        found.set(props.id as string, props);
+    }
+    return [...found.values()];
   }
 
   async countNodesByNs(label: string): Promise<Map<string, number>> {

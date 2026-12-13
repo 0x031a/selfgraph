@@ -15,10 +15,10 @@ print(result.context)
 | `seeds` | The seed entities as `{id, score, entity}`, best first. |
 | `subgraph` | The collected `entities`, `relations`, `preferences`, and `decisions`. A decision is collected when the walk keeps one of its step relations or reaches its actor, outcome, or an alternative entity, at most `max_nodes` of them through entities alone. Decisions come nearest first, by the closest of their actor, outcome, alternatives, and step endpoints, then by id. |
 | `context` | The rendered source passages and graph records. Defaults to the prompt format. |
-| `context_records` | The ordered, complete context records as `{kind, id, text, labels, n}`. Passage IDs are chunk IDs and `n` is null when unnumbered. |
+| `context_records` | The ordered, complete context records as `{kind, id, text, labels, n, source_id, source_version, source_ids}`. Passage IDs are chunk IDs and `n` is null when unnumbered. See [citing the context](#citing-the-context) for the source fields. |
 | `hubs` | The hubs the walk reached: entities with 50 or more current relations. |
 | `conflicts` | Each endpoint of a collected relation that holds more relations of a type than the schema's `max_count` allows, as `{endpoint, side, type, relations}`, with every such relation id, collected or not. See [conflicting facts](#conflicting-facts). |
-| `evidence` | Only with `numbered`: each numbered record as `{n, kind, id, text}`. See [citing the context](#citing-the-context). |
+| `evidence` | Only with `numbered`: each numbered record as `{n, kind, id, text, source_id, source_version, source_ids}`. See [citing the context](#citing-the-context). |
 
 Passages come only from `insert.text` calls made with a `source_id`. A graph
 built with `insert.facts` returns relation and entity lines but no passages.
@@ -255,13 +255,17 @@ CLI: `selfgraph retrieve --entity ID` (repeatable). MCP: `retrieve` with
 ## Citing the context
 
 `numbered=True` gives each record in `context` a number in its header, from 1,
-in context order, and lists them in `result.evidence` as `{n, kind, id, text}`:
+in context order, and lists them in `result.evidence` as
+`{n, kind, id, text, source_id, source_version, source_ids}`:
 
 | Field | Holds |
 |-------|-------|
 | `kind` | `passage`, `relation`, `preference`, `decision`, or `entity`. |
 | `id` | The chunk id of a passage, else the record's id. |
 | `text` | The record's content as stored, without its header or escaping. |
+| `source_ids` | The sources behind the record, sorted: a passage's source; for a relation, preference, decision, or entity, the sources of its evidence that is current at the read time. Empty for a record with no evidence. |
+| `source_id` | The first of `source_ids`, or `None` (`null` in TypeScript) when there is none. |
+| `source_version` | The source version a passage was quoted from; `None` for other records. |
 
 Only records that fit the budget are numbered. A whole number such as
 `numbered=7` starts the numbering there, to continue it across calls. Without
@@ -805,13 +809,22 @@ them into the active namespace; `-` reads stdin.
 ## Dropping a namespace
 
 ```python
-await graph.drop_namespace()  # TypeScript: await graph.dropNamespace()
+preview = await graph.drop_namespace(dry_run=True)  # TypeScript: await graph.dropNamespace({ dry_run: true })
+await graph.drop_namespace(confirm="tenant-a")  # TypeScript: await graph.dropNamespace({ confirm: "tenant-a" })
 ```
 
 `drop_namespace` deletes everything the graph's namespace stores: entities,
 relations with their retired versions, tombstones, sources, source versions,
 passages, evidence, merge records, profiles, preferences, decisions, embeddings,
-edge keys, and the stored schema. It returns `{"nodes": n}`, the nodes deleted.
+edge keys, and the stored schema. It returns a `DropNamespaceResult`:
+`namespace`, `dry_run`, `nodes` (every node deleted), and the counts by kind,
+`entities`, `relations` and `relation_history` (current and retired versions),
+`preferences` and `preference_history`, `decisions`, `sources`,
+`source_versions`, `passages`, `tombstones`, and `has_schema`, whether a stored
+schema was deleted. `dry_run=True` writes nothing and returns the same counts
+for what a drop would delete. `confirm`, when given, must equal the graph's
+namespace, or the call fails with `invalid_argument` and field `confirm` and
+nothing is deleted. Any other option fails with `unknown_key`.
 Afterwards no id or name of the namespace is left in the store, `diff` lists
 nothing, `namespaces` leaves it out, and `import_snapshot` accepts it as empty.
 Other namespaces are untouched. `SyncSelfGraph` has the same method.
@@ -828,7 +841,10 @@ a backup. The read-only Postgres store refuses it with `read_only_store`, as it
 refuses every write.
 
 `selfgraph drop-namespace --yes` drops the active `--namespace` and prints the
-namespace and the nodes deleted. Without `--yes` it fails and deletes nothing.
+result. Without `--yes` it fails and deletes nothing. `--dry-run` prints the
+counts without deleting and needs no `--yes`. `--confirm NAME` passes `confirm`;
+without it, when stdin is a terminal, the command asks for the namespace name
+and drops only when the answer matches.
 
 ## Changes between known times
 

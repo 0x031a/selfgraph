@@ -1868,7 +1868,7 @@ function suite(spec: StoreSpec) {
       );
       const keys = "MATCH (k:_SgEntityKey) WHERE k.eid IN $iids RETURN count(*) AS n";
       const own = { iids: [surrogateKey(ns, robert)] } as never;
-      expect((await first.runCypher(keys, own)).rows).toEqual([{ n: 2 }]);
+      expect((await first.runCypher(keys, own)).rows).toEqual([{ n: 5 }]);
 
       const g = new SelfGraph(spec.make(), { namespace: ns, resolver: "default" });
       try {
@@ -1884,7 +1884,8 @@ function suite(spec: StoreSpec) {
         ]);
         await g.entities.update(robert, { remove_aliases: (await g.entities.get(robert))!.aliases });
         expect((await g.insert.facts({ entities: [{ type: "Person", name: "Bob Smith" }] })).merges).toEqual([]);
-        expect((await g.runCypher(keys, own)).rows).toEqual([{ n: 1 }]);
+        expect((await g.entities.find("Bob Smith")).map((m) => m.entity.id)).toEqual(["person:bob-smith"]);
+        expect((await g.runCypher(keys, own)).rows).toEqual([{ n: 3 }]);
         await g.entities.delete(robert);
         expect((await g.runCypher(keys, own)).rows).toEqual([{ n: 0 }]);
       } finally {
@@ -1904,7 +1905,7 @@ function suite(spec: StoreSpec) {
     );
     const keys = "MATCH (k:K) WHERE k.ns = $ns AND k.eid = $eid RETURN count(*) AS n";
     const own = { ns, eid: robert } as never;
-    expect((await first.runCypher(keys, own)).rows).toEqual([{ n: 2 }]);
+    expect((await first.runCypher(keys, own)).rows).toEqual([{ n: 5 }]);
 
     const g = new SelfGraph(spec.make(), { namespace: ns, resolver: "default" });
     try {
@@ -1920,7 +1921,8 @@ function suite(spec: StoreSpec) {
       ]);
       await g.entities.update(robert, { remove_aliases: (await g.entities.get(robert))!.aliases });
       expect((await g.insert.facts({ entities: [{ type: "Person", name: "Bob Smith" }] })).merges).toEqual([]);
-      expect((await g.runCypher(keys, own)).rows).toEqual([{ n: 1 }]);
+      expect((await g.entities.find("Bob Smith")).map((m) => m.entity.id)).toEqual(["person:bob-smith"]);
+      expect((await g.runCypher(keys, own)).rows).toEqual([{ n: 3 }]);
       await g.entities.delete(robert);
       expect((await g.runCypher(keys, own)).rows).toEqual([{ n: 0 }]);
     } finally {

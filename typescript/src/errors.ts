@@ -49,6 +49,8 @@ export const HINTS = {
     "This MCP server does not fetch remote git URLs. Index a directory inside the server's working directory instead, or ask the user to restart the server with `--allow-remote-code` or `SELFGRAPH_ALLOW_REMOTE_CODE=1`.",
   profile_required:
     "This MCP server's tool profile does not allow the argument named by `field`. Leave the argument out, or ask the user to restart the server with the `--tools` profile the message names or `SELFGRAPH_TOOLS`.",
+  tool_not_served:
+    "This MCP server leaves the tool out on purpose: it is read-only, or it keeps every session in one namespace. Do not retry the call under another name; use the tools it lists, or ask the user to restart the server with the flag the message names.",
   cypher_query_limit: "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
   cypher_run_limit:
     "The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap or the server's own result cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it again. Ask the user before you raise `timeout` or `max_rows`.",
@@ -80,7 +82,7 @@ export const HINTS = {
   graph_closed:
     "This graph instance has been closed and cannot be reused. Create a new store and graph instance before making another call.",
   store_closed:
-    "This store instance has been closed, possibly by closing its graph. Create a new store for the new graph; do not reuse the closed store.",
+    "This store instance has been closed because the last SelfGraph using it closed or close() was called on the store. Open a new store for the next graph; do not reuse the closed store.",
   store_unreachable:
     "The connection to the backend failed. Check the host, port, and reason in the message, verify the server is running and reachable from this process, and correct the address or network access before retrying.",
   store_locked:
@@ -373,7 +375,8 @@ export class InternalError extends SelfGraphError {
 export const LLM_HINT = "pass llm in the SelfGraph options (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL)";
 export const EMBEDDER_HINT = "pass embedder= to SelfGraph";
 export const RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings";
-export const STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph";
+export const STORE_CLOSED_MESSAGE =
+  "this store is closed because its last SelfGraph closed or close() was called on it; open a new store";
 export const TOKEN_HINT = "pass auth: TOKEN in the HydraDBStore options (or set SELFGRAPH_AUTH)";
 export const STORE_KUZU_HINT = 'pass store: "kuzu" (or SELFGRAPH_STORE=kuzu)';
 export const STORE_HYDRADB_HINT = 'pass store: "hydradb" (or SELFGRAPH_STORE=hydradb)';

@@ -7,7 +7,7 @@ import { casefold } from "./internal/casefold.js";
 import { warnSchema } from "./internal/execution.js";
 import { dumps, loads } from "./internal/json.js";
 import { comparePy, deepEqual, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
-import { epochMicros, fromIso, jsonIso, now, toIso } from "./internal/time.js";
+import { endOfMilli, epochMicros, fromIso, jsonIso, now, toIso } from "./internal/time.js";
 import { ALNUM_CLASS, lower } from "./internal/unicode.js";
 import {
   childEdgeId,
@@ -90,6 +90,7 @@ import {
   checkOptions,
   hasControl,
   hasSurrogate,
+  isRelativeTime,
   keysOf,
   parseTime,
   requireBool,
@@ -1147,7 +1148,7 @@ export async function missingEntity(runner: Runner, ns: string, eid: string): Pr
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param given (ParsedExtraction): the facts to check.
- * @param rewrite ((facts: ParsedExtraction) => ParsedExtraction | undefined): applied after id canonicalization and before the reference checks, such as the schema's type alias canonicalization, so references in either form resolve.
+ * @param rewrite ((facts: ParsedExtraction) => Promise<ParsedExtraction> | undefined): applied after id canonicalization and before the reference checks, such as the schema's type alias canonicalization, so references in either form resolve.
  * @param placeholders (string[] | undefined): receives each entity reference that is neither in the facts nor in the graph, in the order first seen, instead of failing on it; undefined to fail.
  * @return (ParsedExtraction): the facts with canonical entity ids.
  */
@@ -1155,7 +1156,7 @@ export async function validateFacts(
   runner: Runner,
   ns: string,
   given: ParsedExtraction,
-  rewrite?: (facts: ParsedExtraction) => ParsedExtraction,
+  rewrite?: (facts: ParsedExtraction) => Promise<ParsedExtraction>,
   placeholders?: string[],
 ): Promise<ParsedExtraction> {
   let facts = canonicalRefs(given);
@@ -1163,7 +1164,7 @@ export async function validateFacts(
   let entityIds = idsOf(facts);
   for (const [i, ent] of facts.entities.entries()) validateEntityIdentity(entityIds[i], ent.type, ent.name);
   if (rewrite) {
-    facts = rewrite(facts);
+    facts = await rewrite(facts);
     entityIds = idsOf(facts);
   }
   for (const [i, ent] of facts.entities.entries()) requireIdMatchesType(entityIds[i]!, ent.type);
@@ -1196,8 +1197,8 @@ export async function validateFacts(
       ns,
       rel.from_entity,
       rel.to_entity,
-      "endpoints must be entity ids ('type:name') listed in these facts' entities or already in the graph. " +
-        "Ids are canonicalized; compute one with entityId(type, name)",
+      "endpoints must be entity ids ('type:name') or {type, name} objects naming an entity in these facts or " +
+        "already in the graph",
       entities,
       placeholders,
     );
@@ -3696,6 +3697,7 @@ export async function retireRelations(
  * @param only (((ids: string[]) => Promise<ReadonlySet<string>>) | null): given the ids that would come back, reads those that may, or null for any.
  * @param keep (ReadonlySet<string>): the ids only turns away that a source still states.
  * @param kept (boolean): the moved relations were retired, not deleted.
+ * @param back (readonly EdgeRow[]): the newest edge rows of other retired relations to bring back as well.
  * @return (number): how many relations came back.
  */
 export async function resettleEndpoints(
@@ -3708,13 +3710,14 @@ export async function resettleEndpoints(
   only: ((ids: string[]) => Promise<ReadonlySet<string>>) | null = null,
   keep: ReadonlySet<string> = new Set(),
   kept = false,
+  back: readonly EdgeRow[] = [],
 ): Promise<number> {
   const limits = caps ?? new Map<string, RelationCap>();
   const slotsOf = (edge: EdgeRow) => capSlots(limits, edge.type, edge.from_id, edge.to_id);
   const endsOf = (edges: readonly EdgeRow[]) => edges.map((e) => [e.type, e.from_id, e.to_id] as const);
   const moved = [...given].filter((edge) => slotsOf(edge).length);
-  if (!moved.length) return 0;
-  for (const eid of dedupList(moved.flatMap((edge) => [edge.from_id, edge.to_id]))) {
+  if (!moved.length && !back.length) return 0;
+  for (const eid of dedupList([...moved, ...back].flatMap((edge) => [edge.from_id, edge.to_id]))) {
     await runner.lockNode(ns, L_ENTITY, eid);
   }
   const every = new Map<string, EdgeRow[]>();
@@ -3738,6 +3741,8 @@ export async function resettleEndpoints(
         return freed.has(key) && members.get(key)!.has(edge.props.invalidated_by as string);
       }),
   );
+  const staleIds = new Set(stale.map((edge) => idOf(edge.props)));
+  stale.push(...back.filter((edge) => !staleIds.has(idOf(edge.props))));
   const drop = new Set<string>();
   if (only !== null && stale.length) {
     const allowed = await only(stale.map((edge) => idOf(edge.props)));
@@ -3765,11 +3770,11 @@ export async function resettleEndpoints(
     endsOf(stale),
     drop,
   );
-  for (const edge of stale) {
+  for (const edge of tracker ? stale : []) {
     const rel = relationOf(edge);
     tracker!.admit(rel.id, rel.type, rel.from_entity, rel.to_entity, tracker!.rank(rel), effectiveTime(rel));
   }
-  const [ended] = tracker!.settle();
+  const [ended] = tracker ? tracker.settle() : [new Map<string, [string, Date]>()];
   const until = new Map<string, Date>();
   for (const edge of kept ? moved : []) {
     if (!edge.props.invalidated_at) continue;
@@ -3884,6 +3889,37 @@ async function resettleRetired(
 }
 
 /**
+ * The newest versions of the relations at some deleted relations' endpoints that one of the given ids retired.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param deleted (readonly EdgeRow[]): the edge rows of the deleted relations, each with its id, type, and endpoints.
+ * @param ids (ReadonlySet<string>): the relation ids whose retirements to find.
+ * @return (EdgeRow[]): the retired edge rows, by id.
+ */
+export async function retiredBy(
+  runner: Runner,
+  ns: string,
+  deleted: readonly EdgeRow[],
+  ids: ReadonlySet<string>,
+): Promise<EdgeRow[]> {
+  const found = new Map<string, EdgeRow>();
+  for (const [side, end] of [
+    ["from_in", "from_id"],
+    ["to_in", "to_id"],
+  ] as const) {
+    const anchors = dedupList(deleted.map((e) => e[end]));
+    for (const edge of await edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, side, anchors)) {
+      if (isRelationType(edge.type)) keepNewest(found, edge);
+    }
+  }
+  return [...found]
+    .sort((a, b) => comparePy(a[0], b[0]))
+    .map(([, e]) => e)
+    .filter((e) => !ids.has(idOf(e.props)) && !e.props.is_current && ids.has(e.props.invalidated_by as string));
+}
+
+/**
  * Re-point the relations some deleted relations had retired to the ids those relations moved to, in place.
  *
  * @param runner (Runner): the graph runner.
@@ -3897,26 +3933,12 @@ export async function repointRetired(
   deleted: readonly EdgeRow[],
   moved: ReadonlyMap<string, string>,
 ): Promise<void> {
-  const found = new Map<string, EdgeRow>();
-  for (const [side, end] of [
-    ["from_in", "from_id"],
-    ["to_in", "to_id"],
-  ] as const) {
-    const anchors = dedupList(deleted.map((e) => e[end]));
-    for (const edge of await edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, side, anchors)) {
-      if (isRelationType(edge.type)) keepNewest(found, edge);
-    }
-  }
-  const rows: EdgeWrite[] = [...found]
-    .sort((a, b) => comparePy(a[0], b[0]))
-    .map(([, e]) => e)
-    .filter((e) => !moved.has(idOf(e.props)) && !e.props.is_current && moved.has(e.props.invalidated_by as string))
-    .map((e) => [
-      e.type,
-      e.from_id,
-      e.to_id,
-      { ...e.props, invalidated_by: moved.get(e.props.invalidated_by as string)! },
-    ]);
+  const rows: EdgeWrite[] = (await retiredBy(runner, ns, deleted, new Set(moved.keys()))).map((e) => [
+    e.type,
+    e.from_id,
+    e.to_id,
+    { ...e.props, invalidated_by: moved.get(e.props.invalidated_by as string)! },
+  ]);
   precheckEdges(runner, ns, L_ENTITY, L_ENTITY, rows);
   if (rows.length) await runner.createEdges(ns, L_ENTITY, L_ENTITY, rows);
 }
@@ -4889,7 +4911,8 @@ export function parseAsOf(
 ): AsOf | null {
   const at = now();
   const valid = parseTime(asOf, "as_of", at);
-  const known = parseTime(knownAt, "known_at", at);
+  const parsedKnown = parseTime(knownAt, "known_at", at);
+  const known = isRelativeTime(knownAt) ? parsedKnown : endOfMilli(parsedKnown);
   const start = parseTime(validFrom, "valid_from", at);
   const end = parseTime(validTo, "valid_to", at);
   if (validMode != null && !(VALID_MODES as readonly unknown[]).includes(validMode)) {

@@ -451,6 +451,7 @@ _SCHEME_STORES = {
 class KuzuStore(AutoCommitStore):
     query_labels = ("N", "R")
     relation_edge = "R"
+    type_match = "match (n:N) and filter on json_extract(n.doc, 'type') = '\"{}\"'"
     isolates_processes = True
     _forked = False
     engine = "Kuzu"
@@ -921,7 +922,7 @@ class KuzuStore(AutoCommitStore):
         deleted on the way, so the index never grows stale.
 
         @param ns (str): namespace.
-        @param keys (Iterable[str]): the match keys, as resolution.match_keys derives them.
+        @param keys (Iterable[str]): the match keys, as resolution.lookup_keys derives them.
         @return (list[dict]): the matching entities' properties.
         """
         hits: list[tuple[str, str, str]] = []

@@ -103,7 +103,7 @@ insert. The [naming glossary](naming.md) lists the keys for each surface.
 
 **Properties.** Property types are `string`, `integer`, `float`, `boolean`,
 `datetime`, or `json`. A `datetime` is ISO 8601 text, parsed like the CLI time
-flags but without the relative form.
+flags but without the relative form, so `2021` and `2021-03` are valid too.
 
 **Parents.** An entity type may name a `parent`. A child inherits its parent's
 properties, including required ones. A child may declare an inherited property
@@ -119,6 +119,9 @@ is derived. This applies on insert and in `entities.create` and
   `WORKS_AT`.
 - References in the same insert may use `org:acme` or `company:acme`. An
   explicit ID using a type alias is rewritten the same way. See [IDs](resources.md#ids).
+- Later calls find it by either ID too: `entities.get("org:acme")`,
+  `relations.create`, and insert references read `company:acme`, unless the
+  graph holds an entity stored as `org:acme`, such as one written before the alias.
 - Entity types match names and aliases ignoring case, and an exact match wins, so
   `person` becomes `Person`. Relation types match after UPPER_SNAKE
   normalization.
@@ -460,7 +463,7 @@ common = await graph.suggest_schema(min_count=3)      # { min_count: 3 }
 - **Entity types.** Every stored type, with each property that holds a non-null
   value. Types that differ only in letter case are one type, named by the
   spelling most entities use. Placeholders are left out.
-- **Property types.** `boolean`, `integer`, `float`, `datetime` (ISO 8601 text),
+- **Property types.** `boolean`, `integer`, `float`, `datetime` (ISO 8601 text with a full date),
   `string`, or `json` (lists and objects). Integers mixed with floats give
   `float`, dates mixed with other text give `string`, and any other mix gives
   `json`, so every stored value checks against the suggestion. A property is

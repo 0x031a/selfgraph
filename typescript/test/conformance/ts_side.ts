@@ -103,15 +103,18 @@ import {
 import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, SYMBOL_CLASS, upper } from "../../src/internal/unicode.js";
 import { modelShorthand } from "../../src/llm/index.js";
 import {
+  allowedHosts,
   boundedInsert,
   boundedSync,
   callTool,
   compact,
+  FACTS_SCHEMA,
   httpOptions,
   httpRefusal,
   isBlockedQuery,
   servedTools,
   TOOLS,
+  unknownTool,
 } from "../../src/mcp.js";
 import {
   EntityInput,
@@ -771,7 +774,7 @@ function mcpToolBounds(): Record<string, Record<string, Record<string, unknown>>
 /**
  * Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
  *
- * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[] }): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
+ * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[]; refused: unknown[] }): each value's parsed setting or error, the sorted tool names, each remote root's outcome, and each hidden tool's refusal.
  */
 function mcpReadOnly(): {
   settings: unknown[];
@@ -780,6 +783,7 @@ function mcpReadOnly(): {
   profiles: unknown[];
   pinned: unknown[];
   profile_settings: unknown[];
+  refused: unknown[];
 } {
   const parsed = <T>(parse: (value: T) => unknown, values: T[]) =>
     values.map((value) => {
@@ -826,6 +830,22 @@ function mcpReadOnly(): {
       "\u0131",
       3 as unknown as string,
     ]),
+    refused: [
+      "insert_text",
+      "create_entity",
+      "use_namespace",
+      "run_cypher",
+      "upsert_facts",
+      "get_entity",
+      "nope",
+    ].flatMap((name) =>
+      [false, true].flatMap((readOnly) =>
+        [false, true].map((pinned) => {
+          const err = unknownTool(name, readOnly, "core", pinned);
+          return [err.code, err.field ?? null, err.message];
+        }),
+      ),
+    ),
   };
 }
 
@@ -1120,6 +1140,7 @@ export function schemaWarnings(): {
     profile_settings: unknown[];
   };
   mcp_tool_bounds: Record<string, Record<string, Record<string, unknown>>>;
+  mcp_facts_schema: Record<string, unknown>;
   iso_times: string[];
   relative_times: string[];
   intervals: Array<number | string>;
@@ -1394,6 +1415,7 @@ export function schemaWarnings(): {
     llm_task_settings: llmTaskSettings(),
     mcp_read_only: mcpReadOnly(),
     mcp_tool_bounds: mcpToolBounds(),
+    mcp_facts_schema: FACTS_SCHEMA,
     error_hints: HINTS,
     extraction_prompts: DEFAULT_PROMPTS,
     extraction_renders: [
@@ -2513,6 +2535,11 @@ const FACTS_TYPE_CASES: unknown[] = [
   { relations: [{ ...JOINED, event_time: "2021-01-01T00:00:00+05:60" }] },
   { preferences: [{ ...LIKES, event_time: "9999-12-31T23:59:59-05:00" }] },
   { entities: [{ type: "EntityEmbedding", name: "x" }] },
+  { relations: [{ ...JOINED, from_entity: { type: "Company" } }] },
+  { relations: [{ ...JOINED, from_entity: { type: "Company", name: "Acme", id: "x" } }] },
+  { relations: [{ ...JOINED, to_entity: { type: 1, name: "Jane" } }] },
+  { preferences: [{ ...LIKES, value_entity: { type: "Company", name: " " } }] },
+  { decisions: [{ title: "t", alternative_entities: [{ type: "a:b", name: "x" }] }] },
 ];
 
 export const TEXT =
@@ -3711,6 +3738,13 @@ const HTTP_REQUESTS: [Record<string, string>, boolean, string | null][] = [
   [{ host: "evil.example", authorization: "bearer t" }, false, "t"],
   [{ host: "localhost:1" }, true, "t"],
 ];
+const ALLOWED_REQUESTS: Record<string, string>[] = [
+  { host: "Graph.Example.com:443", origin: "https://graph.example.com" },
+  { host: "[FD00::1]:8443", origin: "http://[fd00::1]" },
+  { host: "graph.example.com.evil.example" },
+  { host: "graph.example.com", origin: "https://evil.example" },
+];
+const ALLOWED_NAMES = ["https://graph.example.com", "graph.example.com:443", "*", "", "10.0.0.5", "[::2]"];
 
 /**
  * Pass bad input (a stance, status, evidence shape, key, type, reference, or cursor) to resource methods.
@@ -3731,6 +3765,10 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
       HTTP_OPTIONS.map(([host, port]) => errorOf(async () => httpOptions({ host, port, token: "" }))),
     ),
     mcp_http_refusals: HTTP_REQUESTS.map(([headers, loopback, token]) => httpRefusal(headers, loopback, token)),
+    mcp_http_allowed: ALLOWED_REQUESTS.map((headers) =>
+      httpRefusal(headers, true, null, allowedHosts(["Graph.Example.com", "[fd00::1]"])),
+    ),
+    mcp_allowed_hosts: await Promise.all(ALLOWED_NAMES.map((name) => errorOf(async () => allowedHosts([name])))),
     proto_value_type: await errorOf(() =>
       graph.content.upsert_facts({
         entities: [{ type: "Person", name: "Proto", external_ids: JSON.parse('{"__proto__":1}') }],
@@ -3864,6 +3902,11 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
       throw kuzuError(new Error("a\tb  c\x85d\u202ee"), "Kuzu query failed");
     }),
     entity_missing_near: await errorOf(() => graph.entities.delete("person:jane-do")),
+    read_missing_near: [
+      await errorOf(() => graph.neighbors("person:jane-do")),
+      await errorOf(() => graph.findPath("company:acme", "person:jane-do")),
+      await errorOf(() => graph.retrieve(null, { entity_ids: ["person:jane-do"] })),
+    ],
     unknown_options: [
       await errorOf(() => graph.search("x", { kind: ["entity"] } as never)),
       await errorOf(() => graph.neighbors("person:jane-doe", { dept: 2 } as never)),
@@ -6138,6 +6181,7 @@ async function entityLookup(graph: SelfGraph): Promise<unknown> {
     ["\u00c9cole", "Place", ["Stra\u00dfe"]],
     ["Jonathan Smithers", "Person", []],
     ["Project 12", "Project", []],
+    ["Acme Inc", "Company", []],
     ["Gone", "Thing", ["Ann"]],
   ];
   for (const [name, type, aliases] of entities) await g.entities.create(name, type, { aliases });
@@ -6155,6 +6199,9 @@ async function entityLookup(graph: SelfGraph): Promise<unknown> {
       found(await g.entities.find("annie")),
       found(await g.entities.find("STRASSE")),
       found(await g.entities.find("\u00e9cole")),
+      found(await g.entities.find("Ecole")),
+      found(await g.entities.find("Acme Incorporated", { type: "Company" })),
+      found(await g.entities.find("Acme")),
       found(await g.entities.find("Jonathon Smithers")),
       found(await g.entities.find("Jonathon Smithers", { fuzzy: true })),
       found(await g.entities.find("Project 13", { fuzzy: true })),
@@ -6196,13 +6243,14 @@ async function exportRoundTrip(graph: SelfGraph): Promise<{ first: Extraction; s
 }
 
 /**
- * List the snapshot rows of the export case's namespace by kind and label or type, and bad snapshots' errors.
+ * List the export case's snapshot rows by kind and label or type, its drop dry run, and bad inputs' errors.
  *
  * @param graph (SelfGraph): the conformance graph, after exportRoundTrip filled its export namespace.
- * @return (Promise<Record<string, unknown>>): each row's shape and each error's fields.
+ * @return (Promise<Record<string, unknown>>): each row's shape, the drop dry run's counts, and each error's fields.
  */
 async function snapshotCase(graph: SelfGraph): Promise<Record<string, unknown>> {
-  const rows = await new SelfGraph(graph.store, { namespace: `${graph.namespace}_export` }).exportSnapshot();
+  const exported = new SelfGraph(graph.store, { namespace: `${graph.namespace}_export` });
+  const rows = await exported.exportSnapshot();
   const empty = new SelfGraph(graph.store, { namespace: `${graph.namespace}_snapshot` });
   const entity = rows.find((r) => r.label === "Entity")!;
   const bad = [
@@ -6222,9 +6270,16 @@ async function snapshotCase(graph: SelfGraph): Promise<Record<string, unknown>> 
   ];
   const errors = [];
   for (const given of bad) errors.push(await errorOf(() => empty.importSnapshot(given as never)));
+  const { namespace: _ns, ...drop } = await exported.dropNamespace({ dry_run: true });
+  const dropErrors = [];
+  for (const options of [{ dry_runn: true }, { dry_run: "yes" }, { confirm: 1 }]) {
+    dropErrors.push(await errorOf(() => empty.dropNamespace(options as never)));
+  }
   return {
     rows: rows.slice(1).map((r) => [r.kind, r.label ?? r.type ?? null, r.from_label ?? null, r.to_label ?? null]),
     errors,
+    drop,
+    drop_errors: dropErrors,
   };
 }
 

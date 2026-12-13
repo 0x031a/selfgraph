@@ -589,7 +589,8 @@ def test_datetime_properties_must_be_iso_8601():
     def check(value):
         return codes(spec, {"entities": [{"type": "Event", "name": "E", "properties": {"at": value}}]})
 
-    assert [check(v) for v in ("2024-01-02", "2024-01-02T03:04:05Z", "2024-01-02T03:04:05+05:30")] == [[], [], []]
+    good = ("2024-01-02", "2024-01-02T03:04:05Z", "2024-01-02T03:04:05+05:30", "2024", "2024-03")
+    assert [check(v) for v in good] == [[]] * 5
     assert [check(v) for v in ("yesterday", "", "2024-13-01", 5)] == [["property_type_mismatch"]] * 4
 
 
@@ -1005,6 +1006,18 @@ def test_explicit_entity_ids_accept_all_schema_alias_references(prefix):
     assert (decision.actor_entity, decision.outcome_entity) == ("company:42",) * 2
     assert decision.alternative_entities == ["company:42"]
     assert [s.relation_id for s in decision.steps] == [relation.id]
+
+
+def test_alias_prefixed_ids_read_and_link_entities_created_earlier():
+    schema = {"entities": [{"name": "Person", "aliases": ["contact"]}, {"name": "Company", "aliases": ["org"]}]}
+    g = fresh_graph("alias_ids", schema={**schema, "relations": [{"type": "WORKS_AT"}, {"type": "KNOWS"}]})
+    assert run(g.entities.create("Bob", "contact", id="contact:bob")).id == "person:bob"
+    run(g.entities.create("Acme", "org", id="org:acme"))
+    assert run(g.entities.get("contact:bob")).id == "person:bob"
+    rel = run(g.relations.create("contact:bob", "WORKS_AT", "org:acme"))
+    assert (rel.from_entity, rel.to_entity) == ("person:bob", "company:acme")
+    res = run(g.insert.facts({"relations": [{"from_entity": "org:acme", "type": "KNOWS", "to_entity": "contact:bob"}]}))
+    assert [(r.from_entity, r.to_entity) for r in res.relations] == [("company:acme", "person:bob")]
 
 
 def test_endpoint_types_resolve_like_entity_types_and_are_only_checked_with_entities():

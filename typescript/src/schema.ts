@@ -572,6 +572,92 @@ export function canonicalEntityRef<T>(eid: T, etype: string, schema: ParsedSchem
 }
 
 /**
+ * Rewrite an entity id whose prefix is a schema type alias, and no type's name, to the id writes store.
+ *
+ * @param eid (T): the entity id as given.
+ * @param schema (ParsedSchema | null): the active schema.
+ * @return (T): the canonical entity id under its schema type's name, or eid canonicalized but otherwise unchanged.
+ */
+export function schemaEntityId<T>(eid: T, schema: ParsedSchema | null): T {
+  const id = canonicalId(eid);
+  if (schema === null || typeof id !== "string" || !id.includes(":")) return id;
+  const at = id.indexOf(":");
+  const prefix = id.slice(0, at);
+  if (schema.entities.some((t) => slug(t.name) === prefix)) return id;
+  const matched = schema.entities.find((t) => t.aliases.some((a) => slug(a) === prefix));
+  return matched === undefined ? id : (`${slug(matched.name)}:${id.slice(at + 1)}` as T);
+}
+
+/**
+ * Map each entity id whose prefix is a schema type alias, and that the graph does not hold, to the id writes store.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param refs (Iterable<unknown>): the entity references as given.
+ * @param schema (ParsedSchema | null): the active schema.
+ * @return (Promise<Map<string, string>>): each such canonical id to its id under the schema type's name.
+ */
+export async function aliasedIds(
+  runner: GraphPrimitives,
+  ns: string,
+  refs: Iterable<unknown>,
+  schema: ParsedSchema | null,
+): Promise<Map<string, string>> {
+  const moved = new Map<string, string>();
+  for (const eid of [...refs].map(canonicalId)) {
+    const target = schemaEntityId(eid, schema);
+    if (typeof eid === "string" && target !== eid) moved.set(eid, target as string);
+  }
+  const held = moved.size ? await nodesById(runner, ns, L_ENTITY, [...moved.keys()]) : new Map();
+  return new Map([...moved].filter(([eid]) => !held.has(eid)));
+}
+
+/**
+ * Rewrite the entity references aliasedIds maps, keeping every other one as given.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param refs (readonly T[]): the entity references as given.
+ * @param schema (ParsedSchema | null): the active schema.
+ * @return (Promise<T[]>): the references, in order.
+ */
+export async function aliasRefs<T>(
+  runner: GraphPrimitives,
+  ns: string,
+  refs: readonly T[],
+  schema: ParsedSchema | null,
+): Promise<T[]> {
+  const moved = await aliasedIds(runner, ns, refs, schema);
+  return refs.map((ref) => {
+    const eid = canonicalId(ref);
+    return typeof eid === "string" ? ((moved.get(eid) ?? ref) as T) : ref;
+  });
+}
+
+/**
+ * Canonicalize types as canonicalizeTypes does, reading an aliased reference the graph lacks as its type's id.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param facts (ParsedExtraction): the facts.
+ * @param schema (ParsedSchema | null): the active schema.
+ * @return (Promise<ParsedExtraction>): the facts with canonical types.
+ */
+export async function canonicalizeStoredTypes(
+  runner: GraphPrimitives,
+  ns: string,
+  facts: ParsedExtraction,
+  schema: ParsedSchema | null,
+): Promise<ParsedExtraction> {
+  const refs = [
+    ...facts.relations.flatMap((r) => [r.from_entity, r.to_entity]),
+    ...facts.preferences.flatMap((p) => [p.subject_entity, p.value_entity, p.about_entity]),
+    ...facts.decisions.flatMap((d) => [d.actor_entity, d.outcome_entity, ...d.alternative_entities]),
+  ];
+  return canonicalizeTypes(facts, schema, await aliasedIds(runner, ns, refs, schema));
+}
+
+/**
  * Rename a relation type written as a schema alias to the schema's normalized type.
  *
  * @param rtype (string): the relation type.
@@ -604,9 +690,14 @@ export function relationTypeForms(rtype: string, schema: ParsedSchema | null): S
  *
  * @param facts (ParsedExtraction): the facts.
  * @param schema (ParsedSchema | null): the active schema.
+ * @param aliased (ReadonlyMap<string, string>): stored references to move too, as aliasedIds maps them.
  * @return (ParsedExtraction): the facts with canonical types.
  */
-export function canonicalizeTypes(facts: ParsedExtraction, schema: ParsedSchema | null): ParsedExtraction {
+export function canonicalizeTypes(
+  facts: ParsedExtraction,
+  schema: ParsedSchema | null,
+  aliased: ReadonlyMap<string, string> = new Map(),
+): ParsedExtraction {
   if (schema === null) return facts;
   const forms = new Map(schema.entities.map((t) => [t.name, [t.name, ...t.aliases]]));
   let moved = new Map<string, string>();
@@ -630,7 +721,8 @@ export function canonicalizeTypes(facts: ParsedExtraction, schema: ParsedSchema 
     const kept = new Set(entities.map((ent) => ent.id || entityId(cleanText(ent.type), cleanText(ent.name))));
     moved = new Map([...moved].filter(([old]) => !kept.has(old)));
   }
-  const m = <T extends string | null>(eid: T): T => (eid === null ? eid : ((moved.get(eid) ?? eid) as T));
+  const m = <T extends string | null>(eid: T): T =>
+    eid === null ? eid : ((moved.get(eid) ?? aliased.get(eid) ?? eid) as T);
   const steps = new Map<string, string>();
   const relations = facts.relations.map((rel) => {
     const rtype = canonicalRelationType(rel.type, schema);
@@ -701,7 +793,7 @@ export function propertySpecs(entity: ParsedEntityType, index: Map<string, Parse
 function typeOk(value: unknown, expected: PropertyType): boolean {
   if (value === null || value === undefined || expected === "json") return true;
   if (expected === "datetime") {
-    if (typeof value !== "string" || value.length < 10) return false;
+    if (typeof value !== "string") return false;
     try {
       parseTime(value, "value", null, false);
       return true;
@@ -1079,7 +1171,7 @@ function valueType(value: unknown): PropertyType | null {
   if (value === null || value === undefined) return null;
   if (typeof value === "boolean") return "boolean";
   if (typeof value === "number") return Number.isSafeInteger(value) ? "integer" : "float";
-  if (typeof value === "string") return typeOk(value, "datetime") ? "datetime" : "string";
+  if (typeof value === "string") return value.length >= 10 && typeOk(value, "datetime") ? "datetime" : "string";
   return "json";
 }
 

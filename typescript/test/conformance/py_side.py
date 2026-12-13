@@ -668,7 +668,7 @@ def llm_setting_errors():
 def mcp_read_only():
     """Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
 
-    @return (dict): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
+    @return (dict): each value's parsed setting or error, the sorted tool names, each remote root's outcome, and each hidden tool's refusal.
     """
 
     def parsed(parse, values):
@@ -702,6 +702,21 @@ def mcp_read_only():
         "profiles": [[profile, names(False, profile), names(True, profile)] for profile in TOOL_PROFILES],
         "pinned": [[profile, names(False, profile, True), names(True, profile, True)] for profile in TOOL_PROFILES],
         "profile_settings": parsed(_tool_profile, (None, "", " ALL ", "Write", "everything", "\u0131", 3)),
+        "refused": [
+            [err.code, err.field, str(err)]
+            for name in (
+                "insert_text",
+                "create_entity",
+                "use_namespace",
+                "run_cypher",
+                "upsert_facts",
+                "get_entity",
+                "nope",
+            )
+            for read_only in (False, True)
+            for pinned in (False, True)
+            for err in (mcp_server._unknown_tool(name, read_only, "core", pinned),)
+        ],
     }
 
 
@@ -1225,6 +1240,7 @@ def schema_warnings():
         "llm_task_settings": llm_task_settings(),
         "mcp_read_only": mcp_read_only(),
         "mcp_tool_bounds": mcp_tool_bounds(),
+        "mcp_facts_schema": mcp_server.FACTS_SCHEMA,
         "iso_times": iso_times(),
         "relative_times": relative_times(),
         "intervals": intervals(),
@@ -2375,6 +2391,11 @@ FACTS_TYPE_CASES = [
     {"relations": [{**_JOINED, "event_time": "2021-01-01T00:00:00+05:60"}]},
     {"preferences": [{**_LIKES, "event_time": "9999-12-31T23:59:59-05:00"}]},
     {"entities": [{"type": "EntityEmbedding", "name": "x"}]},
+    {"relations": [{**_JOINED, "from_entity": {"type": "Company"}}]},
+    {"relations": [{**_JOINED, "from_entity": {"type": "Company", "name": "Acme", "id": "x"}}]},
+    {"relations": [{**_JOINED, "to_entity": {"type": 1, "name": "Jane"}}]},
+    {"preferences": [{**_LIKES, "value_entity": {"type": "Company", "name": " "}}]},
+    {"decisions": [{"title": "t", "alternative_entities": [{"type": "a:b", "name": "x"}]}]},
 ]
 
 STATEMENT_QUERIES = [
@@ -3107,6 +3128,13 @@ HTTP_REQUESTS = [
     ({"host": "evil.example", "authorization": "bearer t"}, False, "t"),
     ({"host": "localhost:1"}, True, "t"),
 ]
+ALLOWED_REQUESTS = [
+    {"host": "Graph.Example.com:443", "origin": "https://graph.example.com"},
+    {"host": "[FD00::1]:8443", "origin": "http://[fd00::1]"},
+    {"host": "graph.example.com.evil.example"},
+    {"host": "graph.example.com", "origin": "https://evil.example"},
+]
+ALLOWED_NAMES = ["https://graph.example.com", "graph.example.com:443", "*", "", "10.0.0.5", "[::2]"]
 
 
 async def choice_errors(graph):
@@ -3126,6 +3154,13 @@ async def choice_errors(graph):
             await error_of(asyncio.to_thread(mcp_server._http_options, host, port, "")) for host, port in HTTP_OPTIONS
         ],
         "mcp_http_refusals": [mcp_server._http_refusal(*case) for case in HTTP_REQUESTS],
+        "mcp_http_allowed": [
+            mcp_server._http_refusal(headers, True, None, mcp_server._allowed_hosts(["Graph.Example.com", "[fd00::1]"]))
+            for headers in ALLOWED_REQUESTS
+        ],
+        "mcp_allowed_hosts": [
+            await error_of(asyncio.to_thread(mcp_server._allowed_hosts, [name])) for name in ALLOWED_NAMES
+        ],
         "proto_value_type": await error_of(
             graph.insert.facts({"entities": [{"type": "Person", "name": "Proto", "external_ids": {"__proto__": 1}}]})
         ),
@@ -3232,6 +3267,11 @@ async def choice_errors(graph):
         "range_starts_alone": await error_of(graph.relations.list(valid_mode="starts")),
         "range_bad_mode": await error_of(graph.retrieve("x", valid_from="2024-07-01", valid_mode="during")),
         "entity_missing_near": await error_of(graph.entities.delete("person:jane-do")),
+        "read_missing_near": [
+            await error_of(graph.neighbors("person:jane-do")),
+            await error_of(graph.find_path("company:acme", "person:jane-do")),
+            await error_of(graph.retrieve(entity_ids=["person:jane-do"])),
+        ],
         "unknown_options": [
             await error_of(graph.search("x", kind=["entity"])),
             await error_of(graph.neighbors("person:jane-doe", dept=2)),
@@ -5783,6 +5823,7 @@ async def entity_lookup(graph):
         ("\u00c9cole", "Place", ["Stra\u00dfe"]),
         ("Jonathan Smithers", "Person", []),
         ("Project 12", "Project", []),
+        ("Acme Inc", "Company", []),
         ("Gone", "Thing", ["Ann"]),
     ]:
         await g.entities.create(name, etype, aliases=aliases)
@@ -5803,6 +5844,9 @@ async def entity_lookup(graph):
                 found(await g.entities.find("annie")),
                 found(await g.entities.find("STRASSE")),
                 found(await g.entities.find("\u00e9cole")),
+                found(await g.entities.find("Ecole")),
+                found(await g.entities.find("Acme Incorporated", type="Company")),
+                found(await g.entities.find("Acme")),
                 found(await g.entities.find("Jonathon Smithers")),
                 found(await g.entities.find("Jonathon Smithers", fuzzy=True)),
                 found(await g.entities.find("Project 13", fuzzy=True)),
@@ -5919,12 +5963,13 @@ async def export_round_trip(graph):
 
 
 async def snapshot_case(graph):
-    """List the snapshot rows of the export case's namespace by kind and label or type, and bad snapshots' errors.
+    """List the export case's snapshot rows by kind and label or type, its drop dry run, and bad inputs' errors.
 
     @param graph (SelfGraph): the conformance graph, after export_round_trip filled its export namespace.
-    @return (dict): each row's shape and each error's fields.
+    @return (dict): each row's shape, the drop dry run's counts, and each error's fields.
     """
-    rows = await SelfGraph(store=graph.store, namespace=f"{graph.namespace}_export").export_snapshot()
+    exported = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_export")
+    rows = await exported.export_snapshot()
     empty = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_snapshot")
     entity = next(r for r in rows if r.get("label") == "Entity")
     bad = [
@@ -5945,6 +5990,12 @@ async def snapshot_case(graph):
     return {
         "rows": [[r["kind"], r.get("label", r.get("type")), r.get("from_label"), r.get("to_label")] for r in rows[1:]],
         "errors": [await error_of(empty.import_snapshot(given)) for given in bad],
+        "drop": (await exported.drop_namespace(dry_run=True)).model_dump(exclude={"namespace"}),
+        "drop_errors": [
+            await error_of(empty.drop_namespace(dry_runn=True)),
+            await error_of(empty.drop_namespace(dry_run="yes")),
+            await error_of(empty.drop_namespace(confirm=1)),
+        ],
     }
 
 

@@ -258,7 +258,7 @@ export interface GraphPrimitives {
    * Read the entities sharing a match key with some keys from a key index, for a store that keeps one.
    *
    * @param ns (string): the namespace.
-   * @param keys (Iterable<string>): the match keys, as matchKeys derives them.
+   * @param keys (Iterable<string>): the match keys, as lookupKeys derives them.
    * @return (Props[]): the matching entities' properties.
    */
   entitiesMatching?(ns: string, keys: Iterable<string>): Promise<Props[]>;

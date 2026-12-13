@@ -629,6 +629,67 @@ def canonical_entity_ref(eid: Any, etype: str, schema: Schema | None) -> Any:
     return eid
 
 
+def schema_entity_id(eid: Any, schema: Schema | None) -> Any:
+    """Rewrite an entity id whose prefix is a schema type alias, and no type's name, to the id writes store.
+
+    @param eid (Any): the entity id as given.
+    @param schema (Schema | None): the active schema.
+    @return (Any): the canonical entity id under its schema type's name, or eid canonicalized but otherwise unchanged.
+    """
+    eid = _canonical_id(eid)
+    if schema is None or not isinstance(eid, str) or ":" not in eid:
+        return eid
+    prefix, name = eid.split(":", 1)
+    if any(slug(t.name) == prefix for t in schema.entities):
+        return eid
+    matched = next((t for t in schema.entities if any(slug(a) == prefix for a in t.aliases)), None)
+    return eid if matched is None else f"{slug(matched.name)}:{name}"
+
+
+async def aliased_ids(runner: Any, ns: str, refs: Iterable[Any], schema: Schema | None) -> dict[str, str]:
+    """Map each entity id whose prefix is a schema type alias, and that the graph does not hold, to the id writes store.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param refs (Iterable[Any]): the entity references as given.
+    @param schema (Schema | None): the active schema.
+    @return (dict[str, str]): each such canonical id to its id under the schema type's name.
+    """
+    moved = {eid: target for eid in map(_canonical_id, refs) if (target := schema_entity_id(eid, schema)) != eid}
+    held = await _ops._nodes_by_id(runner, ns, L_ENTITY, list(moved)) if moved else {}
+    return {eid: target for eid, target in moved.items() if eid not in held}
+
+
+async def alias_refs(runner: Any, ns: str, refs: Sequence[Any], schema: Schema | None) -> list[Any]:
+    """Rewrite the entity references aliased_ids maps, keeping every other one as given.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param refs (Sequence[Any]): the entity references as given.
+    @param schema (Schema | None): the active schema.
+    @return (list[Any]): the references, in order.
+    """
+    moved = await aliased_ids(runner, ns, refs, schema)
+    return [moved.get(eid, ref) if isinstance(eid := _canonical_id(ref), str) else ref for ref in refs]
+
+
+async def canonicalize_stored_types(runner: Any, ns: str, facts: Extraction, schema: Schema | None) -> Extraction:
+    """Canonicalize types as canonicalize_types does, reading an aliased reference the graph lacks as its type's id.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param facts (Extraction): the facts.
+    @param schema (Schema | None): the active schema.
+    @return (Extraction): the facts with canonical types.
+    """
+    refs = [
+        *(r for rel in facts.relations for r in (rel.from_entity, rel.to_entity)),
+        *(r for p in facts.preferences for r in (p.subject_entity, p.value_entity, p.about_entity)),
+        *(r for d in facts.decisions for r in (d.actor_entity, d.outcome_entity, *d.alternative_entities)),
+    ]
+    return canonicalize_types(facts, schema, await aliased_ids(runner, ns, refs, schema))
+
+
 def canonical_relation_type(rtype: str, schema: Schema | None) -> str:
     """Rename a relation type written as a schema alias to the schema's normalized type.
 
@@ -654,11 +715,14 @@ def relation_type_forms(rtype: str, schema: Schema | None) -> frozenset[str]:
     return frozenset({given} if matched is None else (form for form, rel in index.items() if rel is matched))
 
 
-def canonicalize_types(facts: Extraction, schema: Schema | None) -> Extraction:
+def canonicalize_types(
+    facts: Extraction, schema: Schema | None, aliased: Mapping[str, str] | None = None
+) -> Extraction:
     """Rename entity and relation types written as schema aliases to the schema names and follow the moved ids.
 
     @param facts (Extraction): the facts.
     @param schema (Schema | None): the active schema.
+    @param aliased (Mapping[str, str] | None): stored references to move too, as aliased_ids maps them.
     @return (Extraction): the facts with canonical types.
     """
     if schema is None:
@@ -692,7 +756,7 @@ def canonicalize_types(facts: Extraction, schema: Schema | None) -> Extraction:
         moved = {old: new for old, new in moved.items() if old not in kept}
 
     def m(eid: str | None) -> str | None:
-        return moved.get(eid, eid) if eid is not None else None
+        return moved.get(eid, (aliased or {}).get(eid, eid)) if eid is not None else None
 
     steps: dict[str, str] = {}
     relations = []
@@ -786,13 +850,11 @@ def _type_ok(value: object, expected: PropertyType) -> bool:
 
 
 def _is_iso_time(text: str) -> bool:
-    """Report whether text is an ISO 8601 date or time with a full date, in the grammar the time arguments read.
+    """Report whether text is an ISO 8601 date or time in the grammar the time arguments read.
 
     @param text (str): the text.
-    @return (bool): True when it parses and is not a bare year or month.
+    @return (bool): True when it parses.
     """
-    if len(text) < 10:
-        return False
     try:
         _ops.parse_time(text, "value", relative=False)
     except ValidationError:
@@ -1152,7 +1214,7 @@ def _value_type(value: object) -> str | None:
         whole = isinstance(value, int) or value.is_integer()
         return "integer" if whole and abs(value) <= MAX_SAFE_INTEGER else "float"
     if isinstance(value, str):
-        return "datetime" if _is_iso_time(value) else "string"
+        return "datetime" if len(value) >= 10 and _is_iso_time(value) else "string"
     return "json"
 
 

@@ -17,7 +17,7 @@ import {
   type Props,
   type UpsertNodeOptions,
 } from "../protocols.js";
-import { matchKeys } from "../resolution.js";
+import { lookupKeys } from "../resolution.js";
 import { decodeEntity } from "../serde.js";
 
 export type CounterName =
@@ -104,12 +104,12 @@ export function graphProperties(properties: Record<string, unknown>): Record<str
  * The match keys of a stored entity, none for a document that is not a readable entity.
  *
  * @param props (Props): the entity's encoded properties.
- * @return (Set<string>): its keys, as matchKeys derives them.
+ * @return (Set<string>): its keys, as lookupKeys derives them.
  */
 export function entityKeys(props: Props): Set<string> {
   try {
     const ent = decodeEntity(props);
-    return matchKeys(ent.name, ent.aliases, ent.external_ids);
+    return lookupKeys(ent.id, ent.name, ent.aliases, ent.external_ids);
   } catch {
     return new Set();
   }
@@ -538,7 +538,7 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
    * Read the entities sharing a match key with some keys, and any entity stored without _keys.
    *
    * @param ns (string): the namespace.
-   * @param keys (Iterable<string>): the match keys, as matchKeys derives them.
+   * @param keys (Iterable<string>): the match keys, as lookupKeys derives them.
    * @return (Props[]): the matching entities' properties.
    */
   async entitiesMatching(ns: string, keys: Iterable<string>): Promise<Props[]> {

@@ -978,6 +978,20 @@ def test_unknown_flags_arguments_and_commands_report_the_same_coded_error_as_typ
     assert (out, err) == ("", cli_error("invalid_argument", text, f"selfgraph {command}", field))
 
 
+def test_arguments_that_are_not_utf8_are_rejected_before_the_command_runs(capsys, tmp_path):
+    base = ["--store", "sqlite", "--uri", str(tmp_path / "g.sqlite")]
+    for argv, field, command in (
+        (["retrieve", "caf\udce9"], "query", "retrieve"),
+        (["entity", "list", "--type", "caf\udce9"], "type", "entity list"),
+    ):
+        assert main([*base, *argv]) == 2
+        out, err = capsys.readouterr()
+        assert (out, err) == (
+            "",
+            cli_error("invalid_argument", f"{field} is not valid UTF-8", f"selfgraph {command}", field),
+        )
+
+
 def test_version_and_help_text(capsys):
     for flag in ("--version", "-V"):
         with pytest.raises(SystemExit) as exc:
@@ -1034,6 +1048,20 @@ def test_multi_chunk_llm_insert_prints_progress_on_stderr(capsys, tmp_path, monk
     assert kuzu_main(tmp_path, "insert", "text", text) == 0
     err = capsys.readouterr().err
     assert "selfgraph: extracting chunk 1/" in err and "selfgraph: extracting chunk 2/" in err
+
+
+def test_a_failed_extraction_call_is_printed_once(capsys, tmp_path, monkeypatch):
+    llm = extracting_llm([("Person", "Ann")])
+    llm.responses["_RelationsOut"] = TimeoutError("relations call timed out")
+    monkeypatch.setattr(selfgraph.runtime, "_build_llm", lambda settings: llm)
+    assert kuzu_main(tmp_path, "insert", "text", "Ann prefers HydraDB.") == 0
+    assert capsys.readouterr().err.count("extraction_partial_failure: relations extraction failed") == 1
+
+
+def test_a_dropped_basic_extraction_item_is_printed_once(capsys, tmp_path):
+    text = "The United States Department Of Health And Human Services Office sent Ann a letter."
+    assert kuzu_main(tmp_path, "insert", "text", text) == 0
+    assert capsys.readouterr().err.count("extraction_partial_failure: dropped an extracted entity") == 1
 
 
 def test_evidence_commands_and_parity_flags(capsys, tmp_path):

@@ -29,6 +29,19 @@ export function epochMicros(d: Date): number {
   return d.getTime() * 1000 + (microOf(d) % 1000);
 }
 
+/**
+ * Extend a time with no sub-millisecond digits to the last microsecond of its millisecond, so a Date and its ISO text read alike.
+ *
+ * @param d (Date | null): the time, or null.
+ * @return (Date | null): the time at the end of its millisecond, the time itself when it has finer digits, or null.
+ */
+export function endOfMilli(d: Date | null): Date | null {
+  if (d === null || microOf(d) % 1000 !== 0) return d;
+  const out = new Date(d.getTime());
+  MICROS.set(out, { time: out.getTime(), micro: microOf(d) + 999 });
+  return out;
+}
+
 function assertValid(d: Date): void {
   if (Number.isNaN(d.getTime())) throw new RangeError("invalid date");
   if (d.getUTCFullYear() < 1 || d.getUTCFullYear() > 9999) {

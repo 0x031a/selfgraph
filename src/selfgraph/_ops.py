@@ -1263,7 +1263,7 @@ async def validate_facts(
     runner: Any,
     ns: str,
     facts: Extraction,
-    rewrite: Callable[[Extraction], Extraction] | None = None,
+    rewrite: Callable[[Extraction], Awaitable[Extraction]] | None = None,
     placeholders: list[str] | None = None,
 ) -> Extraction:
     """Check every reference in facts before any write so a bad reference fails atomically.
@@ -1274,8 +1274,9 @@ async def validate_facts(
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param facts (Extraction): the facts whose references are checked.
-    @param rewrite (Callable[[Extraction], Extraction] | None): applied after id canonicalization and before the
-        reference checks, such as the schema's type alias canonicalization, so references in either form resolve.
+    @param rewrite (Callable[[Extraction], Awaitable[Extraction]] | None): applied after id canonicalization and
+        before the reference checks, such as the schema's type alias canonicalization, so references in either form
+        resolve.
     @param placeholders (list[str] | None): receives each entity reference that is neither in the facts nor in the
         graph, in the order first seen, instead of failing on it; None to fail.
     @return (Extraction): the facts with canonical entity ids; raises ValidationError on the first unresolved
@@ -1294,7 +1295,7 @@ async def validate_facts(
     for eid, ent in zip(entity_ids, facts.entities, strict=True):
         _validate_entity_identity(eid, ent.type, ent.name)
     if rewrite is not None:
-        facts = rewrite(facts)
+        facts = await rewrite(facts)
         entity_ids = [ent.id or _ids.entity_id(ent.type, ent.name) for ent in facts.entities]
     for eid, ent in zip(entity_ids, facts.entities, strict=True):
         _require_id_matches_type(eid, ent.type)
@@ -1330,8 +1331,8 @@ async def validate_facts(
             ns,
             rel.from_entity,
             rel.to_entity,
-            "endpoints must be entity ids ('type:name') listed in these facts' entities or already in the graph. "
-            "Ids are canonicalized; compute one with selfgraph.entity_id(type, name)",
+            "endpoints must be entity ids ('type:name') or {type, name} objects naming an entity in these facts or "
+            "already in the graph",
             entities,
             placeholders,
         )
@@ -3573,6 +3574,7 @@ async def resettle_endpoints(
     only: Callable[[list[str]], Awaitable[Collection[str]]] | None = None,
     keep: Collection[str] = (),
     kept: bool = False,
+    back: Iterable[dict] = (),
 ) -> int:
     """Settle again each max_count endpoint a deleted or moved relation sat at, as supersede would settle it now.
 
@@ -3592,13 +3594,15 @@ async def resettle_endpoints(
         those that may, or None for any.
     @param keep (Collection[str]): the ids only turns away that a source still states.
     @param kept (bool): the moved relations were retired, not deleted.
+    @param back (Iterable[dict]): the newest edge rows of other retired relations to bring back as well.
     @return (int): how many relations came back.
     """
     caps = caps or {}
+    back = list(back)
     moved = [e for e in moved if _cap_slots(caps, e["type"], e["from_id"], e["to_id"])]
-    if not moved:
+    if not moved and not back:
         return 0
-    for eid in _dedup_list(end for edge in moved for end in (edge["from_id"], edge["to_id"])):
+    for eid in _dedup_list(end for edge in [*moved, *back] for end in (edge["from_id"], edge["to_id"])):
         await runner.lock_node(ns, L_ENTITY, eid)
     every: dict[str, list[dict]] = {}
     found = await _endpoint_edges(runner, ns, caps, [(e["type"], e["from_id"], e["to_id"]) for e in moved], every)
@@ -3619,6 +3623,7 @@ async def resettle_endpoints(
             for key, _ in _cap_slots(caps, edge["type"], edge["from_id"], edge["to_id"])
         )
     ]
+    stale += [e for e in back if e["props"]["id"] not in {s["props"]["id"] for s in stale}]
     drop: set[str] = set()
     if only is not None and stale:
         allowed = await only([e["props"]["id"] for e in stale])
@@ -3631,10 +3636,12 @@ async def resettle_endpoints(
         return 0
     ends = [(e["type"], e["from_id"], e["to_id"]) for e in stale]
     tracker, found = await _contradiction_check(runner, ns, "supersede", caps, ends, drop)
-    for edge in stale:
-        rel = _relation_of(edge)
-        tracker.admit(rel.id, rel.type, rel.from_entity, rel.to_entity, tracker.rank(rel))
-    ended, _ = tracker.settle()
+    ended: dict[str, tuple[str, datetime]] = {}
+    if tracker is not None:
+        for edge in stale:
+            rel = _relation_of(edge)
+            tracker.admit(rel.id, rel.type, rel.from_entity, rel.to_entity, tracker.rank(rel))
+        ended, _ = tracker.settle()
     until: dict[tuple[str, str, str], datetime] = {}
     for edge in moved if kept else ():
         if edge["props"].get("invalidated_at"):
@@ -3738,6 +3745,28 @@ async def _resettle_retired(
     return await resettle_endpoints(runner, ns, [e for e in edges if e], caps, at, only=only, keep=keep, kept=True)
 
 
+async def retired_by(runner: Any, ns: str, deleted: Iterable[dict], ids: Collection[str]) -> list[dict]:
+    """The newest versions of the relations at some deleted relations' endpoints that one of the given ids retired.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param deleted (Iterable[dict]): the edge rows of the deleted relations, each with its id, type, and endpoints.
+    @param ids (Collection[str]): the relation ids whose retirements to find.
+    @return (list[dict]): the retired edge rows, by id.
+    """
+    deleted = list(deleted)
+    found: dict[str, dict] = {}
+    for side, end in (("from_in", "from_id"), ("to_in", "to_id")):
+        for edge in await _edges_into(runner, ns, L_ENTITY, L_ENTITY, side, _dedup_list(e[end] for e in deleted)):
+            if _is_relation_type(edge["type"]):
+                _keep_newest(found, edge)
+    return [
+        edge
+        for rid, edge in sorted(found.items())
+        if rid not in ids and not edge["props"]["is_current"] and edge["props"].get("invalidated_by") in ids
+    ]
+
+
 async def repoint_retired(runner: Any, ns: str, deleted: Iterable[dict], moved: Mapping[str, str]) -> None:
     """Re-point the relations some deleted relations had retired to the ids those relations moved to, in place.
 
@@ -3747,16 +3776,14 @@ async def repoint_retired(runner: Any, ns: str, deleted: Iterable[dict], moved: 
     @param moved (Mapping[str, str]): each deleted relation id to the id it moved to.
     @return (None): nothing.
     """
-    deleted = list(deleted)
-    found: dict[str, dict] = {}
-    for side, end in (("from_in", "from_id"), ("to_in", "to_id")):
-        for edge in await _edges_into(runner, ns, L_ENTITY, L_ENTITY, side, _dedup_list(e[end] for e in deleted)):
-            if _is_relation_type(edge["type"]):
-                _keep_newest(found, edge)
     rows = [
-        (edge["type"], edge["from_id"], edge["to_id"], {**edge["props"], "invalidated_by": moved[by]})
-        for rid, edge in sorted(found.items())
-        if rid not in moved and not edge["props"]["is_current"] and (by := edge["props"].get("invalidated_by")) in moved
+        (
+            edge["type"],
+            edge["from_id"],
+            edge["to_id"],
+            {**edge["props"], "invalidated_by": moved[edge["props"]["invalidated_by"]]},
+        )
+        for edge in await retired_by(runner, ns, deleted, moved)
     ]
     await _precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
     if rows:
@@ -4630,6 +4657,8 @@ def parse_as_of(
     if valid_mode is not None and (not isinstance(valid_mode, str) or valid_mode not in VALID_MODES):
         raise ValidationError(f"valid_mode must be overlaps or starts, got {valid_mode!r}", field="valid_mode")
     known = None if known is None else aware(known)
+    if known and isinstance(known_at, str) and not is_relative_time(known_at) and known.microsecond % 1000 == 0:
+        known += timedelta(microseconds=999)
     if start is None and end is None:
         if valid_mode == "starts":
             raise ValidationError("valid_mode starts needs valid_from or valid_to", field="valid_mode")

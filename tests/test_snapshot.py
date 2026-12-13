@@ -226,7 +226,7 @@ def test_drop_namespace_deletes_a_populated_graph_and_leaves_other_namespaces(ca
     other = (run(kept.export_snapshot()), run(_stored(kept.store, kept.namespace)))
     rows = run(g.export_snapshot())
     nodes = sum(row["kind"] == "node" for row in rows)
-    assert run(g.drop_namespace()) == {"nodes": nodes}
+    assert run(g.drop_namespace()).nodes == nodes
     assert run(_stored(g.store, g.namespace)) == {}
     assert run(g.export_snapshot())[1:] == [END]
     assert run(g.diff(since)).entities_deleted == []
@@ -236,16 +236,92 @@ def test_drop_namespace_deletes_a_populated_graph_and_leaves_other_namespaces(ca
     ]
     run(g.import_snapshot(rows))
     assert run(g.export_snapshot()) == rows
-    assert cli(g, ["drop-namespace", "--yes"], capsys) == {"namespace": g.namespace, "nodes": nodes}
+    assert cli(g, ["drop-namespace", "--yes"], capsys)["nodes"] == nodes
     assert run(_stored(g.store, g.namespace)) == {}
     run(g.insert.facts({"entities": ENTITIES}))
     held = run(_stored(g.store, g.namespace))
     assert held.pop("WriteGeneration") >= 1
     assert held == {L_ENTITY: 2, L_SCHEMA: 1}
-    from selfgraph.cli import build_parser
+    with pytest.raises(ValidationError, match="^drop-namespace needs --yes to drop the namespace") as err:
+        cli(g, ["drop-namespace"], capsys)
+    assert err.value.field == "yes"
 
-    with pytest.raises(ValidationError, match="^the following arguments are required: --yes$"):
-        build_parser().parse_args(["drop-namespace"])
+
+def test_drop_namespace_dry_run_counts_each_kind_and_writes_nothing(capsys):
+    g, _ = _filled()
+    run(g.entities.delete("company:globex"))
+    pref = run(g.preferences.create("person:ann", "employer", "company:acme"))
+    run(g.preferences.update(pref.id, strength=0.5))
+    run(g.decisions.create("Pick Acme", outcome_entity="company:acme"))
+    held = run(_stored(g.store, g.namespace))
+    counts = {
+        "namespace": g.namespace,
+        "nodes": sum(n for key, n in held.items() if "->" not in key and key not in ("WriteGeneration", "EdgeKey")),
+        "entities": held[L_ENTITY],
+        "relations": 1,
+        "relation_history": held[f"{L_ENTITY}->{L_ENTITY}"] - 1,
+        "preferences": 1,
+        "preference_history": 1,
+        "decisions": 1,
+        "sources": held[L_SOURCE],
+        "source_versions": held[L_SOURCE_VERSION],
+        "passages": held[L_CHUNK],
+        "tombstones": held[L_TOMBSTONE],
+        "has_schema": True,
+    }
+    assert run(g.drop_namespace(dry_run=True, confirm=g.namespace)).model_dump() == {**counts, "dry_run": True}
+    assert cli(g, ["drop-namespace", "--dry-run"], capsys) == {**counts, "dry_run": True}
+    assert run(_stored(g.store, g.namespace)) == held
+    assert run(g.drop_namespace()).model_dump() == {**counts, "dry_run": False}
+    assert run(_stored(g.store, g.namespace)) == {}
+
+
+def test_drop_namespace_confirm_must_name_the_active_namespace(capsys, monkeypatch):
+    g = _graph()
+    run(g.insert.facts({"entities": ENTITIES}))
+    held = run(_stored(g.store, g.namespace))
+    for call in (
+        lambda: run(g.drop_namespace(confirm="other")),
+        lambda: run(g.drop_namespace(dry_run=True, confirm="other")),
+        lambda: cli(g, ["drop-namespace", "--yes", "--confirm", "other"], capsys),
+    ):
+        with pytest.raises(ValidationError) as err:
+            call()
+        assert (str(err.value), err.value.code, err.value.field) == (
+            f"confirm 'other' does not match the active namespace {g.namespace!r}; nothing was dropped",
+            "invalid_argument",
+            "confirm",
+        )
+    with pytest.raises(ValidationError) as err:
+        run(g.drop_namespace(dry_runn=True))
+    assert (str(err.value), err.value.code) == (
+        "unknown option 'dry_runn' for drop_namespace; did you mean 'dry_run'? (valid options: dry_run, confirm)",
+        "unknown_key",
+    )
+    with pytest.raises(ValidationError, match="^dry_run must be a boolean, got string$"):
+        run(g.drop_namespace(dry_run="yes"))
+    with pytest.raises(ValidationError, match="^confirm must be a string, got number$"):
+        run(g.drop_namespace(confirm=1))
+    assert run(_stored(g.store, g.namespace)) == held
+
+    class Terminal:
+        def __init__(self, line):
+            self.line = line
+
+        def isatty(self):
+            return True
+
+        def readline(self):
+            return self.line
+
+    monkeypatch.setattr("sys.stdin", Terminal("other\n"))
+    with pytest.raises(ValidationError, match="^confirm 'other' does not match"):
+        cli(g, ["drop-namespace", "--yes"], capsys)
+    assert f"type the namespace name to drop {g.namespace!r}: " in capsys.readouterr().err
+    assert run(_stored(g.store, g.namespace)) == held
+    monkeypatch.setattr("sys.stdin", Terminal(f"{g.namespace}\n"))
+    assert cli(g, ["drop-namespace", "--yes"], capsys)["entities"] == 2
+    assert run(_stored(g.store, g.namespace)) == {}
 
 
 def test_a_graph_stores_its_schema_again_after_another_graph_drops_the_namespace():
