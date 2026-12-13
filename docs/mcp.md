@@ -258,6 +258,7 @@ selfgraph --store kuzu --uri graph.kuzu mcp --transport http --port 8765
 | `--host` | Address to bind, default `127.0.0.1`. |
 | `--port` | Port, default `8765`, from 1 to 65535. |
 | `--token` | Bearer token every request must send. Default `SELFGRAPH_MCP_TOKEN`, else a random token made at startup. |
+| `--allowed-host` | On a loopback host, also accept this name in `Host` and `Origin`, such as a reverse proxy's public name. Repeatable. Default `SELFGRAPH_MCP_ALLOWED_HOSTS`, a comma-separated list. |
 
 The command serves until it gets SIGINT or SIGTERM, then closes the graph and
 exits with status 130 (SIGINT) or 143 (SIGTERM).
@@ -297,6 +298,19 @@ exits with status 130 (SIGINT) or 143 (SIGTERM).
 - **DNS rebinding.** On a loopback host, a request whose `Host` header, or
   `Origin` header when present, does not name a loopback address is refused with
   `403`, so a web page cannot reach the server through a name that resolves to it.
+- **Behind a reverse proxy.** A TLS proxy in front of a loopback server usually
+  forwards its public `Host`, which that check refuses. Name it with
+  `--allowed-host` (repeatable) or `SELFGRAPH_MCP_ALLOWED_HOSTS` instead of
+  binding a non-loopback address:
+
+  ```bash
+  selfgraph --store kuzu --uri graph.kuzu mcp --transport http --allowed-host graph.example.com
+  ```
+
+  Each entry is a host name or IP address with no scheme, port, or path, matched
+  without regard to case against both headers; anything else fails at startup
+  with `invalid_setting` on `allowed_hosts`. Only the names you list are added,
+  and the option has no effect on a non-loopback host, which skips the check.
 - **Sessions.** Each MCP session over HTTP sends each error code's hint once, as a
   stdio session does, and keeps its own [citation](#citations) numbering and
   evidence. All sessions share one store connection, but each keeps its own
@@ -743,7 +757,7 @@ process can exit, and the next call reopens it.
 | `await configure(settings=None)`: sets the backend from `GraphSettings`, or the environment, and closes any open graph; its `read_only` decides the tools the next `build_server()` registers | `await configure(settings?)` |
 | `build_server()`: returns the server | `await buildServer()` |
 | `run_stdio(settings=None, *, maintenance_every=None, maintenance_prune=None)`: configures and serves over stdio, with [background maintenance](#background-maintenance) when `maintenance_every` or `SELFGRAPH_MAINTENANCE_EVERY` is set | `await runStdio(settings?, { maintenanceEvery?, maintenancePrune? })` |
-| `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None, maintenance_every=None, maintenance_prune=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `SELFGRAPH_MCP_TOKEN`, else makes and prints one | `await runHttp(settings?, { host?, port?, token?, maintenanceEvery?, maintenancePrune? })`: resolves once listening to `{ url, close() }` |
+| `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None, allowed_hosts=None, maintenance_every=None, maintenance_prune=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `SELFGRAPH_MCP_TOKEN`, else makes and prints one; `allowed_hosts=None` reads `SELFGRAPH_MCP_ALLOWED_HOSTS` | `await runHttp(settings?, { host?, port?, token?, allowedHosts?, maintenanceEvery?, maintenancePrune? })`: resolves once listening to `{ url, close() }` |
 | `await close()` | `await close()` |
 | `TOOLS`: the tool functions | `TOOLS`, plus `callTool(tool, args, hinted?)`, which runs one tool without a server and resolves to `{ result, isError }`; pass the same `hinted` set across calls to send each code's hint once, as a server session does |
 

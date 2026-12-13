@@ -234,7 +234,7 @@ type GlobalOptions = {
   startLocal?: boolean;
 };
 
-const collect = (value: string, prev: string[]): string[] => [...prev, value];
+const collect = (value: string, prev: string[] = []): string[] => [...prev, value];
 
 class Text {
   constructor(readonly text: string) {}
@@ -1785,6 +1785,12 @@ export function buildParser(): Command<[], GlobalOptions> {
       "bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN, else a random one printed on stderr)",
     )
     .option(
+      "--allowed-host <host>",
+      "on a loopback host, also accept this Host or Origin name, such as a reverse proxy's public name " +
+        "(repeatable; default $SELFGRAPH_MCP_ALLOWED_HOSTS, comma-separated)",
+      collect,
+    )
+    .option(
       "--read-only",
       "serve only the read tools and list_namespaces, plus use_namespace with --no-pin-namespace (default " +
         "$SELFGRAPH_READ_ONLY)",
@@ -1815,9 +1821,18 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .configureHelp({ showGlobalOptions: true })
     .action(
-      async (o: { transport?: string; host?: string; port?: string; token?: string } & MaintenanceOptions, cmd) => {
+      async (
+        o: {
+          transport?: string;
+          host?: string;
+          port?: string;
+          token?: string;
+          allowedHost?: string[];
+        } & MaintenanceOptions,
+        cmd,
+      ) => {
         if (o.transport !== "http") return runStdio(connectSettings(cmd), o);
-        const server = await runHttp(connectSettings(cmd), o);
+        const server = await runHttp(connectSettings(cmd), { ...o, allowedHosts: o.allowedHost });
         const signal = await interrupted();
         await server.close();
         process.kill(process.pid, signal);
