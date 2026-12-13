@@ -70,6 +70,18 @@ export function latest(timestamps: ReadonlyArray<Date | null>): Date {
 }
 
 /**
+ * The stored relevance of an entity or relation version, or null when it was written after decay scored it.
+ *
+ * @param item (Entity | Relation): the entity or relation version.
+ * @return (number | null): the relevance, or null when unscored or stale.
+ */
+export function freshRelevance(item: Entity | Relation): number | null {
+  const written = "updated_at" in item ? item.updated_at : item.created_at;
+  if (item.relevance_at === null || written.getTime() > item.relevance_at.getTime()) return null;
+  return item.relevance;
+}
+
+/**
  * Score how relevant a memory is from its recency and how often it was seen.
  *
  * recency = 0.5 ** (age_days / half_life_days), where age_days counts whole milliseconds from the latest timestamp to now and is never negative; frequency = signal / (signal + 1); the score is recency * (1 + frequency) / 2, rounded half up to six decimals, so it lies in [0, 1).

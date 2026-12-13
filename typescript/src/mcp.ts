@@ -1354,7 +1354,8 @@ export const TOOLS: Tool[] = [
       "kind is not matched). orphaned keeps only entities nothing references. retired_before also drops relation " +
       "versions retired, with the retirement in effect, before that time (retired_versions counts them per " +
       "relation). A relation, current or retired, last touched at or after older_than keeps both its endpoints; newer " +
-      "preferences and decisions still go with their entities. A relation or preference version that takes effect or " +
+      "preferences and decisions still go with their entities. An item written since decay scored it does not match " +
+      "min_relevance, and such a current relation keeps both its endpoints. A relation or preference version that takes effect or " +
       "is retired later than now is never removed and keeps its entities. Needs min_relevance, " +
       "older_than, orphaned, or retired_before. Certified relations and the entities they connect are " +
       "kept (listed in certified) unless include_certified is true; merge_ids lists merge records whose unmerge a " +
