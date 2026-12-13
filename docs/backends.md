@@ -498,7 +498,8 @@ label and id of its source node in `k.label` and `k.src`; Kuzu keeps the same in
 lookup by relationship id reads that key and expands only the source node, instead of
 scanning every relationship. A relationship written with raw Cypher has no key, so a lookup
 by its id does not find it. The first writable open of a graph stored before edge keys writes
-the missing keys once, then records a marker so later opens skip it.
+the missing keys once, then records a marker so later opens skip it. A Kuzu file opened
+`read_only` before that writes nothing, so its lookups by relationship id scan the relationships instead.
 The entity type is the `type` property. Neo4j, Memgraph, and FalkorDB also add it
 as a second label. HydraDB adds it only when HydraDB accepts it as a label, that is
 when it uses ASCII letters, digits, `_`, `.`, or `-`.
