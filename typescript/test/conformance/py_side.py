@@ -5011,6 +5011,34 @@ async def supersede(graph):
     ]
     ended = [[3, True, None, []], [2, False, None, [["ops", True]]], [1, False, None, [["hr", True]]]]
     assert out["certified_history"] == ended, out["certified_history"]
+    fixing = SelfGraph(
+        graph.store, namespace=graph.namespace + "-correct", schema=SUPERSEDE_SCHEMA, contradiction="supersede"
+    )
+    await fixing.initialize()
+    await fixing.insert.facts({"entities": [people[0], *companies[:2]]})
+    first = await fixing.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01")
+    later = await fixing.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2022-01-01")
+    fixed = await fixing.relations.correct(later.id, event_time="2025-01-01")
+    out["corrected_start"] = [fixed.changed] + [
+        [
+            [
+                v.revision,
+                v.is_current,
+                v.invalidated_by,
+                _serde.json_iso(v.event_time) if v.event_time else None,
+                [_serde.json_iso(c.event_time) if c.event_time else None for c in v.corrections],
+                _serde.json_iso(v.invalidated_at) if v.invalidated_at else None,
+            ]
+            for v in await fixing.relations.versions(rid)
+        ]
+        for rid in (first.id, later.id)
+    ]
+    await fixing.relations.update(later.id, set_properties={"role": "cto"}, event_time="2027-01-01")
+    try:
+        await fixing.relations.correct(later.id, event_time="2028-01-01", revision=1)
+        out["corrected_too_late"] = None
+    except ValidationError as exc:
+        out["corrected_too_late"] = [exc.code, exc.field, str(exc)]
     return out
 
 

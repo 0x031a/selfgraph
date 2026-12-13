@@ -78,6 +78,11 @@ An argument, input field, or option has an invalid value. Use the message and `f
 A time takes an ISO 8601 value such as `2024-01-02T03:04:05Z`, `2024-01-02`,
 `2024-01`, or `2024` within years 1 to 9999, and the message says so when a time is at fault.
 
+`correct` on a relation or preference raises it with `field="event_time"` when
+the new start is at or after the next revision's start or the version's own
+end, such as `relation ID revision 1 cannot start at T; it must start before
+T2, when revision 2 starts`. Pick a time before that limit.
+
 Remote code fetch or ref failures, including missing git, use `invalid_argument`
 with `field="roots"`. Install git and check the repository, ref, and git access.
 The error omits the URL and git output so credentials are not exposed.

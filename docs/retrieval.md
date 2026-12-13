@@ -466,6 +466,10 @@ What follows from these rules:
 - An update without a new `event_time` keeps the old effective time. An `as_of`
   at that time already shows the new values. Pass `event_time` to start them
   later.
+- An update with `event_time` adds a version that starts then, and the old one
+  still answers until then. When the old start was simply wrong, use
+  `relations.correct(id, event_time=...)` instead (see
+  [Correcting a start time](resources.md#correcting-a-start-time)).
 - A fact inserted today with a 2020 `event_time` shows, with its entities, from
   2020 on.
 
@@ -538,6 +542,7 @@ With `known_at`, the `as_of` rules apply only to what was written by then:
 | Relation and preference versions | Their `created_at` is at or before `known_at`. |
 | A retirement | Its `invalidated_known_at`, when the retirement was written, is at or before `known_at`. A retirement written later is not applied, and the version reads as current. |
 | A certification | The one in force at `known_at`, from the relation's `certifications`; one made later reads as uncertified, and one removed later as still certified. |
+| A start time correction | The `event_time` in force at `known_at`, from the version's `corrections`; a correction made later is not applied. |
 | `source_count` | Counts the sources whose evidence was recorded by `known_at`, from a version not [replaced](inserting.md#replacing-a-source) as known then. |
 | Entities and decisions | Their `created_at` is at or before `known_at`. |
 | Entity properties | The properties stored at `known_at`, or at `as_of` when that is earlier. |
@@ -988,8 +993,8 @@ preferences by id and retirement time, deleted entities and relations by id and 
 the others by id.
 
 This scans the namespace's stored records, not an isolated snapshot or an audit
-log. Entity edits are not visible. The result includes
-`limitations: ["Entity edits are not visible."]`. A delete is listed as a
+log. Entity edits and event time corrections are not visible. The result includes
+`limitations: ["Entity edits are not visible.", "Event time corrections are not visible."]`. A delete is listed as a
 tombstone, but the deleted record and overwritten retirement history cannot be
 recovered. A delete-triggered restoration is visible as a new relation revision.
 Deleted preferences and decisions are not listed.

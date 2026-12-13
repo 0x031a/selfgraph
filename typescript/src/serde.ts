@@ -2,6 +2,7 @@ import { storedDataError } from "./errors.js";
 import { dumps, loads } from "./internal/json.js";
 import { fromIso, toIso } from "./internal/time.js";
 import {
+  type Correction,
   type DecisionStep,
   type DecisionTrace,
   type Entity,
@@ -208,6 +209,17 @@ export function encodeRelationProps(args: {
   };
 }
 
+/**
+ * Decode the event time corrections stored on a relation or preference version.
+ *
+ * @param props (Props): the stored edge properties.
+ * @return (Correction[]): each earlier event time and when it was corrected, oldest first.
+ */
+function correctionsOf(props: Props): Correction[] {
+  const stored = loads<Array<{ event_time: string | null; at: string }>>(props.corrections_json, []);
+  return stored.map((c) => ({ event_time: fromIso(c.event_time), at: date(c.at) }));
+}
+
 export function decodeRelation(props: Props, edge: { from_entity: string; to_entity: string; type: string }): Relation {
   try {
     return {
@@ -233,6 +245,7 @@ export function decodeRelation(props: Props, edge: { from_entity: string; to_ent
       certifications: loads<Array<{ by: string; at: string; until: string | null }>>(props.certifications_json, []).map(
         (c) => ({ by: str(c.by), at: date(c.at), until: fromIso(c.until) }),
       ),
+      corrections: correctionsOf(props),
     };
   } catch {
     throw storedDataError(props);
@@ -296,6 +309,7 @@ export function decodePreference(
       invalidated_at: fromIso(props.invalidated_at),
       invalidated_by: optStr(props.invalidated_by),
       invalidated_known_at: fromIso(props.invalidated_known_at),
+      corrections: correctionsOf(props),
     };
   } catch {
     throw storedDataError(props);

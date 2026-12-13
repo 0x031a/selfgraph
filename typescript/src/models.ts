@@ -173,6 +173,13 @@ export interface Certification {
   until: Date | null;
 }
 
+export interface Correction {
+  /** The event time the version had before. */
+  event_time: Date | null;
+  /** When the correction was written. */
+  at: Date;
+}
+
 export interface Relation {
   /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
@@ -214,6 +221,15 @@ export interface Relation {
   certified_by: string | null;
   /** Every certification of this version, oldest first. */
   certifications: Certification[];
+  /** Earlier event times this version had, oldest first. */
+  corrections: Correction[];
+}
+
+export interface CorrectedRelation {
+  /** The corrected version. */
+  relation: Relation;
+  /** The ids of relations whose validity the correction changed. */
+  changed: string[];
 }
 
 export interface Preference {
@@ -253,6 +269,15 @@ export interface Preference {
   invalidated_by: string | null;
   /** When the retirement was written. */
   invalidated_known_at: Date | null;
+  /** Earlier event times this version had, oldest first. */
+  corrections: Correction[];
+}
+
+export interface CorrectedPreference {
+  /** The corrected version. */
+  preference: Preference;
+  /** The ids of preferences whose validity the correction changed. */
+  changed: string[];
 }
 
 export interface DecisionStep {

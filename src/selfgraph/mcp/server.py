@@ -1143,6 +1143,16 @@ async def update_relation(
     return to_jsonable(await g.relations.update(id, **changes))
 
 
+async def correct_relation(id: str, event_time: str, revision: PositiveInteger | None = None) -> dict[str, Any]:
+    """Correct when a relationship version took effect (event_time, ISO 8601 or relative such as 7d), in place,
+    when the recorded start was wrong. Unlike update_relation with event_time, which says new values start later, the
+    version answers only from the new time, and relationships it retired come back for the time between. revision
+    picks an older version; omit it for the current one. Returns the corrected relation and the ids whose validity
+    changed."""
+    g = await _graph_handle()
+    return to_jsonable(await g.relations.correct(id, event_time=event_time, revision=revision))
+
+
 async def certify_relation(id: str, by: str) -> dict[str, Any]:
     """Mark a current relation as verified by someone (by). A certified relation is not retired by a supersede
     contradiction or a replaced source, and retrieval lists it first, marked [certified]."""
@@ -1745,6 +1755,7 @@ TOOLS = [
     get_relation,
     list_relations,
     update_relation,
+    correct_relation,
     relation_versions,
     relation_evidence,
     certify_relation,

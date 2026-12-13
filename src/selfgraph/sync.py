@@ -89,6 +89,7 @@ class _SyncRelations(_SyncResource):
     list = _sync(Relations.list)
     iterate = _sync_iter(Relations.iterate)
     update = _sync(Relations.update)
+    correct = _sync(Relations.correct)
     update_many = _sync(Relations.update_many)
     evidence = _sync(Relations.evidence)
     versions = _sync(Relations.versions)
@@ -105,6 +106,7 @@ class _SyncPreferences(_SyncResource):
     iterate = _sync_iter(Preferences.iterate)
     versions = _sync(Preferences.versions)
     update = _sync(Preferences.update)
+    correct = _sync(Preferences.correct)
     delete = _sync(Preferences.delete)
 
 
@@ -114,6 +116,7 @@ class _SyncDecisions(_SyncResource):
     list = _sync(Decisions.list)
     iterate = _sync_iter(Decisions.iterate)
     update = _sync(Decisions.update)
+    correct = _sync(Decisions.correct)
     delete = _sync(Decisions.delete)
 
 

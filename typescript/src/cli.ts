@@ -1393,7 +1393,7 @@ function entityCommands(program: Command<[], GlobalOptions>): void {
 function relationCommands(program: Command<[], GlobalOptions>): void {
   const rel = program
     .command("relation")
-    .description("create/get/list/versions/evidence/update/certify/delete relations");
+    .description("create/get/list/versions/evidence/update/correct/certify/delete relations");
   rel
     .command("create <FROM> <TYPE> <TO>")
     .description("create a relation; fail if its current id exists, except a retired relation is reasserted")
@@ -1475,6 +1475,14 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
           }),
         ),
       ),
+    );
+  rel
+    .command("correct <id>")
+    .description("fix when a relation version took effect, in place, instead of adding one")
+    .requiredOption("--event-time <iso>", `when the version really took effect (${ISO})`, timeArg("event_time"))
+    .option("--revision <n>", "the revision to correct (default: the current one)", intArg("--revision"))
+    .action((id, o, cmd) =>
+      emit(cmd, (g) => g.relations.correct(id, { event_time: o.eventTime, revision: o.revision ?? null })),
     );
   rel
     .command("certify <id>")

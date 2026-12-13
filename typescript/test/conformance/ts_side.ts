@@ -7259,6 +7259,39 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     v.certified_by,
     v.certifications.map((c) => [c.by, c.until !== null && c.until.getTime() === written.get(v.revision + 1)]),
   ]);
+  const fixing = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}-correct`,
+    schema: SUPERSEDE_SCHEMA,
+    contradiction: "supersede",
+  });
+  await fixing.initialize();
+  await fixing.insert.facts({
+    entities: [{ type: "Person", name: "Ann" }, ...["Acme", "Globex"].map((name) => ({ type: "Company", name }))],
+  });
+  const first = await fixing.relations.create("person:ann", "WORKS_AT", "company:acme", { event_time: "2020-01-01" });
+  const later = await fixing.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: "2022-01-01" });
+  const fixed = await fixing.relations.correct(later.id, { event_time: "2025-01-01" });
+  const corrected_start: unknown[] = [fixed.changed];
+  for (const rid of [first.id, later.id]) {
+    corrected_start.push(
+      (await fixing.relations.versions(rid)).map((v) => [
+        v.revision,
+        v.is_current,
+        v.invalidated_by,
+        v.event_time ? jsonIso(v.event_time) : null,
+        v.corrections.map((c) => (c.event_time ? jsonIso(c.event_time) : null)),
+        v.invalidated_at ? jsonIso(v.invalidated_at) : null,
+      ]),
+    );
+  }
+  await fixing.relations.update(later.id, { set_properties: { role: "cto" }, event_time: "2027-01-01" });
+  let corrected_too_late: unknown = null;
+  try {
+    await fixing.relations.correct(later.id, { event_time: "2028-01-01", revision: 1 });
+  } catch (exc) {
+    if (!(exc instanceof ValidationError)) throw exc;
+    corrected_too_late = [exc.code, exc.field, exc.message];
+  }
   return {
     warnings,
     versions,
@@ -7277,6 +7310,8 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     reasserted_earlier,
     reasserted_earlier_valid,
     certified_history,
+    corrected_start,
+    corrected_too_late,
   };
 }
 

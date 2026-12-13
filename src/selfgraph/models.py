@@ -40,7 +40,10 @@ __all__ = [
     "Evidence",
     "Entity",
     "Certification",
+    "Correction",
     "Relation",
+    "CorrectedRelation",
+    "CorrectedPreference",
     "GraphDiff",
     "Preference",
     "DecisionStep",
@@ -506,6 +509,11 @@ class Certification(BaseModel):
     until: datetime | None = Field(default=None, description="When the certification ended; null while it is in force.")
 
 
+class Correction(BaseModel):
+    event_time: datetime | None = Field(default=None, description="The event time the version had before.")
+    at: datetime = Field(description="When the correction was written.")
+
+
 class Relation(BaseModel):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
@@ -536,6 +544,16 @@ class Relation(BaseModel):
     certified_by: str | None = Field(default=None, description="Who last certified the version.")
     certifications: list[Certification] = Field(
         default_factory=list, description="Every certification of this version, oldest first."
+    )
+    corrections: list[Correction] = Field(
+        default_factory=list, description="Earlier event times this version had, oldest first."
+    )
+
+
+class CorrectedRelation(BaseModel):
+    relation: Relation = Field(description="The corrected version.")
+    changed: list[str] = Field(
+        default_factory=list, description="The ids of relations whose validity the correction changed."
     )
 
 
@@ -568,6 +586,16 @@ class Preference(BaseModel):
     )
     invalidated_by: str | None = Field(default=None, description="The version id that replaced this one.")
     invalidated_known_at: datetime | None = Field(default=None, description="When the retirement was written.")
+    corrections: list[Correction] = Field(
+        default_factory=list, description="Earlier event times this version had, oldest first."
+    )
+
+
+class CorrectedPreference(BaseModel):
+    preference: Preference = Field(description="The corrected version.")
+    changed: list[str] = Field(
+        default_factory=list, description="The ids of preferences whose validity the correction changed."
+    )
 
 
 class DecisionStep(BaseModel):
@@ -729,7 +757,9 @@ class GraphDiff(BaseModel):
     source_versions_added: list[SourceVersion] = Field(default_factory=list)
     entities_deleted: list[Tombstone] = Field(default_factory=list)
     relations_deleted: list[Tombstone] = Field(default_factory=list)
-    limitations: list[str] = Field(default_factory=lambda: ["Entity edits are not visible."])
+    limitations: list[str] = Field(
+        default_factory=lambda: ["Entity edits are not visible.", "Event time corrections are not visible."]
+    )
     next_cursor: str | None = None
 
     def timeline(self) -> list[TimelineEvent]:
