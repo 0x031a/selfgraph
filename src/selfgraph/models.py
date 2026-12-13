@@ -1228,6 +1228,9 @@ class ContextEvidence(BaseModel):
     kind: ContextKind
     id: str
     text: str
+    source_id: str | None = None
+    source_version: str | None = None
+    source_ids: list[str] = Field(default_factory=list)
 
 
 class ContextRecord(BaseModel):
@@ -1236,6 +1239,9 @@ class ContextRecord(BaseModel):
     text: str
     labels: list[ContextLabel] = Field(default_factory=list)
     n: int | None = None
+    source_id: str | None = None
+    source_version: str | None = None
+    source_ids: list[str] = Field(default_factory=list)
 
 
 class ContextData(BaseModel):
