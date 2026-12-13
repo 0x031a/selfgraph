@@ -1373,6 +1373,9 @@ def apply_changes(changes: Sequence[Change], *, dry_run: bool) -> list[str]:
     return lines
 
 
+_SWITCHES = frozenset({"start_local"})
+
+
 def hook_block(
     command: Sequence[str], settings: Mapping[str, str], directories: Sequence[str], prefix: str, commits: bool = False
 ) -> str:
@@ -1385,7 +1388,11 @@ def hook_block(
     @param commits (bool): also record the roots' commits with code commits once the index is done.
     @return (str): the block, from its start marker to its end marker and newline.
     """
-    flags = [part for key, value in settings.items() for part in (f"--{key.replace('_', '-')}", value)]
+    flags = [
+        part
+        for key, value in settings.items()
+        for part in (f"--{key.replace('_', '-')}", *(() if key in _SWITCHES else (value,)))
+    ]
     roots = list(directories or ["."])
     steps = [["code", "index", *roots], *([["code", "commits", *roots]] if commits else [])]
     run = " && ".join(" ".join(shlex.quote(part) for part in [*command, *flags, *step]) for step in steps)

@@ -1228,6 +1228,8 @@ export function applyChanges(changes: Change[], dryRun: boolean): string[] {
   return lines;
 }
 
+const SWITCHES = new Set(["start_local"]);
+
 /**
  * The marked lines a git hook runs to index the code again in the background, never failing the git command.
  *
@@ -1245,7 +1247,9 @@ export function hookBlock(
   prefix: string,
   commits = false,
 ): string {
-  const flags = Object.entries(settings).flatMap(([key, value]) => [`--${key.replaceAll("_", "-")}`, value]);
+  const flags = Object.entries(settings).flatMap(([key, value]) =>
+    SWITCHES.has(key) ? [`--${key.replaceAll("_", "-")}`] : [`--${key.replaceAll("_", "-")}`, value],
+  );
   const roots = directories.length ? directories : ["."];
   const steps = [["code", "index", ...roots], ...(commits ? [["code", "commits", ...roots]] : [])];
   let run = steps.map((step) => [...command, ...flags, ...step].map(shellQuote).join(" ")).join(" && ");

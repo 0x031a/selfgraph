@@ -2465,7 +2465,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 run_stdio(settings, **schedule)
             return 0
-        given = {key: v for key, v in flags.items() if v is not None and key not in ignored}
+        given = {key: "1" if v is True else v for key, v in flags.items() if v is not None and key not in ignored}
         if args.command in ("llm", "install"):
             with _diagnostics():
                 return _enable_llm(args, given) if args.command == "llm" else _install(args, given, settings)

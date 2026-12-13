@@ -103,10 +103,10 @@ describe("code hook install", () => {
     );
     const refused = hook(app, ["--namespace", "other", "--auth", "u:p"]);
     expect([refused.code, refused.err.includes("--auth holds a credential")]).toEqual([2, true]);
-    hook(app, ["--store", "sqlite", "--namespace", "other", "--auth", "ignored"]);
+    hook(app, ["--store", "sqlite", "--namespace", "other", "--auth", "ignored", "--start-local"]);
     const text = readFileSync(join(root, ".git/hooks/post-merge"), "utf8");
     expect(text.split("selfgraph code hook >>>")).toHaveLength(2);
-    expect(text).toContain(`(cd app && ${RUN} --store sqlite --namespace other code index .)`);
+    expect(text).toContain(`(cd app && ${RUN} --store sqlite --namespace other --start-local code index .)`);
   });
 
   it("refuses a hook whose block lost its end marker and leaves every hook alone", () => {

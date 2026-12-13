@@ -484,7 +484,7 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
 }
 
 /**
- * The settings given as flags that the store does not ignore, as the strings typed.
+ * The settings given as flags that the store does not ignore, as the strings typed and "1" for a switch.
  *
  * @param cmd (Command): the command being run.
  * @param settings (GraphSettings): the effective settings, including inherited environment variables.
@@ -495,10 +495,11 @@ function givenSettings(
   settings = connectSettings(cmd),
 ): Record<string, string> {
   const given: Record<string, unknown> = cmd.optsWithGlobals();
+  const value = (key: string) => (given[flag(key)] === true ? "1" : given[flag(key)]);
   const keys = SETTING_KEYS.filter(
-    (key) => typeof given[flag(key)] === "string" && settings[key as keyof GraphSettings] !== null,
+    (key) => typeof value(key) === "string" && settings[key as keyof GraphSettings] !== null,
   );
-  return Object.fromEntries(keys.map((key) => [key, given[flag(key)] as string]));
+  return Object.fromEntries(keys.map((key) => [key, value(key) as string]));
 }
 
 /**
@@ -1801,7 +1802,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {
       const settings = connectSettings(cmd);
-      const { tools: _, ...given } = givenSettings(cmd, settings);
+      const { tools: _, read_only: __, ...given } = givenSettings(cmd, settings);
       const changes = planInstall(agents, {
         user: o.global === true,
         remove: o.remove === true,
