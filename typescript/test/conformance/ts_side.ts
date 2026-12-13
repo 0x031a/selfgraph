@@ -6144,6 +6144,7 @@ async function renamedTypes(graph: SelfGraph): Promise<unknown> {
   await g.entities.create("Ann", "Employer");
   const plan = await g.maintenance.renameType("company", "Employer");
   const done = await g.maintenance.renameType("company", "Employer", { dry_run: false });
+  const relation_noop = await g.maintenance.renameType("works at", "WORKS_AT", { kind: "relation", dry_run: false });
   const relation = await g.maintenance.renameType("works at", "employed_by", { kind: "relation", dry_run: false });
   const edges = [];
   for (const label of ["Entity", "Profile", "DecisionTrace"])
@@ -6155,6 +6156,7 @@ async function renamedTypes(graph: SelfGraph): Promise<unknown> {
     plan,
     done,
     relation,
+    relation_noop,
     edges,
     nodes,
     errors: [

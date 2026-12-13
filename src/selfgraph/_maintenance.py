@@ -946,6 +946,8 @@ async def rename_relation_type(runner: Any, ns: str, old: str, new: str, apply: 
     @return (RenameTypeResult): what moves, and the new ids already stored; raises ConflictError on apply when any is.
     """
     rtype = normalize_rel_type(old)
+    if rtype == new:
+        return RenameTypeResult(dry_run=not apply, old=rtype, new=new)
     fetch = partial(runner.match_edges, ns, from_label=L_ENTITY, to_label=L_ENTITY, type=rtype)
     edges = await _ops._paged(fetch, page=_ops._BATCH)
     await _ops._lock_nodes(runner, ns, L_ENTITY, sorted({e["from_id"] for e in edges}) if apply else [])

@@ -5406,12 +5406,14 @@ async def renamed_types(graph):
     await g.entities.create("Ann", "Employer")
     plan = await g.maintenance.rename_type("company", "Employer")
     done = await g.maintenance.rename_type("company", "Employer", dry_run=False)
+    relation_noop = await g.maintenance.rename_type("works at", "WORKS_AT", kind="relation", dry_run=False)
     relation = await g.maintenance.rename_type("works at", "employed_by", kind="relation", dry_run=False)
     return to_jsonable(
         {
             "plan": plan,
             "done": done,
             "relation": relation,
+            "relation_noop": relation_noop,
             "edges": [
                 await graph.store.match_edges(ns, from_label=label) for label in ("Entity", "Profile", "DecisionTrace")
             ],
