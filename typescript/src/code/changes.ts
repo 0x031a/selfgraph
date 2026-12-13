@@ -16,6 +16,8 @@ export interface Changes {
 
 const HUNK = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/;
 
+const ESCAPES: Record<string, string> = { a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r" };
+
 /**
  * Group line numbers into runs of consecutive lines.
  *
@@ -33,6 +35,23 @@ function runs(numbers: number[]): Array<[number, number]> {
 }
 
 /**
+ * Decode a path git prints in double quotes, with backslash escapes and octal UTF-8 bytes.
+ *
+ * @param path (string): the path as the diff has it.
+ * @return (string): the decoded path, or the path unchanged when it is not quoted.
+ */
+function unquote(path: string): string {
+  const quoted = /^"((?:[^"\\]|\\.)*)"$/.exec(path);
+  if (quoted === null) return path;
+  const raw = Buffer.from(quoted[1]!, "utf8")
+    .toString("latin1")
+    .replace(/\\([0-7]{3}|.)/gs, (_, code: string) =>
+      code.length === 3 ? String.fromCharCode(Number.parseInt(code, 8) & 0xff) : (ESCAPES[code] ?? code),
+    );
+  return Buffer.from(raw, "latin1").toString("utf8");
+}
+
+/**
  * Read the path of a "---" or "+++" line, without git's a/ or b/ prefix.
  *
  * @param header (string): the line after its marker.
@@ -40,7 +59,7 @@ function runs(numbers: number[]): Array<[number, number]> {
  * @return (string | null): the path, or null for /dev/null.
  */
 function diffPath(header: string, prefix: string): string | null {
-  const path = header.split("\t", 1)[0]!;
+  const path = unquote(header.split("\t", 1)[0]!);
   if (path === "/dev/null") return null;
   return path.startsWith(prefix) ? path.slice(prefix.length) : path;
 }

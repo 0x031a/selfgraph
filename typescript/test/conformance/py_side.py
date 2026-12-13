@@ -5470,6 +5470,7 @@ async def code_change_impact(graph):
     ranges = {"s.py": [[3, 4], [9, 9], [11, 11]], "a.py": [[4, 5]]}
     return to_jsonable(
         {
+            "quoted": await g.code.change_impact('--- a/s.py\n+++ "b/caf\\303\\251 \\"x\\".py"\n@@ -1 +1 @@\n+z\n'),
             "diff": await g.code.change_impact(CHANGE_DIFF),
             "ranges": await g.code.change_impact(ranges, direction="out", max_depth=1, limit=1),
             "errors": [
