@@ -113,7 +113,9 @@ def test_cli_code_index_runs_once_watches_and_rejects_a_bad_limit(tmp_path, caps
     run(dispatch(g, build_parser().parse_args(["code", "index", str(root), "--language", "python"])))
     assert [f["status"] for f in json.loads(capsys.readouterr().out)["files"]] == ["added", "added"]
     watched = fresh_graph("code-watch")
-    lines = _code_watch(watched, build_parser().parse_args(["code", "index", str(root), "--watch", "0.01"]))
+    lines = _code_watch(
+        watched, build_parser().parse_args(["code", "index", "--watch", "--watch-interval", "0.01", str(root)])
+    )
     assert [run(anext(lines)) for _ in range(2)] == [
         "added a.py (1 added, 0 kept, 0 retired)",
         "added b.py (1 added, 0 kept, 0 retired)",

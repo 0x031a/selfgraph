@@ -786,7 +786,7 @@ def _seconds(value: str) -> float:
     except ValueError:
         seconds = math.nan
     if not seconds > 0 or math.isinf(seconds):
-        raise argparse.ArgumentTypeError(f"--watch expects a positive number of seconds, got {value!r}")
+        raise argparse.ArgumentTypeError(f"--watch-interval expects a positive number of seconds, got {value!r}")
     return seconds
 
 
@@ -838,11 +838,21 @@ def _changed_line(status: str, name: str, diff: SourceDiff | None) -> str:
     return f"{status} {name}{counts}"
 
 
+def _check_watch(args) -> None:
+    """Refuse --watch-interval without --watch.
+
+    @param args (argparse.Namespace): the parsed sync or code index command.
+    @return (None): returns when the flags agree; raises ValidationError otherwise.
+    """
+    if args.watch_interval is not None and not args.watch:
+        raise ValidationError("--watch-interval needs --watch", field="watch_interval")
+
+
 async def _watch(graph, args) -> AsyncIterator[str]:
     """Sync a folder, then poll it and sync each file whose mtime or size changed, yielding a line per change.
 
     @param graph (SelfGraph): the open graph.
-    @param args (argparse.Namespace): the parsed sync command; watch holds the seconds between polls.
+    @param args (argparse.Namespace): the parsed sync command; watch_interval holds the poll seconds or None.
     @return (AsyncIterator[str]): one line per source each sync added, updated, removed, or failed.
     """
     folder = Path(args.directory)
@@ -858,7 +868,7 @@ async def _watch(graph, args) -> AsyncIterator[str]:
                 result = await _sync_files(graph, args, folder, scan, changed)
             except Exception as exc:  # noqa: BLE001
                 logging.getLogger("selfgraph").warning("sync failed: %s", summarize_error(exc))
-                await asyncio.sleep(args.watch)
+                await asyncio.sleep(args.watch_interval or 2.0)
                 continue
             if seen is not None and any(source.status == "failed" for source in result.sources):
                 found = seen | found
@@ -868,7 +878,7 @@ async def _watch(graph, args) -> AsyncIterator[str]:
         if seen is not None and scan.unreadable:
             found = seen | found
         seen = found
-        await asyncio.sleep(args.watch)
+        await asyncio.sleep(args.watch_interval or 2.0)
 
 
 async def _sync(graph, args):
@@ -882,7 +892,8 @@ async def _sync(graph, args):
     folder = Path(args.directory)
     if not folder.is_dir():
         raise ValidationError(f"{args.directory!r} is not a directory", field="directory")
-    if args.watch is None:
+    _check_watch(args)
+    if not args.watch:
         scan = scan_folder(folder, [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS])
         result = await _sync_files(graph, args, folder, scan, scan.found.keys())
         return bounded_sync(to_jsonable(result), args.full_result)
@@ -948,7 +959,7 @@ async def _code_watch(graph, args) -> AsyncIterator[str]:
     """Index code, then poll its directories and index again when a file changes, yielding a line per changed file.
 
     @param graph (SelfGraph): the open graph.
-    @param args (argparse.Namespace): the parsed code index command; watch holds the seconds between polls.
+    @param args (argparse.Namespace): the parsed code index command; watch_interval holds the poll seconds or None.
     @return (AsyncIterator[str]): one line per file each run added, updated, or removed.
     """
     seen: dict[str, tuple[int, int]] | None = None
@@ -959,7 +970,7 @@ async def _code_watch(graph, args) -> AsyncIterator[str]:
                 if entry.status != "unchanged":
                     yield _changed_line(entry.status, entry.path, entry.source_diff)
             seen = found
-        await asyncio.sleep(args.watch)
+        await asyncio.sleep(args.watch_interval or 2.0)
 
 
 def _code_impact(graph, args):
@@ -1008,9 +1019,10 @@ async def _code_index(graph, args):
     @param args (argparse.Namespace): the parsed code index command.
     @return (CodeIndexResult | None): the result, or None with --watch.
     """
-    if args.watch is not None and any(remote_name(root) is not None for root in args.directories):
+    _check_watch(args)
+    if args.watch and any(remote_name(root) is not None for root in args.directories):
         raise ValidationError("watch requires local code roots", field="watch")
-    if args.watch is None:
+    if not args.watch:
         return _inserted(await graph.code.index(args.directories, **_code_options(args)))
     async for line in _code_watch(graph, args):
         print(line, flush=True)
@@ -1701,11 +1713,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sy.add_argument(
         "--watch",
-        nargs="?",
-        const=2.0,
+        action="store_true",
+        help="keep polling DIRECTORY and sync what changed, until interrupted",
+    )
+    sy.add_argument(
+        "--watch-interval",
         type=_seconds,
         metavar="SECONDS",
-        help="keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
+        help="seconds between --watch polls (default 2)",
     )
     sy.add_argument(
         "--full-result",
@@ -1743,11 +1758,14 @@ def build_parser() -> argparse.ArgumentParser:
         ci.add_argument(flag, dest=f"limit_{key}", type=int, metavar="N", help=f"{key} limit (default {default})")
     ci.add_argument(
         "--watch",
-        nargs="?",
-        const=2.0,
+        action="store_true",
+        help="keep polling the directories and index again when a file changes, until interrupted",
+    )
+    ci.add_argument(
+        "--watch-interval",
         type=_seconds,
         metavar="SECONDS",
-        help="keep polling the directories every SECONDS (default 2) and index again when a file changes",
+        help="seconds between --watch polls (default 2)",
     )
     ci.set_defaults(func=_code_index)
     cm = code.add_parser(
