@@ -105,12 +105,19 @@ const noControl = (label: string) =>
   });
 
 export interface Evidence {
+  /** The source the fact was read from. */
   source_id: string;
+  /** The source version the fact was read from. */
   source_version: string;
+  /** The chunk of that source version, when it was split. */
   chunk_id: string | null;
+  /** The text that states the fact. */
   quote: string | null;
+  /** Where the quote starts, in characters into the source text. */
   start_offset: number | null;
+  /** Where the quote ends, in characters into the source text. */
   end_offset: number | null;
+  /** How sure the extractor was, from 0 to 1. */
   confidence: number | null;
 }
 
@@ -125,97 +132,171 @@ export const EvidenceSchema = z.object({
 });
 
 export interface Entity {
+  /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** The deterministic id, type:name in slug form. */
   id: string;
+  /** The entity type, the schema's name when one matches. */
   type: string;
+  /** The display name. */
   name: string;
+  /** Other names the entity is known by. */
   aliases: string[];
+  /** Ids in other systems, by system name. */
   external_ids: Record<string, string>;
+  /** Stored properties, as JSON values. */
   properties: JsonObject;
+  /** How many distinct sources mention the entity. */
   source_count: number;
+  /** When the entity was first stored. */
   created_at: Date;
+  /** When the entity was last written. */
   updated_at: Date;
+  /** The last stored relevance score; null until maintenance decay runs. */
   relevance: number | null;
+  /** When relevance was stored. */
   relevance_at: Date | null;
+  /** True when stored only because a fact referenced it. */
   placeholder: boolean;
 }
 
 export interface Certification {
+  /** Who certified the relation. */
   by: string;
+  /** When the certification took effect. */
   at: Date;
+  /** When the certification ended; null while it is in force. */
   until: Date | null;
 }
 
 export interface Relation {
+  /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** The deterministic id, the same for every version. */
   id: string;
+  /** The version number, from 1. */
   revision: number;
+  /** The id of the entity the relation starts at. */
   from_entity: string;
+  /** The relation type in UPPER_SNAKE form. */
   type: string;
+  /** The id of the entity the relation ends at. */
   to_entity: string;
+  /** Stored properties, as JSON values. */
   properties: JsonObject;
+  /** When the fact became true in the world, if known. */
   event_time: Date | null;
+  /** When this version was stored. */
   created_at: Date;
+  /** True for the version in force now. */
   is_current: boolean;
+  /** How many distinct sources state the relation. */
   source_count: number;
+  /** When this version stopped being true; null while current. */
   invalidated_at: Date | null;
+  /** The version id that replaced this one. */
   invalidated_by: string | null;
+  /** When the retirement was written. */
   invalidated_known_at: Date | null;
+  /** The last stored relevance score; null until maintenance decay runs. */
   relevance: number | null;
+  /** When relevance was stored. */
   relevance_at: Date | null;
+  /** When the version was last certified as verified. */
   certified_at: Date | null;
+  /** Who last certified the version. */
   certified_by: string | null;
+  /** Every certification of this version, oldest first. */
   certifications: Certification[];
 }
 
 export interface Preference {
+  /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** The deterministic id, the same for every version. */
   id: string;
+  /** The version number, from 1. */
   revision: number;
+  /** The id of the subject's preference profile. */
   profile_id: string;
+  /** The id of the entity that holds the preference. */
   subject_entity: string;
+  /** preference or disinterest. */
   stance: Stance;
+  /** What the preference is about, such as database. */
   key: string;
+  /** The id of the entity preferred or not. */
   value_entity: string;
+  /** The id of an entity that scopes the preference, if any. */
   about_entity: string | null;
+  /** How strong the preference is, from 0 to 1. */
   strength: number | null;
+  /** Stored properties, as JSON values. */
   properties: JsonObject;
+  /** When the preference became true in the world, if known. */
   event_time: Date | null;
+  /** When this version was stored. */
   created_at: Date;
+  /** True for the version in force now. */
   is_current: boolean;
+  /** When this version stopped being true; null while current. */
   invalidated_at: Date | null;
+  /** The version id that replaced this one. */
   invalidated_by: string | null;
+  /** When the retirement was written. */
   invalidated_known_at: Date | null;
 }
 
 export interface DecisionStep {
+  /** The step's position in the trace, from 0. */
   order: number;
+  /** The id of the relation the step follows. */
   relation_id: string;
+  /** The id of the relation's start entity. */
   from_entity: string;
+  /** The id of the relation's end entity. */
   to_entity: string;
 }
 
 export interface DecisionTrace {
+  /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** The deterministic id, from the actor and title. */
   id: string;
+  /** The id of the entity that made the decision. */
   actor_entity: string | null;
+  /** A short name for the decision. */
   title: string;
+  /** What was decided. */
   summary: string | null;
+  /** Why it was decided. */
   rationale: string | null;
+  /** active, completed, or reversed. */
   status: Status;
+  /** The id of the entity the decision chose. */
   outcome_entity: string | null;
+  /** The ids of the entities it considered and passed over. */
   alternative_entities: string[];
+  /** The relations the reasoning followed, in order. */
   steps: DecisionStep[];
+  /** When the decision was made, if known. */
   event_time: Date | null;
+  /** When the decision was first stored. */
   created_at: Date;
+  /** When the decision was last written. */
   updated_at: Date;
 }
 
 export interface InsertWarning {
+  /** The warning code; docs/errors.md has a section for each. */
   code: string;
+  /** What happened, naming the ids involved. */
   message: string;
+  /** The source the warning is about, if any. */
   source_id: string | null;
+  /** The chunk the warning is about, if any. */
   chunk_id: string | null;
+  /** The merge record to pass to unmerge, for entity_merged. */
   merge_id: string | null;
 }
 
@@ -231,36 +312,61 @@ export function insertWarning(code: string, message: string): InsertWarning {
 }
 
 export interface MergeRewrite {
+  /** relation, preference, or decision. */
   kind: "relation" | "preference" | "decision";
+  /** The id of the record after the rewrite. */
   id: string;
+  /** The record before the merge. */
   original: JsonObject;
+  /** The record as the merge wrote it. */
   rewritten: JsonObject;
+  /** True when the rewritten id was already stored before the merge. */
   existed: boolean;
+  /** True when the relation became a self-loop and was dropped. */
   dropped: boolean;
+  /** The evidence of a dropped relation, kept so unmerge restores it. */
   evidence: Evidence[];
+  /** For each evidence row, the merges that carried it; empty when all were direct. */
   evidence_via: string[][];
 }
 
 export interface MergeRecord {
+  /** The merge id to pass to unmerge. */
   id: string;
+  /** The id of the entity that was kept. */
   survivor_id: string;
+  /** The id of the entity merged into it. */
   absorbed_id: string;
+  /** The absorbed entity's input, restored by unmerge. */
   absorbed: JsonObject;
+  /** Why the entities matched, such as alias. */
   reason: string;
+  /** How sure the resolver was, from 0 to 1. */
   confidence: number;
+  /** The first source that caused the merge. */
   source_id: string | null;
+  /** Every source that caused the merge. */
   source_ids: string[];
+  /** The aliases the merge added to the survivor. */
   added_aliases: string[];
+  /** The external id keys the merge added to the survivor. */
   added_external_ids: string[];
+  /** The property keys the merge added to the survivor. */
   added_properties: string[];
+  /** Each relation, preference, and decision the merge moved. */
   rewrites: MergeRewrite[];
+  /** When the merge was stored. */
   created_at: Date;
+  /** When the merge was undone; null while it is live. */
   reverted_at: Date | null;
 }
 
 export interface SourceDiff {
+  /** Relation ids both the old and new source text state. */
   kept: string[];
+  /** Relation ids only the new source text states. */
   added: string[];
+  /** Relation ids only older versions stated, now retired. */
   retired: string[];
 }
 
@@ -333,16 +439,27 @@ export interface GraphDiff {
 }
 
 export interface InsertResult {
+  /** The source the facts were read from, if any. */
   source_id: string | null;
+  /** The version of the source text this insert stored. */
   source_version: string | null;
+  /** When the insert ran. */
   created_at: Date;
+  /** The entities written. */
   entities: Entity[];
+  /** The relation versions written. */
   relations: Relation[];
+  /** The preference versions written. */
   preferences: Preference[];
+  /** The decision traces written. */
   decisions: DecisionTrace[];
+  /** What went wrong or was changed, with a code each. */
   warnings: InsertWarning[];
+  /** The entity merges entity resolution made. */
   merges: MergeRecord[];
+  /** The engine that ran, by capability, such as extraction. */
   tiers: Record<string, string>;
+  /** With replace_source, the relations kept, added, and retired. */
   source_diff: SourceDiff | null;
 }
 
