@@ -1813,13 +1813,13 @@ def _served_tools(read_only: bool, tools: str = "core", pinned: bool = False) ->
 
 
 def _unknown_tool(name: str, read_only: bool, tools: str, pinned: bool) -> ValidationError:
-    """The error for a tool the server does not serve, naming the served tool or larger profile that has it.
+    """The error for a tool the server does not serve, naming the served tool, larger profile, or flag that has it.
 
     @param name (str): the tool name the client called.
     @param read_only (bool): whether the server is read-only.
     @param tools (str): the server's tool profile.
     @param pinned (bool): whether the server keeps to its starting namespace.
-    @return (ValidationError): the invalid_argument error.
+    @return (ValidationError): the invalid_argument error, or tool_not_served when read-only or pinning hides it.
     """
 
     def serves(profile: str, tool: str) -> bool:
@@ -1835,6 +1835,23 @@ def _unknown_tool(name: str, read_only: bool, tools: str, pinned: bool) -> Valid
                 f"unknown tool {name!r}; the {profile} profile serves it: pass --tools {profile} "
                 f"(or SELFGRAPH_TOOLS={profile})",
                 field="tools",
+            )
+    if any(fn.__name__ == name for fn in TOOLS):
+        need = TOOL_PROFILES[max(TOOL_PROFILES.index(tools), _profile_rank(original))]
+        also = "" if need == tools else f" and with --tools {need} (or SELFGRAPH_TOOLS={need})"
+        if pinned and name in _NAMESPACE_ESCAPES:
+            return ValidationError(
+                f"tool {name!r} is not served: this server is pinned to its namespace; restart it with "
+                f"--no-pin-namespace (or SELFGRAPH_PIN_NAMESPACE=0){also} to switch",
+                code="tool_not_served",
+                field="pin_namespace",
+            )
+        if read_only:
+            return ValidationError(
+                f"tool {name!r} is not served: this server is read-only; restart it without --read-only "
+                f"(or SELFGRAPH_READ_ONLY){also} to write",
+                code="tool_not_served",
+                field="read_only",
             )
     return ValidationError(f"unknown tool {name!r}")
 
@@ -1897,7 +1914,7 @@ def _check_arguments(server: Any, name: str, hinted: set[str]) -> None:
 
 
 def _check_tool_name(server: Any, hinted: set[str], refuse: Callable[[str], ValidationError]) -> None:
-    """Answer an unknown tool with an invalid_argument error result, and keep hints and evidence per client session.
+    """Answer a tool this server does not serve with a coded error, and keep hints and evidence per session.
 
     @param server (Any): the MCP server holding the tools.
     @param hinted (set[str]): the codes seen by calls made without a client session.

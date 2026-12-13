@@ -440,6 +440,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "profile_required": lambda: _core_profile(
             monkeypatch, lambda: mcp_server.insert_text("x", source_id="s", replace_source=True)
         ),
+        "tool_not_served": lambda: _raise(mcp_server._unknown_tool("insert_text", True, "core", True)),
         "cypher_query_limit": lambda: g.run_cypher("RETURN 1 // " + " " * 65_536),
         "cypher_run_limit": lambda: g.run_cypher("UNWIND range(1, 2) AS i RETURN i", max_rows=1),
         "scan_too_large": lambda: g.maintenance.duplicate_entities(max_comparisons=1),

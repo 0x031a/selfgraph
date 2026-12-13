@@ -668,7 +668,7 @@ def llm_setting_errors():
 def mcp_read_only():
     """Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
 
-    @return (dict): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
+    @return (dict): each value's parsed setting or error, the sorted tool names, each remote root's outcome, and each hidden tool's refusal.
     """
 
     def parsed(parse, values):
@@ -702,6 +702,21 @@ def mcp_read_only():
         "profiles": [[profile, names(False, profile), names(True, profile)] for profile in TOOL_PROFILES],
         "pinned": [[profile, names(False, profile, True), names(True, profile, True)] for profile in TOOL_PROFILES],
         "profile_settings": parsed(_tool_profile, (None, "", " ALL ", "Write", "everything", "\u0131", 3)),
+        "refused": [
+            [err.code, err.field, str(err)]
+            for name in (
+                "insert_text",
+                "create_entity",
+                "use_namespace",
+                "run_cypher",
+                "upsert_facts",
+                "get_entity",
+                "nope",
+            )
+            for read_only in (False, True)
+            for pinned in (False, True)
+            for err in (mcp_server._unknown_tool(name, read_only, "core", pinned),)
+        ],
     }
 
 

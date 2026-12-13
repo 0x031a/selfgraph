@@ -112,6 +112,7 @@ import {
   isBlockedQuery,
   servedTools,
   TOOLS,
+  unknownTool,
 } from "../../src/mcp.js";
 import {
   EntityInput,
@@ -771,7 +772,7 @@ function mcpToolBounds(): Record<string, Record<string, Record<string, unknown>>
 /**
  * Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
  *
- * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[] }): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
+ * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[]; refused: unknown[] }): each value's parsed setting or error, the sorted tool names, each remote root's outcome, and each hidden tool's refusal.
  */
 function mcpReadOnly(): {
   settings: unknown[];
@@ -780,6 +781,7 @@ function mcpReadOnly(): {
   profiles: unknown[];
   pinned: unknown[];
   profile_settings: unknown[];
+  refused: unknown[];
 } {
   const parsed = <T>(parse: (value: T) => unknown, values: T[]) =>
     values.map((value) => {
@@ -826,6 +828,22 @@ function mcpReadOnly(): {
       "\u0131",
       3 as unknown as string,
     ]),
+    refused: [
+      "insert_text",
+      "create_entity",
+      "use_namespace",
+      "run_cypher",
+      "upsert_facts",
+      "get_entity",
+      "nope",
+    ].flatMap((name) =>
+      [false, true].flatMap((readOnly) =>
+        [false, true].map((pinned) => {
+          const err = unknownTool(name, readOnly, "core", pinned);
+          return [err.code, err.field ?? null, err.message];
+        }),
+      ),
+    ),
   };
 }
 

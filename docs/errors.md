@@ -185,6 +185,20 @@ a relation in `facts` cannot list `certifications`. A stricter `schema_mode`,
 or a `schema` on a server without one, is allowed. The SDK and CLI are not
 affected.
 
+#### `tool_not_served`
+
+This MCP server leaves the tool out on purpose: it is read-only, or it keeps
+every session in one namespace. Do not retry the call under another name; use
+the tools it lists, or ask the user to restart the server with the flag the
+message names.
+
+A [read-only](mcp.md#read-only-mode) server raises it with `field="read_only"`
+for a tool that writes, and a [pinned](mcp.md#pinning-the-namespace) one with
+`field="pin_namespace"` for `use_namespace` and `run_cypher`. When the tool also
+needs a larger `--tools` profile, the message names that profile next to the
+flag. A tool that only a larger `--tools` profile serves stays
+`invalid_argument` with `field="tools"`.
+
 #### `cypher_query_limit`
 
 Shorten the Cypher statement or reduce its delimiter nesting before trying again.

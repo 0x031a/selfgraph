@@ -1753,15 +1753,15 @@ export function servedTools(readOnly: boolean, tools = "core", pinned = false): 
 }
 
 /**
- * The error for a tool the server does not serve, naming the served tool or larger profile that has it.
+ * The error for a tool the server does not serve, naming the served tool, larger profile, or flag that has it.
  *
  * @param name (string): the tool name the client called.
  * @param readOnly (boolean): whether the server is read-only.
  * @param tools (string): the server's tool profile.
  * @param pinned (boolean): whether the server keeps to its starting namespace.
- * @return (ValidationError): the invalid_argument error.
+ * @return (ValidationError): the invalid_argument error, or tool_not_served when read-only or pinning hides it.
  */
-function unknownTool(name: string, readOnly: boolean, tools: string, pinned: boolean): ValidationError {
+export function unknownTool(name: string, readOnly: boolean, tools: string, pinned: boolean): ValidationError {
   const serves = (profile: string, tool: string) => servedTools(readOnly, profile, pinned).some((t) => t.name === tool);
   const original = name.replace("upsert_", "insert_");
   if (ALIASES.includes(name) && serves(tools, original)) {
@@ -1773,6 +1773,22 @@ function unknownTool(name: string, readOnly: boolean, tools: string, pinned: boo
       return new ValidationError(
         `unknown tool ${pyRepr(name)}; the ${profile} profile serves it: pass --tools ${profile} (or SELFGRAPH_TOOLS=${profile})`,
         { field: "tools" },
+      );
+    }
+  }
+  if (TOOLS.some((t) => t.name === name)) {
+    const need = profiles[Math.max(profiles.indexOf(tools), profileRank(original))];
+    const also = need === tools ? "" : ` and with --tools ${need} (or SELFGRAPH_TOOLS=${need})`;
+    if (pinned && NAMESPACE_ESCAPES.includes(name)) {
+      return new ValidationError(
+        `tool ${pyRepr(name)} is not served: this server is pinned to its namespace; restart it with --no-pin-namespace (or SELFGRAPH_PIN_NAMESPACE=0)${also} to switch`,
+        { code: "tool_not_served", field: "pin_namespace" },
+      );
+    }
+    if (readOnly) {
+      return new ValidationError(
+        `tool ${pyRepr(name)} is not served: this server is read-only; restart it without --read-only (or SELFGRAPH_READ_ONLY)${also} to write`,
+        { code: "tool_not_served", field: "read_only" },
       );
     }
   }
