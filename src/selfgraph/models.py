@@ -3,7 +3,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime, timezone
 from functools import cache
 from types import UnionType
-from typing import Annotated, Any, ClassVar, Generic, Literal, TypedDict, TypeVar, Union, get_args, get_origin
+from typing import Annotated, Any, ClassVar, Generic, Literal, TypedDict, TypeVar, Union, cast, get_args, get_origin
 
 from pydantic import (
     BaseModel,
@@ -30,6 +30,7 @@ from .ids import (
     _require_no_control,
     _require_unit,
     canonical_entity_id,
+    entity_id,
     normalize_rel_type,
     type_name,
 )
@@ -1011,13 +1012,35 @@ class CertificationInput(InputModel):
         return self
 
 
+class EntityRefInput(InputModel):
+    input_label: ClassVar[str] = "entity reference"
+
+    type: str
+    name: str
+
+
+def _entity_ref(value: Any) -> Any:
+    """Turn a {type, name} entity reference into its entity id, leaving any other value for the field to check.
+
+    @param value (Any): an entity id, a {type, name} mapping, or anything else.
+    @return (Any): the entity id the mapping names, else value unchanged.
+    """
+    if not isinstance(value, Mapping):
+        return value
+    ref = cast(EntityRefInput, as_input(EntityRefInput, value, "entity reference"))
+    return entity_id(ref.type, ref.name)
+
+
+EntityRef = Annotated[str, BeforeValidator(_entity_ref)]
+
+
 class RelationInput(InputModel):
     input_label: ClassVar[str] = "relation"
 
     id: str | None = None
-    from_entity: str
+    from_entity: EntityRef
     type: str
-    to_entity: str
+    to_entity: EntityRef
     properties: dict[str, JsonValue] = Field(default_factory=dict)
     event_time: FactsTime = None
     evidence: list[EvidenceInput] = Field(default_factory=list)
@@ -1049,11 +1072,11 @@ class PreferenceInput(InputModel):
     input_label: ClassVar[str] = "preference"
 
     id: str | None = None
-    subject_entity: str
+    subject_entity: EntityRef
     stance: Stance = "preference"
     key: str
-    value_entity: str
-    about_entity: str | None = None
+    value_entity: EntityRef
+    about_entity: EntityRef | None = None
     strength: StrictFloat | None = None
     properties: dict[str, JsonValue] = Field(default_factory=dict)
     event_time: FactsTime = None
@@ -1070,11 +1093,11 @@ class DecisionTraceInput(InputModel):
     id: str | None = None
     title: str
     steps: list[str] = Field(default_factory=list)
-    actor_entity: str | None = None
+    actor_entity: EntityRef | None = None
     summary: str | None = None
     rationale: str | None = None
-    outcome_entity: str | None = None
-    alternative_entities: list[str] = Field(default_factory=list)
+    outcome_entity: EntityRef | None = None
+    alternative_entities: list[EntityRef] = Field(default_factory=list)
     status: Status | None = None
     event_time: FactsTime = None
 

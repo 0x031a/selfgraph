@@ -22,7 +22,7 @@ from typing import Annotated, Any, Literal, get_args, get_type_hints
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
-from pydantic import BeforeValidator, Field, StrictBool, create_model
+from pydantic import BeforeValidator, Field, StrictBool, WithJsonSchema, create_model
 from pydantic import ValidationError as PydanticValidationError
 from pydantic_core import PydanticCustomError, core_schema
 
@@ -278,6 +278,102 @@ PageLimit = Annotated[int, Field(ge=1, le=MAX_PAGE_LIMIT), BeforeValidator(_safe
 Hops = Annotated[int, Field(ge=1, le=MAX_DEPTH), BeforeValidator(_safe_integer)]
 Fraction = Annotated[float, Field(ge=0, le=1), BeforeValidator(_json_number)]
 DUPLICATE_SCAN_PAIRS = 1_000_000
+
+
+def _described(kind: str, description: str, **extra: Any) -> dict[str, Any]:
+    """A described JSON schema. @param kind (str): type. @param description (str): text. @return (dict): schema."""
+    return {"type": kind, "description": description, **extra}
+
+
+def _items(description: str, required: list[str], **properties: dict[str, Any]) -> dict[str, Any]:
+    """A described list of closed objects. @param required (list[str]): needed keys. @return (dict): schema."""
+    item = {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+    return _described("array", description, items=item)
+
+
+def _ref(description: str) -> dict[str, Any]:
+    """An entity reference: an id or {type, name}. @param description (str): text. @return (dict): schema."""
+    named = {"type": "object", "properties": {"type": {"type": "string"}, "name": {"type": "string"}}}
+    by_name = {**named, "required": ["type", "name"], "additionalProperties": False}
+    return {"description": description, "anyOf": [{"type": "string"}, by_name]}
+
+
+_TEXT = {"type": "string"}
+_PROPS = _described("object", "JSON properties.")
+_WHEN = _described("string", "When it became true, ISO 8601.")
+FACTS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": "Facts to upsert. Reference an entity by id ('type:name') or by {type, name}, as in "
+    "{'type': 'Person', 'name': 'Ann'}, which resolves as an entity of that type and name in these facts would.",
+    "properties": {
+        "entities": _items(
+            "Entities.",
+            ["name"],
+            id=_described("string", "Entity id 'type:name'; omit to derive it from type and name."),
+            type=_described("string", "Entity type, such as Person; may be left out when id is given."),
+            name=_described("string", "Entity name."),
+            aliases=_described("array", "Other names of the entity.", items=_TEXT),
+            external_ids=_described("object", "Ids in other systems, by system.", additionalProperties=_TEXT),
+            properties=_PROPS,
+        ),
+        "relations": _items(
+            "Relations between entities.",
+            ["from_entity", "type", "to_entity"],
+            id=_described("string", "Relation id; omit to derive it."),
+            from_entity=_ref("Source entity."),
+            type=_described("string", "Relation type, such as WORKS_AT."),
+            to_entity=_ref("Target entity."),
+            properties=_PROPS,
+            event_time=_WHEN,
+            evidence=_items(
+                "Where the relation is stated.",
+                ["source_id"],
+                source_id=_described("string", "Source id."),
+                chunk_id=_described("string", "Chunk id in the source."),
+                quote=_described("string", "Quoted text."),
+                start_offset=_described("integer", "Start offset of the quote."),
+                end_offset=_described("integer", "End offset of the quote."),
+                confidence=_described("number", "Confidence from 0 to 1."),
+            ),
+            certifications=_items(
+                "Who vouched for the relation.",
+                ["by", "at"],
+                by=_described("string", "Who certified it."),
+                at=_described("string", "When, ISO 8601."),
+                until=_described("string", "Valid until, ISO 8601."),
+            ),
+        ),
+        "preferences": _items(
+            "Preferences an entity holds.",
+            ["subject_entity", "key", "value_entity"],
+            id=_described("string", "Preference id; omit to derive it."),
+            subject_entity=_ref("Who holds the preference."),
+            stance=_described("string", "preference or disinterest.", enum=list(get_args(Stance))),
+            key=_described("string", "What the preference is about, such as employer."),
+            value_entity=_ref("The preferred entity."),
+            about_entity=_ref("The entity the preference is about."),
+            strength=_described("number", "Strength from 0 to 1."),
+            properties=_PROPS,
+            event_time=_WHEN,
+        ),
+        "decisions": _items(
+            "Decision traces.",
+            ["title"],
+            id=_described("string", "Decision id; omit to derive it."),
+            title=_described("string", "Decision title."),
+            steps=_described("array", "Ids of the relations the decision followed.", items=_TEXT),
+            actor_entity=_ref("Who decided."),
+            summary=_described("string", "Summary."),
+            rationale=_described("string", "Why."),
+            outcome_entity=_ref("The chosen entity."),
+            alternative_entities=_described("array", "Entities not chosen.", items=_ref("An alternative.")),
+            status=_described("string", "active, completed or reversed.", enum=list(get_args(Status))),
+            event_time=_WHEN,
+        ),
+    },
+    "additionalProperties": False,
+}
+Facts = Annotated[dict, WithJsonSchema(FACTS_SCHEMA)]
 
 
 async def configure(settings: GraphSettings | None = None) -> None:
@@ -671,7 +767,7 @@ async def insert_text(
 
 
 async def insert_facts(
-    facts: dict,
+    facts: Facts,
     source_id: str | None = None,
     event_time: str | None = None,
     resolver: ResolverMode | None = None,

@@ -108,6 +108,7 @@ import {
   boundedSync,
   callTool,
   compact,
+  FACTS_SCHEMA,
   httpOptions,
   httpRefusal,
   isBlockedQuery,
@@ -1139,6 +1140,7 @@ export function schemaWarnings(): {
     profile_settings: unknown[];
   };
   mcp_tool_bounds: Record<string, Record<string, Record<string, unknown>>>;
+  mcp_facts_schema: Record<string, unknown>;
   iso_times: string[];
   relative_times: string[];
   intervals: Array<number | string>;
@@ -1413,6 +1415,7 @@ export function schemaWarnings(): {
     llm_task_settings: llmTaskSettings(),
     mcp_read_only: mcpReadOnly(),
     mcp_tool_bounds: mcpToolBounds(),
+    mcp_facts_schema: FACTS_SCHEMA,
     error_hints: HINTS,
     extraction_prompts: DEFAULT_PROMPTS,
     extraction_renders: [
@@ -2532,6 +2535,11 @@ const FACTS_TYPE_CASES: unknown[] = [
   { relations: [{ ...JOINED, event_time: "2021-01-01T00:00:00+05:60" }] },
   { preferences: [{ ...LIKES, event_time: "9999-12-31T23:59:59-05:00" }] },
   { entities: [{ type: "EntityEmbedding", name: "x" }] },
+  { relations: [{ ...JOINED, from_entity: { type: "Company" } }] },
+  { relations: [{ ...JOINED, from_entity: { type: "Company", name: "Acme", id: "x" } }] },
+  { relations: [{ ...JOINED, to_entity: { type: 1, name: "Jane" } }] },
+  { preferences: [{ ...LIKES, value_entity: { type: "Company", name: " " } }] },
+  { decisions: [{ title: "t", alternative_entities: [{ type: "a:b", name: "x" }] }] },
 ];
 
 export const TEXT =

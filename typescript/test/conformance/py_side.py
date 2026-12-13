@@ -1240,6 +1240,7 @@ def schema_warnings():
         "llm_task_settings": llm_task_settings(),
         "mcp_read_only": mcp_read_only(),
         "mcp_tool_bounds": mcp_tool_bounds(),
+        "mcp_facts_schema": mcp_server.FACTS_SCHEMA,
         "iso_times": iso_times(),
         "relative_times": relative_times(),
         "intervals": intervals(),
@@ -2390,6 +2391,11 @@ FACTS_TYPE_CASES = [
     {"relations": [{**_JOINED, "event_time": "2021-01-01T00:00:00+05:60"}]},
     {"preferences": [{**_LIKES, "event_time": "9999-12-31T23:59:59-05:00"}]},
     {"entities": [{"type": "EntityEmbedding", "name": "x"}]},
+    {"relations": [{**_JOINED, "from_entity": {"type": "Company"}}]},
+    {"relations": [{**_JOINED, "from_entity": {"type": "Company", "name": "Acme", "id": "x"}}]},
+    {"relations": [{**_JOINED, "to_entity": {"type": 1, "name": "Jane"}}]},
+    {"preferences": [{**_LIKES, "value_entity": {"type": "Company", "name": " "}}]},
+    {"decisions": [{"title": "t", "alternative_entities": [{"type": "a:b", "name": "x"}]}]},
 ]
 
 STATEMENT_QUERIES = [

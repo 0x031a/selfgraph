@@ -3211,6 +3211,41 @@ describe("property values", () => {
     );
   });
 
+  it("1317 resolves endpoints given by type and name like entities in the facts", async () => {
+    const g = open();
+    const ann = { type: "Human", name: " Ann " };
+    const acme = { type: "Company", name: "Acme" };
+    const res = await g.insert.facts(
+      {
+        entities: [
+          { type: "Person", name: "Ann" },
+          { type: "Company", name: "Acme" },
+          { type: "Company", name: "Initech" },
+        ],
+        relations: [{ from_entity: ann, type: "WORKS_AT", to_entity: acme }],
+        preferences: [{ subject_entity: ann, key: "employer", value_entity: acme, about_entity: acme }],
+        decisions: [
+          { title: "Join", actor_entity: ann, outcome_entity: acme, alternative_entities: ["company:initech"] },
+        ],
+      },
+      { schema: { entities: [{ name: "Person", aliases: ["Human"] }, { name: "Company" }] } },
+    );
+    expect([res.relations[0]!.from_entity, res.relations[0]!.to_entity]).toEqual(["person:ann", "company:acme"]);
+    const pref = res.preferences[0]!;
+    expect([pref.subject_entity, pref.value_entity, pref.about_entity]).toEqual([
+      "person:ann",
+      "company:acme",
+      "company:acme",
+    ]);
+    expect([res.decisions[0]!.actor_entity, res.decisions[0]!.outcome_entity]).toEqual(["person:ann", "company:acme"]);
+    const stored = { from_entity: { type: "Person", name: "ANN" }, type: "KNOWS", to_entity: acme };
+    expect((await g.insert.facts({ relations: [stored] })).relations[0]!.from_entity).toBe("person:ann");
+    const missing = { ...stored, from_entity: { type: "Person", name: "Zed" } };
+    await expect(g.insert.facts({ relations: [missing] })).rejects.toThrow(
+      /^relation endpoint not found \(from='person:zed'\); .* or \{type, name\}/,
+    );
+  });
+
   it("scores every entity past five thousand when seeding retrieval", async () => {
     const g = open();
     const fillers = Array.from({ length: 5100 }, (_, i) => ({

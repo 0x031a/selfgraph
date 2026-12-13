@@ -166,6 +166,99 @@ const newestFirst = z.boolean().default(true);
 const contradiction = z.enum(CONTRADICTION_MODES).nullish();
 const schemaMode = z.enum(SCHEMA_MODES).nullish();
 const evidence = z.array(z.record(z.string(), z.any())).nullish();
+type JsonSchema = Record<string, unknown>;
+
+/** A described JSON schema. @param kind (string): type. @param description (string): text. @return (JsonSchema): schema. */
+const described = (kind: string, description: string, extra: JsonSchema = {}): JsonSchema => ({
+  type: kind,
+  description,
+  ...extra,
+});
+
+/** A described list of closed objects. @param required (string[]): needed keys. @return (JsonSchema): schema. */
+const items = (description: string, required: string[], properties: JsonSchema): JsonSchema =>
+  described("array", description, {
+    items: { type: "object", properties, required, additionalProperties: false },
+  });
+
+/** An entity reference: an id or {type, name}. @param description (string): text. @return (JsonSchema): schema. */
+const ref = (description: string): JsonSchema => ({
+  description,
+  anyOf: [
+    { type: "string" },
+    {
+      type: "object",
+      properties: { type: { type: "string" }, name: { type: "string" } },
+      required: ["type", "name"],
+      additionalProperties: false,
+    },
+  ],
+});
+
+const TEXT = { type: "string" };
+const PROPS = described("object", "JSON properties.");
+const WHEN = described("string", "When it became true, ISO 8601.");
+export const FACTS_SCHEMA: JsonSchema = {
+  type: "object",
+  description:
+    "Facts to upsert. Reference an entity by id ('type:name') or by {type, name}, as in " +
+    "{'type': 'Person', 'name': 'Ann'}, which resolves as an entity of that type and name in these facts would.",
+  properties: {
+    entities: items("Entities.", ["name"], {
+      id: described("string", "Entity id 'type:name'; omit to derive it from type and name."),
+      type: described("string", "Entity type, such as Person; may be left out when id is given."),
+      name: described("string", "Entity name."),
+      aliases: described("array", "Other names of the entity.", { items: TEXT }),
+      external_ids: described("object", "Ids in other systems, by system.", { additionalProperties: TEXT }),
+      properties: PROPS,
+    }),
+    relations: items("Relations between entities.", ["from_entity", "type", "to_entity"], {
+      id: described("string", "Relation id; omit to derive it."),
+      from_entity: ref("Source entity."),
+      type: described("string", "Relation type, such as WORKS_AT."),
+      to_entity: ref("Target entity."),
+      properties: PROPS,
+      event_time: WHEN,
+      evidence: items("Where the relation is stated.", ["source_id"], {
+        source_id: described("string", "Source id."),
+        chunk_id: described("string", "Chunk id in the source."),
+        quote: described("string", "Quoted text."),
+        start_offset: described("integer", "Start offset of the quote."),
+        end_offset: described("integer", "End offset of the quote."),
+        confidence: described("number", "Confidence from 0 to 1."),
+      }),
+      certifications: items("Who vouched for the relation.", ["by", "at"], {
+        by: described("string", "Who certified it."),
+        at: described("string", "When, ISO 8601."),
+        until: described("string", "Valid until, ISO 8601."),
+      }),
+    }),
+    preferences: items("Preferences an entity holds.", ["subject_entity", "key", "value_entity"], {
+      id: described("string", "Preference id; omit to derive it."),
+      subject_entity: ref("Who holds the preference."),
+      stance: described("string", "preference or disinterest.", { enum: [...Stance.options] }),
+      key: described("string", "What the preference is about, such as employer."),
+      value_entity: ref("The preferred entity."),
+      about_entity: ref("The entity the preference is about."),
+      strength: described("number", "Strength from 0 to 1."),
+      properties: PROPS,
+      event_time: WHEN,
+    }),
+    decisions: items("Decision traces.", ["title"], {
+      id: described("string", "Decision id; omit to derive it."),
+      title: described("string", "Decision title."),
+      steps: described("array", "Ids of the relations the decision followed.", { items: TEXT }),
+      actor_entity: ref("Who decided."),
+      summary: described("string", "Summary."),
+      rationale: described("string", "Why."),
+      outcome_entity: ref("The chosen entity."),
+      alternative_entities: described("array", "Entities not chosen.", { items: ref("An alternative.") }),
+      status: described("string", "active, completed or reversed.", { enum: [...Status.options] }),
+      event_time: WHEN,
+    }),
+  },
+  additionalProperties: false,
+};
 const SCHEMA_ARGS =
   " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call." +
   " Below the admin tool profile, schema_mode cannot be looser than the server's, schema is refused when the server" +
@@ -580,7 +673,7 @@ export const TOOLS: Tool[] = [
       "citations, pass it with these facts to insert_text." +
       INSERT_REPLY,
     input: {
-      facts: z.record(z.string(), z.any()),
+      facts: z.record(z.string(), z.any()).meta(FACTS_SCHEMA),
       source_id: optStr,
       event_time: optStr,
       resolver,
