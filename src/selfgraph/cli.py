@@ -1297,7 +1297,10 @@ def build_parser() -> argparse.ArgumentParser:
     enable = llm.add_parser("enable", help="install the LLM extra and merge settings into existing agent entries")
     enable.add_argument("model", help="provider/model")
     enable.add_argument("agents", nargs="*", metavar="AGENT")
-    enable.add_argument("--api-key-env", default="SELFGRAPH_LLM_KEY", help="environment variable holding the key")
+    enable.add_argument(
+        "--api-key-env",
+        help="environment variable holding the key (default: the provider's own, such as OPENAI_API_KEY)",
+    )
     enable.add_argument("--global", dest="user", action="store_true")
     enable.add_argument("--dry-run", action="store_true")
     enable.set_defaults(func=None)
@@ -2329,9 +2332,11 @@ def _enable_llm(args: argparse.Namespace, settings: dict[str, str]) -> int:
     provider, separator, model = args.model.partition("/")
     if not provider or not separator or not model:
         raise ValidationError("model must be provider/model", field="model")
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.api_key_env):
+    if args.api_key_env is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.api_key_env):
         raise ValidationError("api_key_env must be an environment variable name", field="api_key_env")
-    settings = {**settings, "llm_provider": provider, "llm_model": model, "llm_api_key_env": args.api_key_env}
+    settings = {**settings, "llm_provider": provider, "llm_model": model}
+    if args.api_key_env is not None:
+        settings["llm_api_key_env"] = args.api_key_env
     command, server_args = server_command()
     changes = plan_install(
         args.agents,

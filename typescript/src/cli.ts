@@ -1824,20 +1824,23 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description("configure LLM extraction")
     .command("enable <model> [AGENT...]")
     .description("install the LLM extra and merge settings into existing agent entries")
-    .option("--api-key-env <name>", "environment variable holding the key", "SELFGRAPH_LLM_KEY")
+    .option(
+      "--api-key-env <name>",
+      "environment variable holding the key (default: the provider's own, such as OPENAI_API_KEY)",
+    )
     .option("--global", "write the user-level config")
     .option("--dry-run", "print what would change and write nothing")
     .action(async (model, agents: string[], o, cmd) => {
       const separator = model.indexOf("/");
       if (separator < 1 || separator === model.length - 1)
         throw new ValidationError("model must be provider/model", { field: "model" });
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(o.apiKeyEnv))
+      if (o.apiKeyEnv !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(o.apiKeyEnv))
         throw new ValidationError("api_key_env must be an environment variable name", { field: "api_key_env" });
       const settings = {
         ...givenSettings(cmd),
         llm_provider: model.slice(0, separator),
         llm_model: model.slice(separator + 1),
-        llm_api_key_env: o.apiKeyEnv,
+        ...(o.apiKeyEnv === undefined ? {} : { llm_api_key_env: o.apiKeyEnv }),
       };
       const changes = planInstall(agents, {
         user: o.global === true,

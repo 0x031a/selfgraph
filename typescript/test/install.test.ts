@@ -231,6 +231,16 @@ it("enables the LLM with a key reference and preserves it on rerun", () => {
   expect(JSON.parse(readFileSync(join(where.project, ".cursor/mcp.json"), "utf8")).mcpServers.selfgraph).toEqual(saved);
 });
 
+it("enables the LLM without a key variable so the provider's own one works", () => {
+  const where = dirs();
+  install(where, ["cursor", "--store", "kuzu", "--uri", "graph.kuzu"]);
+  const env = { ...NO_SETTINGS, HOME: where.home };
+  const preview = runCli(["llm", "enable", "openai/gpt-4o-mini", "cursor", "--dry-run"], { cwd: where.project, env });
+  expect(preview.code).toBe(0);
+  expect(preview.out).toContain('+        "SELFGRAPH_LLM_MODEL": "gpt-4o-mini"\n');
+  expect(preview.out).not.toContain("SELFGRAPH_LLM_API_KEY_ENV");
+});
+
 it("masks credentials in a dry-run diff", () => {
   const where = dirs();
   mkdirSync(join(where.project, ".cursor"));

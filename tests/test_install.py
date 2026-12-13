@@ -89,6 +89,19 @@ def test_llm_enable_installs_merges_and_references_the_key(capsys, dirs, monkeyp
     assert json.loads((project / ".cursor/mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == env
 
 
+def test_llm_enable_without_a_key_variable_leaves_the_providers_own(capsys, dirs, monkeypatch):
+    project, _ = dirs
+    assert install(capsys, "cursor", "--store", "kuzu", "--uri", "graph.kuzu")[0] == 0
+    monkeypatch.setattr("selfgraph.cli.install_llm", lambda: None)
+    assert main(["llm", "enable", "openai/gpt-4o-mini", "cursor"]) == 0
+    assert json.loads((project / ".cursor/mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
+        "SELFGRAPH_STORE": "kuzu",
+        "SELFGRAPH_URI": "graph.kuzu",
+        "SELFGRAPH_LLM_PROVIDER": "openai",
+        "SELFGRAPH_LLM_MODEL": "gpt-4o-mini",
+    }
+
+
 def test_dry_run_masks_existing_credentials(capsys, dirs):
     project, _ = dirs
     folder = project / ".cursor"

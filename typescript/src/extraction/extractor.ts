@@ -692,7 +692,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
     super();
     checkOptions("LLMExtractor", options, OPTION_KEYS);
     this.llm = typeof llm === "string" ? resolveLlm(llm) : llm;
-    this.models = extractionTasks(checkLlmTasks(options.llm_tasks), this.llm);
+    this.models = extractionTasks(checkLlmTasks(options.llm_tasks), this.llm, llm);
     this.options = {
       prompts: parseOrThrow(ExtractionPrompts.nullish(), options.prompts, "prompts"),
       instructions: parseOrThrow(ExtractionInstructions.nullish(), options.instructions, "instructions"),

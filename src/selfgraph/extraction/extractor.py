@@ -334,7 +334,7 @@ class LLMExtractor(_WarningSink):
         check_prompts(prompts)
         check_prompts(call_prompts)
         self._llm = resolve_llm(llm) if isinstance(llm, str) else llm
-        self._models = extraction_models(check_llm_tasks(llm_tasks), self._llm)
+        self._models = extraction_models(check_llm_tasks(llm_tasks), self._llm, llm)
         self._schema = schema
         self._source_id = source_id
         self._chunking = chunking

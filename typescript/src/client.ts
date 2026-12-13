@@ -26,7 +26,16 @@ import {
 } from "./internal/tracing.js";
 import { L_EVIDENCE } from "./labels.js";
 import { buildEmbedder, type EmbedderArg, type LLMArg, resolveLlm } from "./llm/index.js";
-import { checkLlmTasks, type LLMTasks, PASSES, resolvedPasses, taskCap, taskDefault, taskModel } from "./llm/tasks.js";
+import {
+  checkLlmTasks,
+  type LLMTasks,
+  PASSES,
+  resolvedPasses,
+  taskCap,
+  taskDefault,
+  taskLlm,
+  taskModel,
+} from "./llm/tasks.js";
 import { indexLint, inspect, scanEntities, scanRelations } from "./maintenance.js";
 import {
   type AnswerabilityReport,
@@ -269,8 +278,8 @@ export class SelfGraph {
     const sharedEmbedder = embedderArg != null && maxTier === "max" ? buildEmbedder(embedderArg) : null;
     const embedder = taskModel(tasks.seeds, maxTier, buildEmbedder, sharedEmbedder);
     const rerankEmbedder = taskModel(tasks.rerank, maxTier, buildEmbedder, sharedEmbedder);
-    const judgeLlm = taskModel(tasks.contradiction, maxTier, resolveLlm, llm);
-    const resolverLlm = taskModel(tasks.resolution, maxTier, resolveLlm, llm);
+    const judgeLlm = taskModel(tasks.contradiction, maxTier, (model) => taskLlm(model, options.llm), llm);
+    const resolverLlm = taskModel(tasks.resolution, maxTier, (model) => taskLlm(model, options.llm), llm);
     const reranker = options.reranker ?? null;
     if (reranker !== null && typeof (reranker as { score?: unknown }).score !== "function") {
       throw new ValidationError(`reranker must have a score method, got ${typeName(reranker)}`);
@@ -283,7 +292,7 @@ export class SelfGraph {
       extraction = llm !== null || PASSES.some((name) => tasks[name]?.enabled === true) ? "llm" : preset.extraction;
     }
     if (extraction !== null) extraction = clamp("extraction", extraction, maxTier);
-    const models = extraction === "llm" && extractor === null ? resolvedPasses(tasks, llm) : undefined;
+    const models = extraction === "llm" && extractor === null ? resolvedPasses(tasks, llm, options.llm) : undefined;
     if (extraction === "llm" && extractor !== null && llm === null && !Object.keys(tasks).length) {
       throw needsLlm("extraction 'llm'");
     }
