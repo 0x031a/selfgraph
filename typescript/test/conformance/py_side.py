@@ -5882,6 +5882,7 @@ async def snapshot_case(graph):
     """
     rows = await SelfGraph(store=graph.store, namespace=f"{graph.namespace}_export").export_snapshot()
     empty = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_snapshot")
+    entity = next(r for r in rows if r.get("label") == "Entity")
     bad = [
         {},
         [],
@@ -5891,6 +5892,11 @@ async def snapshot_case(graph):
         rows[:-1],
         [*rows[:-2], rows[-1]],
         [*rows[:-1], {"kind": "end", "nodes": True, "edges": 0}],
+        [
+            rows[0],
+            {**entity, "props": {**entity["props"], "created_at": "yesterday"}},
+            {"kind": "end", "nodes": 1, "edges": 0},
+        ],
     ]
     return {
         "rows": [[r["kind"], r.get("label", r.get("type")), r.get("from_label"), r.get("to_label")] for r in rows[1:]],

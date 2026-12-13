@@ -14,6 +14,7 @@ from selfgraph._serde import (
     L_SOURCE,
     L_SOURCE_VERSION,
     L_TOMBSTONE,
+    L_TRACE,
     LABELS,
 )
 from selfgraph.cli import build_parser, dispatch, main
@@ -155,6 +156,35 @@ def test_import_snapshot_refuses_a_cut_off_snapshot_before_writing():
         assert (err.value.code, err.value.field) == ("invalid_argument", "snapshot")
     assert run(back.export_snapshot())[1:] == [END]
     assert run(back.import_snapshot(rows)) == {"nodes": held[0] - 1, "edges": held[1]}
+
+
+def test_import_snapshot_refuses_a_row_a_read_would_reject_before_writing():
+    g, _ = _filled()
+    run(g.preferences.create("person:ann", "employer", "company:acme"))
+    run(g.decisions.create("Join Acme", steps=[ANN_ACME], actor_entity="person:ann"))
+    rows = run(g.export_snapshot())
+    back = _graph()
+    picks = [
+        next(i for i, r in enumerate(rows) if r.get("label") == L_ENTITY),
+        next(i for i, r in enumerate(rows) if r.get("label") == L_TRACE),
+        next(i for i, r in enumerate(rows) if r.get("type") == "WORKS_AT"),
+        next(i for i, r in enumerate(rows) if r.get("type") == "PREFERS"),
+    ]
+    for i in picks:
+        row = rows[i]
+        what = f"{row['label']} node" if row["kind"] == "node" else f"{row['type']} edge"
+        bad = [*rows[:i], {**row, "props": {**row["props"], "created_at": "yesterday"}}, *rows[i + 1 :]]
+        with pytest.raises(ValidationError) as err:
+            run(back.import_snapshot(bad))
+        assert (str(err.value), err.value.code, err.value.field) == (
+            f"snapshot row {i} holds a malformed {what} {row['props']['id']!r} that reads would reject; "
+            "nothing was written",
+            "invalid_argument",
+            "snapshot",
+        )
+    assert run(back.export_snapshot())[1:] == [END]
+    assert run(back.import_snapshot(rows))["edges"] == rows[-1]["edges"]
+    assert run(back.export_snapshot())[1:] == rows[1:]
 
 
 def test_cli_import_snapshot_fails_on_a_file_cut_at_a_line(capsys, tmp_path):

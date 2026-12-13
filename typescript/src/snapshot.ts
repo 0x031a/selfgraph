@@ -1,12 +1,32 @@
-import { ValidationError } from "./errors.js";
+import { StoreError, ValidationError } from "./errors.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
-import { L_EDGE_KEY, L_ENTITY, L_SCHEMA, L_WRITE_GENERATION, LABELS } from "./labels.js";
+import {
+  L_EDGE_KEY,
+  L_ENTITY,
+  L_EVIDENCE,
+  L_PROFILE,
+  L_SCHEMA,
+  L_SOURCE_VERSION,
+  L_TOMBSTONE,
+  L_TRACE,
+  L_WRITE_GENERATION,
+  LABELS,
+  preferenceStanceOf,
+} from "./labels.js";
 import * as ops from "./ops.js";
-import type { EdgeWrite, GraphPrimitives, NodeRow, Props } from "./protocols.js";
+import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "./protocols.js";
+import { decodeEntity, decodeEvidence, decodeSourceVersion, decodeTombstone, decodeTrace } from "./serde.js";
 import { typeName } from "./validate.js";
 
 const SNAPSHOT_VERSION = 1;
 const SNAPSHOT_LABELS = LABELS.filter((label) => label !== L_EDGE_KEY && label !== L_WRITE_GENERATION);
+const NODE_DECODERS: Readonly<Record<string, (props: Props) => unknown>> = {
+  [L_ENTITY]: decodeEntity,
+  [L_EVIDENCE]: decodeEvidence,
+  [L_SOURCE_VERSION]: decodeSourceVersion,
+  [L_TOMBSTONE]: decodeTombstone,
+  [L_TRACE]: (props) => decodeTrace(props, []),
+};
 
 export type SnapshotRow = Record<string, unknown>;
 
@@ -67,6 +87,47 @@ function validRow(row: unknown): boolean {
     typeof row.from_id === "string" &&
     typeof row.to_id === "string"
   );
+}
+
+/**
+ * The decoder a read applies to a node or edge row, or null for a row no typed read decodes.
+ *
+ * @param row (SnapshotRow): a node or edge row.
+ * @return (((row: SnapshotRow) => unknown) | null): the decoder, given the row.
+ */
+function rowDecoder(row: SnapshotRow): ((row: SnapshotRow) => unknown) | null {
+  if (row.kind === "node") {
+    const decode = NODE_DECODERS[row.label as string];
+    return decode ? (node) => decode(node.props as Props) : null;
+  }
+  const type = row.type as string;
+  if (row.from_label === L_ENTITY && row.to_label === L_ENTITY && ops.isRelationType(type)) {
+    return (edge) => ops.relationOf(edge as unknown as EdgeRow);
+  }
+  if (row.from_label === L_PROFILE && preferenceStanceOf(type)) {
+    return (edge) => ops.preferenceOf(edge as unknown as EdgeRow);
+  }
+  return null;
+}
+
+/**
+ * Decode a node or edge row the way a read decodes it, so a malformed row fails before anything is written.
+ *
+ * @param i (number): the row's index in the snapshot.
+ * @param row (SnapshotRow): a node or edge row.
+ * @return (void): throws ValidationError naming the row when a read would reject it.
+ */
+function checkDecodes(i: number, row: SnapshotRow): void {
+  try {
+    rowDecoder(row)?.(row);
+  } catch (err) {
+    if (!(err instanceof StoreError)) throw err;
+    const what = row.kind === "node" ? `${row.label} node` : `${row.type} edge`;
+    throw new ValidationError(
+      `snapshot row ${i} holds a malformed ${what} ${pyRepr((row.props as Props).id)} that reads would reject; nothing was written`,
+      { field: "snapshot" },
+    );
+  }
 }
 
 /**
@@ -131,6 +192,7 @@ export function checkSnapshot(rows: unknown): SnapshotRow[] {
         );
       }
     }
+    checkDecodes(i + 1, row);
   });
   return checked;
 }
