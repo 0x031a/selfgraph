@@ -26,6 +26,8 @@ near = await graph.neighbors("file:src/app.py", direction="out", depth=2)
 ```
 
 ```ts
+import { KuzuStore, SelfGraph } from "@hydradb/selfgraph";
+
 const graph = new SelfGraph(new KuzuStore("code.kuzu"), { namespace: "myapp" });
 const result = await graph.code.index("./myapp", { languages: ["typescript"] });
 ```
@@ -330,7 +332,10 @@ only deletes lines maps to the declaration around the place it deleted from.
 The walk then starts from all of them at once.
 
 ```python
+import subprocess
+
 result = await graph.code.change_impact({"src/stats.py": [(2, 2)]})
+diff_text = subprocess.run(["git", "diff"], capture_output=True, text=True, check=True).stdout
 result = await graph.code.change_impact(diff_text, max_depth=2)
 ```
 

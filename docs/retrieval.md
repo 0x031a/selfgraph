@@ -194,6 +194,7 @@ marked.
 ## Parameters
 
 ```python
+query = "who runs Acme"
 await graph.retrieve(
     query,               # or None with entity_ids
     entity_ids=None,     # start from these entities instead of a query
@@ -271,6 +272,7 @@ Ask the model to cite records as `[n]` or `[n, m]`, then check its answer:
 
 ```python
 result = await graph.retrieve("who runs Acme", numbered=True)
+answer = "Jane Doe runs Acme [1]."
 report = await graph.check_citations(answer, result)  # or check_citations(answer, result)
 ```
 
@@ -320,6 +322,11 @@ vector per text. SelfGraph ships no embedder. It stores each entity's vector in
 the graph so a new process does not embed the graph again.
 
 ```python
+from selfgraph import SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
+
+
 class MyEmbedder:
     async def embed(self, texts: list[str]) -> list[list[float]]:
         ...
@@ -357,6 +364,10 @@ before `budget_tokens` cuts them, so the best records survive a tight budget.
 | `embeddings` | Cosine similarity of the query and the record, by your `embedder=`. |
 
 ```python
+class MyReranker:
+    async def score(self, query: str, texts: list[str]) -> list[float]:
+        return [float(query.lower() in text.lower()) for text in texts]
+
 graph = SelfGraph(store=store, reranker=MyReranker())  # tiers["rerank"] is "custom"
 await graph.retrieve("where does Ann live", rerank="lexical")
 ```
@@ -731,6 +742,7 @@ empty namespace.
 ## Export as facts
 
 ```python
+other_graph = SelfGraph(SQLiteStore("copy.sqlite"))
 facts = await graph.export_facts()  # TypeScript: await graph.exportFacts()
 await other_graph.insert.facts(facts, placeholders=True)
 ```

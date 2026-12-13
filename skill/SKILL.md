@@ -64,6 +64,7 @@ With no LLM configured, extract the facts yourself instead of relying on the heu
 extractor: give entities real types, name the relations, and pass them with the text.
 
 ```python
+text = "Ann works at Acme."
 await graph.insert.text(text, source_id="note", facts={"entities": [...], "relations": [...]})
 ```
 

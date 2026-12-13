@@ -7,6 +7,11 @@ The default level is `balanced`. Its default tiers are free and deterministic.
 See the [naming glossary](naming.md) for level and tier names.
 
 ```python
+from selfgraph import LLMConfig, SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
+llm = LLMConfig(provider="anthropic", model="claude-sonnet-5-5")
+text = "Jane Doe works at Acme."
 graph = SelfGraph(store=store)                                # level="balanced"
 graph = SelfGraph(store=store, level="light")
 graph = SelfGraph(store=store, llm=llm, level="max")
