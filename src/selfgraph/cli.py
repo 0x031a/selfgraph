@@ -1265,6 +1265,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN, else a random one printed on "
         "stderr)",
     )
+    mcp.add_argument(
+        "--allowed-host",
+        action="append",
+        metavar="HOST",
+        help="on a loopback host, also accept this Host or Origin name, such as a reverse proxy's public name "
+        "(repeatable; default $SELFGRAPH_MCP_ALLOWED_HOSTS, comma-separated)",
+    )
     mcp.add_argument("--read-only", action="store_true", default=None, help=_READ_ONLY_HELP)
     mcp.add_argument("--pin-namespace", action=argparse.BooleanOptionalAction, default=None, help=_PIN_HELP)
     mcp.add_argument("--allow-remote-code", action="store_true", default=None, help=_REMOTE_CODE_HELP)
@@ -2461,7 +2468,14 @@ def main(argv: list[str] | None = None) -> int:
             given = {"maintenance_every": args.maintenance_every, "maintenance_prune": args.maintenance_prune}
             schedule = {key: value for key, value in given.items() if value is not None}
             if args.transport == "http":
-                run_http(settings, host=args.host, port=args.port, token=args.token, **schedule)
+                run_http(
+                    settings,
+                    host=args.host,
+                    port=args.port,
+                    token=args.token,
+                    allowed_hosts=args.allowed_host,
+                    **schedule,
+                )
             else:
                 run_stdio(settings, **schedule)
             return 0

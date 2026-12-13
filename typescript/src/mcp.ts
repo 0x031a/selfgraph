@@ -2027,6 +2027,42 @@ export interface HttpOptions extends MaintenanceOptions {
   host?: string;
   port?: number | string;
   token?: string | null;
+  allowedHosts?: string[] | null;
+}
+
+/**
+ * The names a loopback server accepts in Host and Origin besides loopback ones, such as a reverse proxy's.
+ *
+ * @param given (string[] | null | undefined): the names, or none to read SELFGRAPH_MCP_ALLOWED_HOSTS, a comma-separated list.
+ * @return (Set<string>): the names in lower case, without IPv6 brackets.
+ */
+export function allowedHosts(given?: string[] | null): Set<string> {
+  const names =
+    given ?? (process.env.SELFGRAPH_MCP_ALLOWED_HOSTS ?? "").split(",").filter((name) => pyStrip(name) !== "");
+  const allowed = new Set<string>();
+  for (const name of names) {
+    const bare = pyStrip(name).toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
+    if (!isIPv6(bare) && !/^[a-z0-9_.-]+$/.test(bare)) {
+      throw new ValidationError(
+        `allowed host ${pyRepr(name)} must be a host name or IP address without a scheme, port, or path, such as ` +
+          "graph.example.com",
+        { code: "invalid_setting", field: "allowed_hosts" },
+      );
+    }
+    allowed.add(bare);
+  }
+  return allowed;
+}
+
+/**
+ * Whether a Host or Origin host name is loopback or one of the allowed names.
+ *
+ * @param name (string | undefined): the name, with or without IPv6 brackets.
+ * @param allowed (ReadonlySet<string>): the allowed names from allowedHosts.
+ * @return (boolean): true when the name may reach a loopback server.
+ */
+function hostAllowed(name: string | undefined, allowed: ReadonlySet<string>): boolean {
+  return isLoopback(name) || allowed.has((name ?? "").toLowerCase().replace(/^\[/, "").replace(/\]$/, ""));
 }
 
 /**
@@ -2075,22 +2111,25 @@ export function httpOptions(options: HttpOptions): { host: string; port: number;
 }
 
 /**
- * Why the HTTP server refuses a request: a Host or Origin that is not loopback on a loopback server, or no token.
+ * Why the HTTP server refuses a request: a Host or Origin a loopback server does not accept, or no token.
  *
  * @param headers (IncomingHttpHeaders): the request headers.
  * @param loopback (boolean): whether the server is bound to a loopback host.
  * @param token (string | null): the bearer token the server needs, or null.
+ * @param allowed (ReadonlySet<string>): the names from --allowed-host or SELFGRAPH_MCP_ALLOWED_HOSTS.
  * @return ([number, string] | null): the status and message, or null to serve the request.
  */
 export function httpRefusal(
   headers: IncomingHttpHeaders,
   loopback: boolean,
   token: string | null,
+  allowed: ReadonlySet<string> = new Set(),
 ): [number, string] | null {
-  if (loopback && !isLoopback(headerHost(headers.host ?? "")))
-    return [403, "the Host header must name a loopback address"];
-  if (loopback && headers.origin !== undefined && !isLoopback(originHost(headers.origin)))
-    return [403, "the Origin header must name a loopback address"];
+  const proxied = "; behind a reverse proxy, pass its public name to --allowed-host (or SELFGRAPH_MCP_ALLOWED_HOSTS)";
+  if (loopback && !hostAllowed(headerHost(headers.host ?? ""), allowed))
+    return [403, `the Host header must name a loopback address${proxied}`];
+  if (loopback && headers.origin !== undefined && !hostAllowed(originHost(headers.origin), allowed))
+    return [403, `the Origin header must name a loopback address${proxied}`];
   const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
   const sent = digest(Buffer.from((headers.authorization ?? "").replace(/^bearer /i, "Bearer "), "latin1"));
   if (token !== null && !timingSafeEqual(sent, digest(Buffer.from(`Bearer ${token}`))))
@@ -2142,6 +2181,7 @@ interface HttpSession {
  * @param value (GraphSettings | null): the backend settings, or null to read the environment.
  * @param options (HttpOptions): the address to bind, default 127.0.0.1:8765, and the bearer token every request must send;
  *   with none and no SELFGRAPH_MCP_TOKEN on a loopback host, a random token is made and printed once on stderr;
+ *   allowedHosts are names a loopback server also accepts in Host and Origin, default SELFGRAPH_MCP_ALLOWED_HOSTS;
  *   maintenanceEvery and maintenancePrune as for runStdio.
  * @param limits (SessionLimits): how long a session may sit idle and how many may be open, as the Python server's mcp package sets them.
  * @return (Promise<{url: string; close(): Promise<void>}>): resolves once listening, with the endpoint and a close function.
@@ -2153,6 +2193,7 @@ export async function runHttp(
 ): Promise<{ url: string; close(): Promise<void> }> {
   const checked = checkSettings(value ?? settingsFromEnv());
   const { host, port, token: given } = httpOptions(options);
+  const allowed = allowedHosts(options.allowedHosts);
   const plan = maintenanceSchedule(checked, options);
   const [token, auth] = httpToken(given);
   const { StreamableHTTPServerTransport } = await loadOptional<{
@@ -2191,7 +2232,7 @@ export async function runHttp(
     });
   };
   const serve = async (req: IncomingMessage, res: ServerResponse) => {
-    const refusal = httpRefusal(req.headers, loopback, token);
+    const refusal = httpRefusal(req.headers, loopback, token, allowed);
     if (refusal !== null) {
       const [status, error] = refusal;
       process.stderr.write(

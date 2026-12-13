@@ -103,6 +103,7 @@ import {
 import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, SYMBOL_CLASS, upper } from "../../src/internal/unicode.js";
 import { modelShorthand } from "../../src/llm/index.js";
 import {
+  allowedHosts,
   boundedInsert,
   boundedSync,
   callTool,
@@ -3667,6 +3668,13 @@ const HTTP_REQUESTS: [Record<string, string>, boolean, string | null][] = [
   [{ host: "evil.example", authorization: "bearer t" }, false, "t"],
   [{ host: "localhost:1" }, true, "t"],
 ];
+const ALLOWED_REQUESTS: Record<string, string>[] = [
+  { host: "Graph.Example.com:443", origin: "https://graph.example.com" },
+  { host: "[FD00::1]:8443", origin: "http://[fd00::1]" },
+  { host: "graph.example.com.evil.example" },
+  { host: "graph.example.com", origin: "https://evil.example" },
+];
+const ALLOWED_NAMES = ["https://graph.example.com", "graph.example.com:443", "*", "", "10.0.0.5", "[::2]"];
 
 /**
  * Pass bad input (a stance, status, evidence shape, key, type, reference, or cursor) to resource methods.
@@ -3687,6 +3695,10 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
       HTTP_OPTIONS.map(([host, port]) => errorOf(async () => httpOptions({ host, port, token: "" }))),
     ),
     mcp_http_refusals: HTTP_REQUESTS.map(([headers, loopback, token]) => httpRefusal(headers, loopback, token)),
+    mcp_http_allowed: ALLOWED_REQUESTS.map((headers) =>
+      httpRefusal(headers, true, null, allowedHosts(["Graph.Example.com", "[fd00::1]"])),
+    ),
+    mcp_allowed_hosts: await Promise.all(ALLOWED_NAMES.map((name) => errorOf(async () => allowedHosts([name])))),
     proto_value_type: await errorOf(() =>
       graph.content.upsert_facts({
         entities: [{ type: "Person", name: "Proto", external_ids: JSON.parse('{"__proto__":1}') }],

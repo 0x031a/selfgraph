@@ -2100,30 +2100,70 @@ def _http_options(host: str, port: int | str, token: str | None) -> tuple[str, i
     return host, number, token
 
 
-def _http_refusal(headers: dict[str, str], loopback: bool, token: str | None) -> tuple[int, str] | None:
-    """Why the HTTP server refuses a request: a Host or Origin that is not loopback on a loopback server, or no token.
+def _allowed_hosts(given: list[str] | None) -> frozenset[str]:
+    """The names a loopback server accepts in Host and Origin besides loopback ones, such as a reverse proxy's.
+
+    @param given (list[str] | None): the names, or None to read SELFGRAPH_MCP_ALLOWED_HOSTS, a comma-separated list.
+    @return (frozenset[str]): the names in lower case, without IPv6 brackets.
+    """
+    if given is None:
+        given = [name for name in os.environ.get("SELFGRAPH_MCP_ALLOWED_HOSTS", "").split(",") if name.strip()]
+    allowed = set()
+    for name in given:
+        bare = name.strip().lower().removeprefix("[").removesuffix("]")
+        try:
+            ipaddress.IPv6Address(bare)
+        except ValueError:
+            if re.fullmatch(r"[a-z0-9_.-]+", bare) is None:
+                raise ValidationError(
+                    f"allowed host {name!r} must be a host name or IP address without a scheme, port, or path, such "
+                    "as graph.example.com",
+                    code="invalid_setting",
+                    field="allowed_hosts",
+                ) from None
+        allowed.add(bare)
+    return frozenset(allowed)
+
+
+def _host_allowed(name: str | None, allowed: frozenset[str]) -> bool:
+    """Whether a Host or Origin host name is loopback or one of the allowed names.
+
+    @param name (str | None): the name, with or without IPv6 brackets.
+    @param allowed (frozenset[str]): the allowed names from _allowed_hosts.
+    @return (bool): True when the name may reach a loopback server.
+    """
+    return _is_loopback(name) or (name or "").lower().removeprefix("[").removesuffix("]") in allowed
+
+
+def _http_refusal(
+    headers: dict[str, str], loopback: bool, token: str | None, allowed: frozenset[str] = frozenset()
+) -> tuple[int, str] | None:
+    """Why the HTTP server refuses a request: a Host or Origin a loopback server does not accept, or no token.
 
     @param headers (dict[str, str]): the request headers, keys in lower case.
     @param loopback (bool): whether the server is bound to a loopback host.
     @param token (str | None): the bearer token the server needs, or None.
+    @param allowed (frozenset[str]): the names from --allowed-host or SELFGRAPH_MCP_ALLOWED_HOSTS.
     @return (tuple[int, str] | None): the status and message, or None to serve the request.
     """
-    if loopback and not _is_loopback(_header_host(headers.get("host", ""))):
-        return 403, "the Host header must name a loopback address"
-    if loopback and "origin" in headers and not _is_loopback(urlsplit(headers["origin"]).hostname):
-        return 403, "the Origin header must name a loopback address"
+    proxied = "; behind a reverse proxy, pass its public name to --allowed-host (or SELFGRAPH_MCP_ALLOWED_HOSTS)"
+    if loopback and not _host_allowed(_header_host(headers.get("host", "")), allowed):
+        return 403, f"the Host header must name a loopback address{proxied}"
+    if loopback and "origin" in headers and not _host_allowed(urlsplit(headers["origin"]).hostname, allowed):
+        return 403, f"the Origin header must name a loopback address{proxied}"
     sent = re.sub(r"^bearer ", "Bearer ", headers.get("authorization", ""), flags=re.IGNORECASE).encode("latin-1")
     if token is not None and not hmac.compare_digest(sent, f"Bearer {token}".encode()):
         return 401, "a valid bearer token is required"
     return None
 
 
-def _guarded(app: Any, loopback: bool, token: str) -> Any:
+def _guarded(app: Any, loopback: bool, token: str, allowed: frozenset[str]) -> Any:
     """Wrap an ASGI app so each HTTP request passes the Host, Origin, and token checks first, logging each refusal.
 
     @param app (Any): the MCP ASGI app.
     @param loopback (bool): whether the server is bound to a loopback host.
     @param token (str): the bearer token the server needs.
+    @param allowed (frozenset[str]): the names from --allowed-host or SELFGRAPH_MCP_ALLOWED_HOSTS.
     @return (Any): the guarded ASGI app.
     """
     from starlette.responses import JSONResponse
@@ -2131,7 +2171,7 @@ def _guarded(app: Any, loopback: bool, token: str) -> Any:
     async def guarded(scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] == "http":
             headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
-            refusal = _http_refusal(headers, loopback, token)
+            refusal = _http_refusal(headers, loopback, token, allowed)
             if refusal is not None:
                 status, message = refusal
                 client = (scope.get("client") or ("unknown",))[0]
@@ -2168,7 +2208,12 @@ def _http_banner(host: str, port: int, token: str | None) -> tuple[str, str]:
 
 
 async def _serve_http(
-    settings: GraphSettings, host: str, port: int, token: str | None, schedule: tuple[float, dict[str, Any]] | None
+    settings: GraphSettings,
+    host: str,
+    port: int,
+    token: str | None,
+    allowed: frozenset[str],
+    schedule: tuple[float, dict[str, Any]] | None,
 ) -> None:
     """Serve the tools over streamable HTTP at /mcp until interrupted, announcing the endpoint once on stderr.
 
@@ -2176,6 +2221,7 @@ async def _serve_http(
     @param host (str): the address to bind.
     @param port (int): the port.
     @param token (str | None): the bearer token the server needs, or None to make one.
+    @param allowed (frozenset[str]): the names from --allowed-host or SELFGRAPH_MCP_ALLOWED_HOSTS.
     @param schedule (tuple[float, dict[str, Any]] | None): the background maintenance, or None.
     @return (None): nothing.
     """
@@ -2185,7 +2231,7 @@ async def _serve_http(
     token, line = _http_banner(host, port, token)
     await configure(settings)
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
-    app = _guarded(build_server().streamable_http_app(transport_security=security), _is_loopback(host), token)
+    app = _guarded(build_server().streamable_http_app(transport_security=security), _is_loopback(host), token, allowed)
     try:
         server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
         print(line, file=sys.stderr, flush=True)
@@ -2200,6 +2246,7 @@ def run_http(
     host: str = "127.0.0.1",
     port: int | str = 8765,
     token: str | None = None,
+    allowed_hosts: list[str] | None = None,
     maintenance_every: str | None = None,
     maintenance_prune: str | None = None,
 ) -> None:
@@ -2210,10 +2257,13 @@ def run_http(
     @param port (int | str): the port.
     @param token (str | None): the bearer token every request must send, or None to read SELFGRAPH_MCP_TOKEN; with
         neither on a loopback host, a random token is made and printed once on stderr.
+    @param allowed_hosts (list[str] | None): names a loopback server also accepts in Host and Origin, such as a
+        reverse proxy's public name, or None to read SELFGRAPH_MCP_ALLOWED_HOSTS.
     @param maintenance_every (str | None): as for run_stdio.
     @param maintenance_prune (str | None): as for run_stdio.
     """
     checked = check_settings(settings or settings_from_env())
     host, number, token = _http_options(host, port, token)
+    allowed = _allowed_hosts(allowed_hosts)
     schedule = _schedule(checked, maintenance_every, maintenance_prune)
-    asyncio.run(_serve_http(checked, host, number, token, schedule))
+    asyncio.run(_serve_http(checked, host, number, token, allowed, schedule))

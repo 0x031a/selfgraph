@@ -3063,6 +3063,13 @@ HTTP_REQUESTS = [
     ({"host": "evil.example", "authorization": "bearer t"}, False, "t"),
     ({"host": "localhost:1"}, True, "t"),
 ]
+ALLOWED_REQUESTS = [
+    {"host": "Graph.Example.com:443", "origin": "https://graph.example.com"},
+    {"host": "[FD00::1]:8443", "origin": "http://[fd00::1]"},
+    {"host": "graph.example.com.evil.example"},
+    {"host": "graph.example.com", "origin": "https://evil.example"},
+]
+ALLOWED_NAMES = ["https://graph.example.com", "graph.example.com:443", "*", "", "10.0.0.5", "[::2]"]
 
 
 async def choice_errors(graph):
@@ -3082,6 +3089,13 @@ async def choice_errors(graph):
             await error_of(asyncio.to_thread(mcp_server._http_options, host, port, "")) for host, port in HTTP_OPTIONS
         ],
         "mcp_http_refusals": [mcp_server._http_refusal(*case) for case in HTTP_REQUESTS],
+        "mcp_http_allowed": [
+            mcp_server._http_refusal(headers, True, None, mcp_server._allowed_hosts(["Graph.Example.com", "[fd00::1]"]))
+            for headers in ALLOWED_REQUESTS
+        ],
+        "mcp_allowed_hosts": [
+            await error_of(asyncio.to_thread(mcp_server._allowed_hosts, [name])) for name in ALLOWED_NAMES
+        ],
         "proto_value_type": await error_of(
             graph.insert.facts({"entities": [{"type": "Person", "name": "Proto", "external_ids": {"__proto__": 1}}]})
         ),
