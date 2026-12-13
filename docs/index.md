@@ -9,3 +9,6 @@ and needs no vector store. The Python and TypeScript SDKs share one graph format
    time-aware reads, superseding facts, and entity resolution.
 3. [Reference](reference/index.md) covers APIs, configuration, and result formats.
    [Maintainer notes](maintainers/retrieval.md) cover retrieval internals.
+
+Coming from 0.3.0? [Upgrading](upgrading.md) lists what to change, and the
+[changelog](../CHANGELOG.md) lists every change.
