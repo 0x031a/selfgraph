@@ -1930,11 +1930,15 @@ def build_server(name: str = "selfgraph"):
     read_only = _switch(settings.read_only)
     instructions = READ_ONLY_INSTRUCTIONS if read_only else INSTRUCTIONS
     server_class = _server_class()
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
     if "version" in inspect.signature(server_class).parameters:
         server = server_class(name, version=__version__, instructions=instructions, log_level="WARNING")
     else:
         server = server_class(name, instructions=instructions, log_level="WARNING")
         server._mcp_server.version = __version__
+    root.handlers[:] = handlers
+    root.setLevel(level)
     logging.getLogger("mcp").setLevel(logging.WARNING)
     options = inspect.signature(server.tool).parameters
     hinted: set[str] = set()

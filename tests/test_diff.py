@@ -51,6 +51,26 @@ def test_writes_within_one_clock_tick_order_by_when_they_ran(monkeypatch, first,
     assert sorted(r.id for r in run(g.diff(until)).relations_added) == sorted([older.id, newer.id])
 
 
+def test_a_graph_after_time_frozen_in_the_future_stamps_real_time(monkeypatch):
+    class Frozen(type):
+        def __instancecheck__(cls, value):
+            return isinstance(value, datetime)
+
+    class Clock(datetime, metaclass=Frozen):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2090, 1, 1, tzinfo=timezone.utc)
+
+    with monkeypatch.context() as frozen:
+        frozen.setattr(_serde, "datetime", Clock)
+        create_entities(fresh_graph("diff-frozen"), "Person:Ann")
+    g = fresh_graph("diff-thawed")
+    create_entities(g, "Person:Bob")
+    known = datetime.now(timezone.utc)
+    assert run(g.entities.get("person:bob")).created_at <= known
+    assert [s.id for s in run(g.retrieve("Bob", known_at=known)).seeds] == ["person:bob"]
+
+
 def test_diff_entities_empty_window_validation_and_namespace():
     g = fresh_graph("diff")
     start = instant()

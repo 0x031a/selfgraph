@@ -838,7 +838,9 @@ even within one clock tick, so a write made after a diff returns falls after tha
 diff's `until`, and passing `until` as the next `since` finds it. A write also falls
 after any time read from the clock before it: in TypeScript, where `Date` keeps
 only milliseconds, a write is stamped past the start of its millisecond, so a
-`Date` taken just before a write and passed as `since` still lists it.
+`Date` taken just before a write and passed as `since` still lists it. When the
+clock goes back more than a second, as when a test stops freezing time in the
+future, writes follow the clock again instead of the latest time handed out.
 
 | List | Holds | In the window when |
 |------|-------|--------------------|

@@ -136,15 +136,17 @@ export function fromIso(value: unknown): Date | null {
 }
 
 let lastNow = 0;
+const CLOCK_SLACK_MICROS = 1_000_000;
 
 /**
- * The current UTC time in microseconds, inside the wall clock's millisecond but past its start, and past the last one taken.
+ * The current UTC time in microseconds, inside the wall clock's millisecond but past its start, and past the last one taken unless the clock went back more than a second.
  *
  * @return (Date): the time, keeping its microseconds for exact re-encoding.
  */
 export function now(): Date {
   const wall = Date.now() * 1000;
   const fine = Math.floor((performance.timeOrigin + performance.now()) * 1000);
+  if (wall + CLOCK_SLACK_MICROS < lastNow) lastNow = 0;
   lastNow = Math.max(Math.min(Math.max(fine, wall + 1), wall + 999), lastNow + 1);
   const out = new Date(Math.floor(lastNow / 1000));
   MICROS.set(out, { time: out.getTime(), micro: out.getUTCMilliseconds() * 1000 + (lastNow % 1000) });

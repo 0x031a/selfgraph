@@ -200,7 +200,9 @@ runs. A SQLite or Kuzu file needs nothing running, and with `start_local` the lo
 HydraDB node starts on the first tool call.
 
 The server reports the installed SelfGraph version in its server info. The Python
-server logs only warnings and errors from the MCP SDK on stderr.
+server logs only warnings and errors from the MCP SDK on stderr. `build_server()` leaves
+the root logger's handlers and level as it found them, so an app that embeds the server
+keeps its own logging setup.
 
 **Schema and extraction.** `--schema` checks every insert tool against a
 [schema](schema.md#cli-and-mcp). The `get_schema` tool returns it
