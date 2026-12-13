@@ -594,6 +594,7 @@ class KuzuStore(AutoCommitStore):
         self._cache_key = key
         self._path = path
         self._read_only = _DATABASE_OPTIONS[key]["read_only"]
+        self._edge_keys = True
         self._db = db
         self._connect = partial(kuzu.Connection, db)
         try:
@@ -876,9 +877,10 @@ class KuzuStore(AutoCommitStore):
 
     async def initialize(self) -> None:
         """Create the node, relationship, and entity key tables if they do not exist, and index entities stored
-        before the key table; a read-only store writes nothing, so it does neither.
+        before the key table; a read-only store writes nothing, so it only checks whether its edge keys are there.
         """
         if self._read_only:
+            self._edge_keys = await self._edge_keys_done()
             return
         for stmt in _SCHEMA:
             await self._run(stmt)
@@ -898,12 +900,21 @@ class KuzuStore(AutoCommitStore):
             for ns in sorted({r["ns"] for r in page.rows}):
                 await self._merge_keys(ns, _readable(r for r in page.rows if r["ns"] == ns))
 
+    async def _edge_keys_done(self) -> bool:
+        """Tell whether the edge key table exists and holds the marker that every stored edge has its key.
+
+        @return (bool): True when edge keys can be trusted.
+        """
+        if "E" not in {r["name"] for r in (await self._run("CALL show_tables() RETURN name")).rows}:
+            return False
+        return bool((await self._run("MATCH (e:E {pk:$pk}) RETURN e.pk AS pk", {"pk": _EDGE_KEYS_DONE})).rows)
+
     async def _backfill_edge_keys(self) -> None:
         """Write the missing edge keys of edges stored before the key table once, then a marker so later opens skip it.
 
         @return (None): nothing.
         """
-        if (await self._run("MATCH (e:E {pk:$pk}) RETURN e.pk AS pk", {"pk": _EDGE_KEYS_DONE})).rows:
+        if await self._edge_keys_done():
             return
         await self._run(_BACKFILL_EDGE_KEYS, {"sep": "\x00"})
         await self._run("MERGE (e:E {pk:$pk}) SET e.src = $pk", {"pk": _EDGE_KEYS_DONE})
@@ -1279,13 +1290,19 @@ class KuzuStore(AutoCommitStore):
         return True
 
     async def _by_sid(self, ns: str, id: str) -> dict | None:
-        """Read an edge id's source node from the edge key table, so a by-id statement expands only that node.
+        """Read an edge id's source node from the edge key table, or by a scan on a read-only file stored before it.
 
         @param ns (str): namespace.
         @param id (str): edge id.
         @return (dict | None): the parameters of a _BY_SID statement, or None when no edge has that id.
         """
-        res = await self._run("MATCH (e:E {pk:$pk}) RETURN e.src AS src", {"pk": _pk(ns, id)})
+        if self._edge_keys:
+            res = await self._run("MATCH (e:E {pk:$pk}) RETURN e.src AS src", {"pk": _pk(ns, id)})
+        else:
+            res = await self._run(
+                "MATCH (a:N)-[r:R]->(:N) WHERE r.ns = $ns AND r.sid = $sid RETURN a.pk AS src LIMIT 1",
+                {"ns": ns, "sid": id},
+            )
         return {"ns": ns, "sid": id, "src": res.rows[0]["src"]} if res.rows else None
 
     async def get_current_edge(self, ns: str, id: str) -> dict | None:
