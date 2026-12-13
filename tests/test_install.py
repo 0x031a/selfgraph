@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from helpers import mcp_session, run
 
 from selfgraph import SelfGraph, _install
 from selfgraph.cli import check_server_store, main
@@ -348,6 +349,26 @@ def test_installed_instructions_name_only_the_tools_the_entry_serves(capsys, dir
     named = {word for text in texts for word in re.findall(r"`([a-z_]+)`", text)} & {fn.__name__ for fn in TOOLS}
     assert "retrieve" in named and named <= served
     assert not (project / ".claude/skills/selfgraph/typescript").exists()
+
+
+@pytest.mark.parametrize("profile", ["core", "write"])
+def test_memory_without_an_llm_saves_decisions_and_preferences_from_its_example(capsys, dirs, profile):
+    project, _ = dirs
+    assert install(capsys, "claude", "--tools", profile)[0] == 0
+    memory = (project / ".claude/skills/selfgraph/references/memory.md").read_text(encoding="utf-8")
+    assert "`tiers.extraction`" in memory and "`insert_facts`" in memory
+    [example] = re.findall(r"`(\{.*?\})`", memory)
+    facts = json.loads(example)
+    facts["entities"].append({"id": "tool:node.js", "type": "Tool", "name": "Node.js"})
+    facts["preferences"].append({"subject_entity": "person:ana", "key": "runtime", "value_entity": "tool:node.js"})
+    note = "We decided to use Postgres for billing because the team already runs it. Ana prefers short PR descriptions."
+    with mcp_session("memory-no-llm", tools=profile) as server:
+        assert run(server.insert_text(note, source_id="note:plain"))["tiers"]["extraction"] != "llm"
+        for saved in (
+            run(server.insert_text(note, source_id="note:billing-db", facts=facts)),
+            run(server.insert_facts(facts, source_id="note:billing-facts")),
+        ):
+            assert [saved["counts"]["preferences"], saved["counts"]["decisions"]] == [2, 1]
 
 
 def test_install_takes_and_keeps_tools_and_read_only(capsys, dirs):

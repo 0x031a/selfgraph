@@ -58,7 +58,10 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   name only tools and arguments the entry's server serves. With the core
   profile they tell the agent to save a changed fact as a correction, since
   retiring the old one with `replace_source` needs `--tools write` or larger;
-  with those profiles they name `replace_source`. For a read-only entry they say the server cannot save, and name
+  with those profiles they name `replace_source`. Since only an LLM turns a
+  summary into decisions and preferences, they tell the agent to write the facts
+  itself, with an example, once a reply's `tiers.extraction` is not `llm`, and
+  pass them as `facts` to `insert_text` or alone to `insert_facts`. For a read-only entry they say the server cannot save, and name
   no write tool and no `use_namespace`, which a read-only server leaves out
   unless started with `--no-pin-namespace`. The block sits between
   `<!-- >>> selfgraph memory >>> -->` markers; the rest of the file is kept as is.
