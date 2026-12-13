@@ -642,6 +642,7 @@ methods (`runCypher`) and options in a trailing object
 | `external_ids={"crm": "42"}` | `--external-id crm=42` | `external_ids` |
 | `properties={...}` | `--prop KEY=VALUE` | `properties` |
 | `entities.update(id, properties=, remove_properties=, aliases=, remove_aliases=)` | `entity update ID --prop`, `--remove-prop`, `--alias`, `--remove-alias` | `update_entity` same names |
+| `entities.get(id, as_of=, known_at=)`, also `relations`, `preferences`, `decisions` | `entity get ID --as-of T --known-at T`, also `relation`, `preference`, `decision` | `get_entity` `id`, `as_of`, `known_at`, also `get_relation`, `get_preference`, `get_decision` |
 | `entities.find(name, type=, fuzzy=, limit=)` | `entity find NAME --type T --fuzzy --limit N` | `find_entities` same names |
 | `entities.find(external_id={"crm": "42"})` | `entity find --external-id crm=42` | `find_entities` `external_id` |
 | `entities.evidence`, `merges`, `unmerge(merge_id)` | `entity evidence`, `merges`, `unmerge` | `entity_evidence`, `entity_merges`, `unmerge_entity` |

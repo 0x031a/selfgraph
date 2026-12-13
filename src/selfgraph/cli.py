@@ -1079,13 +1079,19 @@ def _id_command(sub: Any, resource: str, action: str, *, paged: bool = False, **
     p.add_argument("id")
     if paged:
         _add_list_paging(p)
+    if action == "get":
+        p.add_argument("--as-of", type=_time("as_of"), help=f"read it as of this time ({_ISO})")
+        p.add_argument(
+            "--known-at", type=_time("known_at"), help=f"read only what the graph held at this time ({_ISO})"
+        )
 
     async def run(graph, args):
         page = {"cursor": args.cursor, "limit": args.limit} if paged else {}
+        at = {"as_of": args.as_of, "known_at": args.known_at} if action == "get" else {}
         if (resource, action) == ("relations", "get"):
-            result = await current_relation(graph, args.id, _RETIRED_HINT)
+            result = await current_relation(graph, args.id, _RETIRED_HINT, **at)
         else:
-            result = await getattr(getattr(graph, resource), action)(args.id, **page)
+            result = await getattr(getattr(graph, resource), action)(args.id, **page, **at)
         if result is None and action == "get":
             if resource == "entities":
                 raise await _ops.missing_entity(graph.store, graph.namespace, args.id)

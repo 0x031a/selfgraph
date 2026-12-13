@@ -19,7 +19,16 @@ import * as ops from "../ops.js";
 import type { Redactor } from "../redact.js";
 import { aliasRefs, type ContradictionMode, canonicalRelationType, relationTypeForms } from "../schema.js";
 import { checkOptions, keysOf, parseTime, requireBool, requireList } from "../validate.js";
-import { PAGE_KEYS, type PageOptions, paginate, parseEvidence, Resource, VERSIONS_KEYS } from "./common.js";
+import {
+  GET_KEYS,
+  type GetOptions,
+  PAGE_KEYS,
+  type PageOptions,
+  paginate,
+  parseEvidence,
+  Resource,
+  VERSIONS_KEYS,
+} from "./common.js";
 
 export interface RelationCreateOptions {
   id?: string | null;
@@ -151,14 +160,19 @@ export class Relations extends Resource {
   }
 
   /**
-   * Fetch the current version of a relation.
+   * Fetch the current version of a relation, or the version valid at a point in time.
    *
    * @param id (string): the relation id.
+   * @param options (GetOptions): as_of, fetch the version valid then, as retrieve reads it; known_at, read only what the graph held at that time (alone, it also sets as_of).
    * @return (Relation | null): the current version, or null when the id is unknown, a contradiction retired it, or it is scheduled for later; versions and list({ include_invalidated: true }) still return a retired relation.
    */
-  async get(id: string): Promise<Relation | null> {
+  async get(id: string, options: GetOptions = {}): Promise<Relation | null> {
+    checkOptions("relations.get", options, GET_KEYS);
     ops.validateOwnId("relation", id);
-    return this.graph.read(async (store, ns) => ops.getRelationCurrent(store, ns, id, await ops.readAt(store, ns)));
+    const asOf = ops.parseAsOf(options.as_of, options.known_at);
+    return this.graph.read(async (store, ns) =>
+      ops.getRelationCurrent(store, ns, id, await ops.readAt(store, ns, asOf)),
+    );
   }
 
   /**

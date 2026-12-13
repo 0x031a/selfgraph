@@ -429,24 +429,28 @@ default 50) and `[cursor]`.
 | `update_entity` | `id`, `[name]`, `[type]`, `[aliases]`, `[external_ids]`, `[properties]`, `[remove_aliases]`, `[remove_properties]` |
 | `list_entities` | `[type]`, `[name]`, `[placeholder]` (true for placeholders only, false for the rest) |
 | `find_entities` | `[name]` or `[external_id]` (one `{system: id}` pair), `[type]`, `[fuzzy]`, `[limit]` (default 10) ([looking up entities](resolution.md#looking-up-entities)) |
-| `get_entity`, `delete_entity`, `entity_evidence`, `entity_merges` | `id` |
+| `get_entity` | `id`, `[as_of]`, `[known_at]` ([as of a point in time](retrieval.md#as-of-a-point-in-time)) |
+| `delete_entity`, `entity_evidence`, `entity_merges` | `id` |
 | `merge_entities` | `survivor_id`, `absorbed_id` ([merging by hand](resolution.md#merging-stored-entities-by-hand)) |
 | `unmerge_entity` | `merge_id` |
 | `retype_entity` | `id`, `type` ([changing one entity's type](resources.md#changing-an-entitys-type)) |
 | `create_relation` | `from_entity`, `type`, `to_entity`, `[id]`, `[properties]`, `[event_time]`, `[contradiction]`, `[evidence]` |
 | `update_relation` | `id`, `[set_properties]`, `[remove_properties]`, `[event_time]`, `[evidence]` |
 | `list_relations` | `[from_entity]`, `[type]`, `[to_entity]`, `[include_invalidated]`, `[valid_from]`, `[valid_to]`, `[valid_mode]` ([event-time range](retrieval.md#over-a-range-of-event-time)) |
-| `get_relation`, `delete_relation`, `relation_evidence`, `uncertify_relation` | `id` |
+| `get_relation` | `id`, `[as_of]`, `[known_at]` |
+| `delete_relation`, `relation_evidence`, `uncertify_relation` | `id` |
 | `certify_relation` | `id`, `by` |
 | `relation_versions`, `preference_versions` | `id`, `[newest_first]` (default true) |
 | `create_preference` | `subject_entity`, `key`, `value_entity`, `[stance]`, `[id]`, `[about_entity]`, `[strength]`, `[properties]`, `[event_time]` |
 | `update_preference` | `id`, `[strength]`, `[properties]`, `[remove_properties]`, `[event_time]`, `[clear]` |
 | `list_preferences` | `[subject_entity]`, `[key]`, `[stance]` |
-| `get_preference`, `delete_preference` | `id` |
+| `get_preference` | `id`, `[as_of]`, `[known_at]` |
+| `delete_preference` | `id` |
 | `create_decision` | `title`, `[steps]` (default `[]`), `[id]`, `[actor_entity]`, `[summary]`, `[rationale]`, `[outcome_entity]`, `[alternative_entities]`, `[status]`, `[event_time]` |
 | `update_decision` | `id`, `[title]`, `[steps]`, `[actor_entity]`, `[summary]`, `[rationale]`, `[outcome_entity]`, `[alternative_entities]`, `[status]`, `[event_time]`, `[clear]` |
 | `list_decisions` | `[actor_entity]`, `[status]` |
-| `get_decision`, `delete_decision` | `id` |
+| `get_decision` | `id`, `[as_of]`, `[known_at]` |
+| `delete_decision` | `id` |
 | `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]` (`bfs`, `dfs`, or `ppr`), `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[at_commit]` (a git commit, [reading at a commit](code.md#reading-at-a-commit)), `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]`, `[include_subgraph]` (default false; [result size](#result-size)) |
 | `check_citations` | `answer` ([citations](#citations)) |
 | `search` | `query`, `[types]`, `[kinds]` (`entity`, `passage`), `[k]` (default 20), `[seeds]`, `[rerank]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]` ([search](retrieval.md#search)) |

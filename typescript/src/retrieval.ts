@@ -1418,6 +1418,71 @@ async function collectDecisions(
 }
 
 /**
+ * List the entities visible at a point in time, reading the preferences only when one was stored later.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param entities (Entity[]): the entities to judge.
+ * @param asOf (AsOf): the valid time, and the time the graph knew it by.
+ * @return (Set<string>): the ids of the visible entities.
+ */
+async function visibleIds(
+  store: GraphPrimitives,
+  ns: string,
+  entities: Entity[],
+  asOf: ops.AsOf,
+): Promise<Set<string>> {
+  const late = entities.some(
+    (e) => epochMicros(e.created_at) > epochMicros(asOf.valid) || !ops.knownBy(e.created_at, asOf.known),
+  );
+  return visibleAt(store, ns, entities, asOf, late ? await ops.preferencesAsOf(store, ns, asOf) : []);
+}
+
+/**
+ * Return an entity as it stood at a point in time, by the rules retrieve reads entities with.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param entity (Entity): the entity as stored now.
+ * @param asOf (AsOf): the valid time, and the time the graph knew it by.
+ * @return (Entity | null): the entity with the properties it held then, or null when it was not visible then.
+ */
+export async function entityAt(
+  store: GraphPrimitives,
+  ns: string,
+  entity: Entity,
+  asOf: ops.AsOf,
+): Promise<Entity | null> {
+  if (!(await visibleIds(store, ns, [entity], asOf)).has(entity.id)) return null;
+  const [held] = await ops.entitiesAsOf(store, ns, [entity], asOf);
+  return held!;
+}
+
+/**
+ * Return a decision trace when retrieve would show it at a point in time.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param trace (DecisionTrace): the trace.
+ * @param asOf (AsOf): the valid time, and the time the graph knew it by.
+ * @return (DecisionTrace | null): the trace, or null when it took effect later or names an entity not visible then.
+ */
+export async function decisionAt(
+  store: GraphPrimitives,
+  ns: string,
+  trace: DecisionTrace,
+  asOf: ops.AsOf,
+): Promise<DecisionTrace | null> {
+  if (epochMicros(ops.effectiveTime(trace)) > epochMicros(asOf.valid) || !ops.knownBy(trace.created_at, asOf.known)) {
+    return null;
+  }
+  const known = new Map<string, Entity>();
+  await load(store, ns, known, decisionRefs(trace));
+  const visible = await visibleIds(store, ns, [...known.values()], asOf);
+  return decisionRefs(trace).every((r) => visible.has(r)) ? trace : null;
+}
+
+/**
  * Report whether a source version can supply passages: it exists, took effect by asOf, and was not replaced by a newer version of its source by then. With asOf.known, a version or replacement written later does not count.
  *
  * @param version (Props | undefined): the stored source version, or undefined when it is gone.

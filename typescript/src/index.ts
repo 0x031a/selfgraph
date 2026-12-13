@@ -201,6 +201,7 @@ export type {
   EntityFindOptions,
   EntityListOptions,
   EntityUpdateFields,
+  GetOptions,
   PreferenceCreateOptions,
   PreferenceListOptions,
   PreferenceUpdateOptions,

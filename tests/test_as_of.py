@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from helpers import cli, create_entities, employment_graph, fresh_graph, instant, mcp_session, run, utc, works_at
 
-from selfgraph import EntityInput, Extraction, StoreError, ValidationError, _ops
+from selfgraph import EntityInput, Extraction, NotFoundError, StoreError, ValidationError, _ops
 from selfgraph._ops import _retired
 from selfgraph._serde import from_iso
 from selfgraph.runtime import to_jsonable
@@ -558,3 +558,78 @@ def test_entity_property_edits_read_as_of_and_known_at():
     assert props(as_of=third, known_at=first) == {"title": "Engineer"}
     assert run(g.neighbors("human:ann", as_of=first)).start.properties == {"title": "Engineer"}
     assert run(g.search("Ann", as_of=second)).hits[0].entity.properties == {"title": "CTO"}
+
+
+def test_point_reads_take_as_of_and_known_at_like_retrieve(capsys):
+    g = fresh_graph("asof")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann", "properties": {"title": "Engineer"}}]}))
+    first = instant()
+    run(g.entities.update("person:ann", properties={"title": "CTO"}))
+    second = instant()
+    create_entities(g, "Person:Zed", "Company:Acme")
+    rel = run(g.relations.create("person:zed", "KNOWS", "company:acme", event_time=utc(2020)))
+    pref = run(g.preferences.create("person:ann", "likes", "company:acme", event_time=utc(2022)))
+    zed = run(
+        g.decisions.create("Hire", actor_entity="person:zed", outcome_entity="company:acme", event_time=utc(2020))
+    )
+    ann = run(g.decisions.create("Join", actor_entity="person:ann", event_time=utc(2020)))
+
+    assert run(g.entities.get("person:ann", as_of=first)).properties == {"title": "Engineer"}
+    assert run(g.entities.get("person:ann", as_of=second)).properties == {"title": "CTO"}
+    assert run(g.entities.get("person:ann", known_at=first)).properties == {"title": "Engineer"}
+    assert run(g.entities.get("person:ann", as_of=utc(2021))) is None
+    assert run(g.entities.get("person:ann", as_of=utc(2023))).properties == {"title": "Engineer"}
+    assert run(g.entities.get("person:zed", as_of=utc(2021))).id == "person:zed"
+    assert run(g.entities.get("person:zed", as_of=utc(2019))) is None
+    assert run(g.relations.get(rel.id, as_of=utc(2019))) is None
+    assert run(g.relations.get(rel.id, as_of=utc(2021))).id == rel.id
+    assert run(g.relations.get(rel.id, known_at=first)) is None
+    assert run(g.preferences.get(pref.id, as_of=utc(2021))) is None
+    assert run(g.preferences.get(pref.id, as_of=utc(2023))).id == pref.id
+    assert run(g.decisions.get(zed.id, as_of=utc(2021))).id == zed.id
+    assert run(g.decisions.get(zed.id, as_of=utc(2019))) is None
+    assert run(g.decisions.get(ann.id, as_of=utc(2021))) is None
+    assert run(g.decisions.get(ann.id, as_of=utc(2023))).id == ann.id
+    assert run(g.decisions.get(ann.id)).id == ann.id
+    with pytest.raises(ValidationError, match="invalid as_of"):
+        run(g.entities.get("person:ann", as_of="yesterday"))
+
+    out = cli(g, ["entity", "get", "person:ann", "--as-of", first.isoformat()], capsys)
+    assert out["properties"] == {"title": "Engineer"}
+    assert cli(g, ["relation", "get", rel.id, "--as-of", "2021-01-01"], capsys)["id"] == rel.id
+    run(g.close())
+    with mcp_session("asof-mcp") as srv:
+        run(srv.insert_facts({"entities": [{"type": "Person", "name": "Ann"}]}))
+        assert run(srv.get_entity("person:ann", as_of="2000-01-01")) is None
+        assert run(srv.get_entity("person:ann"))["id"] == "person:ann"
+        assert run(srv.get_relation(rel.id, as_of="2000-01-01")) is None
+
+
+def test_entity_and_decision_gets_without_times_skip_the_scheduled_read(monkeypatch):
+    g = fresh_graph("asof")
+    create_entities(g, "Person:Ann", "Company:Acme")
+    rel = run(g.relations.create("person:ann", "KNOWS", "company:acme", event_time=utc(2090)))
+    trace = run(g.decisions.create("Join", actor_entity="person:ann"))
+    calls = []
+    scheduled = _ops.scheduled_versions
+
+    async def spy(*args):
+        calls.append(args)
+        return await scheduled(*args)
+
+    monkeypatch.setattr(_ops, "scheduled_versions", spy)
+    assert run(g.entities.get("person:ann")).id == "person:ann"
+    assert run(g.decisions.get(trace.id)).id == trace.id
+    assert calls == []
+    assert run(g.relations.get(rel.id)) is None
+    assert len(calls) == 1
+
+
+def test_entity_get_before_it_existed_does_not_suggest_its_own_id(capsys):
+    g = fresh_graph("asof")
+    create_entities(g, "Person:Ann", "Person:Anne")
+    with pytest.raises(NotFoundError, match="; did you mean 'person:anne'\\?$"):
+        cli(g, ["entity", "get", "person:ann", "--as-of", "2000-01-01"], capsys)
+    with pytest.raises(NotFoundError, match="; did you mean 'person:ann'\\?$"):
+        cli(g, ["entity", "get", "person:anne", "--as-of", "2000-01-01"], capsys)
+    run(g.close())

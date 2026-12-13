@@ -13,7 +13,7 @@ import {
 } from "../models.js";
 import * as ops from "../ops.js";
 import { checkOptions, keysOf, parseTime, requireBool } from "../validate.js";
-import { paginate, Resource, VERSIONS_KEYS } from "./common.js";
+import { GET_KEYS, type GetOptions, paginate, Resource, VERSIONS_KEYS } from "./common.js";
 
 export interface PreferenceCreateOptions {
   id?: string | null;
@@ -106,9 +106,18 @@ export class Preferences extends Resource {
     return pref;
   }
 
-  async get(id: string): Promise<Preference | null> {
+  /**
+   * Look up the current version of a preference by its id, or the version valid at a point in time.
+   *
+   * @param id (string): the preference id.
+   * @param options (GetOptions): as_of, fetch the version valid then, as retrieve reads it; known_at, read only what the graph held at that time (alone, it also sets as_of).
+   * @return (Preference | null): the version, or null when there is none.
+   */
+  async get(id: string, options: GetOptions = {}): Promise<Preference | null> {
+    checkOptions("preferences.get", options, GET_KEYS);
     ops.validateOwnId("preference", id);
-    return this.graph.read(async (store, ns) => ops.getPreference(store, ns, id, await ops.readAt(store, ns)));
+    const asOf = ops.parseAsOf(options.as_of, options.known_at);
+    return this.graph.read(async (store, ns) => ops.getPreference(store, ns, id, await ops.readAt(store, ns, asOf)));
   }
 
   /**

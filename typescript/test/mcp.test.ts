@@ -950,6 +950,15 @@ describe("MCP tools over Kuzu", () => {
     expect(await mcpOk("get_entity", { id: "t:a" })).not.toBeNull();
   });
 
+  it("reads one entity or relation as of a time", async () => {
+    await configure({ namespace: "mcp_point_as_of" });
+    await mcpOk("insert_facts", { facts: A_KNOWS_B });
+    expect(await mcpOk("get_entity", { id: "t:a", as_of: "2000-01-01" })).toBeNull();
+    expect((await mcpOk("get_entity", { id: "t:a" })).id).toBe("t:a");
+    const [rel] = (await mcpOk<{ items: Array<{ id: string }> }>("list_relations", {})).items;
+    expect(await mcpOk("get_relation", { id: rel!.id, as_of: "2000-01-01" })).toBeNull();
+  });
+
   it("takes a resolver on insert and unmerges by id", async () => {
     await configure({ namespace: "mcp_resolution" });
     await mcpOk("insert_facts", { facts: { entities: [{ type: "Person", name: "Robert", aliases: ["Bob"] }] } });

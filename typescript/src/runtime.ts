@@ -69,6 +69,7 @@ import { invalidatedNote, readAt } from "./ops.js";
 import type { GraphStore } from "./protocols.js";
 import { redactor } from "./redact.js";
 import { requireResolver } from "./resolution.js";
+import type { GetOptions } from "./resources/common.js";
 import type { PruneOptions } from "./resources/maintenance.js";
 import { asSchema, type ParsedSchema, requireContradictionMode, requireSchemaMode, type Schema } from "./schema.js";
 import { parseAuth } from "./stores/bolt.js";
@@ -191,11 +192,17 @@ export async function namespaceListing(
  * @param graph (SelfGraph): the graph.
  * @param id (string): the relation id.
  * @param hint (string): how to read a retired relation on this surface, appended to the error.
- * @return (Relation | null): the current version, or null when the id has no version.
+ * @param at (GetOptions): as_of and known_at, to fetch the version valid then instead, never failing for a retired one.
+ * @return (Relation | null): the version, or null when the id has no version.
  */
-export async function currentRelation(graph: SelfGraph, id: string, hint: string): Promise<Relation | null> {
-  const rel = await graph.relations.get(id);
-  if (rel !== null) return rel;
+export async function currentRelation(
+  graph: SelfGraph,
+  id: string,
+  hint: string,
+  at: GetOptions = {},
+): Promise<Relation | null> {
+  const rel = await graph.relations.get(id, at);
+  if (rel !== null || at.as_of != null || at.known_at != null) return rel;
   let latest: Relation;
   try {
     [latest] = (await graph.relations.versions(id)) as [Relation];

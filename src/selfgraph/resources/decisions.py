@@ -9,6 +9,7 @@ from typing_extensions import Unpack
 from .. import _ops
 from ..ids import _canonical_id
 from ..models import DecisionTrace, DeleteResult, Page, Status, _NoOptions, check_options
+from ..retrieval import decision_at
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
 
 __all__ = ["Decisions"]
@@ -86,15 +87,27 @@ class Decisions(Resource):
             event_time=event_time,
         )
 
-    async def get(self, id: str, **options: Unpack[_NoOptions]) -> DecisionTrace | None:
-        """Look up a decision trace by its id.
+    async def get(
+        self,
+        id: str,
+        *,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
+        **options: Unpack[_NoOptions],
+    ) -> DecisionTrace | None:
+        """Look up a decision trace by its id, now or as retrieve shows it at a point in time.
 
         @param id (str): the decision id.
-        @return (DecisionTrace | None): the trace, or None when the id is unknown.
+        @param as_of (date | str | None): keep the trace only when it took effect by this time and every entity it
+            names was visible then, or None for now.
+        @param known_at (date | str | None): read only what the graph held at this time; alone, it also sets as_of.
+        @return (DecisionTrace | None): the trace, or None when the id is unknown or it was not visible at as_of.
         """
-        check_options("decisions.get", options, [])
+        check_options("decisions.get", options, ["as_of", "known_at"])
         _ops._validate_own_id("decision", id)
-        return await _ops.get_trace(await self._c._reader(), self._c.namespace, id)
+        at = _ops.parse_as_of(as_of, known_at)
+        trace = await _ops.get_trace(await self._c._reader(), self._c.namespace, id)
+        return trace if trace is None or at is None else await decision_at(self._c, trace, at)
 
     async def list(
         self,

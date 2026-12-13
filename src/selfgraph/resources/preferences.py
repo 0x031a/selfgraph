@@ -68,15 +68,25 @@ class Preferences(Resource):
         log_schema_warnings(found)
         return pref
 
-    async def get(self, id: str, **options: Unpack[_NoOptions]) -> Preference | None:
-        """Look up the current version of a preference by its id.
+    async def get(
+        self,
+        id: str,
+        *,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
+        **options: Unpack[_NoOptions],
+    ) -> Preference | None:
+        """Look up the current version of a preference by its id, or the version valid at a point in time.
 
         @param id (str): the preference id.
-        @return (Preference | None): the current version, or None when there is none.
+        @param as_of (date | str | None): fetch the version valid at this time, as retrieve reads it, or None for now.
+        @param known_at (date | str | None): read only what the graph held at this time; alone, it also sets as_of.
+        @return (Preference | None): the version, or None when there is none.
         """
-        check_options("preferences.get", options, [])
+        check_options("preferences.get", options, ["as_of", "known_at"])
         _ops._validate_own_id("preference", id)
-        return await _ops.get_preference(await self._c._reader(), self._c.namespace, id, await self._c._read_at())
+        at = await self._c._read_at(as_of, known_at)
+        return await _ops.get_preference(await self._c._reader(), self._c.namespace, id, at)
 
     async def list(
         self,

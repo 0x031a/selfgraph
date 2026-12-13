@@ -469,6 +469,17 @@ What follows from these rules:
 - A fact inserted today with a 2020 `event_time` shows, with its entities, from
   2020 on.
 
+`entities.get`, `relations.get`, `preferences.get`, and `decisions.get` take
+`as_of` and `known_at` too (TypeScript `get(id, { as_of, known_at })`, CLI
+`--as-of` and `--known-at`, MCP `as_of` and `known_at`) and read one record by
+these rules: an entity comes back with the properties stored then, and each
+returns `None` (`null`) when `retrieve` would not show it then.
+
+```python
+await graph.entities.get("person:ann", as_of="2020-01-01")   # None: stored later
+await graph.relations.get(rid, known_at="2024-06-01")        # the version the graph held then
+```
+
 ### Scheduled facts
 
 A relation, preference, or decision whose `event_time` is still to come is

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping
+from datetime import date
 from functools import partial
 from typing import Any, Literal, TypedDict, overload
 
@@ -24,6 +25,7 @@ from ..models import (
     _NoOptions,
     check_options,
 )
+from ..retrieval import entity_at
 from ..schema import alias_refs, canonical_entity_ref, canonical_entity_type
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
 
@@ -87,11 +89,29 @@ class Entities(Resource):
             schema_check=self._c._schema_check,
         )
 
-    async def get(self, id: str, **options: Unpack[_NoOptions]) -> Entity | None:
-        """Look up an entity by its id, a schema type alias prefix read as the type's name. Return None if absent."""
-        check_options("entities.get", options, [])
+    async def get(
+        self,
+        id: str,
+        *,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
+        **options: Unpack[_NoOptions],
+    ) -> Entity | None:
+        """Look up an entity by its id or a schema type alias, now or as it stood at a point in time.
+
+        Args:
+            id: the entity id.
+            as_of: read the entity as retrieve does at this valid time, with the properties stored then.
+            known_at: read only what the graph held at this time; alone, it also sets as_of.
+
+        Returns:
+            the entity, or None when it is absent or was not visible at as_of.
+        """
+        check_options("entities.get", options, ["as_of", "known_at"])
+        at = _ops.parse_as_of(as_of, known_at)
         reader, ns = await self._c._reader(), self._c.namespace
-        return await _ops.get_entity(reader, ns, (await alias_refs(reader, ns, [id], self._c.schema))[0])
+        entity = await _ops.get_entity(reader, ns, (await alias_refs(reader, ns, [id], self._c.schema))[0])
+        return entity if entity is None or at is None else await entity_at(self._c, entity, at)
 
     async def list(
         self,
