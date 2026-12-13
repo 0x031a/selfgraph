@@ -159,6 +159,17 @@ def test_query_credentials_stay_out_of_project_files(capsys, dirs):
         assert entry["env"]["SELFGRAPH_LLM_BASE_URL"] == url
 
 
+def test_install_writes_start_local_into_the_entry(capsys, dirs):
+    project, home = dirs
+    assert install(capsys, "claude", "codex", "--start-local")[0] == 0
+    entry = json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]
+    assert entry["env"] == {"SELFGRAPH_START_LOCAL": "1"}
+    assert '[mcp_servers.selfgraph.env]\nSELFGRAPH_START_LOCAL = "1"\n' in (project / ".codex/config.toml").read_text()
+    assert install(capsys, "claude", "--global", "--start-local")[0] == 0
+    entry = json.loads((home / ".claude.json").read_text())["mcpServers"]["selfgraph"]
+    assert entry["env"] == {"SELFGRAPH_START_LOCAL": "1"}
+
+
 def test_dry_run_masks_query_credentials(capsys, dirs):
     project, _ = dirs
     url = "https://llm.example/v1?api-version=1&sig=private-sig#access_token=private-token"

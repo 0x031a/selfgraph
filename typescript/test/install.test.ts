@@ -809,6 +809,18 @@ describe("selfgraph install", () => {
     expect(readdirSync(where.project)).toEqual([]);
   });
 
+  it("writes --start-local into the entry as SELFGRAPH_START_LOCAL=1", () => {
+    const where = dirs();
+    expect(install(where, ["claude", "codex", "--start-local"]).code).toBe(0);
+    const env = (path: string) =>
+      (json(path) as { mcpServers: { selfgraph: { env: unknown } } }).mcpServers.selfgraph.env;
+    expect(env(join(where.project, ".mcp.json"))).toEqual({ SELFGRAPH_START_LOCAL: "1" });
+    const toml = readFileSync(join(where.project, ".codex/config.toml"), "utf8");
+    expect(toml).toContain('[mcp_servers.selfgraph.env]\nSELFGRAPH_START_LOCAL = "1"\n');
+    expect(install(where, ["claude", "--global", "--start-local"]).code).toBe(0);
+    expect(env(join(where.home, ".claude.json"))).toEqual({ SELFGRAPH_START_LOCAL: "1" });
+  });
+
   it("merges with other servers, is idempotent, and removes only its own entry", () => {
     const where = dirs();
     mkdirSync(join(where.project, ".cursor"));

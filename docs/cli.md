@@ -177,7 +177,8 @@ instructions file.
 | `--force` | Overwrite Claude Code skill files you edited since install wrote them. Without it, a rerun keeps them. |
 
 The connection flags you pass go into the entry's `env` as `SELFGRAPH_*`
-variables. It prints one line per file, such as `claude: wrote .mcp.json`, and
+variables, and `--start-local` as `SELFGRAPH_START_LOCAL=1`. It prints one line
+per file, such as `claude: wrote .mcp.json`, and
 one per skill file it writes or keeps, then
 a reminder to restart or reload the agent. A file that does not parse fails
 with exit code 2 before any file is written. So does a file install would write or remove
