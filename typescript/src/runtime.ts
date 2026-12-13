@@ -111,6 +111,7 @@ export interface GraphSettings {
   llm_base_url: string | null;
   llm_timeout: number | string | null;
   llm_concurrency: number | string | null;
+  llm_max_tokens: number | string | null;
   schema: string | Schema | ParsedSchema | null;
   instructions: string | ExtractionInstructions | null;
   prompts: string | ExtractionPrompts | null;
@@ -141,6 +142,7 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   llm_base_url: null,
   llm_timeout: null,
   llm_concurrency: null,
+  llm_max_tokens: null,
   schema: null,
   instructions: null,
   prompts: null,
@@ -1349,22 +1351,43 @@ export function toolsSetting(value: string | null): string {
 }
 
 /**
+ * Parse a positive integer setting such as llm_concurrency.
+ *
+ * @param value (number | string | null): the setting, or null or empty when unset.
+ * @param field (string): the setting's name for the error.
+ * @return (number | null): the integer, or null when unset.
+ */
+function positiveInteger(value: number | string | null, field: string): number | null {
+  if (value === null || value === "") return null;
+  const text = typeof value === "string" ? pyStrip(value) : value;
+  const n = typeof text === "string" && /^\+?\d+$/.test(text) ? Number(text) : text;
+  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) {
+    throw new ValidationError(`${field} must be a positive integer, got ${pyRepr(value)}`, {
+      code: "invalid_setting",
+      field,
+    });
+  }
+  return n;
+}
+
+/**
  * Parse the LLM concurrency setting: how many chunks extract at once, a positive integer, default 4.
  *
  * @param value (number | string | null): the setting, or null for the default.
  * @return (number): the number of chunks.
  */
 export function llmConcurrency(value: number | string | null): number {
-  if (value === null || value === "") return LLM_DEFAULTS.concurrency;
-  const text = typeof value === "string" ? pyStrip(value) : value;
-  const n = typeof text === "string" && /^\+?\d+$/.test(text) ? Number(text) : text;
-  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) {
-    throw new ValidationError(`llm_concurrency must be a positive integer, got ${pyRepr(value)}`, {
-      code: "invalid_setting",
-      field: "llm_concurrency",
-    });
-  }
-  return n;
+  return positiveInteger(value, "llm_concurrency") ?? LLM_DEFAULTS.concurrency;
+}
+
+/**
+ * Parse the LLM max_tokens setting: the most output tokens per call, a positive integer.
+ *
+ * @param value (number | string | null): the setting, or null when unset.
+ * @return (number | null): the limit, or null for the default.
+ */
+export function llmMaxTokens(value: number | string | null): number | null {
+  return positiveInteger(value, "llm_max_tokens");
 }
 
 /**
@@ -1413,6 +1436,7 @@ export function buildLlm(settings: GraphSettings): ParsedLLMConfig | null {
     base_url: settings.llm_base_url,
     timeout: llmTimeout(settings.llm_timeout),
     concurrency: llmConcurrency(settings.llm_concurrency),
+    max_tokens: llmMaxTokens(settings.llm_max_tokens),
   });
 }
 
@@ -1466,6 +1490,7 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   if (settings.resolver != null) requireResolver(settings.resolver);
   llmTimeout(settings.llm_timeout);
   llmConcurrency(settings.llm_concurrency);
+  llmMaxTokens(settings.llm_max_tokens);
   const read_only = switchSetting(settings.read_only);
   const pin_namespace = pinnedNamespace(settings);
   const allow_remote_code = switchSetting(settings.allow_remote_code, "allow_remote_code");

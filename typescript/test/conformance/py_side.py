@@ -644,7 +644,14 @@ LLM_SETTING_CASES = [
 
 def llm_task_settings():
     result = [model_shorthand("openai/group/model").model_dump(include={"provider", "model"})]
-    for value in ('{"entities":{"enabled":false}}', '{"seeds":{"enabled":"false"}}', '{"unknown":{}}'):
+    for value in (
+        '{"entities":{"enabled":false}}',
+        '{"seeds":{"enabled":"false"}}',
+        '{"unknown":{}}',
+        '{"entities":{"max_tokens":4000}}',
+        '{"relations":{"max_tokens":0}}',
+        '{"seeds":{"max_tokens":5}}',
+    ):
         try:
             result.append(check_settings(GraphSettings(store="kuzu", llm_tasks=value)).llm_tasks)
         except ValidationError as exc:

@@ -22,6 +22,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from .errors import ValidationError
 from .ids import (
+    MAX_SAFE_INTEGER,
     _is_blank,
     _reject_proto_keys,
     _require_clean_json,
@@ -1302,6 +1303,7 @@ class SnapshotImport(BaseModel):
 
 LLM_TIMEOUT = 120.0
 LLM_CONCURRENCY = 4
+LLM_MAX_TOKENS = 8192
 _DIRECT_PROVIDERS = frozenset(
     ("anthropic", "openai", "gemini", "google", "mistral", "xai", "deepseek", "cohere", "perplexity")
 )
@@ -1354,6 +1356,7 @@ class LLMConfig(TopInputModel):
     max_retries: int = Field(default=3, ge=0)
     timeout: float | None = Field(default=LLM_TIMEOUT, gt=0)
     concurrency: int = Field(default=LLM_CONCURRENCY, ge=1)
+    max_tokens: int | None = Field(default=None, ge=1, le=MAX_SAFE_INTEGER, strict=True)
 
     @field_validator("api_key")
     @classmethod

@@ -49,7 +49,7 @@ export type Outcome = "created" | "updated" | "unchanged";
 export const DEFAULT_STANCE: Stance = "preference";
 export const DEFAULT_STATUS: Status = "completed";
 
-export const LLM_DEFAULTS = { temperature: 0, max_retries: 3, timeout: 120, concurrency: 4 } as const;
+export const LLM_DEFAULTS = { temperature: 0, max_retries: 3, timeout: 120, concurrency: 4, max_tokens: 8192 } as const;
 
 export const DateTimeInput = z.union([z.date(), z.string()]).transform((value, ctx) => {
   if (value instanceof Date) {
@@ -973,6 +973,7 @@ export const LLMConfig = z
     max_retries: z.number().int().min(0).default(LLM_DEFAULTS.max_retries),
     timeout: z.number().positive().nullable().default(LLM_DEFAULTS.timeout),
     concurrency: z.number().int().min(1).default(LLM_DEFAULTS.concurrency),
+    max_tokens: z.number().int().min(1).nullable().default(null),
   })
   .superRefine((config) => {
     requireMatchingPrefix(config.provider, config.model, config.base_url);

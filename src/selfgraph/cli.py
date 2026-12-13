@@ -1248,6 +1248,7 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
         ("--llm-base-url", {}),
         ("--llm-timeout", {"help": "seconds to wait for each LLM call (default 120)"}),
         ("--llm-concurrency", {"help": "chunks to extract at once, each running the enabled LLM passes (default 4)"}),
+        ("--llm-max-tokens", {"help": "most output tokens per LLM call (default 8192)"}),
         (
             "--schema",
             {
