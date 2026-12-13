@@ -14,6 +14,7 @@ import {
   L_SOURCE,
   L_SOURCE_VERSION,
   L_TOMBSTONE,
+  L_TRACE,
   LABELS,
 } from "../src/labels.js";
 import { toJsonable } from "../src/output.js";
@@ -243,6 +244,37 @@ function suite(spec: StoreSpec) {
     }
     expect((await back.exportSnapshot()).slice(1)).toEqual([END]);
     expect(await back.importSnapshot(rows)).toEqual({ nodes: nodes - 1, edges });
+  });
+
+  it("refuses a row a read would reject before writing", async () => {
+    const g = employer();
+    await fill(g);
+    await g.preferences.create("person:ann", "employer", "company:acme");
+    await g.decisions.create("Join Acme", { steps: [ANN_ACME], actor_entity: "person:ann" });
+    const rows = await g.exportSnapshot();
+    const back = employer();
+    const picks = [
+      rows.findIndex((r) => r.label === L_ENTITY),
+      rows.findIndex((r) => r.label === L_TRACE),
+      rows.findIndex((r) => r.type === "WORKS_AT"),
+      rows.findIndex((r) => r.type === "PREFERS"),
+    ];
+    for (const i of picks) {
+      const row = rows[i]!;
+      const props = row.props as { id: string };
+      const what = row.kind === "node" ? `${row.label} node` : `${row.type} edge`;
+      const bad = rows.with(i, { ...row, props: { ...props, created_at: "yesterday" } });
+      const thrown = await back.importSnapshot(bad).catch((e: unknown) => e);
+      const { code, field } = thrown as ValidationError;
+      expect([(thrown as Error).message, code, field]).toEqual([
+        `snapshot row ${i} holds a malformed ${what} '${props.id}' that reads would reject; nothing was written`,
+        "invalid_argument",
+        "snapshot",
+      ]);
+    }
+    expect((await back.exportSnapshot()).slice(1)).toEqual([END]);
+    expect((await back.importSnapshot(rows)).edges).toBe(rows.at(-1)!.edges);
+    expect((await back.exportSnapshot()).slice(1)).toEqual(rows.slice(1));
   });
 }
 

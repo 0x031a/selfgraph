@@ -6160,6 +6160,7 @@ async function exportRoundTrip(graph: SelfGraph): Promise<{ first: Extraction; s
 async function snapshotCase(graph: SelfGraph): Promise<Record<string, unknown>> {
   const rows = await new SelfGraph(graph.store, { namespace: `${graph.namespace}_export` }).exportSnapshot();
   const empty = new SelfGraph(graph.store, { namespace: `${graph.namespace}_snapshot` });
+  const entity = rows.find((r) => r.label === "Entity")!;
   const bad = [
     {},
     [],
@@ -6169,6 +6170,11 @@ async function snapshotCase(graph: SelfGraph): Promise<Record<string, unknown>> 
     rows.slice(0, -1),
     [...rows.slice(0, -2), rows.at(-1)],
     [...rows.slice(0, -1), { kind: "end", nodes: true, edges: 0 }],
+    [
+      rows[0],
+      { ...entity, props: { ...(entity.props as object), created_at: "yesterday" } },
+      { kind: "end", nodes: 1, edges: 0 },
+    ],
   ];
   const errors = [];
   for (const given of bad) errors.push(await errorOf(() => empty.importSnapshot(given as never)));

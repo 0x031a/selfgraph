@@ -1,15 +1,41 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import partial
 from typing import Any
 
 from . import _ops
-from ._serde import L_EDGE_KEY, L_ENTITY, L_SCHEMA, L_WRITE_GENERATION, LABELS
-from .errors import ValidationError
+from ._serde import (
+    EDGE_TYPES,
+    L_EDGE_KEY,
+    L_ENTITY,
+    L_EVIDENCE,
+    L_PROFILE,
+    L_SCHEMA,
+    L_SOURCE_VERSION,
+    L_TOMBSTONE,
+    L_TRACE,
+    L_WRITE_GENERATION,
+    LABELS,
+    decode_entity,
+    decode_evidence,
+    decode_source_version,
+    decode_tombstone,
+    decode_trace,
+    preference_stance_of,
+)
+from .errors import StoreError, ValidationError
 from .ids import type_name
 
 SNAPSHOT_VERSION = 1
 _SNAPSHOT_LABELS = tuple(label for label in LABELS if label not in (L_EDGE_KEY, L_WRITE_GENERATION))
+_NODE_DECODERS = {
+    L_ENTITY: decode_entity,
+    L_EVIDENCE: decode_evidence,
+    L_SOURCE_VERSION: decode_source_version,
+    L_TOMBSTONE: decode_tombstone,
+    L_TRACE: partial(decode_trace, steps=[]),
+}
 
 
 def _local(props: dict) -> dict:
@@ -74,6 +100,42 @@ def _valid_row(row: Any) -> bool:
     )
 
 
+def _row_decoder(row: dict) -> Callable[[dict], Any] | None:
+    """The decoder a read applies to a node or edge row, or None for a row no typed read decodes.
+
+    @param row (dict): a node or edge row.
+    @return (Callable[[dict], Any] | None): the decoder, given the node's props or the edge row.
+    """
+    if row["kind"] == "node":
+        decode = _NODE_DECODERS.get(row["label"])
+        return decode and (lambda node: decode(node["props"]))
+    if row["from_label"] == row["to_label"] == L_ENTITY and row["type"] not in EDGE_TYPES:
+        return _ops._relation_of
+    if row["from_label"] == L_PROFILE and preference_stance_of(row["type"]):
+        return _ops._preference_of
+    return None
+
+
+def _check_decodes(i: int, row: dict) -> None:
+    """Decode a node or edge row the way a read decodes it, so a malformed row fails before anything is written.
+
+    @param i (int): the row's index in the snapshot.
+    @param row (dict): a node or edge row.
+    @return (None): raises ValidationError naming the row when a read would reject it.
+    """
+    decode = _row_decoder(row)
+    try:
+        if decode is not None:
+            decode(row)
+    except StoreError:
+        what = f"{row['label']} node" if row["kind"] == "node" else f"{row['type']} edge"
+        raise ValidationError(
+            f"snapshot row {i} holds a malformed {what} {row['props'].get('id')!r} that reads would reject; "
+            "nothing was written",
+            field="snapshot",
+        ) from None
+
+
 def _check_end(rows: list | tuple) -> None:
     """Check that the snapshot closes with an end row whose counts match its node and edge rows.
 
@@ -126,6 +188,7 @@ def check_snapshot(rows: Any) -> list[dict[str, Any]]:
                     "is not a node row in the snapshot",
                     field="snapshot",
                 )
+        _check_decodes(i, row)
     return list(rows[1:-1])
 
 

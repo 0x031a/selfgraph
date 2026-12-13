@@ -712,7 +712,7 @@ export class SelfGraph {
   /**
    * Restore an exportSnapshot into this graph's namespace, which must hold no data.
    *
-   * Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or validated against the schema. The namespace may differ from the one the snapshot was exported from. The snapshot's stored schema is restored and adopted only when this graph has none. Rows cut off before the end row, or whose end row counts differ, throw ValidationError before anything is written.
+   * Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or validated against the schema. The namespace may differ from the one the snapshot was exported from. The snapshot's stored schema is restored and adopted only when this graph has none. Rows cut off before the end row, whose end row counts differ, or that a read would reject as malformed throw ValidationError before anything is written.
    *
    * @param rows (SnapshotRow[]): the rows exportSnapshot returned.
    * @return ({ nodes: number; edges: number }): the nodes and edges written.
