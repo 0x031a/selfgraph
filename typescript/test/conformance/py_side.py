@@ -110,6 +110,7 @@ from selfgraph.runtime import (
     _tool_profile,
     check_settings,
     code_roots,
+    cypher_etypes,
     dumps,
     misspelt_env,
     misspelt_env_text,
@@ -3134,6 +3135,11 @@ async def error_of(call):
     return "accepted"
 
 
+ETYPE_QUERY = (
+    "MATCH (a)-[r:R {etype: 'A'}]->(b), (b)-[s:R]->(c) WHERE s.etype = \"B\" AND r.etype in ['C', \"D\\\"x\", 'G]H'] "
+    "AND a.name = 'E' AND r.etype <> 'F' RETURN a"
+)
+
 HTTP_OPTIONS = [
     ("0.0.0.0", 8765),
     ("::", "8765"),
@@ -3183,6 +3189,7 @@ async def choice_errors(graph):
     return {
         "cypher_query_length": await error_of(graph.run_cypher("RETURN 1 // " + "é" * 32_768)),
         "cypher_keyword_boundary": {"blocked": mcp_server._is_blocked_query("RETURN 42SET")},
+        "cypher_etype_filters": cypher_etypes(ETYPE_QUERY),
         "mcp_http_options": [
             await error_of(asyncio.to_thread(mcp_server._http_options, host, port, "")) for host, port in HTTP_OPTIONS
         ],
