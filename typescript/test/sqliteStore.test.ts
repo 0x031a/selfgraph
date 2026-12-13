@@ -836,7 +836,7 @@ function expectIndexed(store: SQLiteStore, seen: Array<[string, readonly unknown
   }
 }
 
-describe("match_edges with an endpoint filter", () => {
+describe.skipIf(sqlite === undefined)("match_edges with an endpoint filter", () => {
   it("reads through the endpoint indexes, not the whole namespace", async () => {
     const store = new SQLiteStore(":memory:");
     const g = new SelfGraph(store, { namespace: "sq" });
