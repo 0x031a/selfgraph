@@ -200,6 +200,11 @@ node:
   `store_not_started` when neither is on `PATH`, `docker run` fails, the node
   does not answer, or another node on the port rejects the token. The node keeps
   running after the process exits; stop it like any other process or container.
+- A node killed without a clean shutdown (`docker kill`, an OOM kill, power
+  loss) leaves its write lease in `store/`, and a new node cannot take it over,
+  so it would fail every write. Whenever no node answers, SelfGraph first
+  deletes those leftover leases, so the next node, started by SelfGraph or by
+  hand, writes again with the graph intact.
 
 To use your own HydraDB server, pass its URI and token as below.
 

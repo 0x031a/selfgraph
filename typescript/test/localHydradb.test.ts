@@ -199,3 +199,22 @@ it.skipIf(process.platform === "win32")("fails at once with docker's error when 
   ]);
   expect(readFileSync(join(folder, "node.log"), "utf8")).toContain("Cannot connect to the Docker daemon.");
 });
+
+it("drops the write leases a killed node left when no node answers, and keeps its data", async () => {
+  const folder = defaultStorePath("hydradb");
+  nodeToken(folder);
+  const graph = join(folder, "store", "graph", "data", "namespaces", "default", "graphs", "default");
+  const lease = join(graph, "_writer_leases", "v2", "cell-0");
+  const data = join(graph, "cell-0", "wal", "1.sst");
+  for (const path of [lease, data]) {
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, "graph-node-0\nactive\n");
+  }
+  const server = createServer((socket) => socket.once("data", () => socket.end(Buffer.alloc(4))));
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  await ensureNode(folder, (server.address() as { port: number }).port);
+  server.close();
+  expect(existsSync(lease)).toBe(true);
+  await expect(ensureNode(folder, nodePort(folder))).rejects.toThrow(StoreError);
+  expect([existsSync(lease), existsSync(data)]).toEqual([false, true]);
+});
