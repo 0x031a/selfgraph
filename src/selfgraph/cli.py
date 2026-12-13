@@ -973,7 +973,7 @@ def _code_impact(graph, args):
         raise ValidationError("code impact takes an id, --diff, or --since, exactly one of them", field="id")
     options = {
         "direction": "out" if args.out else "in",
-        "types": args.type,
+        "types": _relation_types(args, "code impact"),
         "max_depth": args.depth,
         "limit": args.limit,
         "as_of": args.as_of,
@@ -1080,8 +1080,23 @@ def _window(a: argparse.Namespace) -> dict[str, Any]:
     return {"valid_from": a.valid_from, "valid_to": a.valid_to, "valid_mode": a.valid_mode}
 
 
+def _add_relation_type(p: argparse.ArgumentParser, text: str) -> None:
+    """Add --relation-type with this help text, and --type as its deprecated alias."""
+    p.add_argument("--relation-type", action="append", help=text)
+    p.add_argument("--type", action="append", help="deprecated alias of --relation-type")
+
+
+def _relation_types(a: argparse.Namespace, command: str) -> list[str] | None:
+    """Return the --relation-type values and those of its deprecated --type alias, warning when --type was given."""
+    if a.type:
+        print(
+            f"warning: {command} --type filters relation types and is deprecated; use --relation-type", file=sys.stderr
+        )
+    return (a.relation_type or []) + (a.type or []) or None
+
+
 def _add_walk(p: argparse.ArgumentParser) -> None:
-    """Add the flags a graph walk takes: --direction, --type, --as-of, --known-at, and --format.
+    """Add the flags a graph walk takes: --direction, --relation-type, --as-of, --known-at, and --format.
 
     @param p (argparse.ArgumentParser): the parser to add them to.
     @return (None): nothing.
@@ -1092,7 +1107,7 @@ def _add_walk(p: argparse.ArgumentParser) -> None:
         default="both",
         help="out follows relations the way they point, in against it, both either way (default both)",
     )
-    p.add_argument("--type", action="append", help="follow only relations of this type (repeatable)")
+    _add_relation_type(p, "follow only relations of this type (repeatable)")
     p.add_argument("--as-of", type=_time("as_of"), help=f"walk the graph as of this time ({_ISO})")
     p.add_argument("--known-at", type=_time("known_at"), help=f"walk only what the graph held at this time ({_ISO})")
     p.add_argument(
@@ -1497,7 +1512,7 @@ def build_parser() -> argparse.ArgumentParser:
                 a.id,
                 depth=a.depth,
                 direction=a.direction,
-                types=a.type,
+                types=_relation_types(a, "neighbors"),
                 limit=a.limit,
                 as_of=a.as_of,
                 known_at=a.known_at,
@@ -1521,7 +1536,7 @@ def build_parser() -> argparse.ArgumentParser:
                 a.to_id,
                 max_depth=a.max_depth,
                 direction=a.direction,
-                types=a.type,
+                types=_relation_types(a, "path"),
                 as_of=a.as_of,
                 known_at=a.known_at,
             ),
@@ -1760,7 +1775,7 @@ def build_parser() -> argparse.ArgumentParser:
     cm.add_argument("--since", metavar="REF", help="start from the declarations changed since REF: --diff REF...HEAD")
     cm.add_argument("--out", action="store_true", help="follow what it reaches instead of what reaches it")
     cm.add_argument("--depth", type=int, help="most hops (default: until nothing new is reached)")
-    cm.add_argument("--type", action="append", help="follow this relation type instead (repeatable)")
+    _add_relation_type(cm, "follow this relation type instead (repeatable)")
     cm.add_argument("--limit", type=int, default=500, help="most entities to return (default 500)")
     cm.add_argument("--as-of", type=_time("as_of"), help=f"walk the graph as of this time ({_ISO})")
     cm.add_argument("--known-at", type=_time("known_at"), help=f"walk only what the graph held at this time ({_ISO})")

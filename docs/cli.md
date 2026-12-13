@@ -242,7 +242,7 @@ See [Navigating the graph](retrieval.md#navigating-the-graph).
 
 ```bash
 selfgraph neighbors service:auth --direction in --depth 2
-selfgraph path person:ann company:globex --type WORKS_AT --type KNOWS
+selfgraph path person:ann company:globex --relation-type WORKS_AT --relation-type KNOWS
 selfgraph neighbors company:acme --depth 2 --format dot | dot -Tsvg > acme.svg
 ```
 
@@ -261,7 +261,7 @@ escape `\`, `"`, and line breaks with a backslash.
 | `--limit` | `neighbors` | 100 | Most entities to print. `truncated` is true when more were reachable. |
 | `--max-depth` | `path` | 4 | Most hops, 1 to 4. |
 | `--direction` | both | `both` | `out`, `in`, or `both`. |
-| `--type` | both | | Follow only relations of this type (repeatable). |
+| `--relation-type` | both | | Follow only relations of this type (repeatable). `--type` is a deprecated alias that prints a warning, since elsewhere `--type` names an entity type. |
 | `--as-of` | both | | Walk the graph at this time. |
 | `--known-at` | both | | Walk only what the graph held at this time. |
 | `--valid-from`, `--valid-to`, `--valid-mode` | `neighbors` | `overlaps` | Walk the relations valid over a range of event time instead. |
@@ -426,7 +426,7 @@ declarations the range changes. Give one of an id, `--diff`, or `--since`.
 | `--since REF` | | Short for `--diff REF...HEAD`. |
 | `--out` | | Follow what the entity reaches instead of what reaches it. |
 | `--depth N` | none | Most hops. Without it the walk goes on until nothing new is reached. |
-| `--type TYPE` | `CALLS`, `CONSTRUCTS` | Follow this relation type instead, repeatable. |
+| `--relation-type TYPE` | `CALLS`, `CONSTRUCTS` | Follow this relation type instead, repeatable. `--type` is a deprecated alias that prints a warning. |
 | `--limit N` | 500 | Most entities to print. `truncated` is true when more were reachable. |
 | `--as-of`, `--known-at` | now | Walk the graph as of a time, or only what it held then. |
 | `--at-commit SHA` | | Walk the graph as indexed at this git commit, or its nearest indexed ancestor. See [Reading at a commit](code.md#reading-at-a-commit). |
