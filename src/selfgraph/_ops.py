@@ -73,6 +73,7 @@ from .models import (
     Evidence,
     EvidenceInput,
     Extraction,
+    InsertResult,
     InsertWarning,
     NamespaceInfo,
     Preference,
@@ -659,6 +660,52 @@ def unique_by_id(items: Iterable[Any]) -> list[Any]:
     @return (list[Any]): the deduplicated items.
     """
     return list({item.id: item for item in items}.values())
+
+
+def stamp_outcomes(records: Iterable[Any], since: datetime) -> dict[str, int]:
+    """Mark each written record created, updated, or unchanged by whether this write, begun at since, stamped it.
+
+    @param records (Iterable[Any]): entities, relations, preferences, and decisions; anything else, and a record whose
+        outcome its write already set, is left alone.
+    @param since (datetime): the time the write began, before it stamped anything.
+    @return (dict[str, int]): how many records got each outcome.
+    """
+    counts: dict[str, int] = {"created": 0, "updated": 0, "unchanged": 0}
+    for record in records:
+        if not isinstance(record, Entity | Relation | Preference | DecisionTrace):
+            continue
+        stamps = (getattr(record, "updated_at", None), getattr(record, "invalidated_known_at", None))
+        if record.outcome is None:
+            if aware(record.created_at) >= since:
+                record.outcome = "created" if getattr(record, "revision", 1) == 1 else "updated"
+            elif any(aware(t) >= since for t in stamps if t is not None):
+                record.outcome = "updated"
+            else:
+                record.outcome = "unchanged"
+        counts[record.outcome] += 1
+    return counts
+
+
+def insert_outcomes(result: InsertResult, had: list[str], since: datetime) -> InsertResult:
+    """Stamp an insert's records with their outcomes, and the insert with its status and the counts of each.
+
+    @param result (InsertResult): the insert's result.
+    @param had (list[str]): the source's current versions before the insert, empty for none or no source.
+    @param since (datetime): the time the insert began, before it stamped anything.
+    @return (InsertResult): the result with status and outcomes.
+    """
+    kinds = ("entities", "relations", "preferences", "decisions")
+    outcomes = {kind: stamp_outcomes(getattr(result, kind), since) for kind in kinds}
+    moved = bool(result.merges) or (result.source_diff is not None and bool(result.source_diff.retired))
+    changed = moved or any(c["created"] + c["updated"] for c in outcomes.values())
+    new = not moved and all(c["updated"] + c["unchanged"] == 0 for c in outcomes.values())
+    if result.source_id is not None and not had:
+        status = "created"
+    elif not changed and (result.source_id is None or result.source_version in had):
+        status = "unchanged"
+    else:
+        status = "created" if result.source_id is None and new else "updated"
+    return result.model_copy(update={"status": status, "outcomes": outcomes})
 
 
 def _dedup_list(items: Iterable[str]) -> list[str]:
@@ -5266,7 +5313,7 @@ async def certify_relation(
     @param at (datetime): when it was certified.
     @param mode (str): the endpoint contradiction mode.
     @param caps (Mapping[str, RelationCap] | None): schema endpoint limits.
-    @return (Relation): the stored version after certification and settlement.
+    @return (Relation): the stored version after certification and settlement, updated when the mark changed.
     """
     _ids._require_str("relation id", rid)
     if by is not None and (not isinstance(by, str) or not by.strip()):
@@ -5303,6 +5350,8 @@ async def certify_relation(
         warnings = await _settle_uncertified(runner, ns, rel, caps, at, mode)
         log_schema_warnings(warnings)
         rel = _relation_of(await _newest_edge(runner, ns, rid, _is_relation_type))
+    if rows:
+        rel.outcome = "updated"
     return rel
 
 

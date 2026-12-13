@@ -1444,8 +1444,11 @@ class SelfGraph:
             found: list[InsertWarning] = []
             token = _WRITE_WARNINGS.set(found)
             try:
+                since = now()
                 result = await op(tx, self.namespace, *args, **kwargs)
-                for record in result if isinstance(result, list) else [result]:
+                records = result if isinstance(result, list) else [result]
+                _ops.stamp_outcomes(records, since)
+                for record in records:
                     if hasattr(record, "warnings"):
                         record.warnings.extend(w for w in found if w not in record.warnings)
                 return result
@@ -1608,7 +1611,6 @@ class SelfGraph:
         @return (InsertResult): the insert result.
         """
         await self._ensure_ready()
-        created_at = now()
         ns = self.namespace
         warnings = list(warnings or [])
         active_schema = schema if schema is not None else self._schema
@@ -1627,6 +1629,7 @@ class SelfGraph:
             used = {"extraction": extraction, **used}
 
         async def _apply(tx: Any) -> InsertResult:
+            created_at = now()
             _ops._require_datetime("event_time", default_event_time)
             if replace_source and source_id is not None:
                 await _ops.lock_keys(tx, ns, [source_node_id(source_id)])
@@ -1683,6 +1686,7 @@ class SelfGraph:
             source_version: str | None = None
             base_evidence = []
             prior = await _ops.source_targets(tx, ns, source_id) if replace_source and source_id else set()
+            had = await _ops.current_versions(tx, ns, source_id) if source_id is not None else []
             restates = False
             if restated and source_id is not None:
                 version = source_version_id(source_id, content_hash((parsed_text or "").encode("utf-8")))
@@ -1859,6 +1863,6 @@ class SelfGraph:
                 tiers=used,
                 source_diff=diff,
             )
-            return fold_bridges(result, bridged)
+            return _ops.insert_outcomes(fold_bridges(result, bridged), had, created_at)
 
         return await self._in_tx(_apply)

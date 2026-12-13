@@ -47,10 +47,12 @@ import {
   type DeleteResult,
   type Entity,
   type Evidence,
+  type InsertResult,
   type InsertWarning,
   insertWarning,
   type JsonObject,
   type NamespaceInfo,
+  type Outcome,
   type ParsedEntityInput,
   type ParsedEvidenceInput,
   type ParsedExtraction,
@@ -443,6 +445,62 @@ export const dedupList = (items: readonly string[]): string[] => [...new Set(ite
 export const uniqueById = <T extends { id: string }>(items: readonly T[]): T[] => [
   ...new Map(items.map((item) => [item.id, item] as const)).values(),
 ];
+
+/**
+ * Mark each written record created, updated, or unchanged by whether this write, begun at since, stamped it.
+ *
+ * @param records (readonly unknown[]): entities, relations, preferences, and decisions; anything else, and a record whose outcome its write already set, is left alone.
+ * @param since (Date): the time the write began, before it stamped anything.
+ * @return (Record<Outcome, number>): how many records got each outcome.
+ */
+export function stampOutcomes(records: readonly unknown[], since: Date): Record<Outcome, number> {
+  const counts: Record<Outcome, number> = { created: 0, updated: 0, unchanged: 0 };
+  const start = epochMicros(since);
+  for (const item of records) {
+    if (item === null || typeof item !== "object" || !("outcome" in item)) continue;
+    const record = item as {
+      outcome: Outcome | null;
+      created_at: Date;
+      updated_at?: Date;
+      invalidated_known_at?: Date | null;
+      revision?: number;
+    };
+    const stamps = [record.updated_at, record.invalidated_known_at];
+    if (record.outcome === null) {
+      if (epochMicros(record.created_at) >= start) {
+        record.outcome = (record.revision ?? 1) === 1 ? "created" : "updated";
+      } else if (stamps.some((t) => t != null && epochMicros(t) >= start)) {
+        record.outcome = "updated";
+      } else {
+        record.outcome = "unchanged";
+      }
+    }
+    counts[record.outcome] += 1;
+  }
+  return counts;
+}
+
+/**
+ * Stamp an insert's records with their outcomes, and the insert with its status and the counts of each.
+ *
+ * @param result (InsertResult): the insert's result.
+ * @param had (readonly string[]): the source's current versions before the insert, empty for none or no source.
+ * @param since (Date): the time the insert began, before it stamped anything.
+ * @return (InsertResult): the result with status and outcomes.
+ */
+export function insertOutcomes(result: InsertResult, had: readonly string[], since: Date): InsertResult {
+  const kinds = ["entities", "relations", "preferences", "decisions"] as const;
+  const outcomes = Object.fromEntries(kinds.map((kind) => [kind, stampOutcomes(result[kind], since)]));
+  const counts = Object.values(outcomes);
+  const moved = result.merges.length > 0 || (result.source_diff?.retired.length ?? 0) > 0;
+  const changed = moved || counts.some((c) => c.created + c.updated > 0);
+  const fresh = !moved && counts.every((c) => c.updated + c.unchanged === 0);
+  let status: Outcome;
+  if (result.source_id !== null && !had.length) status = "created";
+  else if (!changed && (result.source_id === null || had.includes(result.source_version ?? ""))) status = "unchanged";
+  else status = result.source_id === null && fresh ? "created" : "updated";
+  return { ...result, status, outcomes };
+}
 
 /**
  * Dedup an entity's aliases after cleaning each like a name, dropping blank ones and any equal to the name.
@@ -5635,6 +5693,7 @@ export async function certifyRelation(
     warnSchema(warnings);
     rel = (await newestRelation(runner, ns, rid))!;
   }
+  if (rows.length) rel.outcome = "updated";
   return rel;
 }
 

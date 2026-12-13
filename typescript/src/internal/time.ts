@@ -152,17 +152,38 @@ let lastNow = 0;
 const CLOCK_SLACK_MICROS = 1_000_000;
 
 /**
+ * The microsecond the next now() will take at least, without taking it.
+ *
+ * @return (number): microseconds since the epoch.
+ */
+function nextMicros(): number {
+  const wall = Date.now() * 1000;
+  const fine = Math.floor((performance.timeOrigin + performance.now()) * 1000);
+  const last = wall + CLOCK_SLACK_MICROS < lastNow ? 0 : lastNow;
+  return Math.max(Math.min(Math.max(fine, wall + 1), wall + 999), last + 1);
+}
+
+/**
  * The current UTC time in microseconds, inside the wall clock's millisecond but past its start, and past the last one taken unless the clock went back more than a second.
  *
  * @return (Date): the time, keeping its microseconds for exact re-encoding.
  */
 export function now(): Date {
-  const wall = Date.now() * 1000;
-  const fine = Math.floor((performance.timeOrigin + performance.now()) * 1000);
-  if (wall + CLOCK_SLACK_MICROS < lastNow) lastNow = 0;
-  lastNow = Math.max(Math.min(Math.max(fine, wall + 1), wall + 999), lastNow + 1);
+  lastNow = nextMicros();
   const out = new Date(Math.floor(lastNow / 1000));
   MICROS.set(out, { time: out.getTime(), micro: out.getUTCMilliseconds() * 1000 + (lastNow % 1000) });
+  return out;
+}
+
+/**
+ * The earliest time the next now() can return, without moving the clock, so a write can mark its start.
+ *
+ * @return (Date): the time, keeping its microseconds.
+ */
+export function upcoming(): Date {
+  const micros = nextMicros();
+  const out = new Date(Math.floor(micros / 1000));
+  MICROS.set(out, { time: out.getTime(), micro: out.getUTCMilliseconds() * 1000 + (micros % 1000) });
   return out;
 }
 

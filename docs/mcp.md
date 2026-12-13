@@ -495,7 +495,8 @@ the most data return a bounded result by default.
   and `retired` their first 50 ids. `warnings` holds the first warning of each
   code, then the earliest others, up to 50. `counts` gives the full length of
   each list (`counts.source_diff` for `source_diff`), and `truncated` is true
-  when a list was cut. `sync_folder` returns each source's insert result the
+  when a list was cut. `status` and `outcomes` are kept as the
+  [insert result](inserting.md) gives them. `sync_folder` returns each source's insert result the
   same way, cuts each source's `source_diff` to its first 50 ids with their
   full lengths in the source's `counts.source_diff`, keeps the first warnings
   as above with their full number in `counts.warnings`, and sets `truncated`

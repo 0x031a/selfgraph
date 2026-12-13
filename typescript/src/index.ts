@@ -114,6 +114,7 @@ export {
   type NamespaceInfo,
   type Neighbor,
   type NeighborsResult,
+  type Outcome,
   type Page,
   type ParsedDecisionTraceInput,
   type ParsedDocument,

@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 import pytest
-from helpers import create_entities, employment_graph, fresh_graph, instant, run
+from helpers import as_read, create_entities, employment_graph, fresh_graph, instant, run
 
 from selfgraph import ValidationError, _serde
 
@@ -168,7 +168,7 @@ def test_diff_sync():
         entity = g.entities.create("Ann", "Person")
         end = instant()
         d = g.diff(start, end)
-        assert d.entities_created == [entity]
+        assert d.entities_created == [as_read(entity)]
         assert d.relations_added == d.relations_revised == d.relations_retired == []
         assert d.limitations == ["Entity edits are not visible."]
 

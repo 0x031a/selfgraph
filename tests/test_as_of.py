@@ -1,7 +1,18 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from helpers import cli, create_entities, employment_graph, fresh_graph, instant, mcp_session, run, utc, works_at
+from helpers import (
+    as_read,
+    cli,
+    create_entities,
+    employment_graph,
+    fresh_graph,
+    instant,
+    mcp_session,
+    run,
+    utc,
+    works_at,
+)
 
 from selfgraph import EntityInput, Extraction, NotFoundError, StoreError, ValidationError, _ops
 from selfgraph._ops import _retired
@@ -381,7 +392,7 @@ def test_a_failed_update_keeps_the_certification_until_one_succeeds(monkeypatch)
         patch.setattr(_ops, "_precheck_edges", too_large)
         with pytest.raises(StoreError, match="value too large"):
             run(g.relations.update(rel.id, set_properties={"role": "senior"}))
-    assert run(g.relations.versions(rel.id)) == [certified]
+    assert run(g.relations.versions(rel.id)) == [as_read(certified)]
     run(g.relations.update(rel.id, set_properties={"role": "senior"}))
     [new, old] = run(g.relations.versions(rel.id))
     assert [(c.by, c.until) for c in old.certifications] == [("alice", new.created_at)]

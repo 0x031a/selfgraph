@@ -15,7 +15,7 @@ import { jsonIso } from "../src/internal/time.js";
 import { L_SCHEDULE } from "../src/labels.js";
 import { missingEntity } from "../src/ops.js";
 import type { ContradictionMode, Schema, SchemaMode } from "../src/schema.js";
-import { captureWarnings, forEachStore, freshGraphs, type StoreSpec, worksAt } from "./helpers.js";
+import { asRead, captureWarnings, forEachStore, freshGraphs, type StoreSpec, worksAt } from "./helpers.js";
 
 const SPEC: Schema = {
   entities: [{ name: "Person" }, { name: "Company" }],
@@ -214,7 +214,7 @@ function suite(spec: StoreSpec): void {
           defaultTime ? { event_time: "2020-01-01" } : {},
         );
         expect(result.warnings).toEqual([]);
-        expect(result.relations).toEqual(before);
+        expect(asRead(result.relations)).toEqual(before);
         expect(await g.relations.versions(rid)).toEqual(before);
         expect(await g.relations.get(rid)).toBeNull();
         expect((await g.relations.list()).items).toHaveLength(1);
@@ -874,7 +874,7 @@ function suite(spec: StoreSpec): void {
       .mockImplementation(<T>(fn: (tx: GraphPrimitives) => Promise<T>) => real((tx) => fn(tooLarge(tx))));
     await expect(g.relations.update(rel.id, { set_properties: { role: "senior" } })).rejects.toThrow("value too large");
     spy.mockRestore();
-    expect(await g.relations.versions(rel.id)).toEqual([certified]);
+    expect(await g.relations.versions(rel.id)).toEqual([asRead(certified)]);
     await g.relations.update(rel.id, { set_properties: { role: "senior" } });
     const [current, old] = await g.relations.versions(rel.id);
     expect(old!.certifications.map((c) => [c.by, c.until])).toEqual([["alice", current!.created_at]]);
@@ -1494,7 +1494,7 @@ function suite(spec: StoreSpec): void {
     await insert(g, [annAt("globex", 2022)]);
     const result = await insert(g, [annAt("acme", 2020), annAt("globex", 2019)]);
     const stored = [(await g.relations.versions(ACME))[0]!, (await g.relations.versions(GLOBEX))[0]!];
-    expect(result.relations).toEqual(stored);
+    expect(asRead(result.relations)).toEqual(stored);
     expect(stored.map((r) => [r.is_current, r.invalidated_by])).toEqual([
       [true, null],
       [false, ACME],
