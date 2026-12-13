@@ -1037,6 +1037,23 @@ export interface NamespaceInfo {
   relations: number;
 }
 
+export interface DropNamespaceResult {
+  namespace: string;
+  dry_run: boolean;
+  nodes: number;
+  entities: number;
+  relations: number;
+  relation_history: number;
+  preferences: number;
+  preference_history: number;
+  decisions: number;
+  sources: number;
+  source_versions: number;
+  passages: number;
+  tombstones: number;
+  has_schema: boolean;
+}
+
 /**
  * Strip optional, nullable, default, and transform wrappers off a zod schema.
  *

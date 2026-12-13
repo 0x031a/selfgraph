@@ -716,13 +716,22 @@ async def _import_snapshot(graph, args):
     return {"file": args.file, **await graph.import_snapshot(rows)}
 
 
-async def _drop_namespace(graph):
-    """Drop the active namespace.
+async def _drop_namespace(graph, args):
+    """Drop the active namespace, or count what it holds with --dry-run, asking for its name on a terminal.
 
     @param graph (SelfGraph): the open graph.
-    @return (dict): the namespace and the nodes deleted.
+    @param args (argparse.Namespace): the parsed command, with yes, dry_run, and confirm.
+    @return (DropNamespaceResult): the namespace and what was deleted, or would be.
     """
-    return {"namespace": graph.namespace, **await graph.drop_namespace()}
+    confirm = args.confirm
+    if not args.dry_run and not args.yes:
+        raise ValidationError(
+            "drop-namespace needs --yes to drop the namespace, or --dry-run to count what it holds", field="yes"
+        )
+    if not args.dry_run and confirm is None and sys.stdin.isatty():
+        print(f"type the namespace name to drop {graph.namespace!r}: ", end="", file=sys.stderr, flush=True)
+        confirm = sys.stdin.readline().strip()
+    return await graph.drop_namespace(dry_run=args.dry_run, confirm=confirm)
 
 
 _VAULT_MANIFEST = ".selfgraph-export.json"
@@ -1395,8 +1404,12 @@ def build_parser() -> argparse.ArgumentParser:
         "drop-namespace",
         help="delete everything the active namespace stores, history, tombstones, and schema included",
     )
-    dn.add_argument("--yes", action="store_true", required=True, help="confirm the drop, which cannot be undone")
-    dn.set_defaults(func=lambda g, a: _drop_namespace(g))
+    dn.add_argument("--yes", action="store_true", help="confirm the drop, which cannot be undone")
+    dn.add_argument("--dry-run", action="store_true", help="count what the drop would delete and write nothing")
+    dn.add_argument(
+        "--confirm", metavar="NAME", help="the namespace name, which must match the active one (asked on a terminal)"
+    )
+    dn.set_defaults(func=_drop_namespace)
     mg = sub.add_parser(
         "migrate",
         help="copy every namespace of a Kuzu or SQLite graph file, history included, into this project's HydraDB "

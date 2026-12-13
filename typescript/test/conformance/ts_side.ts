@@ -6243,13 +6243,14 @@ async function exportRoundTrip(graph: SelfGraph): Promise<{ first: Extraction; s
 }
 
 /**
- * List the snapshot rows of the export case's namespace by kind and label or type, and bad snapshots' errors.
+ * List the export case's snapshot rows by kind and label or type, its drop dry run, and bad inputs' errors.
  *
  * @param graph (SelfGraph): the conformance graph, after exportRoundTrip filled its export namespace.
- * @return (Promise<Record<string, unknown>>): each row's shape and each error's fields.
+ * @return (Promise<Record<string, unknown>>): each row's shape, the drop dry run's counts, and each error's fields.
  */
 async function snapshotCase(graph: SelfGraph): Promise<Record<string, unknown>> {
-  const rows = await new SelfGraph(graph.store, { namespace: `${graph.namespace}_export` }).exportSnapshot();
+  const exported = new SelfGraph(graph.store, { namespace: `${graph.namespace}_export` });
+  const rows = await exported.exportSnapshot();
   const empty = new SelfGraph(graph.store, { namespace: `${graph.namespace}_snapshot` });
   const entity = rows.find((r) => r.label === "Entity")!;
   const bad = [
@@ -6269,9 +6270,16 @@ async function snapshotCase(graph: SelfGraph): Promise<Record<string, unknown>> 
   ];
   const errors = [];
   for (const given of bad) errors.push(await errorOf(() => empty.importSnapshot(given as never)));
+  const { namespace: _ns, ...drop } = await exported.dropNamespace({ dry_run: true });
+  const dropErrors = [];
+  for (const options of [{ dry_runn: true }, { dry_run: "yes" }, { confirm: 1 }]) {
+    dropErrors.push(await errorOf(() => empty.dropNamespace(options as never)));
+  }
   return {
     rows: rows.slice(1).map((r) => [r.kind, r.label ?? r.type ?? null, r.from_label ?? null, r.to_label ?? null]),
     errors,
+    drop,
+    drop_errors: dropErrors,
   };
 }
 

@@ -1,11 +1,13 @@
 import { StoreError, ValidationError } from "./errors.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
 import {
+  L_CHUNK,
   L_EDGE_KEY,
   L_ENTITY,
   L_EVIDENCE,
   L_PROFILE,
   L_SCHEMA,
+  L_SOURCE,
   L_SOURCE_VERSION,
   L_TOMBSTONE,
   L_TRACE,
@@ -13,6 +15,7 @@ import {
   LABELS,
   preferenceStanceOf,
 } from "./labels.js";
+import type { DropNamespaceResult } from "./models.js";
 import * as ops from "./ops.js";
 import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "./protocols.js";
 import { decodeEntity, decodeEvidence, decodeSourceVersion, decodeTombstone, decodeTrace } from "./serde.js";
@@ -262,13 +265,47 @@ export async function restoreRows(
 /**
  * Delete every stored node of a namespace with its edges, history, tombstones, and stored schema included.
  *
- * @param runner (GraphPrimitives): the store, inside a transaction.
+ * @param runner (GraphPrimitives): the store, inside a transaction unless dryRun.
  * @param ns (string): the namespace to drop.
- * @return ({ nodes: number }): the nodes deleted.
+ * @param dryRun (boolean): count what a drop would delete and write nothing.
+ * @return (Omit<DropNamespaceResult, "namespace">): the nodes deleted, the counts by kind, and whether a stored schema was deleted.
  */
-export async function dropRows(runner: GraphPrimitives, ns: string): Promise<{ nodes: number }> {
-  await runner.deleteNodesBy(ns, L_WRITE_GENERATION, {});
-  let nodes = 0;
-  for (const label of SNAPSHOT_LABELS) nodes += await runner.deleteNodesBy(ns, label, {});
-  return { nodes };
+export async function dropRows(
+  runner: GraphPrimitives,
+  ns: string,
+  dryRun = false,
+): Promise<Omit<DropNamespaceResult, "namespace">> {
+  const edges: Record<string, number> = {};
+  for (const [name, fromLabel] of [
+    ["relation", L_ENTITY],
+    ["preference", L_PROFILE],
+  ] as const) {
+    const current = (await runner.countEdgesByNs(fromLabel, L_ENTITY, { current_only: true })).get(ns) ?? 0;
+    edges[`${name}s`] = current;
+    edges[`${name}_history`] = ((await runner.countEdgesByNs(fromLabel, L_ENTITY)).get(ns) ?? 0) - current;
+  }
+  if (!dryRun) await runner.deleteNodesBy(ns, L_WRITE_GENERATION, {});
+  const held = new Map<string, number>();
+  for (const label of SNAPSHOT_LABELS) {
+    held.set(
+      label,
+      dryRun ? ((await runner.countNodesByNs(label)).get(ns) ?? 0) : await runner.deleteNodesBy(ns, label, {}),
+    );
+  }
+  const count = (label: string) => held.get(label) ?? 0;
+  return {
+    dry_run: dryRun,
+    nodes: [...held.values()].reduce((n, c) => n + c, 0),
+    entities: count(L_ENTITY),
+    relations: edges.relations ?? 0,
+    relation_history: edges.relation_history ?? 0,
+    preferences: edges.preferences ?? 0,
+    preference_history: edges.preference_history ?? 0,
+    decisions: count(L_TRACE),
+    sources: count(L_SOURCE),
+    source_versions: count(L_SOURCE_VERSION),
+    passages: count(L_CHUNK),
+    tombstones: count(L_TOMBSTONE),
+    has_schema: count(L_SCHEMA) > 0,
+  };
 }

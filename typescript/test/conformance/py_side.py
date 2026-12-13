@@ -5963,12 +5963,13 @@ async def export_round_trip(graph):
 
 
 async def snapshot_case(graph):
-    """List the snapshot rows of the export case's namespace by kind and label or type, and bad snapshots' errors.
+    """List the export case's snapshot rows by kind and label or type, its drop dry run, and bad inputs' errors.
 
     @param graph (SelfGraph): the conformance graph, after export_round_trip filled its export namespace.
-    @return (dict): each row's shape and each error's fields.
+    @return (dict): each row's shape, the drop dry run's counts, and each error's fields.
     """
-    rows = await SelfGraph(store=graph.store, namespace=f"{graph.namespace}_export").export_snapshot()
+    exported = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_export")
+    rows = await exported.export_snapshot()
     empty = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_snapshot")
     entity = next(r for r in rows if r.get("label") == "Entity")
     bad = [
@@ -5989,6 +5990,12 @@ async def snapshot_case(graph):
     return {
         "rows": [[r["kind"], r.get("label", r.get("type")), r.get("from_label"), r.get("to_label")] for r in rows[1:]],
         "errors": [await error_of(empty.import_snapshot(given)) for given in bad],
+        "drop": (await exported.drop_namespace(dry_run=True)).model_dump(exclude={"namespace"}),
+        "drop_errors": [
+            await error_of(empty.drop_namespace(dry_runn=True)),
+            await error_of(empty.drop_namespace(dry_run="yes")),
+            await error_of(empty.drop_namespace(confirm=1)),
+        ],
     }
 
 
