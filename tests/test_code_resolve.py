@@ -159,6 +159,25 @@ REFUSED = [
 ]
 
 
+SHADOWED = {
+    "a.py": "def load(*args):\n    return args\n\n\ndef used():\n    return load()\n\n\n"
+    "def inner_import():\n    from json import load\n\n    return load()\n\n\n"
+    "def comprehension(xs):\n    return [load() for load in xs], {load: load(v) for load, v in xs}\n\n\n"
+    "def variadic(*load):\n    return load()\n\n\ndef keywords(**load):\n    return load()\n\n\n"
+    "def lambdas():\n    return lambda load: load()\n\n\n"
+    "def matched(v):\n    match v:\n        case [load, *_]:\n            return load()\n",
+    "b.ts": "export function save() {}\nexport function used() {\n  save();\n}\n"
+    "export function props({ save }: any) {\n  save();\n}\nexport function rest(...save: any[]) {\n  save();\n}\n"
+    "export const single = save => save();\nexport function* yielded(save: any) {\n  save();\n}\n"
+    "export function caught() {\n  try {\n  } catch (save) {\n    save();\n  }\n  save();\n}\n",
+    "c.go": "package c\n\nfunc load() {}\n\nfunc used() { load() }\n\n"
+    "func picked(v any) {\n\tswitch load := v.(type) {\n\tcase func():\n\t\tload()\n\t}\n}\n\nfunc received(c chan func()) {\n\tselect {\n\tcase load := <-c:\n\t\tload()\n\t}\n}\n",
+    "d.rs": "fn load() {}\nfn used() { load(); }\nfn some(f: X) { if let Some(load) = f { load(); } }\n"
+    "fn each(f: X) { while let Some(load) = f { load(); } }\nfn arm(f: X) { match f { Some(load) => load(), _ => {} } }\n"
+    "fn closure() { let z = |load| load(); }\n",
+}
+
+
 def relations(g) -> list:
     """List a graph's current relations.
 
@@ -632,6 +651,20 @@ def test_calls_and_imports_resolve_across_files_through_imports():
     assert {p["resolution"] for p in by_key.values() if "resolution" in p} == {"scope", "import", "path", "member"}
     sites = {r.to_entity for r in rows if r.type == "CALL_SITE"}
     assert {"callsite:py/basic/a.py:helper", "callsite:py/basic/main.py:thing.run"} <= sites
+
+
+def test_a_local_name_that_hides_a_function_keeps_its_calls_as_call_sites(tmp_path):
+    for name, text in SHADOWED.items():
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("code-shadowed")
+    run(g.code.index(str(tmp_path)))
+    assert resolved(g) == {
+        "CALLS function:a.py:used function:a.py:load scope",
+        "CALLS function:b.ts:used function:b.ts:save scope",
+        "CALLS function:b.ts:caught function:b.ts:save scope",
+        "CALLS function:c.go:used function:c.go:load scope",
+        "CALLS function:d.rs:used function:d.rs:load scope",
+    }
 
 
 def test_nested_names_win_and_variables_or_receivers_stay_call_sites(tmp_path):

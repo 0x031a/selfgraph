@@ -850,6 +850,8 @@ class _Resolver:
             before = [b for b in held if ";" in text[b.span.end : offset]] if f.r.get("shadows") else []
             if held and not types:
                 return "var", (f, before[-1:] or held), "scope"
+            if any(kind == "import" for kind, _ in entries):
+                return None
             stars = [(f, star) for star in scope.stars]
             stars += self.globals.get((f.root, f.model.source.language), []) if scope.parent is None else []
             deferred += stars if declared else []

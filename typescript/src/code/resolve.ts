@@ -1084,6 +1084,7 @@ class Resolver {
       const held = entries.filter((entry) => entry[0] === "var").map(([, value]) => value as Binding);
       const before = f.r.shadows ? held.filter((b) => f.slice(b.span.end, offset).includes(";")) : [];
       if (held.length && !types) return ["var", [f, before.length ? before.slice(-1) : held], "scope"];
+      if (entries.some(([kind]) => kind === "import")) return null;
       const stars: [File, Binding][] = scope.stars.map((star) => [f, star]);
       if (scope.parent === null) stars.push(...(this.globals.get(`${f.root}\0${f.model.source.language}`) ?? []));
       if (declared) deferred.push(...stars);
