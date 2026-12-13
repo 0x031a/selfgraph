@@ -392,7 +392,7 @@ def test_a_cursor_reused_with_other_filters_is_rejected():
 
 
 def test_names_that_differ_only_in_vowel_signs_stay_separate():
-    g = new_graph()
+    g = fresh_graph("vowel-signs")
     ram, reema = entity_id("Person", "राम"), entity_id("Person", "रीमा")
     assert ram != reema
     result = run(
