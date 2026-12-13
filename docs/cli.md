@@ -7,6 +7,10 @@ JSON. The CLI wraps the same API as the library.
 Output is UTF-8 on stdout and stderr, even when the locale is not, so a piped
 Windows run prints the same bytes as the TypeScript CLI.
 
+An argument that is not valid UTF-8, such as Latin-1 text from a terminal set to
+another encoding, fails with `invalid_argument` and its `field` before the command
+runs (`query is not valid UTF-8`). The TypeScript CLI reads such bytes as U+FFFD.
+
 ```bash
 selfgraph --store kuzu --uri graph.kuzu init
 selfgraph --store kuzu --uri graph.kuzu insert facts graph.json

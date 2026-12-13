@@ -2,6 +2,10 @@ import asyncio
 import importlib.util
 import json
 import logging
+import os
+import select
+import subprocess
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
@@ -763,6 +767,44 @@ def test_run_stdio_validates_settings_and_files_at_startup(tmp_path):
         srv.run_stdio(
             srv.GraphSettings(store="kuzu", prompts='{"entities": {"system": "s", "user": "x", "version": "1"}}')
         )
+
+
+def stdio_reply(proc, line: bytes) -> dict | None:
+    """Send one JSON-RPC line to a stdio server and read its reply.
+
+    @param proc (subprocess.Popen): the server process.
+    @param line (bytes): the message, without the newline.
+    @return (dict | None): the reply, or None when none comes within 30 seconds.
+    """
+    proc.stdin.write(line + b"\n")
+    proc.stdin.flush()
+    ready, _, _ = select.select([proc.stdout], [], [], 30)
+    return json.loads(proc.stdout.readline()) if ready else None
+
+
+@needs_mcp
+def test_stdio_server_answers_a_request_holding_a_lone_surrogate_and_keeps_serving(tmp_path):
+    source = os.path.dirname(os.path.dirname(selfgraph.__file__))
+    command = [sys.executable, "-m", "selfgraph", "--store", "sqlite", "--uri", str(tmp_path / "g.sqlite"), "mcp"]
+    env = {**os.environ, "PYTHONPATH": source}
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    try:
+        hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}
+        assert stdio_reply(
+            proc, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello}).encode()
+        )
+        proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        call = b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"find_entities","arguments":{"name":"a\\ud800b"}}}'
+        reply = stdio_reply(proc, call)
+        assert reply is not None and reply["id"] == 2
+        assert reply["error"]["message"] == "request cannot contain unpaired surrogate characters"
+        assert reply["error"]["data"]["code"] == "invalid_argument"
+        proc.stdin.write(b'{"jsonrpc":"2.0","id":"x\\ud800","method":"tools/list"}\n')
+        listed = stdio_reply(proc, b'{"jsonrpc":"2.0","id":3,"method":"tools/list"}')
+        assert listed is not None and listed["id"] == 3 and listed["result"]["tools"]
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 @needs_mcp

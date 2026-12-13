@@ -794,6 +794,11 @@ code.
   there are at most eight.
 - An unknown tool name fails as the result above, a `ValidationError` with code
   `invalid_argument` (`unknown tool 'list_entitys'`).
+- Over stdio, the Python server answers a request whose JSON holds an unpaired
+  surrogate escape, such as `"\ud800"`, with a JSON-RPC error for its id: code
+  `-32602`, message `request cannot contain unpaired surrogate characters`, and the
+  error object above, code `invalid_argument`, as `data`. The server keeps serving.
+  The TypeScript server reads the request and the tool rejects the value.
 - Hints and the `maintenance_prune` note name the server's flags, as in the CLI
   ([errors](errors.md#messages)), and name a tool where the library names a call
   that has one: `call retype_entity to change its type`, or

@@ -34,7 +34,7 @@ from ..citations import check_citations as _check_citations
 from ..client import SelfGraph
 from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, internal_error, surface_hint
 from ..extraction.chunking import Chunking
-from ..ids import MAX_SAFE_INTEGER, _has_control, _require_namespace, type_name
+from ..ids import MAX_SAFE_INTEGER, _has_control, _has_surrogate, _require_namespace, type_name
 from ..llm.base import summarize_error
 from ..models import ContextEvidence, Stance, Status, check_options, validation_error
 from ..resolution import ResolverMode
@@ -2048,6 +2048,81 @@ async def _until_interrupted(serve: Callable[[], Awaitable[Any]]) -> None:
     os._exit(130)
 
 
+def _unparsed_request_id(item: Any) -> str | int | None:
+    """The id of a request line the transport could not parse because it holds a lone surrogate escape.
+
+    @param item (Any): an item read from the transport: a message, or the error it raised for a line.
+    @return (str | int | None): the request id, or None for anything else.
+    """
+    if not isinstance(item, PydanticValidationError) or not item.error_count():
+        return None
+    line = item.errors()[0].get("input")
+    try:
+        message = json.loads(line) if isinstance(line, str) else None
+    except ValueError:
+        return None
+    if not isinstance(message, dict) or "method" not in message:
+        return None
+    request_id = message.get("id")
+    if isinstance(request_id, bool) or not isinstance(request_id, (str, int)) or _has_surrogate(str(request_id)):
+        return None
+    return request_id if _has_surrogate(json.dumps(message, ensure_ascii=False)) else None
+
+
+class _AnsweringReader:
+    def __init__(self, inner: Any, write: Any) -> None:
+        self._inner, self._write = inner, write
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __aiter__(self) -> _AnsweringReader:
+        return self
+
+    async def __aenter__(self) -> _AnsweringReader:
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc: Any) -> Any:
+        return await self._inner.__aexit__(*exc)
+
+    async def receive(self) -> Any:
+        return await self._next(self._inner.receive)
+
+    async def __anext__(self) -> Any:
+        return await self._next(self._inner.__anext__)
+
+    async def _next(self, take: Callable[[], Awaitable[Any]]) -> Any:
+        """Read the next item, answering each request line that holds a lone surrogate with an invalid_argument error.
+
+        @param take (Callable[[], Awaitable[Any]]): reads one item from the transport.
+        @return (Any): the next item the server should handle.
+        """
+        from mcp.shared.message import SessionMessage
+        from mcp.types import INVALID_PARAMS, ErrorData, JSONRPCError
+
+        item = await take()
+        while (request_id := _unparsed_request_id(item)) is not None:
+            exc = ValidationError("request cannot contain unpaired surrogate characters")
+            error = ErrorData(code=INVALID_PARAMS, message=str(exc), data=exc.to_dict())
+            await self._write.send(SessionMessage(JSONRPCError(jsonrpc="2.0", id=request_id, error=error)))
+            item = await take()
+        return item
+
+
+async def _serve_stdio(server: Any) -> None:
+    """Serve over stdio until stdin closes, answering request lines the transport cannot parse instead of dropping them.
+
+    @param server (MCPServer | FastMCP): the server.
+    @return (None): nothing.
+    """
+    from mcp.server.stdio import stdio_server
+
+    lowlevel = getattr(server, "_lowlevel_server", None) or server._mcp_server
+    async with stdio_server() as (read, write):
+        await lowlevel.run(_AnsweringReader(read, write), write, lowlevel.create_initialization_options())
+
+
 def run_stdio(
     settings: GraphSettings | None = None,
     *,
@@ -2065,7 +2140,8 @@ def run_stdio(
     checked = check_settings(settings or settings_from_env())
     schedule = _schedule(checked, maintenance_every, maintenance_prune)
     asyncio.run(configure(checked))
-    asyncio.run(_until_interrupted(functools.partial(_maintained, build_server().run_stdio_async, schedule)))
+    serve = functools.partial(_serve_stdio, build_server())
+    asyncio.run(_until_interrupted(functools.partial(_maintained, serve, schedule)))
 
 
 def _is_loopback(name: str | None) -> bool:

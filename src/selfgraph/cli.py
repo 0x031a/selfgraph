@@ -49,6 +49,7 @@ from .errors import (
     surface_hint,
 )
 from .extraction.chunking import CHUNKINGS
+from .ids import _has_surrogate
 from .llm.base import summarize_error
 from .mcp.server import bounded_sync
 from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent, did_you_mean, suggest_key
@@ -260,6 +261,7 @@ class _Parser(argparse.ArgumentParser):
         parsed, extras = self.parse_known_args(args, namespace)
         cut = extras.index("--") if "--" in extras else len(extras)
         options, rest = extras[:cut], extras[:cut] + extras[cut + 1 :]
+        _reject_undecodable(self, parsed)
         if not rest:
             return parsed
         leaf, words = _subcommand(self, parsed)
@@ -272,6 +274,20 @@ class _Parser(argparse.ArgumentParser):
             f"unknown option {flag!r}{did_you_mean(suggest_key(flag, flags))}",
             field=flag.lstrip("-").replace("-", "_"),
         )
+
+
+def _reject_undecodable(parser: argparse.ArgumentParser, parsed: argparse.Namespace) -> None:
+    """Reject an argument holding bytes that are not UTF-8, which Python decodes to lone surrogates.
+
+    @param parser (argparse.ArgumentParser): the CLI parser.
+    @param parsed (argparse.Namespace): the parsed command.
+    @return (None): nothing; raises ValidationError naming the first such argument.
+    """
+    for key, value in vars(parsed).items():
+        for text in value if isinstance(value, list) else [value]:
+            if isinstance(text, str) and _has_surrogate(text):
+                _FAILED_COMMAND[0] = " ".join(_subcommand(parser, parsed)[1])
+                raise ValidationError(f"{key} is not valid UTF-8", field=key)
 
 
 def _unquote_choices(choices: str) -> str:
