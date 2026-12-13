@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 
 from helpers import run
 
@@ -17,15 +16,10 @@ WARNING = (
 )
 
 
-@dataclass
-class _Store:
-    isolates_processes: bool | None = None
-
-    async def initialize(self) -> None:
-        return None
-
-    async def get_node(self, ns: str, label: str, node_id: str) -> None:
-        return None
+class _Store(SQLiteStore):
+    def __init__(self, isolates_processes: bool | None = None) -> None:
+        super().__init__(":memory:")
+        self.isolates_processes = isolates_processes
 
 
 def _warnings(caplog, store: _Store) -> list[str]:
@@ -38,9 +32,9 @@ def _warnings(caplog, store: _Store) -> list[str]:
     return [r.getMessage() for r in caplog.records]
 
 
-def test_only_hydradb_among_auto_commit_stores_does_not_isolate_processes():
+def test_every_built_in_auto_commit_store_isolates_processes():
     assert FalkorDBStore.isolates_processes is True
-    assert HydraDBStore.isolates_processes is False
+    assert HydraDBStore.isolates_processes is True
     assert KuzuStore.isolates_processes is True
     assert SQLiteStore.isolates_processes is True
 

@@ -6,6 +6,7 @@ from helpers import (
     KUZU,
     RAW_CYPHER,
     WORKS_AT_SPEC,
+    EmbeddedStore,
     FakeLLM,
     cli,
     fresh_graph,
@@ -222,6 +223,14 @@ def test_484_fuzzy_keeps_plus_and_sharp_names_apart():
     res = run(g.insert.facts({"entities": [{"type": "Language", "name": n} for n in ("C++", "C#", "C")]}))
     assert res.merges == []
     assert _ids(g) == ["language:c", "language:c-plus-plus", "language:c-sharp"]
+
+
+def test_fuzzy_keeps_regnal_numbers_apart():
+    g = fresh_graph("res", resolver="fuzzy")
+    names = ("Henry VII", "Henry VIII", "Louis XV", "Louis XVI", "Pope Pius XI", "Pope Pius XII")
+    res = run(g.insert.facts({"entities": [{"type": "Person", "name": n} for n in names]}))
+    assert res.merges == []
+    assert len(_ids(g)) == len(names)
 
 
 def test_fuzzy_keeps_leading_dot_names_apart():
@@ -575,6 +584,24 @@ def test_unmerge_restores_a_kept_decision_and_preference_without_the_deleted_ref
     assert (dec.actor_entity, dec.alternative_entities) == (BOB_ID, [ADA])
 
 
+def test_unmerge_brings_back_the_survivor_preference_the_merge_superseded():
+    g = fresh_graph("res", resolver="default")
+    hammer = entity_id("Tool", "Hammer")
+    _seed(g, ROBERT, {"type": "Tool", "name": "Hammer"})
+    kept = run(g.preferences.create(ROBERT_ID, "tool", hammer))
+    pref = {"subject_entity": BOB_ID, "stance": "disinterest", "key": "tool", "value_entity": hammer}
+    res = run(g.insert.facts({"entities": [BOB], "preferences": [pref]}))
+    assert "preference_superseded" in [w.code for w in res.warnings]
+    assert run(g.preferences.get(kept.id)) is None
+
+    run(g.entities.unmerge(res.merges[0].id))
+
+    back = run(g.preferences.get(kept.id))
+    assert (back.revision, back.is_current, back.invalidated_by) == (kept.revision, True, None)
+    current = sorted((p.subject_entity, p.stance) for p in run(g.preferences.list(limit=100)).items)
+    assert current == [(BOB_ID, "disinterest"), (ROBERT_ID, "preference")]
+
+
 def test_unmerge_restores_a_retired_merge_relation_without_superseding():
     g = fresh_graph("res", resolver="default", schema=WORKS_AT_SPEC, contradiction="supersede")
     acme, globex, initech = (entity_id("Company", n) for n in ("Acme", "Globex", "Initech"))
@@ -899,9 +926,8 @@ def test_cypher_entity_keys_follow_rewrites_and_entities_stored_without_keys_sti
 
 @pytest.mark.skipif(not KUZU, reason="the match key table is Kuzu's")
 def test_kuzu_initialize_indexes_entities_stored_before_the_key_table(tmp_path):
-    from selfgraph import KuzuStore
 
-    store = KuzuStore(str(tmp_path / "graph.kuzu"), max_db_size=1 << 30)
+    store = EmbeddedStore(str(tmp_path / "graph.kuzu"), max_db_size=1 << 30)
     g = SelfGraph(store=store, namespace="old", resolver="default")
     run(g.initialize())
     _seed(g, IBM_SEED)
@@ -918,9 +944,8 @@ def test_kuzu_initialize_indexes_entities_stored_before_the_key_table(tmp_path):
 
 @pytest.mark.skipif(not KUZU, reason="the match key table is Kuzu's")
 def test_kuzu_initialize_skips_a_corrupt_entity_document_while_indexing(tmp_path):
-    from selfgraph import KuzuStore
 
-    store = KuzuStore(str(tmp_path / "graph.kuzu"), max_db_size=1 << 30)
+    store = EmbeddedStore(str(tmp_path / "graph.kuzu"), max_db_size=1 << 30)
     g = SelfGraph(store=store, namespace="old", resolver="default")
     run(g.initialize())
     _seed(g, IBM_SEED, {"type": "Person", "name": "Ada"})
@@ -1058,6 +1083,13 @@ def test_settings_read_the_resolver_from_the_environment(monkeypatch):
         ("Project 12", "Project 13", (), True),
         ("Server00", "Server0", (), True),
         ("Model A", "Model B", (), True),
+        ("CompanyA", "CompanyB", (), True),
+        ("CompanyA", "Company B", (), True),
+        ("\u00c9quipe\u0394", "\u00c9quipe\u03a3", (), True),
+        ("CompanyA", "Company A", (), False),
+        ("CompanyA", "Companya", (), False),
+        ("SpaceX", "SpaceX Corp", (), False),
+        ("OpenAI", "OpenAl", (), False),
         ("Employee 1", "employee1", (), False),
         ("John F Kennedy", "John Kennedy", (), False),
         ("Katherine Zorkfuzzy", "Katherine Zorkdefault", (), True),
@@ -1069,6 +1101,10 @@ def test_settings_read_the_resolver_from_the_environment(monkeypatch):
         ("Bobby Tables Jr", "Bobby Tables", (), True),
         ("Bobby Tables Sr.", "Bobby Tables Jr.", (), True),
         ("Henry Ford II", "Henry Ford III", (), True),
+        ("Henry VII", "Henry VIII", (), True),
+        ("Louis XV", "Louis XVI", (), True),
+        ("Henry V", "Henry VI", (), True),
+        ("Henry VIII", "henry viii", (), False),
         ("Bobby Tables Jr.", "bobby tables jr", (), False),
         ("C", "C++", (0.5,), True),
         ("C", "C#", (0.5,), True),

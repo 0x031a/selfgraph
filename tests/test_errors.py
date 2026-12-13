@@ -46,8 +46,9 @@ from selfgraph.mcp import server as mcp_server
 from selfgraph.mcp.server import run_cypher
 from selfgraph.models import as_input
 from selfgraph.resolution import ResolutionDecision
-from selfgraph.runtime import GraphSettings, check_settings, settings_from_env
+from selfgraph.runtime import GraphSettings, build_graph, check_settings, settings_from_env
 from selfgraph.stores._cypher import query_error
+from selfgraph.stores.cypher import _translate_cypher_error
 from selfgraph.stores.kuzu import _kuzu_error
 from selfgraph.stores.pg_hydradb import PgHydraDBStore
 
@@ -180,6 +181,25 @@ def _kuzu_left_behind(monkeypatch, home):
         os.makedirs(os.path.dirname(runtime._default_store_path()))
         open(runtime._default_store_path(), "w").close()
         return runtime._build_store(GraphSettings())
+
+
+def _no_local_node(monkeypatch, home):
+    """Initialize the local HydraDB store with no node running for the project.
+
+    @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @param home (Path): an empty folder to use as the home folder.
+    @return (None): nothing; raises StoreError first.
+    """
+    home.mkdir()
+    with monkeypatch.context() as patch:
+        for key in ("HOME", "USERPROFILE", "PATH"):
+            patch.setenv(key, str(home))
+        patch.chdir(home)
+        graph = build_graph(GraphSettings(store="hydradb"))
+        try:
+            run(graph.initialize())
+        finally:
+            run(graph.close())
 
 
 def _core_profile(monkeypatch, call):
@@ -351,6 +371,9 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     }
     run(g.relations.uncertify(moved))
     run(g.entities.unmerge(merge_id))
+    chained = run(g.entities.merge("company:acme", "company:globex")).merges[0].id
+    run(g.entities.create("Initech", "Company"))
+    run(g.entities.merge("company:initech", "company:acme"))
     schema = {"relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}]}
     gs = new_graph(store=g.store, namespace=unique_ns("codes"), schema=schema, contradiction="supersede")
     run(
@@ -372,6 +395,9 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     llm = LLMConfig(provider="openai", model="gpt-4o-mini")
     strict = {"schema": {"entities": [{"name": "Person"}]}, "schema_mode": "strict"}
     bare = SelfGraph(store=g.store, namespace=unique_ns("bare"), schema_mode="strict")
+    versioned = unique_ns("versioned")
+    run(SelfGraph(store=g.store, namespace=versioned, schema={"version": "2"}).entities.create("Ann", "Person"))
+    outdated = SelfGraph(store=g.store, namespace=versioned, schema={"version": "1"})
     triggers = {
         "credential_in_project": lambda: plan_install(
             ["cursor"],
@@ -390,6 +416,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "embedder_required": lambda: SelfGraph(store=g.store, seeds="embeddings"),
         "schema_required": lambda: bare.entities.list(),
         "schema_violation": lambda: g.insert.facts({"entities": [{"name": "Bo", "type": "Robot"}]}, **strict),
+        "schema_outdated": lambda: outdated.entities.create("Bo", "Person"),
         "immutable_identity": lambda: g.entities.update("person:ada", type="Robot"),
         "unknown_reference": lambda: g.relations.create("person:ada", "KNOWS", "person:nobody"),
         "external_id_conflict": lambda: g.insert.facts(
@@ -403,6 +430,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "relation_invalidated": lambda: gs.relations.certify(retired, by="test"),
         "preference_invalidated": lambda: gs.preferences.update(liked, strength=0.5),
         "merge_reverted": lambda: g.entities.unmerge(merge_id),
+        "merge_order": lambda: g.entities.unmerge(chained),
         "invalid_cursor": lambda: g.entities.list(cursor="bogus"),
         "invalid_resolver_decision": lambda: g.insert.facts(
             {"entities": [{"name": "Cy", "type": "Person"}]}, resolver=_Resolver("person:nobody")
@@ -439,6 +467,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "store_unreachable": lambda: SelfGraph(store=Neo4jStore(CLOSED_PORT, auth=("neo4j", "pw"))).entities.list(),
         "store_locked": lambda: _raise(_kuzu_error(RuntimeError("IO exception: Could not set lock on file : g"), "x")),
         "store_migration_required": lambda: _kuzu_left_behind(monkeypatch, tmp_path / "left"),
+        "store_not_started": lambda: _no_local_node(monkeypatch, tmp_path / "nonode"),
         "store_auth_failed": lambda: _raise(no_token._error(DriverError("Neo.ClientError.Security.Unauthorized", ""))),
         "database_not_found": lambda: _raise(hydradb._error(DriverError("", "database does not exist"))),
         "wrong_engine": lambda: _raise(hydradb._error(DriverError("", "unsupported protocol version"))),
@@ -631,6 +660,23 @@ def test_query_failed_escapes_control_characters():
     assert exc.value.code == "query_failed"
     assert "\x1b" not in str(exc.value)
     assert "\\x1b" in str(exc.value)
+
+
+def test_only_a_selfgraph_key_violation_is_retried():
+    neo4j, memgraph = (
+        "Neo.ClientError.Schema.ConstraintValidationFailed",
+        "Memgraph.ClientError.MemgraphError.MemgraphError",
+    )
+    cases = [
+        (neo4j, "Node(7) already exists with label `Employee` and property `name` = 'Jane Doe'", False),
+        (neo4j, "Node(7) already exists with label `Entity` and properties `id` = 'p:j', `ns` = 'x'", True),
+        (memgraph, "Unable to commit due to unique constraint violation on :Employee(name)", False),
+        (memgraph, "Unable to commit due to unique constraint violation on :Entity(id, ns)", True),
+    ]
+    mapped = [_translate_cypher_error(DriverError(code, message), "bolt://h:1", None) for code, message, _ in cases]
+    assert [(e.retryable, e.code) for e in mapped] == [
+        (retryable, "write_conflict" if retryable else "query_failed") for _, _, retryable in cases
+    ]
 
 
 @pytest.mark.parametrize("kind", ["list", "map"])

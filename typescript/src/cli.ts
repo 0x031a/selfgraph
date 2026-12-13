@@ -1,10 +1,14 @@
 import {
+  closeSync,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
@@ -19,7 +23,9 @@ import { Command as CommanderCommand, CommanderError, Option as CommanderOption 
 import { CHUNKINGS, type Chunking } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
-import { SKIPPED_NAMES } from "./code/files.js";
+import { gitDiff } from "./code/changes.js";
+import { ignoreRules, SKIPPED_RULES } from "./code/files.js";
+import { ignored, parseRules, type Rule } from "./code/ignore.js";
 import { inside, remoteName } from "./code/remote.js";
 import { CONTEXT_FORMATS, type ContextFormat } from "./context.js";
 import { DIAGRAM_FORMATS, type DiagramFormat, neighborsDot, neighborsMermaid } from "./diagram.js";
@@ -42,6 +48,8 @@ import {
 import { log, setLogger } from "./internal/log.js";
 import { comparePy, isPlainObject, pyJsonDumps, pyRepr } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
+import { flushSpans } from "./internal/tracing.js";
+import { L_TOMBSTONE } from "./labels.js";
 import { summarizeError } from "./llm/index.js";
 import { boundedSync, type MaintenanceOptions, runHttp, runStdio } from "./mcp.js";
 import {
@@ -62,12 +70,14 @@ import {
   type TimelineEvent,
 } from "./models.js";
 import { fromNeo4jOntology, toNeo4jOntology } from "./neo4jSchema.js";
-import { DECISION_CLEARABLE, missingEntity, PREFERENCE_CLEARABLE, requireChanges } from "./ops.js";
+import { DECISION_CLEARABLE, missingEntity, PREFERENCE_CLEARABLE, requireChanges, VALID_MODES } from "./ops.js";
 import { dumps, toJsonable } from "./output.js";
+import type { GraphStore } from "./protocols.js";
 import { RESOLVER_MODES, type ResolverMode } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
 import type { PruneOptions } from "./resources/maintenance.js";
 import {
+  type CodeImpactOptions,
   DIRECTIONS,
   IMPACT_DEFAULTS,
   KINDS,
@@ -88,11 +98,15 @@ import {
   type GraphSettings,
   globPattern,
   ignoredSettings,
+  kuzuFile,
   maintain,
+  misspeltEnv,
+  misspeltEnvText,
   namespaceListing,
   parseJson,
   readJson,
   readText,
+  resolvedKind,
   SETTING_KEYS,
   STORES,
   SYNC_GLOBS,
@@ -101,13 +115,17 @@ import {
   settingsFromEnv,
   storeKind,
   surfaced,
+  switchSetting,
   syncFiles,
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, type ContradictionMode, SCHEMA_MODES, type Schema } from "./schema.js";
 import { generateSchemaTypes } from "./schemaCodegen.js";
+import { holdsRows } from "./snapshot.js";
 import { parseAuth } from "./stores/bolt.js";
 import { databasePath, KuzuStore } from "./stores/kuzu.js";
+import { LadybugStore } from "./stores/ladybug.js";
+import { LocalHydraDBStore } from "./stores/localHydradb.js";
 import { SQLiteStore } from "./stores/sqlite.js";
 import { fromTables } from "./tables.js";
 import { LEVELS, RERANK_TIERS, SEED_TIERS } from "./tiers.js";
@@ -119,6 +137,7 @@ const Option = CommanderOption as typeof import("@commander-js/extra-typings").O
 
 const JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text";
 const ISO = "ISO 8601 such as 2021, 2021-06, or 2021-06-01T09:00, no offset means UTC, or relative such as 7d";
+const AT_COMMIT = "read the code graph as indexed at this git commit, or at its nearest indexed ancestor";
 const NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA";
 const USAGE_CODES: ReadonlySet<string> = new Set([
   "invalid_argument",
@@ -130,12 +149,14 @@ const USAGE_CODES: ReadonlySet<string> = new Set([
   "embedder_required",
   "schema_required",
   "schema_violation",
+  "schema_outdated",
   "immutable_identity",
   "unknown_reference",
   "relation_certified",
   "relation_invalidated",
   "preference_invalidated",
   "merge_reverted",
+  "merge_order",
   "invalid_cursor",
   "invalid_resolver_decision",
   "read_only_query",
@@ -172,6 +193,14 @@ const directionOption = () =>
     .choices(DIRECTIONS)
     .argParser(choiceArg("--direction", DIRECTIONS))
     .default("both" as const);
+const validModeOption = () =>
+  new Option(
+    "--valid-mode <m>",
+    "overlaps matches versions valid at some time in the range, starts those that took effect in it",
+  )
+    .choices(VALID_MODES)
+    .argParser(choiceArg("--valid-mode", VALID_MODES))
+    .default("overlaps" as const);
 const formatOption = () =>
   new Option("--format <f>", "print JSON, or a mermaid or dot diagram")
     .choices(DIAGRAM_FORMATS)
@@ -199,6 +228,8 @@ type GlobalOptions = {
   contradiction?: string;
   level?: string;
   maxTier?: string;
+  redact?: string;
+  startLocal?: boolean;
 };
 
 const collect = (value: string, prev: string[]): string[] => [...prev, value];
@@ -267,6 +298,7 @@ const choiceArg =
   };
 
 const MCP_TRANSPORTS = ["stdio", "http"] as const;
+const MIGRATE_STORES = ["ladybug"] as const;
 
 const SETTING_CHOICES = new Set(["--store", "--schema-mode", "--resolver", "--contradiction", "--level", "--max-tier"]);
 
@@ -429,7 +461,7 @@ function checked<T>(result: T, passed: boolean): T {
 const flag = (key: string) => key.replace(/_(\w)/g, (_, c: string) => c.toUpperCase());
 
 function settingsOf(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettings {
-  const o: Record<string, string | undefined> = cmd.optsWithGlobals();
+  const o: Record<string, string | boolean | undefined> = cmd.optsWithGlobals();
   const settings = settingsFromEnv(Object.fromEntries(SETTING_KEYS.map((key) => [key, o[flag(key)]])));
   lastSettings = settings;
   return settings;
@@ -447,13 +479,13 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
   const flags = cmd.optsWithGlobals();
   for (const key of ignored) {
     if (flags[key] !== undefined)
-      process.stderr.write(`warning: --${key} is ignored by store ${storeKind(settings)}\n`);
+      process.stderr.write(`warning: --${key} is ignored by store ${resolvedKind(settings)}\n`);
   }
   return { ...settings, ...Object.fromEntries(ignored.map((key) => [key, null])) };
 }
 
 /**
- * The settings given as flags that the store does not ignore, as the strings typed.
+ * The settings given as flags that the store does not ignore, as the strings typed and "1" for a switch.
  *
  * @param cmd (Command): the command being run.
  * @param settings (GraphSettings): the effective settings, including inherited environment variables.
@@ -464,10 +496,11 @@ function givenSettings(
   settings = connectSettings(cmd),
 ): Record<string, string> {
   const given: Record<string, unknown> = cmd.optsWithGlobals();
+  const value = (key: string) => (given[flag(key)] === true ? "1" : given[flag(key)]);
   const keys = SETTING_KEYS.filter(
-    (key) => typeof given[flag(key)] === "string" && settings[key as keyof GraphSettings] !== null,
+    (key) => typeof value(key) === "string" && settings[key as keyof GraphSettings] !== null,
   );
-  return Object.fromEntries(keys.map((key) => [key, given[flag(key)] as string]));
+  return Object.fromEntries(keys.map((key) => [key, value(key) as string]));
 }
 
 /**
@@ -607,34 +640,154 @@ async function emit(cmd: { optsWithGlobals(): GlobalOptions }, call: (graph: Sel
 }
 
 /**
- * Delete a SQLite file and its WAL sidecars, skipping any that are missing.
+ * Delete a database file and its WAL sidecars, skipping any that are missing.
  *
  * @param path (string): the database file.
  * @param suffixes (string[]): the suffixes to delete, the main file being "".
  */
-function removeSqlite(path: string, suffixes = ["", "-wal", "-shm"]): void {
+function removeFiles(path: string, suffixes = ["", "-wal", "-shm"]): void {
   for (const suffix of suffixes) {
     if (existsSync(path + suffix)) unlinkSync(path + suffix);
   }
 }
 
 /**
- * Copy every namespace of a Kuzu file, history included, into an empty SQLite file through snapshots.
+ * Whether a path is a SQLite database file, by its header.
  *
- * @param from (string | undefined): the Kuzu file, default this project's.
- * @param to (string | undefined): the SQLite file, default this project's.
- * @return (Promise<Record<string, unknown>>): the two paths and the nodes and edges written per namespace.
+ * @param path (string): the file or folder.
+ * @return (boolean): true for a SQLite file.
  */
-async function migrateKuzu(from: string | undefined, to: string | undefined): Promise<Record<string, unknown>> {
-  const source = databasePath(from || defaultStorePath());
-  const target = databasePath(to || defaultStorePath("sqlite"));
+function isSqlite(path: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch (exc) {
+    if ((exc as NodeJS.ErrnoException).code === "EISDIR") return false;
+    throw exc;
+  }
+  try {
+    const head = Buffer.alloc(16);
+    return (
+      fstatSync(fd).isFile() && readSync(fd, head, 0, 16, 0) === 16 && head.toString("latin1") === "SQLite format 3\0"
+    );
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Copy every namespace of one store, history included, into another that holds none, through snapshots.
+ *
+ * @param source (GraphStore): the store to read.
+ * @param target (GraphStore): the store to write; the namespaces this call wrote are dropped when it fails or SIGINT stops it.
+ * @param to (string): the target's path or URI, for the error when it already holds data.
+ * @param hint (string): how to proceed when the target already holds data.
+ * @return (Promise<Record<string, unknown>[]>): the nodes and edges written per namespace.
+ */
+async function copyGraph(
+  source: GraphStore,
+  target: GraphStore,
+  to: string,
+  hint: string,
+): Promise<Record<string, unknown>[]> {
+  const reader = new SelfGraph(source);
+  const writer = new SelfGraph(target);
+  let signal: NodeJS.Signals | undefined;
+  const stop = (got: NodeJS.Signals) => {
+    signal = got;
+    process.off("SIGINT", stop);
+  };
+  const written: string[] = [];
+  try {
+    await reader.initialize();
+    const names = (await reader.namespaces()).map((info) => info.namespace);
+    const deleted = [...(await source.countNodesByNs(L_TOMBSTONE)).keys()].filter((ns) => !names.includes(ns));
+    for (const ns of deleted.sort(comparePy)) {
+      process.stderr.write(`note: namespace ${pyRepr(ns)} holds only deletion records, so migrate skips it\n`);
+    }
+    const held = new Set((await writer.namespaces()).map((info) => info.namespace));
+    for (const ns of names) if (await holdsRows(target, ns)) held.add(ns);
+    if (held.size) {
+      const listed = [...held]
+        .sort(comparePy)
+        .map((ns) => pyRepr(ns))
+        .join(", ");
+      throw new ValidationError(`cannot migrate into ${pyRepr(to)}: it already holds data in ${listed}; ${hint}`, {
+        field: "to",
+      });
+    }
+    const undo = async () => {
+      for (const ns of written) await new SelfGraph(target, { namespace: ns }).dropNamespace().catch(() => {});
+    };
+    const copied: Record<string, unknown>[] = [];
+    process.on("SIGINT", stop);
+    try {
+      for (const ns of names) {
+        if (signal) break;
+        const rows = await new SelfGraph(source, { namespace: ns }).exportSnapshot();
+        written.push(ns);
+        copied.push({ namespace: ns, ...(await new SelfGraph(target, { namespace: ns }).importSnapshot(rows)) });
+      }
+    } catch (exc) {
+      process.off("SIGINT", stop);
+      await undo();
+      throw exc;
+    }
+    process.off("SIGINT", stop);
+    if (signal) {
+      await undo();
+      process.kill(process.pid, signal);
+      await new Promise(() => {});
+    }
+    return copied;
+  } finally {
+    await reader.close();
+    await writer.close();
+  }
+}
+
+/**
+ * Copy every namespace of a Kuzu or SQLite file, history included, into this project's HydraDB node or a new file.
+ *
+ * @param from (string | undefined): the Kuzu or SQLite file, default this project's SQLite file, else its Kuzu file, else ~/.selfgraph/default.kuzu.
+ * @param to (string | undefined): a new or empty SQLite file to copy into instead of this project's HydraDB node, or the LadybugDB file with toStore ladybug (default this project's).
+ * @param start (boolean): start the project's node with graph-node or Docker when none runs.
+ * @param toStore (string | undefined): ladybug to copy into a LadybugDB file, else undefined.
+ * @return (Promise<Record<string, unknown>>): the source path, the target path or URI, and the nodes and edges written per namespace.
+ */
+async function migrateGraph(
+  from: string | undefined,
+  to: string | undefined,
+  start: boolean,
+  toStore?: string,
+): Promise<Record<string, unknown>> {
+  const sqlite = defaultStorePath("sqlite");
+  const source = databasePath(from || (existsSync(sqlite) ? sqlite : kuzuFile()));
   if (!existsSync(source)) {
-    throw new ValidationError(`there is no Kuzu graph at ${pyRepr(source)}; pass --from with its path`, {
+    throw new ValidationError(`there is no Kuzu or SQLite graph at ${pyRepr(source)}; pass --from with its path`, {
       field: "from",
     });
   }
+  const reader = isSqlite(source) ? new SQLiteStore(source) : new KuzuStore(source);
+  const ladybug = toStore === "ladybug";
+  const open = (path: string): GraphStore => (ladybug ? new LadybugStore(path) : new SQLiteStore(path));
+  const sidecars = ladybug ? ["", ".wal"] : ["", "-wal", "-shm"];
+  if (ladybug) to ||= defaultStorePath("ladybug");
+  if (!to) {
+    const local = new LocalHydraDBStore(defaultStorePath("hydradb"), null, start);
+    const uri = `bolt://127.0.0.1:${local.port}`;
+    const copied = await copyGraph(
+      reader,
+      local,
+      uri,
+      "drop each with selfgraph --store hydradb --namespace NAME drop-namespace --yes, or pass --to with a new SQLite file",
+    );
+    writeFileSync(join(local.folder, "migrated"), `${source}\n`);
+    return { from: source, to: uri, namespaces: copied };
+  }
+  const target = databasePath(to);
   if (existsSync(target)) {
-    const existing = new SelfGraph(new SQLiteStore(target));
+    const existing = new SelfGraph(open(target));
     try {
       if ((await existing.namespaces()).length) {
         throw new ValidationError(
@@ -647,27 +800,15 @@ async function migrateKuzu(from: string | undefined, to: string | undefined): Pr
     }
   }
   const work = `${target}.migrating`;
-  removeSqlite(work);
-  const sqlite = new SelfGraph(new SQLiteStore(work));
-  const copied: Record<string, unknown>[] = [];
+  removeFiles(work, sidecars);
+  let copied: Record<string, unknown>[];
   try {
-    const kuzu = new SelfGraph(new KuzuStore(source));
-    try {
-      for (const info of await kuzu.namespaces()) {
-        const rows = await new SelfGraph(kuzu.store, { namespace: info.namespace }).exportSnapshot();
-        const into = new SelfGraph(sqlite.store, { namespace: info.namespace });
-        copied.push({ namespace: info.namespace, ...(await into.importSnapshot(rows)) });
-      }
-    } finally {
-      await kuzu.close();
-    }
+    copied = await copyGraph(reader, open(work), work, "pass --to with a new file");
   } catch (exc) {
-    await sqlite.close();
-    removeSqlite(work);
+    removeFiles(work, sidecars);
     throw exc;
   }
-  await sqlite.close();
-  removeSqlite(target, ["-wal", "-shm"]);
+  removeFiles(target, sidecars.slice(1));
   renameSync(work, target);
   return { from: source, to: target, namespaces: copied };
 }
@@ -861,21 +1002,29 @@ function codeOptions(o: CodeFlags) {
 }
 
 /**
- * The mtime and size of every file under the roots, outside hidden and dependency folders.
+ * The mtime and size of every file under the roots, outside hidden folders and folders the ignore rules skip.
  *
  * @param roots (string[]): the root directories.
+ * @param patterns (string[]): extra ignore patterns, applied at each root after its ignore files.
  * @return (Map<string, string>): each file's path and its mtime and size.
  */
-function codeStamps(roots: string[]): Map<string, string> {
+export function codeStamps(roots: string[], patterns: string[]): Map<string, string> {
   const found = new Map<string, string>();
-  const pending = [...roots];
+  const extra = parseRules(patterns.join("\n"), "");
+  const pending: [string, string, Rule[]][] = roots.map((root) => [root, "", [...SKIPPED_RULES]]);
   while (pending.length) {
-    const directory = pending.pop()!;
+    const [directory, rel, rules] = pending.pop()!;
     try {
-      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const entries = readdirSync(directory, { withFileTypes: true });
+      const names = entries.map((entry) => entry.name);
+      const local = [...rules, ...ignoreRules(directory, rel, names)[0]];
+      for (const entry of entries) {
         const path = join(directory, entry.name);
+        const child = rel ? `${rel}/${entry.name}` : entry.name;
         if (entry.isDirectory()) {
-          if (!entry.name.startsWith(".") && !SKIPPED_NAMES.has(entry.name)) pending.push(path);
+          if (!entry.name.startsWith(".") && !ignored([...local, ...extra], child, true)) {
+            pending.push([path, child, local]);
+          }
         } else if (entry.isFile()) {
           const info = statSync(path, { bigint: true });
           found.set(path, `${info.mtimeNs}:${info.size}`);
@@ -898,7 +1047,7 @@ export async function* watchCode(graph: SelfGraph, directories: string[], o: Cod
   const seconds = o.watch === true || o.watch === undefined ? 2 : o.watch;
   let seen: Map<string, string> | null = null;
   for (;;) {
-    const found = codeStamps(directories);
+    const found = codeStamps(directories, o.ignore);
     if (seen === null || seen.size !== found.size || [...found].some(([path, stamp]) => seen!.get(path) !== stamp)) {
       for (const entry of inserted(await graph.code.index(directories, codeOptions(o))).files) {
         if (entry.status !== "unchanged") yield changedLine(entry.status, entry.path, entry.source_diff);
@@ -1094,7 +1243,10 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
       .option("--from <id>")
       .option("--type <type>")
       .option("--to <id>")
-      .option("--include-invalidated", "also list relations a contradiction retired"),
+      .option("--include-invalidated", "also list relations a contradiction retired")
+      .option("--valid-from <iso>", `inclusive start of an event-time range (${ISO})`, timeArg("valid_from"))
+      .option("--valid-to <iso>", `exclusive end of the event-time range (${ISO})`, timeArg("valid_to"))
+      .addOption(validModeOption()),
   ).action((o, cmd) =>
     emit(cmd, (g) =>
       g.relations.list({
@@ -1104,6 +1256,9 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
         cursor: o.cursor,
         limit: o.limit,
         include_invalidated: o.includeInvalidated === true,
+        valid_from: o.validFrom,
+        valid_to: o.validTo,
+        valid_mode: o.validMode,
       }),
     ),
   );
@@ -1488,22 +1643,22 @@ export function buildParser(): Command<[], GlobalOptions> {
     .addOption(
       new Option(
         "--store <store>",
-        "backend: hydradb, neo4j, cypher, memgraph, falkordb, kuzu, or sqlite (default $SELFGRAPH_STORE, else embedded sqlite, or hydradb with --uri)",
+        "backend: hydradb, neo4j, cypher, memgraph, falkordb, kuzu, ladybug, or sqlite (default $SELFGRAPH_STORE, else hydradb: this project's local node, or the server at --uri)",
       )
         .choices(STORES)
         .argParser(choiceArg("--store", STORES)),
     )
     .option(
       "--uri <uri>",
-      "Bolt URI for neo4j/cypher/hydradb, host:port for falkordb, file path for kuzu or sqlite (default: one per project under ~/.selfgraph/projects)",
+      "Bolt URI for neo4j/cypher/hydradb, host:port for falkordb, file path for kuzu, ladybug, or sqlite (default: one per project under ~/.selfgraph/projects)",
     )
     .option(
       "--auth <auth>",
-      "'user:password', or a bare token (user neo4j); falkordb takes 'user:password' or a bare password for the default user; ignored by kuzu and sqlite",
+      "'user:password', or a bare token (user neo4j); falkordb takes 'user:password' or a bare password for the default user; ignored by kuzu, ladybug, and sqlite",
     )
     .option(
       "--database <db>",
-      "Bolt: database name (default: server default); FalkorDB: graph name (default selfgraph); ignored by kuzu and sqlite",
+      "Bolt: database name (default: server default); FalkorDB: graph name (default selfgraph); ignored by kuzu, ladybug, and sqlite",
     )
     .option("--namespace <ns>", `graph namespace (default '${DEFAULT_SETTINGS.namespace}')`)
     .option("--llm-provider <provider>", "an AI SDK provider, e.g. anthropic, openai, google, ollama")
@@ -1541,7 +1696,21 @@ export function buildParser(): Command<[], GlobalOptions> {
         .choices(LEVELS)
         .argParser(choiceArg("--max-tier", LEVELS)),
     )
+    .option(
+      "--redact <value>",
+      "mask private blocks and secrets in inserted text before it is stored or sent to the LLM: true (default), false, or a JSON list of extra regular expressions",
+    )
+    .option("--start-local", "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL)")
     .hook("preAction", (_program, action) => {
+      const misspelt = misspeltEnv(settingsOf(action).llm_api_key_env);
+      if (action.name() === "drop-namespace" && misspelt.length > 0) {
+        const [name, meant] = misspelt[0]!;
+        throw new ValidationError(`not dropping a namespace: ${misspeltEnvText(name, meant)}`, {
+          code: "invalid_setting",
+          field: meant.slice("SELFGRAPH_".length).toLowerCase(),
+        });
+      }
+      for (const [name, meant] of misspelt) process.stderr.write(`warning: ${misspeltEnvText(name, meant)}\n`);
       if (action.name() !== "migrate") checkedSettings.set(action, checkSettings(settingsOf(action)));
     });
 
@@ -1552,7 +1721,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       emit(cmd, async (g) => {
         await g.initialize();
         const s = settingsOf(cmd);
-        return { ok: true, store: storeKind(s), namespace: s.namespace };
+        return { ok: true, store: resolvedKind(s), namespace: s.namespace };
       }),
     );
   program
@@ -1630,10 +1799,11 @@ export function buildParser(): Command<[], GlobalOptions> {
       "tool profile the server serves: core, write, admin, or all (default: the entry's, else core)",
     )
     .option("--read-only", "serve only the read tools; an entry that already is stays read-only")
+    .option("--force", "overwrite skill files edited since install wrote them")
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {
       const settings = connectSettings(cmd);
-      const { tools: _, ...given } = givenSettings(cmd, settings);
+      const { tools: _, read_only: __, ...given } = givenSettings(cmd, settings);
       const changes = planInstall(agents, {
         user: o.global === true,
         remove: o.remove === true,
@@ -1644,9 +1814,11 @@ export function buildParser(): Command<[], GlobalOptions> {
         home: homedir(),
         tools: o.tools === undefined ? null : settings.tools,
         readOnly: o.readOnly === true,
+        force: o.force === true,
       });
       await writeOut(`${applyChanges(changes, o.dryRun === true).join("\n")}\n`);
-      if (changes.length && !o.remove && storeKind(settings) === "hydradb" && !parseAuth(settings.auth)?.[1].trim())
+      const remote = settings.uri && storeKind(settings) === "hydradb";
+      if (changes.length && !o.remove && remote && !parseAuth(settings.auth)?.[1].trim())
         process.stderr.write(`warning: ${HYDRADB_INSTALL_WARNING}\n`);
     });
   program
@@ -1803,11 +1975,28 @@ export function buildParser(): Command<[], GlobalOptions> {
   program
     .command("migrate")
     .description(
-      "copy every namespace of a Kuzu graph file, history included, into a new SQLite file; ignores the store settings",
+      "copy every namespace of a Kuzu or SQLite graph file, history included, into this project's HydraDB node; ignores the store settings",
     )
-    .option("--from <path>", "the Kuzu file (default: this project's)")
-    .option("--to <path>", "the SQLite file, new or empty (default: this project's)")
-    .action(async (o) => writeOut(`${dumps(await migrateKuzu(o.from, o.to))}\n`));
+    .option(
+      "--from <path>",
+      "the Kuzu or SQLite file (default: this project's SQLite file, else its Kuzu file, else ~/.selfgraph/default.kuzu)",
+    )
+    .option(
+      "--to <path>",
+      "a new or empty SQLite file to copy into instead of HydraDB, or the LadybugDB file with --to-store ladybug",
+    )
+    .addOption(
+      new Option(
+        "--to-store <store>",
+        "ladybug copies into a new or empty LadybugDB file (default: this project's) instead",
+      )
+        .choices(MIGRATE_STORES)
+        .argParser(choiceArg("--to-store", MIGRATE_STORES)),
+    )
+    .action(async (o, cmd) => {
+      const start = switchSetting(settingsOf(cmd).start_local, "start_local");
+      await writeOut(`${dumps(await migrateGraph(o.from, o.to, start, o.toStore))}\n`);
+    });
   program
     .command("check-answerable <question...>")
     .description("judge whether the graph holds what a question asks about; words join into one")
@@ -1836,11 +2025,11 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action((directory: string, o, cmd) => emit(cmd, (g) => exportObsidian(g, directory, o.force === true)));
   exporter
     .command("facts [file]")
-    .description("write the namespace's current state as insert facts JSON to FILE, or stdout")
+    .description("write the namespace's current state as insert facts JSON to FILE, or '-' or none for stdout")
     .action((file: string | undefined, _o, cmd) =>
       emit(cmd, async (g) => {
         const facts = await g.exportFacts();
-        if (file === undefined) return facts;
+        if (file === undefined || file === "-") return facts;
         try {
           writeFileSync(file, `${dumps(facts)}\n`, "utf8");
         } catch (exc) {
@@ -1851,12 +2040,14 @@ export function buildParser(): Command<[], GlobalOptions> {
     );
   exporter
     .command("snapshot [file]")
-    .description("write every stored row of the namespace, history included, as JSONL to FILE, or stdout")
+    .description(
+      "write every stored row of the namespace, history included, as JSONL to FILE, or '-' or none for stdout",
+    )
     .action((file: string | undefined, _o, cmd) =>
       emit(cmd, async (g) => {
         const rows = await g.exportSnapshot();
         const text = rows.map((row) => pyJsonDumps(row, { sortKeys: true, ensureAscii: false })).join("\n");
-        if (file === undefined) return new Text(text);
+        if (file === undefined || file === "-") return new Text(text);
         try {
           writeFileSync(file, `${text}\n`, "utf8");
         } catch (exc) {
@@ -1941,6 +2132,10 @@ export function buildParser(): Command<[], GlobalOptions> {
               `${mark} preference ${p.id} revision ${p.revision}: ${p.subject_entity} ${p.key} -> ${p.value_entity}`,
             );
         }
+        for (const p of result.preferences_retired)
+          lines.push(
+            `- preference ${p.id}: ${p.subject_entity} ${p.key} -> ${p.value_entity} invalidated_by=${p.invalidated_by ?? "None"}`,
+          );
         for (const [mark, decisions] of [
           ["+", result.decisions_created],
           ["~", result.decisions_updated],
@@ -1959,6 +2154,7 @@ export function buildParser(): Command<[], GlobalOptions> {
             `${result.relations_revised.length} revised, ${result.relations_retired.length} retired, ` +
             `${result.relations_certified.length} certified, ${result.relations_uncertified.length} uncertified, ` +
             `${result.preferences_added.length} preferences added, ${result.preferences_revised.length} revised, ` +
+            `${result.preferences_retired.length} retired, ` +
             `${result.decisions_created.length} decisions created, ${result.decisions_updated.length} updated, ` +
             `${result.entities_merged.length} merges, ${result.entities_unmerged.length} unmerges, ` +
             `${result.source_versions_added.length} source versions added, ` +
@@ -1992,6 +2188,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--budget-tokens <n>", "context budget", intArg("--budget-tokens"), RETRIEVE_DEFAULTS.budget_tokens)
     .option("--as-of <iso>", `read the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `read only what the graph held at this time (${ISO})`, timeArg("known_at"))
+    .option("--valid-from <iso>", `inclusive start of an event-time range (${ISO})`, timeArg("valid_from"))
+    .option("--valid-to <iso>", `exclusive end of the event-time range (${ISO})`, timeArg("valid_to"))
+    .addOption(validModeOption())
+    .option("--at-commit <SHA>", AT_COMMIT)
     .option("--skip-hubs", "do not walk through entities with 50 or more relations")
     .option("--context-format <name>", `context format: ${CONTEXT_FORMATS.join(", ")}`, "prompt")
     .option("--context-only", "print only the context text, not the JSON result")
@@ -2007,6 +2207,10 @@ export function buildParser(): Command<[], GlobalOptions> {
           budget_tokens: o.budgetTokens,
           as_of: o.asOf,
           known_at: o.knownAt,
+          valid_from: o.validFrom,
+          valid_to: o.validTo,
+          valid_mode: o.validMode,
+          at_commit: o.atCommit,
           seeds: o.seeds,
           skip_hubs: o.skipHubs === true,
           numbered: o.numbered === true,
@@ -2047,6 +2251,9 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .option("--as-of <iso>", `read the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `read only what the graph held at this time (${ISO})`, timeArg("known_at"))
+    .option("--valid-from <iso>", `inclusive start of an event-time range (${ISO})`, timeArg("valid_from"))
+    .option("--valid-to <iso>", `exclusive end of the event-time range (${ISO})`, timeArg("valid_to"))
+    .addOption(validModeOption())
     .action((words, o, cmd) =>
       emit(cmd, (g) =>
         g.search(words.join(" "), {
@@ -2057,6 +2264,9 @@ export function buildParser(): Command<[], GlobalOptions> {
           rerank: o.rerank,
           as_of: o.asOf,
           known_at: o.knownAt,
+          valid_from: o.validFrom,
+          valid_to: o.validTo,
+          valid_mode: o.validMode,
         }),
       ),
     );
@@ -2068,6 +2278,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--type <type>", "follow only relations of this type (repeatable)", collect, [])
     .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
+    .option("--valid-from <iso>", `inclusive start of an event-time range (${ISO})`, timeArg("valid_from"))
+    .option("--valid-to <iso>", `exclusive end of the event-time range (${ISO})`, timeArg("valid_to"))
+    .addOption(validModeOption())
+    .option("--at-commit <SHA>", AT_COMMIT)
     .option("--limit <n>", "most entities to return", intArg("--limit"), NEIGHBORS_DEFAULTS.limit)
     .addOption(formatOption())
     .action((id, o, cmd) =>
@@ -2080,6 +2294,10 @@ export function buildParser(): Command<[], GlobalOptions> {
             limit: o.limit,
             as_of: o.asOf,
             known_at: o.knownAt,
+            valid_from: o.validFrom,
+            valid_to: o.validTo,
+            valid_mode: o.validMode,
+            at_commit: o.atCommit,
           }),
           o.format,
         ),
@@ -2126,6 +2344,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .option("--replace-source", "the text replaces --source-id's earlier versions: retire relations only they stated")
     .option("--facts <path>", "a facts JSON file to store with the text instead of extracting, or '-' for stdin")
+    .option(
+      "--force",
+      "extract the text again, even when --source-id already holds it with the same event time, metadata, and extraction settings",
+    )
     .addOption(chunkingOption())
     .addOption(callResolver())
     .addOption(contradictionOption())
@@ -2141,6 +2363,7 @@ export function buildParser(): Command<[], GlobalOptions> {
             replace_source: o.replaceSource === true,
             chunking: o.chunking,
             facts: o.facts === undefined ? undefined : (readJson(o.facts, "facts") as FactsInput),
+            force: o.force === true,
           })
           .then(inserted),
       ),
@@ -2227,25 +2450,58 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
   codeGroup
-    .command("impact <id>")
+    .command("impact [id]")
     .description("follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first")
+    .option("--diff <RANGE>", "start from the declarations that git diff RANGE changes")
+    .option("--since <REF>", "start from the declarations changed since REF: --diff REF...HEAD")
     .option("--out", "follow what it reaches instead of what reaches it")
     .option("--depth <n>", "most hops (default: until nothing new is reached)", intArg("--depth"))
     .option("--type <type>", "follow this relation type instead (repeatable)", collect, [])
     .option("--limit <n>", "most entities to return", intArg("--limit"), IMPACT_DEFAULTS.limit)
     .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
-    .action((id, o, cmd) =>
-      emit(cmd, (g) =>
-        g.code.impact(id, {
+    .option("--at-commit <SHA>", AT_COMMIT)
+    .action((id: string | undefined, o, cmd) =>
+      emit(cmd, (g) => {
+        if ([id, o.diff, o.since].filter((v) => v === undefined).length !== 2) {
+          throw new ValidationError("code impact takes an id, --diff, or --since, exactly one of them", {
+            field: "id",
+          });
+        }
+        const options: CodeImpactOptions = {
           direction: o.out === true ? "out" : "in",
           types: listOrNull(o.type),
           max_depth: o.depth ?? null,
           limit: o.limit,
           as_of: o.asOf,
           known_at: o.knownAt,
-        }),
-      ),
+          at_commit: o.atCommit,
+        };
+        if (id !== undefined) return g.code.impact(id, options);
+        const [revisions, field] = o.since === undefined ? [o.diff!, "diff"] : [`${o.since}...HEAD`, "since"];
+        return g.code.changeImpact(gitDiff(revisions, field), options);
+      }),
+    );
+
+  codeGroup
+    .command("commits [DIRECTORY...]")
+    .description("record the commits of a git folder as sources linked to the code they change")
+    .option("--revisions <RANGE>", "revision or range git log takes (default HEAD)", "HEAD")
+    .option("--limit <n>", "most commits to read per root, newest first (default 100)", intArg("--limit"), 100)
+    .option("--pr-number <n>", "number of a pull request that includes the commits read", intArg("--pr-number"))
+    .option("--pr-title <TITLE>", "title of that pull request")
+    .option("--pr-body <TEXT>", "description of that pull request", "")
+    .action((directories: string[], o, cmd) =>
+      emit(cmd, async (g) => {
+        const pull =
+          o.prNumber === undefined && o.prTitle === undefined && !o.prBody
+            ? null
+            : { number: o.prNumber ?? null, title: o.prTitle ?? null, body: o.prBody };
+        const options = { revisions: o.revisions, limit: o.limit, pull_request: pull };
+        const result = inserted(await g.code.commits(directories.length ? directories : ["."], options));
+        const passed = result.sources.every((source) => source.status !== "failed");
+        return boundedSync(toJsonable(checked(result, passed)) as Record<string, unknown>, false);
+      }),
     );
 
   codeGroup
@@ -2259,10 +2515,12 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .argument("[DIRECTORY...]", "roots to index (default: this folder)")
     .option("--remove", "remove the selfgraph lines, and each hook left empty")
+    .option("--commits", "also record the roots' commits with code commits")
     .configureHelp({ showGlobalOptions: true })
     .action(async (directories: string[], o, cmd) => {
       const changes = planHooks(directories, {
         remove: o.remove === true,
+        commits: o.commits === true,
         command: hookCommand(process.argv[1] ?? ""),
         settings: givenSettings(cmd),
       });
@@ -2612,5 +2870,8 @@ if (invokedDirectly()) {
     if (err.code === "EPIPE") process.exit(141);
     throw err;
   });
-  main().then((code) => process.stdout.write("", () => process.exit(code)));
+  main().then(async (code) => {
+    await flushSpans();
+    process.stdout.write("", () => process.exit(code));
+  });
 }

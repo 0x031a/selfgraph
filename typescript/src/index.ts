@@ -62,6 +62,7 @@ export {
   type AnswerabilityReport,
   type Certification,
   CertificationInput,
+  type ChangeImpactResult,
   type CitationEvidence,
   type CitationReport,
   CODE_LIMITS,
@@ -128,6 +129,7 @@ export {
   type Readiness,
   type ReadinessCounts,
   type Relation,
+  type RelationConflict,
   RelationInput,
   type RenameTypeResult,
   type RetrievalResult,
@@ -234,7 +236,8 @@ export { CypherPrimitives } from "./stores/cypherPrimitives.js";
 export { type FalkorDBSocketOptions, FalkorDBStore, type FalkorDBStoreOptions } from "./stores/falkordb.js";
 export { HydraDBStore, type HydraDBStoreOptions } from "./stores/hydradb.js";
 export { KuzuStore, type KuzuStoreOptions } from "./stores/kuzu.js";
+export { LadybugStore } from "./stores/ladybug.js";
 export { PgHydraDBStore, type PgHydraDBStoreOptions } from "./stores/pgHydradb.js";
-export { SQLiteStore } from "./stores/sqlite.js";
+export { SQLiteStore, type SQLiteStoreOptions } from "./stores/sqlite.js";
 export { type FromTablesOptions, fromTables } from "./tables.js";
 export type { ExtractionTier, Level, RerankTier, SeedTier } from "./tiers.js";

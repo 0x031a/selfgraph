@@ -430,6 +430,21 @@ function suite(spec: StoreSpec) {
     expect(done.deleted!.deleted_relation_versions).toBe(1);
   });
 
+  it("keeps history an orphan prune finds retired after retired_before", async () => {
+    const g = open({ contradiction: "supersede", schema: SINGLE_EMPLOYER });
+    await g.insert.facts({ entities: ANN_AT_ACME.entities });
+    const acme = (await g.insert.facts({ relations: [worksAt("person:ann", "company:acme", 2020)] })).relations[0]!.id;
+    await g.insert.facts({ relations: [worksAt("person:ann", "company:globex", 2021)] });
+    await g.entities.create("Lonely", "Person");
+    const plan = await g.maintenance.prune({ orphaned: true, retired_before: later(-30) });
+    const done = await g.maintenance.prune({ orphaned: true, retired_before: later(-30), dry_run: false });
+    for (const result of [plan, done])
+      expect([result.entity_ids, result.relation_ids]).toEqual([["person:lonely"], []]);
+    expect((await g.relations.versions(acme)).map((v) => v.is_current)).toEqual([false]);
+    const found = await g.retrieve("where does Ann work", { as_of: "2020-06-01" });
+    expect(found.subgraph.relations.map((r) => r.to_entity)).toEqual(["company:acme"]);
+  });
+
   it("repoints every step on dedupeRelations and never deletes a decision", async () => {
     const g = open();
     for (const n of ["a", "b", "c"]) await g.entities.create(n.toUpperCase(), "T", { id: `t:${n}` });
@@ -492,6 +507,27 @@ function suite(spec: StoreSpec) {
     expect([done.entity_ids, done.relation_ids]).toEqual([["t:c"], []]);
     expect(await g.relations.get(fresh)).not.toBeNull();
     expect(sorted((await g.entities.list()).items.map((e) => e.id))).toEqual(["t:a", "t:b"]);
+  });
+
+  it("keeps what was written since decay out of a min_relevance prune", async () => {
+    const g = open();
+    for (const name of ["a", "b", "c", "d"]) await g.entities.create(name.toUpperCase(), "T", { id: `t:${name}` });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await g.maintenance.decay({ now: later(0), half_life_days: 1e-9, dry_run: false });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await g.insert.facts({ entities: [{ name: "A", type: "T" }] }, { source_id: "again" });
+    const fresh = (await g.relations.create("t:b", "KNOWS", "t:c")).id;
+    expect((await g.entities.get("t:a"))!.relevance).not.toBeNull();
+    const plan = await g.maintenance.prune({ min_relevance: 0.5 });
+    expect([plan.entity_ids, plan.relation_ids]).toEqual([["t:d"], []]);
+    const done = await g.maintenance.prune({ min_relevance: 0.5, dry_run: false });
+    expect([done.entity_ids, done.relation_ids]).toEqual([["t:d"], []]);
+    expect(await g.relations.get(fresh)).not.toBeNull();
+    expect(sorted((await g.entities.list()).items.map((e) => e.id))).toEqual(["t:a", "t:b", "t:c"]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await g.maintenance.decay({ now: later(0), half_life_days: 1e-9, dry_run: false });
+    const again = await g.maintenance.prune({ min_relevance: 0.5 });
+    expect([again.entity_ids, again.relation_ids]).toEqual([["t:a", "t:b", "t:c"], [fresh]]);
   });
 
   it("keeps the endpoints of a retired relation newer than older_than", async () => {

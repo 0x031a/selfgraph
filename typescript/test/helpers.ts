@@ -13,23 +13,27 @@ import {
   FalkorDBStore,
   HydraDBStore,
   KuzuStore,
+  LadybugStore,
   Neo4jStore,
   SelfGraph,
   type SelfGraphOptions,
   SQLiteStore,
   setLogger,
 } from "../src/index.js";
-import type { GraphStore } from "../src/protocols.js";
+import { type GraphStore, STORE_METHODS } from "../src/protocols.js";
 import type { Schema } from "../src/schema.js";
 
 export interface StoreSpec {
   name: string;
+  label?: string;
   make(): GraphStore;
   transactional: boolean;
 }
 
 export const NEO4J_URI = process.env.SG_NEO4J_URI ?? "bolt://localhost:7687";
 export const NEO4J_PASSWORD = process.env.SG_NEO4J_PASSWORD ?? "testpassword123";
+export const HYDRADB_URI = process.env.SG_HYDRADB_URI ?? "bolt://127.0.0.1:17688";
+export const HYDRADB_TOKEN = process.env.SG_HYDRADB_TOKEN ?? "local-dev-auth-token-32-characters-long";
 
 /**
  * Make a temp directory that is removed after the suite.
@@ -111,6 +115,7 @@ export function tempKuzu(prefix: string): string {
 }
 
 const KUZU_PATH = tempKuzu("selfgraph-ts-kuzu-");
+const LADYBUG_PATH = tempKuzu("selfgraph-ts-ladybug-");
 const SQLITE_PATH = join(tempDir("selfgraph-ts-sqlite-"), "graph.sqlite");
 
 export const STORE_SPECS: StoreSpec[] = [
@@ -136,6 +141,12 @@ export const STORE_SPECS: StoreSpec[] = [
     make: () => new KuzuStore(KUZU_PATH, { buffer_pool_size: 128 << 20 }),
   },
   {
+    name: "kuzu",
+    label: "ladybug",
+    transactional: false,
+    make: () => new LadybugStore(LADYBUG_PATH, { buffer_pool_size: 256 << 20 }),
+  },
+  {
     name: "sqlite",
     transactional: true,
     make: () => new SQLiteStore(SQLITE_PATH),
@@ -143,14 +154,19 @@ export const STORE_SPECS: StoreSpec[] = [
   {
     name: "hydradb",
     transactional: false,
-    make: () =>
-      new HydraDBStore(process.env.SG_HYDRADB_URI ?? "bolt://127.0.0.1:17688", {
-        auth: ["neo4j", process.env.SG_HYDRADB_TOKEN ?? "local-dev-auth-token-32-characters-long"],
-      }),
+    make: () => new HydraDBStore(HYDRADB_URI, { auth: ["neo4j", HYDRADB_TOKEN] }),
   },
 ];
 
 export const KUZU_SPEC = STORE_SPECS.find((s) => s.name === "kuzu")!;
+
+/**
+ * The name a spec is selected and titled by: its label, else its dialect name.
+ *
+ * @param spec (StoreSpec): the store spec.
+ * @return (string): the name.
+ */
+export const specLabel = (spec: StoreSpec): string => spec.label ?? spec.name;
 
 /**
  * The store specs selected by SELFGRAPH_TEST_STORES (comma-separated), or all of them.
@@ -159,7 +175,7 @@ export const KUZU_SPEC = STORE_SPECS.find((s) => s.name === "kuzu")!;
  */
 export function selectedStores(): StoreSpec[] {
   const wanted = process.env.SELFGRAPH_TEST_STORES?.split(",").map((s) => s.trim());
-  return wanted ? STORE_SPECS.filter((s) => wanted.includes(s.name)) : STORE_SPECS;
+  return wanted ? STORE_SPECS.filter((s) => wanted.includes(specLabel(s))) : STORE_SPECS;
 }
 
 /**
@@ -191,7 +207,7 @@ export async function reachable(spec: StoreSpec): Promise<boolean> {
 export async function forEachStore(title: string, suite: (spec: StoreSpec) => void): Promise<void> {
   for (const spec of selectedStores()) {
     const run = (await reachable(spec)) ? describe : describe.skip;
-    run(`${title}: ${spec.name}`, () => suite(spec));
+    run(`${title}: ${specLabel(spec)}`, () => suite(spec));
   }
 }
 
@@ -446,6 +462,23 @@ export async function captureLog<T>(fn: () => T | Promise<T>): Promise<{ result:
   } finally {
     setLogger(previous);
   }
+}
+
+/**
+ * Give a partial fake store every GraphStore method it lacks, each throwing when called.
+ *
+ * @param store (T): the fake, with the methods a test needs.
+ * @return (T & GraphStore): the same object.
+ */
+export function stubStore<T extends object>(store: T): T & GraphStore {
+  for (const name of STORE_METHODS.filter((method) => !(method in store))) {
+    Object.defineProperty(store, name, {
+      value: async () => {
+        throw new Error(`${name} is not stubbed`);
+      },
+    });
+  }
+  return store as T & GraphStore;
 }
 
 export const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));

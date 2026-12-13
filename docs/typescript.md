@@ -24,12 +24,19 @@ optional feature is a peer package:
 |---------|------|
 | `koffi` | Sandboxed MCP folder reads on macOS and Windows. |
 | `kuzu` | The embedded Kuzu backend (a native addon). |
+| `@ladybugdb/core` | The embedded LadybugDB backend, the maintained fork of Kuzu ([Backends](backends.md#ladybugdb)). |
 | `falkordb` | The FalkorDB backend. |
 | `ai` (6 or newer) plus a provider such as `@ai-sdk/anthropic` | LLM text extraction. |
 | `js-tiktoken` | Token-aware chunking and budgets. |
 | `@modelcontextprotocol/sdk` | The MCP server. |
 | `@opentelemetry/api` | OpenTelemetry spans ([Tracing](tracing.md)). |
 | `web-tree-sitter` plus the grammar packages of your languages | [Code](code.md#typescript-install) indexing, at the versions in `package.json`. |
+
+An app that imports the SDK bundles with webpack or esbuild, as ESM or CommonJS.
+The bundle loads these peers from `node_modules` at run time rather than
+including them, so install the ones you use where the bundle runs. An esbuild ESM
+bundle also needs a `require` for the `neo4j-driver` dependency, for example
+`--banner:js="import { createRequire as topLevelCreateRequire } from 'node:module'; const require = topLevelCreateRequire(import.meta.url);"`.
 
 LLM extraction needs `ai` plus the package for your `provider`:
 
@@ -68,6 +75,8 @@ unchanged.
 | `graph.neighbors(id, depth=2)`, `graph.find_path(a, b, direction="out")` | `graph.neighbors(id, { depth: 2 })`, `graph.findPath(a, b, { direction: "out" })` |
 | `neighbors_mermaid(result)`, `neighbors_dot(result)` | `neighborsMermaid(result)`, `neighborsDot(result)` |
 | `graph.code.impact(id, direction="out", max_depth=3)` | `graph.code.impact(id, { direction: "out", max_depth: 3 })` |
+| `graph.code.change_impact(diff, max_depth=3)` | `graph.code.changeImpact(diff, { max_depth: 3 })` |
+| `graph.code.commits(roots, revisions="main..HEAD")` | `graph.code.commits(roots, { revisions: "main..HEAD" })` |
 | `async for e in graph.entities.iterate()` | `for await (const e of graph.entities.iterate())` |
 | `async with SelfGraph(...) as graph` | `await using graph = new SelfGraph(...)` |
 | `entity_id(type, name)` | `entityId(type, name)` (also `relationId`, `preferenceId`, `decisionId`, `profileId`, `normalizeRelType`; other helpers under `ids`) |
@@ -114,6 +123,11 @@ Python:
 - There is no spaCy path. Without an LLM, `insert.text` uses the regex fallback.
   `extraction: "spacy"` is accepted and runs as `"regex"`, and `graph.tiers.extraction`
   reads `"regex"` wherever Python reads `"spacy"` (the balanced level, for one).
+  When Python with a spaCy model and TypeScript sync the same graph, each side
+  sees the other's extraction settings as changed, extracts every source again,
+  and retires what the other extracted, on every sync, with an
+  [`extraction_settings_changed`](errors.md#extraction_settings_changed)
+  warning. Pin `extraction: "regex"` (or one LLM) on both sides.
 - Token counting uses js-tiktoken once `loadTokenizer()` has loaded it. It
   returns `{ countTokens, chunkText, exact }`. Without js-tiktoken, `exact` is
   `false`, counts and chunks use the character estimate and differ from Python
@@ -134,7 +148,7 @@ Python:
 - `SQLiteStore` needs Node 22.13 or later ([SQLite](backends.md#sqlite)).
 - Warnings go through `setLogger`, not Python's `logging`
   ([logging](errors.md#warnings-and-logging)).
-- `FalkorDBStore(host, port, options)` accepts only `graph`, `read_only`, `username`,
+- `FalkorDBStore(host, port, options)` accepts only `graph`, `read_only`, `read_timeout`, `username`,
   `password`, `socket`, `name`, `pingInterval`, `disableClientInfo`,
   `clientInfoTag`, and `retryWritesOnConnectionLoss`. Python passes any FalkorDB
   client keyword through.
@@ -156,6 +170,7 @@ JSON. `npx @hydradb/selfgraph mcp` serves the same [MCP tools](mcp.md#tools).
   with jitter. This is safe because nothing has run yet.
 - The `kuzu` npm package is deprecated upstream. The Python SDK depends on the
   same release.
+  `LadybugStore` runs the same store on `@ladybugdb/core`.
 
 ## Development
 
@@ -166,7 +181,8 @@ npm run lint && npm run typecheck && npm run build && npm test
 ```
 
 - Integration tests run against whichever backends are reachable.
-  `SELFGRAPH_TEST_STORES=neo4j,kuzu` selects some.
+  `SELFGRAPH_TEST_STORES=neo4j,kuzu` selects some, and `ladybug` runs the Kuzu
+  suites on `LadybugStore`.
 - The cross-language conformance test runs when `SELFGRAPH_PY` points at a Python
   that has `selfgraph` installed. `test/fixtures/generate_parity.py` regenerates
   the parity fixture.

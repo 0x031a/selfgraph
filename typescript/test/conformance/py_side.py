@@ -38,7 +38,7 @@ from selfgraph import (
     neighbors_dot,
     neighbors_mermaid,
 )
-from selfgraph._install import apply_changes, hook_block, merge_hook, plan_install
+from selfgraph._install import _merge_toml, apply_changes, hook_block, merge_hook, plan_install
 from selfgraph._ops import parse_interval, parse_time, store_schema, stored_schema
 from selfgraph._serde import json_iso
 from selfgraph._tracing import (
@@ -110,6 +110,8 @@ from selfgraph.runtime import (
     check_settings,
     code_roots,
     dumps,
+    misspelt_env,
+    misspelt_env_text,
     namespace_listing,
     parse_json,
     scan_folder,
@@ -117,7 +119,7 @@ from selfgraph.runtime import (
     sync_glob,
     to_jsonable,
 )
-from selfgraph.schema import PropertySpec, validate_against_schema
+from selfgraph.schema import PropertySpec, require_schema_not_older, validate_against_schema
 from selfgraph.schema_codegen import check_generated_properties
 from selfgraph.stores.kuzu import _check_kuzu_version, _kuzu_error
 from selfgraph.stores.pg_hydradb import PgHydraDBStore
@@ -260,6 +262,7 @@ FENCED_TEXTS = [
 TERM_QUESTIONS = [
     "What is the staff size of the firm Acme by ad spend?",
     "users employed by employers",
+    "who was employed at Acme",
     "which employers hired staff members named Hopper",
     "total for invoice lines and Works At",
     "Zoë ÅNGSTRÖM",
@@ -530,6 +533,35 @@ def llm_prefix_errors():
 
 
 DEEP_PROPERTY_DEPTHS = [63, 64, 1000]
+
+
+SCHEMA_VERSION_PAIRS = [
+    ["1.9", "1.10"],
+    ["1.10", "1.9"],
+    ["10", "9"],
+    ["2.0", "2"],
+    ["1.0.1", "1"],
+    ["007", "7"],
+    ["2", "beta"],
+    ["v2", "1"],
+    [None, "1"],
+    ["99999999999999999999", "99999999999999999998"],
+]
+
+
+def schema_version_errors():
+    """Check a passed schema version against a stored one for each pair.
+
+    @return (list): "accepted", or the error code, field, and message, per stored and passed version pair.
+    """
+    out = []
+    for stored, passed in SCHEMA_VERSION_PAIRS:
+        try:
+            require_schema_not_older("ns", Schema(version=passed), {"version": stored})
+            out.append("accepted")
+        except ValidationError as exc:
+            out.append([exc.code, exc.field, str(exc)])
+    return out
 
 
 def deep_property_errors():
@@ -1132,6 +1164,19 @@ def schema_warnings():
                 {"relations": [{"type": "R", "certified": value}]},
             )
         ],
+        "schema_property_errors": [
+            unknown_key_error("schema", spec)
+            for spec in (
+                {"entities": [{"name": "P", "properties": [{"name": "age"}, {"name": "age", "type": "integer"}]}]},
+                {"relations": [{"type": "R", "aliases": [" "]}]},
+                {
+                    "entities": [
+                        {"name": "P", "properties": [{"name": "age"}]},
+                        {"name": "E", "parent": "P", "properties": [{"name": "age", "type": "json"}]},
+                    ]
+                },
+            )
+        ],
         "tables": to_jsonable(Schema.from_tables(TABLES, name="sales")),
         "tables_errors": tables_reference_errors(),
         "entity_type_from_id": to_jsonable(
@@ -1175,6 +1220,7 @@ def schema_warnings():
         "llm_config_errors": llm_config_errors(),
         "llm_endpoint_aliases": llm_endpoint_aliases(),
         "deep_property_errors": deep_property_errors(),
+        "schema_version_errors": schema_version_errors(),
         "llm_setting_errors": llm_setting_errors(),
         "llm_task_settings": llm_task_settings(),
         "mcp_read_only": mcp_read_only(),
@@ -1210,6 +1256,8 @@ def schema_warnings():
         "credential_masking": credential_masking(),
         "refused_connection_reasons": refused_connection_reasons(),
         "install_url_credentials": install_url_credentials(),
+        "install_codex_env": install_codex_env(),
+        "install_edited_skill": install_edited_skill(),
     }
 
 
@@ -1280,6 +1328,49 @@ def install_url_credentials():
     return out
 
 
+def install_edited_skill():
+    """Install the Claude Code skill, edit its memory reference, then run install again and preview it with force.
+
+    @return (list[list[str]]): the rerun's output and the forced dry run's output.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as temp:
+        plan = {"user": False, "remove": False, "command": "selfgraph", "args": ["mcp"], "settings": {}}
+        plan.update(cwd=Path(temp), home=Path(temp))
+        apply_changes(plan_install(["claude"], **plan), dry_run=False)
+        memory = Path(temp, ".claude/skills/selfgraph/references/memory.md")
+        memory.write_text(memory.read_text(encoding="utf-8") + "my note\n", encoding="utf-8")
+        rerun = apply_changes(plan_install(["claude"], **plan), dry_run=False)
+        forced = apply_changes(plan_install(["claude"], **plan, force=True), dry_run=True)
+        return [[line for line in out if "/selfgraph/examples/" not in line] for out in (rerun, forced)]
+
+
+CODEX_ENV_TABLES = [
+    'env = { A = "x, }y", SELFGRAPH_URI = "old", B = [1, {c = 2}] }\ncwd = "/a"\nenabled = false # off\n',
+    'env.A = "1"\n"env" . SELFGRAPH_URI = "old"\nstartup_timeout_sec = 20\n',
+    "env = {}\n",
+    'env = "x"\n',
+]
+
+
+def install_codex_env():
+    """Merge the selfgraph Codex table over tables that set other keys and an inline, dotted, or broken env.
+
+    @return (list): per table, the merged text, or the error code, field, and message.
+    """
+    out = []
+    for table in CODEX_ENV_TABLES:
+        text = f'[mcp_servers.selfgraph]\ncommand = "old"\n{table}'
+        try:
+            out.append(
+                _merge_toml(text, {"command": "selfgraph", "args": ["mcp"], "env": {"SELFGRAPH_URI": "new"}}, "c")
+            )
+        except ValidationError as exc:
+            out.append([exc.code, exc.field, str(exc)])
+    return out
+
+
 CODE_IGNORE_CASES = [
     [[["*.log\n!keep.log\n/build\nout/", ""]], ["a.log", "d/keep.log", "build/", "s/build/", "out", "s/out/"]],
     [
@@ -1331,12 +1422,15 @@ def code_hooks():
         hook_block(["selfgraph"], {}, [], ""),
         hook_block(["npx", "--no", "@hydradb/selfgraph"], HOOK_SETTINGS, ["src", "a b", "-x", "caf\u00e9"], "app/sub"),
         hook_block(["/opt/my python/bin/python", "-m", "selfgraph"], {"namespace": "x"}, ["."], "it's"),
+        hook_block(["selfgraph"], {}, ["src", "a b"], "app", True),
     ]
     merged = []
     for text in HOOK_TEXTS:
-        first = merge_hook(text, blocks[0])
-        second = merge_hook(first, blocks[1])
-        merged.append([first, second, merge_hook(second, blocks[1]), merge_hook(second, None), merge_hook(text, None)])
+        first = merge_hook(text, blocks[0], "hook")
+        second = merge_hook(first, blocks[1], "hook")
+        merged.append(
+            [first, second, *(merge_hook(t, b, "hook") for t, b in ((second, blocks[1]), (second, None), (text, None)))]
+        )
     import tempfile
 
     with tempfile.TemporaryDirectory() as temp:
@@ -1461,7 +1555,8 @@ def code_hooks():
             cwd=Path(temp),
             home=home,
         )
-        install["private_lines"], install["private_logs"] = captured_logs(lambda: apply_changes(changes, dry_run=False))
+        lines, install["private_logs"] = captured_logs(lambda: apply_changes(changes, dry_run=False))
+        install["private_lines"] = [line for line in lines if "/selfgraph/examples/" not in line]
         (home / ".codex/config.toml").chmod(0o644)
         changes = plan_install(
             ["claude", "codex"],
@@ -1494,6 +1589,34 @@ def code_ignore():
         "languages": [lang["id"] if lang else None for lang in found],
         "tables": {lang: tables(lang)["id"] for lang in LANGUAGES},
     }
+
+
+MISSPELT_ENV = {
+    "SELFGRAPH_READONLY": "1",
+    "SELFGRAPH_NAMESPAC": "x",
+    "SELFGRAPH_STOR": "kuzu",
+    "SELFGRAPH_TOKEN": "t",
+    "SELFGRAPH_API_KEY": "k",
+    "SELFGRAPH_MY_KEY": "k",
+    "SELFGRAPH_LLM_KEY": "k",
+    "SELFGRAPH_TEST_STORES": "kuzu",
+    "SELFGRAPH_PY": "python",
+    "SELFGRAPH_STORE": "kuzu",
+    "SELFGRAPH_": "",
+    "selfgraph_readonly": "1",
+    "PATH": "/bin",
+}
+
+
+def misspelt_env_cases():
+    """Report the misspelt SELFGRAPH_* variables of a fixed environment, with and without a named key variable.
+
+    @return (list[list[list[str]]]): each name, the variable it meant, and the warning, per case.
+    """
+    return [
+        [[name, meant, misspelt_env_text(name, meant)] for name, meant in misspelt_env(key_env, MISSPELT_ENV)]
+        for key_env in (None, "SELFGRAPH_API_KEY")
+    ]
 
 
 def sync_globs():
@@ -1843,6 +1966,9 @@ def pinned_unicode():
         "digest": digest.hexdigest(),
         "entity_ids": [ids.entity_id(kind, text) for text in PINNED_UNICODE_TEXTS for kind in ("Person", "Company")],
         "relation_types": [ids.normalize_rel_type(text) for text in PINNED_UNICODE_TEXTS],
+        "preference_ids": [
+            ids.preference_id("person:p", "preference", text, "company:c") for text in PINNED_UNICODE_TEXTS
+        ],
         "lowered": [lower(text) for text in PINNED_UNICODE_TEXTS],
         "tokens": [sorted(_tokens(text)) for text in PINNED_UNICODE_TEXTS],
     }
@@ -1905,6 +2031,30 @@ async def term_folding():
         "hits": [[[h.kind, h.id, h.score, h.matched] for h in found] for found in hits],
         "answerable": to_jsonable(answerable),
     }
+
+
+ANSWERABLE_PASSAGE_QUESTIONS = [
+    "When do backups run?",
+    "When do backups fail?",
+    "Where is the Zurich office?",
+    "Who signs the backup reports?",
+]
+
+
+async def answerable_passages():
+    """Check questions whose terms only passage text holds, before and after the source is replaced.
+
+    @return (list): the answerability reports.
+    """
+    async with SelfGraph(KuzuStore(":memory:")) as g:
+        none = {"entities": [], "relations": []}
+        await g.insert.text("Backups run nightly at 02:00 UTC.", source_id="ops", facts=none)
+        await g.insert.text("The Zürich office signs reports.", source_id="hr", facts=none)
+        reports = [await g.check_answerable(q) for q in ANSWERABLE_PASSAGE_QUESTIONS]
+        reports.append(await g.check_answerable("x", terms=["backup run", "back"]))
+        await g.insert.text("Restores are tested weekly.", source_id="ops", facts=none, replace_source=True)
+        reports.append(await g.check_answerable("When do backups run?"))
+    return to_jsonable(reports)
 
 
 def datetime_errors():
@@ -2198,7 +2348,7 @@ FACTS = {
             "steps": [ids.relation_id("company:acme", "USES", "database:hydradb")],
             "outcome_entity": "database:hydradb",
             "alternative_entities": ["database:postgres"],
-            "rationale": "temporal history",
+            "rationale": "temporal history\nand audits",
             "summary": "chose a graph",
         }
     ],
@@ -2414,6 +2564,25 @@ async def failed_sync(graph):
     return {
         "sources": [[s.source_id, s.status] for s in result.sources],
         "warnings": [[w.code, w.source_id, w.message] for w in result.warnings],
+    }
+
+
+async def line_ending_sync(graph):
+    """Insert and sync one text with LF, CRLF, CR, and a BOM, as the TypeScript side does.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): how many versions the inserts made, the sync statuses, and the stored chunk texts and offsets.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_eol", extraction="regex")
+    lf = "Ann Lee works at Acme.\nBob Ray works at Beta.\n"
+    texts = [lf, lf.replace("\n", "\r\n"), lf.replace("\n", "\r"), "\ufeff" + lf.replace("\n", "\r\n")]
+    versions = [(await g.insert.text(t, source_id="a.md", replace_source=True)).source_version for t in texts]
+    synced = await g.insert.sync({"a.md": texts[3], "b.md": "\ufeff"})
+    chunks = await g.store.child_nodes(g.namespace, "SourceVersion", versions[0], "HAS_CHUNK", "Chunk")
+    return {
+        "versions": len(set(versions)),
+        "sources": [[s.source_id, s.status, s.source_version == versions[0]] for s in synced.sources],
+        "chunks": [[c["text"], c["start_offset"], c["end_offset"]] for c in chunks],
     }
 
 
@@ -3058,7 +3227,20 @@ async def choice_errors(graph):
             graph.insert.facts({}, schema={"relations": [{"type": "R", "from": {"max_count": 0}}]})
         ),
         "retrieve_as_of_text": await error_of(graph.retrieve("x", as_of="soon")),
+        "range_with_as_of": await error_of(graph.retrieve("x", as_of="2024-08-01", valid_from="2024-07-01")),
+        "range_reversed": await error_of(graph.search("x", valid_from="2024-10-01", valid_to="2024-07-01")),
+        "range_starts_alone": await error_of(graph.relations.list(valid_mode="starts")),
+        "range_bad_mode": await error_of(graph.retrieve("x", valid_from="2024-07-01", valid_mode="during")),
         "entity_missing_near": await error_of(graph.entities.delete("person:jane-do")),
+        "unknown_options": [
+            await error_of(graph.search("x", kind=["entity"])),
+            await error_of(graph.neighbors("person:jane-doe", dept=2)),
+            await error_of(graph.find_path("person:jane-doe", "company:acme", depth=2)),
+            await error_of(graph.diff("2020-01-01", entty="person:jane-doe")),
+            await error_of(graph.run_cypher("RETURN 1", timeot=1)),
+            await error_of(graph.suggest_schema(min=2)),
+            await error_of(graph.code.impact("person:jane-doe", dept=2)),
+        ],
         "kuzu_error_escapes": await error_of(
             _raise_later(_kuzu_error(RuntimeError("a\tb  c\x85d\u202ee"), "Kuzu query failed"))
         ),
@@ -3403,6 +3585,7 @@ async def write(graph):
     out["mcp_insert_reply"] = mcp_insert_reply()
     out["synced_folder"] = await synced_folder(graph)
     out["failed_sync"] = await failed_sync(graph)
+    out["line_ending_sync"] = await line_ending_sync(graph)
     out["merge_key_order"] = await merge_key_order(graph)
     out["external_id_errors"] = []
     for bad in ({"crm": ""}, {"crm": " \t"}):
@@ -3868,6 +4051,9 @@ async def write(graph):
     out["retrieval_seed_rank"] = await seed_rank(graph)
     out["navigation"] = await navigation(graph)
     out["code_impact"] = await code_impact(graph)
+    out["code_change_impact"] = await code_change_impact(graph)
+    out["code_at_commit"] = await code_at_commit(graph)
+    out["code_commits"] = await code_commits(graph)
     out["diagrams"] = await diagrams(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["citations"] = await citations(graph)
@@ -3892,6 +4078,7 @@ async def write(graph):
     out["rename_type"] = await renamed_types(graph)
     out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)
+    out["restated_facts"] = await restated_facts(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
     out["retrieval_rerank"] = await rerank_tiers(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
@@ -3972,6 +4159,7 @@ async def write(graph):
         == []
     )
     out["context_boundary"] = await context_boundary(graph)
+    out["context_conflicts"] = await context_conflicts(graph)
     capped = SelfGraph(store=graph.store, namespace=graph.namespace, schema=USES_SPEC, contradiction="supersede")
     await capped.insert.facts(
         {"entities": [{"type": "Person", "name": "Ann"}, *({"type": "Tool", "name": n} for n in "abcd")]}
@@ -4791,6 +4979,25 @@ async def context_boundary(graph):
     }
 
 
+async def context_conflicts(graph):
+    """Compare the conflict marks and lists retrieve builds for relations past a max_count across SDKs.
+
+    @param graph (SelfGraph): the conformance graph with a shared store.
+    @return (dict): each format's context and records, and the conflicts.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_conflicts", schema=USES_SPEC)
+    await g.insert.facts(
+        {"entities": [{"type": "Person", "name": "Ann"}, *({"type": "Tool", "name": n} for n in "abc")]}
+    )
+    for name in "abc":
+        await g.relations.create("person:ann", "USES", f"tool:{name}")
+    out = {}
+    for format in ("prompt", "compact", "markdown", "json"):
+        result = await g.retrieve("Ann", numbered=True, context_format=format)
+        out[format] = to_jsonable([result.context, result.context_records, result.conflicts])
+    return out
+
+
 async def overflow(graph):
     """Retrieve under a budget where a near line fits, the next overflows under any counter, and short lines remain.
 
@@ -5147,6 +5354,146 @@ async def renamed_types(graph):
     )
 
 
+CHANGE_DECLS = [
+    ("s.py", "total", 1, 2, []),
+    ("s.py", "avg", 5, 6, ["total"]),
+    ("s.py", "helper", 8, 12, []),
+    ("s.py", "helper.inner", 9, 10, ["total"]),
+    ("s.py", "gone", 14, 16, []),
+    ("a.py", "report", 4, 5, ["avg"]),
+]
+CHANGE_DIFF = (
+    "diff --git a/s.py b/s.py\n--- a/s.py\n+++ b/s.py\n@@ -1,3 +1,3 @@\n def total(xs):\n-    return sum(xs)\n"
+    "+    return sum(x for x in xs if x)\n \n@@ -10 +9,0 @@\n-        x = 1\n@@ -14,3 +13,0 @@\n-def gone():\n-    a\n"
+    "-    b\n--- /dev/null\n+++ b/n.py\n@@ -0,0 +1 @@\n+z\n"
+)
+
+
+async def code_change_impact(graph):
+    """Map a unified diff and line ranges to the declarations they touch, follow their callers, and fail bad changes.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): the diff's and the ranges' results, and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_change")
+    for path in ("s.py", "a.py"):
+        entities = [{"id": f"file:{path}", "type": "File", "name": path, "properties": {"path": path}}]
+        relations = []
+        for where, name, line, end, callees in CHANGE_DECLS:
+            if where != path:
+                continue
+            eid = f"function:{path}:{name}"
+            props = {"path": path, "line": line, "end_line": end}
+            entities.append({"id": eid, "type": "Function", "name": name, "properties": props})
+            owner = f"function:{path}:{name.rsplit('.', 1)[0]}" if "." in name else f"file:{path}"
+            relations.append({"id": f"relation:{name}", "from_entity": owner, "type": "CONTAINS", "to_entity": eid})
+            relations += [
+                {"from_entity": eid, "type": "CALLS", "to_entity": f"function:s.py:{callee}"} for callee in callees
+            ]
+        await g.insert.facts({"entities": entities, "relations": relations}, source_id=path)
+    await g.relations.delete("relation:gone")
+    ranges = {"s.py": [[3, 4], [9, 9], [11, 11]], "a.py": [[4, 5]]}
+    return to_jsonable(
+        {
+            "diff": await g.code.change_impact(CHANGE_DIFF),
+            "ranges": await g.code.change_impact(ranges, direction="out", max_depth=1, limit=1),
+            "errors": [
+                await error_of(g.code.change_impact(3)),
+                await error_of(g.code.change_impact({"a.py": "1-2"})),
+                await error_of(g.code.change_impact({"a.py": [[2, 1]]})),
+                await error_of(g.code.change_impact(CHANGE_DIFF, limit=0)),
+            ],
+        }
+    )
+
+
+async def code_at_commit(graph):
+    """Read code impact at recorded commits by full and short SHA, skip a dirty write, and fail bad commits.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): the callers reached at each commit, and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_commit")
+    first, second = "aaaa1111" + "0" * 32, "aaaa2222" + "0" * 32
+    call = {"from_entity": "function:s.py:avg", "type": "CALLS", "to_entity": "function:s.py:total"}
+    for sha, calls, dirty in ((first, True, False), (second, False, False), (second, True, True)):
+        entities = [{"id": f"function:s.py:{name}", "type": "Function", "name": name} for name in ("total", "avg")]
+        relations = [call] if calls else []
+        facts = {"entities": entities, "relations": relations}
+        await g.insert.text(f"{sha} {dirty}", source_id="s.py", facts=facts, replace_source=True)
+        if not dirty:
+            await g.insert.text(sha, source_id=f"git-commit:{sha}", metadata={"commit": sha}, facts={"entities": []})
+
+    async def callers(commit):
+        result = await g.code.impact("function:s.py:total", at_commit=commit)
+        return [hit.entity.id for hit in result.reached]
+
+    return {
+        "first": await callers("AAAA1"),
+        "second": await callers(second),
+        "errors": [
+            await error_of(g.code.impact("function:s.py:total", at_commit="xyz")),
+            await error_of(g.code.impact("function:s.py:total", at_commit=first, known_at="2020")),
+            await error_of(g.code.impact("function:s.py:total", at_commit="aaaa")),
+            await error_of(g.neighbors("function:s.py:total", at_commit="deadbeef")),
+            await error_of(g.neighbors("function:s.py:total", as_of="bogus", at_commit="deadbeef")),
+        ],
+    }
+
+
+COMMIT_V1 = "def total(xs):\n    return sum(xs)\n\n\ndef avg(xs):\n    return total(xs) / len(xs)\n"
+COMMIT_V2 = COMMIT_V1.replace("/ len(xs)", "/ max(len(xs), 1)")
+COMMIT_LOG = (
+    (COMMIT_V1, "Add stats\n\nTotals and averages.", "2026-01-02T03:04:05+00:00"),
+    (COMMIT_V2, "Guard\tavg sk-proj-FAKEfakeFAKEfake0000notreal", "2026-02-03T04:05:06+00:00"),
+)
+
+
+async def code_commits(graph):
+    """Record a repository's commits linked to the indexed code, with a pull request, twice, and fail bad input.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each run's statuses, the Commit and PullRequest entities, their relations, and the errors.
+    """
+    import subprocess
+    import tempfile
+
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_commits")
+    entities = [{"id": "file:s.py", "type": "File", "name": "s.py", "properties": {"path": "s.py", "digest": "d"}}]
+    for name, line, end in (("total", 1, 2), ("avg", 5, 6)):
+        props = {"path": "s.py", "line": line, "end_line": end}
+        entities.append({"id": f"function:s.py:{name}", "type": "Function", "name": name, "properties": props})
+    contains = [{"from_entity": "file:s.py", "type": "CONTAINS", "to_entity": e["id"]} for e in entities[1:]]
+    await g.insert.text(COMMIT_V2, source_id="s.py", facts={"entities": entities, "relations": contains})
+    pull = {"number": 7, "title": "Stats", "body": "Adds stats."}
+    with tempfile.TemporaryDirectory() as root:
+        for text, message, date in COMMIT_LOG:
+            Path(root, "s.py").write_bytes(text.encode("utf-8"))
+            env = {**os.environ, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date, "GIT_CONFIG_GLOBAL": os.devnull}
+            for args in (["init", "-q"], ["add", "."], ["commit", "-qm", message]):
+                git = ["git", "-c", "user.name=Ann", "-c", "user.email=ann@example.com", *args]
+                subprocess.run(git, cwd=root, env=env, check=True, capture_output=True)
+        runs = [await g.code.commits(root, pull_request=pull) for _ in range(2)]
+        errors = [
+            await error_of(g.code.commits(root, revisions="--all")),
+            await error_of(g.code.commits(root, limit=0)),
+            await error_of(g.code.commits(root, pull_request={"number": 0, "title": "x"})),
+            await error_of(g.code.commits(root, pull_request={"number": 1, "title": " "})),
+            await error_of(g.code.commits(root, pull_request={"number": 1, "title": "x", "url": "u"})),
+            await error_of(g.code.commits(root, revisions="nope")),
+        ]
+    found = [await g.entities.get(s.source_id) for s in runs[0].sources]
+    links = [r for t in ("CHANGES", "INCLUDES") for r in (await g.relations.list(type=t)).items]
+    return to_jsonable(
+        {
+            "runs": [[(s.source_id, s.status) for s in r.sources] for r in runs],
+            "entities": [(e.id, e.type, e.name, e.properties) for e in found],
+            "relations": sorted((r.from_entity, r.type, r.to_entity, r.event_time) for r in links),
+            "errors": errors,
+        }
+    )
+
+
 async def code_impact(graph):
     """Follow calls transitively in both directions with ties, types, a depth, a limit, as_of, and a deleted entity.
 
@@ -5160,7 +5507,7 @@ async def code_impact(graph):
         ("cd", "CALLS", "2020"),
         ("de", "CALLS", "2020"),
         ("ef", "CONSTRUCTS", "2020"),
-        ("ac", "CALLS", "2031"),
+        ("ac", "CALLS", "2026"),
         ("ga", "USES", "2020"),
         ("fx", "CALLS", "2020"),
     ]
@@ -5259,6 +5606,11 @@ async def duplicate_groups(graph):
         {"type": "Place", "name": "Ecole Normale", "aliases": ["nyc"]},
         {"type": "Project", "name": "Project 12"},
         {"type": "Project", "name": "Project 13"},
+        {"type": "Team", "name": "TeamA"},
+        {"type": "Team", "name": "TeamB"},
+        {"type": "Team", "name": "Team B"},
+        {"type": "Team", "name": "\u00c9quipe\u0394"},
+        {"type": "Team", "name": "\u00c9quipe\u03a3"},
     ]
     entities.extend(
         [
@@ -5522,6 +5874,32 @@ async def restated_source(graph):
     )
 
 
+async def restated_facts(graph):
+    """Replace a source with its own text and facts that drop a relation, then with the same facts again.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each write's version, diff, and warnings, and whether the dropped relation is current.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_restated_facts")
+
+    def facts(names):
+        return {
+            "entities": [{"type": "Thing", "name": name} for name in ["ann", *names]],
+            "relations": [{"from_entity": "thing:ann", "type": "CALLS", "to_entity": f"thing:{n}"} for n in names],
+        }
+
+    first = await g.insert.text("ann's file", source_id="file", facts=facts(["bob", "cy"]))
+    steps = [
+        await g.insert.text("ann's file", source_id="file", replace_source=True, facts=facts(["bob"])) for _ in "ab"
+    ]
+    return to_jsonable(
+        {
+            "steps": [[s.source_version, s.source_diff, [[w.code, w.message] for w in s.warnings]] for s in steps],
+            "current": [await g.relations.get(r.id) is not None for r in first.relations],
+        }
+    )
+
+
 async def export_round_trip(graph):
     """Export facts with certifications, evidence, a placeholder, and a retired relation, insert them, and export again.
 
@@ -5548,12 +5926,21 @@ async def snapshot_case(graph):
     """
     rows = await SelfGraph(store=graph.store, namespace=f"{graph.namespace}_export").export_snapshot()
     empty = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_snapshot")
+    entity = next(r for r in rows if r.get("label") == "Entity")
     bad = [
         {},
         [],
         [{"kind": "snapshot", "version": True}],
-        [rows[0], {"kind": "node", "label": "Entity", "props": {}}],
-        [rows[0], rows[-1]],
+        [rows[0], {"kind": "node", "label": "Entity", "props": {}}, {"kind": "end", "nodes": 1, "edges": 0}],
+        [rows[0], rows[-2], {"kind": "end", "nodes": 0, "edges": 1}],
+        rows[:-1],
+        [*rows[:-2], rows[-1]],
+        [*rows[:-1], {"kind": "end", "nodes": True, "edges": 0}],
+        [
+            rows[0],
+            {**entity, "props": {**entity["props"], "created_at": "yesterday"}},
+            {"kind": "end", "nodes": 1, "edges": 0},
+        ],
     ]
     return {
         "rows": [[r["kind"], r.get("label", r.get("type")), r.get("from_label"), r.get("to_label")] for r in rows[1:]],
@@ -5671,6 +6058,7 @@ async def diff_windows(graph):
             for at in (c.at, c.until)
         ),
         *(p.created_at for p in [*d.preferences_added, *d.preferences_revised]),
+        *(p.invalidated_known_at for p in d.preferences_retired),
         *(at for t in [*d.decisions_created, *d.decisions_updated] for at in (t.created_at, t.updated_at)),
         *(at for m in [*d.entities_merged, *d.entities_unmerged] for at in (m.created_at, m.reverted_at)),
         *(v.created_at for v in d.source_versions_added),
@@ -5695,6 +6083,7 @@ async def diff_windows(graph):
                 "uncertified": [[r.id, r.revision] for r in d.relations_uncertified],
                 "preferences_added": [[p.id, p.revision] for p in d.preferences_added],
                 "preferences_revised": [[p.id, p.revision] for p in d.preferences_revised],
+                "preferences_retired": [[p.id, p.revision, p.invalidated_by] for p in d.preferences_retired],
                 "decisions_created": [t.id for t in d.decisions_created],
                 "decisions_updated": [t.id for t in d.decisions_updated],
                 "merged": [m.id for m in d.entities_merged],
@@ -6485,6 +6874,9 @@ async def main():
     if cmd == "code_ignore":
         json.dump(code_ignore(), sys.stdout, ensure_ascii=False)
         return
+    if cmd == "misspelt_env":
+        json.dump(misspelt_env_cases(), sys.stdout, ensure_ascii=False)
+        return
     if cmd == "sync_globs":
         json.dump(sync_globs(), sys.stdout, ensure_ascii=False)
         return
@@ -6499,6 +6891,9 @@ async def main():
         return
     if cmd == "pinned_unicode":
         json.dump(pinned_unicode(), sys.stdout, ensure_ascii=False)
+        return
+    if cmd == "answerable_passages":
+        json.dump(await answerable_passages(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "term_folding":
         json.dump(await term_folding(), sys.stdout, ensure_ascii=False)

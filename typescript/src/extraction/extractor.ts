@@ -587,13 +587,14 @@ export function assembleExtraction(
     const actorId = resolve(dec.actor_name);
     let tid = "";
     const valid = admitted(warnings, "decision", () => {
-      requireOptionalText("decision summary", dec.summary);
-      requireOptionalText("decision rationale", dec.rationale);
+      requireOptionalText("decision summary", dec.summary, true);
+      requireOptionalText("decision rationale", dec.rationale, true);
       tid = ids.decisionId(actorId, dec.title);
     });
     if (!valid) {
       rollback(mark);
-      lost.push(dec.actor_name == null ? [] : [dec.actor_name]);
+      const ends = [dec.actor_name, dec.outcome_name, ...(dec.steps ?? []).flatMap((s) => [s.from_name, s.to_name])];
+      lost.push(ends.filter((name): name is string => name != null));
       continue;
     }
     const stepIds: string[] = [];

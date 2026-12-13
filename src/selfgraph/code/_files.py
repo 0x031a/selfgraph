@@ -9,7 +9,7 @@ from typing import Any
 
 from .._ops import _require_int
 from ..errors import ValidationError, mask_uri
-from ..ids import type_name
+from ..ids import normalize_source_text, type_name
 from ..models import CodeLimits, CodeNotice, CodeSkip, check_options
 from ._ignore import Rule, ignored, parse_rules
 from ._languages import DATA, language_for
@@ -18,6 +18,7 @@ from ._model import SourceFile
 __all__ = [
     "MAX_ROOTS",
     "SKIPPED_NAMES",
+    "SKIPPED_RULES",
     "IGNORE_FILES",
     "Walk",
     "check_roots",
@@ -50,6 +51,7 @@ SKIPPED_NAMES = frozenset(
     }
 )
 IGNORE_FILES = (".gitignore", ".selfgraphignore")
+SKIPPED_RULES = parse_rules("\n".join(SKIPPED_NAMES), "")
 _NESTED_CONFIGS = {"go.mod": "go", "Cargo.toml": "rust"}
 _GENERATED = re.compile(r"(?:\.min\.[cm]?js|\.d\.[cm]?ts|\.generated\.[jt]sx?)$", re.IGNORECASE)
 _IGNORE_FILE_BYTES = 65_536
@@ -328,12 +330,7 @@ def walk(
             except OSError:
                 continue
             is_dir = stat.S_ISDIR(info.st_mode)
-            if (
-                stat.S_ISLNK(info.st_mode)
-                or name.startswith(".")
-                or name in SKIPPED_NAMES
-                or ignored(local, child, is_dir)
-            ):
+            if stat.S_ISLNK(info.st_mode) or name.startswith(".") or ignored(local, child, is_dir):
                 out.ignored += 1
                 continue
             if is_dir:
@@ -391,7 +388,7 @@ def walk(
                 _skip(out, source_id, "binary", "binary file")
                 continue
             try:
-                text = data.decode("utf-8")
+                text = normalize_source_text(data.decode("utf-8"))
             except UnicodeDecodeError:
                 _skip(out, source_id, "not_utf8", "the file is not valid UTF-8 text")
                 continue
@@ -404,7 +401,7 @@ def walk(
             out.files.append(SourceFile(root=index, path=child, source_id=source_id, language=lang["id"], text=text))
 
     for index, root in enumerate(roots):
-        visit(index, root, "", list(extra))
+        visit(index, root, "", [*SKIPPED_RULES, *extra])
     _headers(out.files, available)
     return out
 

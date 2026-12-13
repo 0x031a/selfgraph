@@ -30,7 +30,7 @@ import {
   validationError,
 } from "./models.js";
 import { toNeo4jOntology } from "./neo4jSchema.js";
-import { DECISION_CLEARABLE, PREFERENCE_CLEARABLE, requireChanges } from "./ops.js";
+import { DECISION_CLEARABLE, PREFERENCE_CLEARABLE, requireChanges, VALID_MODES } from "./ops.js";
 import { toJsonable } from "./output.js";
 import { RESOLVER_MODES } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT } from "./resources/common.js";
@@ -69,7 +69,15 @@ import {
   toolsSetting,
   version,
 } from "./runtime.js";
-import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema, type SchemaMode } from "./schema.js";
+import {
+  asSchema,
+  CONTRADICTION_MODES,
+  type ContradictionMode,
+  contradictionCaps,
+  SCHEMA_MODES,
+  type Schema,
+  type SchemaMode,
+} from "./schema.js";
 import { fromTables } from "./tables.js";
 import { RERANK_TIERS, SEED_TIERS } from "./tiers.js";
 import { checkOptions, hasControl, parseInterval, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
@@ -160,7 +168,8 @@ const evidence = z.array(z.record(z.string(), z.any())).nullish();
 const SCHEMA_ARGS =
   " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call." +
   " Below the admin tool profile, schema_mode cannot be looser than the server's, schema is refused when the server" +
-  " has one, and relations in facts cannot list certifications.";
+  " has one, and relations in facts cannot list certifications. In the core profile, contradiction cannot be" +
+  " supersede or llm above the server's, and schema cannot set a max_count while the mode in effect retires relations.";
 const INSERT_REPLY =
   " The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50" +
   " warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every" +
@@ -169,7 +178,7 @@ const INSERT_REPLY =
  * Refuse write arguments that would loosen the server's policy under its tool profile.
  *
  * @param g (SelfGraph): the graph the write goes to.
- * @param a (Record<string, unknown>): the tool arguments: facts, schema, schema_mode, and replace_source.
+ * @param a (Record<string, unknown>): the tool arguments: facts, schema, schema_mode, contradiction, and replace_source.
  * @return (void): nothing; throws profile_required for an argument the profile does not allow.
  */
 function checkWritePolicy(g: SelfGraph, a: Record<string, unknown>): void {
@@ -197,6 +206,23 @@ function checkWritePolicy(g: SelfGraph, a: Record<string, unknown>): void {
     if (listed != null && !(Array.isArray(listed) && listed.length === 0))
       throw refuse(`facts.relations[${index}] lists certifications`, "admin", "facts");
   });
+  if (rank >= 1) return;
+  const serverMode = g.tiers.contradiction as ContradictionMode;
+  const asked = a.contradiction as ContradictionMode | null | undefined;
+  const strength = (m: ContradictionMode) => CONTRADICTION_MODES.indexOf(m);
+  if (asked != null && strength(asked) > Math.max(strength(serverMode), 1))
+    throw refuse(
+      `contradiction '${asked}' is stronger than the server's '${serverMode}' and can retire relations other writers stated`,
+      "write",
+      "contradiction",
+    );
+  const effective = asked ?? serverMode;
+  if (a.schema != null && strength(effective) > 1 && contradictionCaps(asSchema(a.schema as Schema)).size > 0)
+    throw refuse(
+      `schema sets a max_count that contradiction '${effective}' enforces by retiring relations other writers stated`,
+      "write",
+      "schema",
+    );
 }
 
 const INSERT_RECORDS = ["entities", "relations", "preferences", "decisions", "merges"] as const;
@@ -343,7 +369,8 @@ const READ_ONLY_MESSAGE =
 export const INSTRUCTIONS =
   "SelfGraph is a knowledge graph built from text. To answer from it: call check_readiness once to confirm the " +
   "graph is reachable and holds data; call check_answerable with the question and its key terms; if the verdict " +
-  "is not_answerable, say the graph does not hold the answer instead of guessing, and if it is partial, say " +
+  "is not_answerable (no term is in its facts or source passages), say the graph does not hold the answer " +
+  "instead of guessing, and if it is partial, say " +
   "which terms are missing; then call retrieve and answer only from the facts and passages it returns. From a " +
   "known entity id, neighbors lists what it links to or what points at it, and find_path shows how two connect; " +
   "find_entities turns a name or alias into those ids, retrieve with entity_ids gives the context around them, " +
@@ -372,10 +399,11 @@ export const TOOLS: Tool[] = [
     description:
       "Check whether the graph holds what a question asks about before retrieving or answering. terms are the key " +
       "phrases of the question (names, types, attributes); pass them when you can, else they are read from the " +
-      "question. Each term is matched to entities, types, definitions, relation types, or property keys; a schema term " +
-      "with nothing stored for it is schema_only and counts as missing. verdict is answerable, partial (missing lists " +
-      "what the graph lacks), uncertain (matched entities are not connected within depth hops, or only through a hub), " +
-      "or not_answerable. A note means the check is lexical and embedding seeds may still find the missing terms, so " +
+      "question. Each term is matched to entities, types, definitions, relation types, property keys, or a quotable " +
+      "source passage holding all its words; a schema term with nothing stored for it is schema_only and counts as " +
+      "missing. verdict is answerable, partial (missing lists " +
+      "what the graph lacks), uncertain (matched entities are not connected within depth hops, or only through a hub, " +
+      "or the terms passages cover share no passage), or not_answerable. A note means the check is lexical and embedding seeds may still find the missing terms, so " +
       "try retrieve before concluding. truncated true means the store judged only the rows the question names and " +
       "those within depth hops, so a missing term may still be stored. as_of (ISO 8601 or relative such as 7d) judges the graph as it stood then; known_at judges only what " +
       "the graph held at that time, leaving out facts and corrections written later.",
@@ -475,7 +503,8 @@ export const TOOLS: Tool[] = [
       "replace_source, and evidence without a source_id cites this one, and instructions and prompts must be left out. event_time (ISO 8601 or relative such as 7d) is the default " +
       "valid time for what is extracted; metadata is stored on the source. Idempotent: ids are derived " +
       "deterministically from content, so re-inserting the same text converges on the same graph instead of " +
-      "duplicating it. Safe to retry. resolver (exact, default, fuzzy, or llm) overrides the server's entity " +
+      "duplicating it. Safe to retry: text a source already holds, with the same event_time and metadata and " +
+      "extracted with the same settings, is not extracted or written again unless force is set. resolver (exact, default, fuzzy, or llm) overrides the server's entity " +
       "resolution for this call. contradiction (off, warn, supersede, llm) overrides how a relation that breaks " +
       "a schema max_count is handled." +
       SCHEMA_ARGS +
@@ -500,6 +529,7 @@ export const TOOLS: Tool[] = [
       replace_source: z.boolean().default(false),
       chunking: z.enum(CHUNKINGS).default("tokens"),
       facts: optObj,
+      force: z.boolean().default(false),
       full_result: z.boolean().default(false),
     },
     run: async (g, a) => {
@@ -520,6 +550,7 @@ export const TOOLS: Tool[] = [
               instructions: a.instructions as ExtractionInstructions | null | undefined,
               prompts: a.prompts as ExtractionPrompts | null | undefined,
               facts: a.facts as FactsInput | null | undefined,
+              force: a.force,
             }),
           ),
         ) as Record<string, unknown>,
@@ -658,25 +689,36 @@ export const TOOLS: Tool[] = [
       "types follows these relation types instead. max_depth bounds the hops (default: until nothing " +
       "new is reached). reached lists {entity, distance, via}, nearest first, then by id, where via is the relation " +
       "that first reached it; truncated is true when limit cut the list. as_of and known_at read the graph at a time, " +
-      "as in retrieve.",
+      "as in retrieve. Instead of entity_id, changes takes unified diff text, such as git diff prints, or each path's " +
+      "changed [start, end] line ranges: changed lists the innermost declarations they touch, or the file when none " +
+      "does, reached what reaches any of them, deleted the ids of the declarations the diff removed, and notices each " +
+      "unknown path or range in no declaration. at_commit reads the graph as indexed at a git commit, as in retrieve.",
     input: {
-      entity_id: str,
+      entity_id: optStr,
       direction: z.enum(["in", "out"]).default(IMPACT_DEFAULTS.direction),
       types: optList,
       max_depth: safeInt().min(1).nullish(),
       limit: safeInt().min(1).default(IMPACT_DEFAULTS.limit),
       as_of: optStr,
       known_at: optStr,
+      changes: z.union([z.string(), z.record(z.string(), z.array(z.array(safeInt())))]).nullish(),
+      at_commit: optStr,
     },
-    run: (g, a) =>
-      g.code.impact(a.entity_id, {
+    run: (g, a) => {
+      if ((a.entity_id == null) === (a.changes == null)) {
+        throw new ValidationError("code_impact takes entity_id or changes, exactly one of them", { field: "changes" });
+      }
+      const options = {
         direction: a.direction,
         types: a.types,
         max_depth: a.max_depth,
         limit: a.limit,
         as_of: a.as_of,
         known_at: a.known_at,
-      }),
+        at_commit: a.at_commit,
+      };
+      return a.entity_id == null ? g.code.changeImpact(a.changes!, options) : g.code.impact(a.entity_id, options);
+    },
   }),
   tool({
     name: "create_entity",
@@ -835,7 +877,9 @@ export const TOOLS: Tool[] = [
     name: "list_relations",
     description:
       "List current relationships, optionally filtered by endpoints and/or type. include_invalidated also lists " +
-      "relationships a contradiction retired, with invalidated_at and invalidated_by set.",
+      "relationships a contradiction retired, with invalidated_at and invalidated_by set. valid_from (inclusive) and " +
+      "valid_to (exclusive), ISO 8601 or relative such as 7d, list instead the versions valid at some time in that " +
+      "event-time range; valid_mode starts keeps only those that took effect in it.",
     input: {
       from_entity: optStr,
       type: optStr,
@@ -843,6 +887,9 @@ export const TOOLS: Tool[] = [
       limit,
       cursor,
       include_invalidated: z.boolean().default(false),
+      valid_from: optStr,
+      valid_to: optStr,
+      valid_mode: z.enum(VALID_MODES).default("overlaps"),
     },
     run: (g, a) =>
       g.relations.list({
@@ -852,6 +899,9 @@ export const TOOLS: Tool[] = [
         limit: a.limit,
         cursor: a.cursor,
         include_invalidated: a.include_invalidated,
+        valid_from: a.valid_from,
+        valid_to: a.valid_to,
+        valid_mode: a.valid_mode,
       }),
   }),
   tool({
@@ -1113,7 +1163,11 @@ export const TOOLS: Tool[] = [
     description:
       'Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking. ' +
       "as_of (ISO 8601, no offset means UTC, or relative such as 7d) reads the graph as it stood at that time. known_at reads only what the " +
-      "graph held at that time, leaving out facts and corrections written later; alone it also sets as_of. strategy, " +
+      "graph held at that time, leaving out facts and corrections written later; alone it also sets as_of. valid_from " +
+      "(inclusive) and valid_to (exclusive) read instead the relations and preferences valid at some time in that " +
+      "event-time range, with passages and decisions as as_of valid_to reads them; valid_mode starts keeps only the " +
+      "versions that took effect in it. at_commit (a git commit SHA, or a unique prefix) reads the code graph as " +
+      "indexed at that commit, or at its nearest indexed ancestor, by setting known_at. strategy, " +
       "seeds (bm25, synonyms, embeddings), and rerank (off, lexical, embeddings), which reorders passages and graph " +
       "records by relevance before the budget, default to the server's level. hubs lists entities with 50 or more " +
       "relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the " +
@@ -1121,7 +1175,7 @@ export const TOOLS: Tool[] = [
       "context_format can be prompt (default), compact, markdown, or json. " +
       "numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id, " +
       "text}, continuing from the last number of this session, so cite records as [n] and check with check_citations. " +
-      "The result holds context, seeds as {id, score}, hubs, tiers, and reason, so its size follows budget_tokens. " +
+      "The result holds context, seeds as {id, score}, hubs, conflicts, tiers, and reason, so its size follows budget_tokens. " +
       "include_subgraph also returns subgraph (every collected record, bounded by max_nodes, not by budget_tokens), " +
       "each seed's entity, and context_records.",
     input: {
@@ -1134,12 +1188,16 @@ export const TOOLS: Tool[] = [
       budget_tokens: safeInt().min(1).default(RETRIEVE_DEFAULTS.budget_tokens),
       as_of: optStr,
       known_at: optStr,
+      valid_from: optStr,
+      valid_to: optStr,
+      valid_mode: z.enum(VALID_MODES).default("overlaps"),
       seeds,
       skip_hubs: z.boolean().default(false),
       numbered: z.boolean().default(false),
       rerank,
       context_format: z.enum(CONTEXT_FORMATS).default("prompt"),
       include_subgraph: z.boolean().default(false),
+      at_commit: optStr,
     },
     run: async (g, a) => {
       const held = heldEvidence();
@@ -1154,6 +1212,10 @@ export const TOOLS: Tool[] = [
           budget_tokens: a.budget_tokens,
           as_of: a.as_of,
           known_at: a.known_at,
+          valid_from: a.valid_from,
+          valid_to: a.valid_to,
+          valid_mode: a.valid_mode,
+          at_commit: a.at_commit,
           seeds: a.seeds,
           numbered: a.numbered ? held.length + 1 : false,
           rerank: a.rerank,
@@ -1188,7 +1250,8 @@ export const TOOLS: Tool[] = [
       "Rank the entities and source passages matching a query, best first, without walking the graph or building " +
       "context. Each hit has kind (entity or passage), id, score, matched (the query words it holds), and the entity " +
       "or passage. kinds limits the hit kinds and types the entity types. seeds and rerank are tiers as in retrieve. " +
-      "Use it to find ids for neighbors, find_path, or retrieve with entity_ids. as_of and known_at work as in retrieve.",
+      "Use it to find ids for neighbors, find_path, or retrieve with entity_ids. as_of, known_at, valid_from, valid_to, " +
+      "and valid_mode work as in retrieve.",
     input: {
       query: str,
       types: optList,
@@ -1198,6 +1261,9 @@ export const TOOLS: Tool[] = [
       rerank,
       as_of: optStr,
       known_at: optStr,
+      valid_from: optStr,
+      valid_to: optStr,
+      valid_mode: z.enum(VALID_MODES).default("overlaps"),
     },
     run: (g, a) =>
       g.search(a.query, {
@@ -1208,6 +1274,9 @@ export const TOOLS: Tool[] = [
         rerank: a.rerank,
         as_of: a.as_of,
         known_at: a.known_at,
+        valid_from: a.valid_from,
+        valid_to: a.valid_to,
+        valid_mode: a.valid_mode,
       }),
   }),
   tool({
@@ -1215,8 +1284,8 @@ export const TOOLS: Tool[] = [
     description:
       "List the entities within depth hops (1 to 4) of an entity, nearest first, with their distance and the " +
       "relations walked. direction is out (what it points at), in (what points at it, for impact), or both. types " +
-      "limits the relation types followed. truncated is true when limit cut the list. as_of and known_at read the graph " +
-      "at a time, as in retrieve.",
+      "limits the relation types followed. truncated is true when limit cut the list. as_of, known_at, and at_commit read " +
+      "the graph at a time, and valid_from, valid_to, and valid_mode over a range of event time, as in retrieve.",
     input: {
       entity_id: str,
       depth: hops.default(NEIGHBORS_DEFAULTS.depth),
@@ -1225,6 +1294,10 @@ export const TOOLS: Tool[] = [
       limit: safeInt().min(1).default(NEIGHBORS_DEFAULTS.limit),
       as_of: optStr,
       known_at: optStr,
+      valid_from: optStr,
+      valid_to: optStr,
+      valid_mode: z.enum(VALID_MODES).default("overlaps"),
+      at_commit: optStr,
     },
     run: (g, a) =>
       g.neighbors(a.entity_id, {
@@ -1234,6 +1307,10 @@ export const TOOLS: Tool[] = [
         limit: a.limit,
         as_of: a.as_of,
         known_at: a.known_at,
+        valid_from: a.valid_from,
+        valid_to: a.valid_to,
+        valid_mode: a.valid_mode,
+        at_commit: a.at_commit,
       }),
   }),
   tool({
@@ -1278,9 +1355,11 @@ export const TOOLS: Tool[] = [
       "Remove entities and relations below min_relevance (set by maintenance_decay) and/or last touched " +
       "before older_than (ISO 8601 or relative such as 7d); types narrows entities and relation_types relations (given only one, the other " +
       "kind is not matched). orphaned keeps only entities nothing references. retired_before also drops relation " +
-      "versions retired before that time (retired_versions counts them per relation). A relation, current or " +
-      "retired, last touched at or after older_than keeps both its endpoints; newer preferences and decisions still go " +
-      "with their entities. Needs min_relevance, " +
+      "versions retired, with the retirement in effect, before that time (retired_versions counts them per " +
+      "relation). A relation, current or retired, last touched at or after older_than keeps both its endpoints; newer " +
+      "preferences and decisions still go with their entities. An item written since decay scored it does not match " +
+      "min_relevance, and such a current relation keeps both its endpoints. A relation or preference version that takes effect or " +
+      "is retired later than now is never removed and keeps its entities. Needs min_relevance, " +
       "older_than, orphaned, or retired_before. Certified relations and the entities they connect are " +
       "kept (listed in certified) unless include_certified is true; merge_ids lists merge records whose unmerge a " +
       "removal would lose. Dry run by default: returns the plan; pass dry_run false to delete, which cascades like " +

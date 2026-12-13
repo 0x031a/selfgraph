@@ -51,6 +51,26 @@ def test_writes_within_one_clock_tick_order_by_when_they_ran(monkeypatch, first,
     assert sorted(r.id for r in run(g.diff(until)).relations_added) == sorted([older.id, newer.id])
 
 
+def test_a_graph_after_time_frozen_in_the_future_stamps_real_time(monkeypatch):
+    class Frozen(type):
+        def __instancecheck__(cls, value):
+            return isinstance(value, datetime)
+
+    class Clock(datetime, metaclass=Frozen):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2090, 1, 1, tzinfo=timezone.utc)
+
+    with monkeypatch.context() as frozen:
+        frozen.setattr(_serde, "datetime", Clock)
+        create_entities(fresh_graph("diff-frozen"), "Person:Ann")
+    g = fresh_graph("diff-thawed")
+    create_entities(g, "Person:Bob")
+    known = datetime.now(timezone.utc)
+    assert run(g.entities.get("person:bob")).created_at <= known
+    assert [s.id for s in run(g.retrieve("Bob", known_at=known)).seeds] == ["person:bob"]
+
+
 def test_diff_entities_empty_window_validation_and_namespace():
     g = fresh_graph("diff")
     start = instant()
@@ -131,7 +151,7 @@ def test_diff_cli_and_mcp(capsys):
         assert f"+ decision {decision.id}: Pick a tool" in summary
         assert (
             "2 entities created, 1 relations added, 0 revised, 0 retired, 1 certified, 0 uncertified, "
-            "1 preferences added, 0 revised, 1 decisions created, 0 updated, 0 merges, 0 unmerges, "
+            "1 preferences added, 0 revised, 0 retired, 1 decisions created, 0 updated, 0 merges, 0 unmerges, "
             "0 source versions added"
         ) in summary
         assert run(server.graph_diff(start.isoformat(), end.isoformat())) == expected
@@ -733,3 +753,35 @@ def test_diff_reports_deleted_pruned_and_deduped_entities_and_relations(capsys):
     assert "x entity person:ann (delete)" in summary
     assert "x relation relation:x2 (dedupe): person:bob -[KNOWS]-> company:acme" in summary
     assert "2 entities deleted, 4 relations deleted" in summary
+
+
+def test_diff_reports_a_preference_retired_by_its_opposite_stance(capsys):
+    from selfgraph.cli import build_parser, dispatch
+
+    g = fresh_graph("diff-pref-retired")
+    create_entities(g, "Person:Jane", "Tool:Postgres")
+    old = run(g.preferences.create("person:jane", "database", "tool:postgres"))
+    start = instant()
+    new = run(g.preferences.create("person:jane", "database", "tool:postgres", stance="disinterest"))
+    end = instant()
+    d = run(g.diff(start, end))
+    assert [(p.id, p.revision, p.invalidated_by) for p in d.preferences_retired] == [(old.id, 1, new.id)]
+    assert [p.id for p in d.preferences_added] == [new.id]
+    ended = d.preferences_retired[0].invalidated_known_at
+    assert [(e.change, e.record.id, e.at) for e in d.timeline()] == [
+        ("preference_added", new.id, new.created_at),
+        ("preference_retired", old.id, ended),
+    ]
+    assert [p.id for p in run(g.diff(start, end, entity="tool:postgres")).preferences_retired] == [old.id]
+    assert run(g.diff(start, end, entity="person:nobody")).preferences_retired == []
+    first = run(g.diff(start, end, limit=1))
+    assert [p.id for p in run(g.diff(start, end, cursor=first.next_cursor, limit=1)).preferences_retired] == [old.id]
+    assert run(g.diff(end)).preferences_retired == []
+    run(g.preferences.create("person:jane", "database", "tool:postgres"))
+    later = run(g.diff(end))
+    assert [p.id for p in later.preferences_retired] == [new.id]
+    assert [(p.id, p.revision) for p in later.preferences_revised] == [(old.id, 2)]
+    run(dispatch(g, build_parser().parse_args(["diff", "--since", start.isoformat(), "--until", end.isoformat()])))
+    summary = capsys.readouterr().out
+    assert f"- preference {old.id}: person:jane database -> tool:postgres invalidated_by={new.id}" in summary
+    assert "1 preferences added, 0 revised, 1 retired, " in summary

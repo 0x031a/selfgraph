@@ -11,6 +11,7 @@ from helpers import (
     KUZU,
     RAW_CYPHER,
     SQLITE,
+    EmbeddedStore,
     error_links,
     mcp_session,
     preference_update_recorder,
@@ -695,7 +696,7 @@ def test_run_cypher_rejects_an_empty_kuzu_param_with_the_parameter_field(server)
         pytest.skip("the empty-container error is Kuzu-specific")
     failure = tool_failure(server, "run_cypher", {"query": "RETURN $x AS x", "params": {"x": []}})
     assert {key: failure[key] for key in ("error", "error_type", "code", "field", "tool")} == {
-        "error": "parameter 'x' is an empty list, which Kuzu cannot type; pass a non-empty list",
+        "error": f"parameter 'x' is an empty list, which {EmbeddedStore.engine} cannot type; pass a non-empty list",
         "error_type": "ValidationError",
         "code": "invalid_argument",
         "field": "x",
@@ -957,3 +958,13 @@ def test_namespace_selection_is_scoped_to_each_client(monkeypatch):
         assert srv._graph.namespace == "default"
 
     run(exercise())
+
+
+@needs_mcp
+def test_issue_1296_insert_text_skips_a_source_that_already_holds_the_text_unless_forced(server):
+    args = {"text": "Acme Corp hired Jane Doe.", "source_id": "note"}
+    assert run(server.call_tool("insert_text", args)).structured_content["counts"]["relations"]
+    again = run(server.call_tool("insert_text", args)).structured_content
+    assert again["counts"]["relations"] == 0 and [w["code"] for w in again["warnings"]] == ["source_unchanged"]
+    forced = run(server.call_tool("insert_text", {**args, "force": True})).structured_content
+    assert forced["counts"]["relations"]

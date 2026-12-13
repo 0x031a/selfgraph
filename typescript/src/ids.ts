@@ -160,6 +160,16 @@ export function normalizeText(value: string): string {
 }
 
 /**
+ * Turn CRLF and lone CR into LF and drop one leading U+FEFF, so line endings and a BOM never make a new version.
+ *
+ * @param text (string): the source text.
+ * @return (string): the text as it is hashed and stored.
+ */
+export function normalizeSourceText(text: string): string {
+  return (text.startsWith("\uFEFF") ? text.slice(1) : text).replace(/\r\n?/g, "\n");
+}
+
+/**
  * NFKC-normalize and casefold text, folding the Turkic dotted capital I to i, so name variants share one form.
  *
  * @param value (string): the text to fold.
@@ -167,6 +177,16 @@ export function normalizeText(value: string): string {
  */
 function foldName(value: string): string {
   return casefold(value.normalize("NFKC").replaceAll("\u0130", "i")).normalize("NFKC");
+}
+
+/**
+ * Fold a preference key like a name, so case and width variants of one key match.
+ *
+ * @param key (string): the preference key.
+ * @return (string): the NFKC-normalized, casefolded key.
+ */
+export function preferenceKey(key: string): string {
+  return foldName(key);
 }
 
 /**
@@ -352,7 +372,7 @@ export function relationId(fromEntity: string, type: string, toEntity: string): 
 }
 
 /**
- * A hash of the canonical entity ids, stance, and NFC-normalized key.
+ * A hash of the canonical entity ids, stance, and folded key.
  *
  * @param subjectEntity (string): the subject entity id.
  * @param stance (string): the preference stance.
@@ -367,7 +387,7 @@ export function preferenceId(subjectEntity: string, stance: string, key: string,
   requireStr("value_entity", valueEntity);
   return tagged(
     "preference",
-    hashParts(canonicalId(subjectEntity), stance, normalizeText(key), canonicalId(valueEntity)),
+    hashParts(canonicalId(subjectEntity), stance, preferenceKey(key), canonicalId(valueEntity)),
   );
 }
 

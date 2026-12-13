@@ -39,6 +39,7 @@ L_EMBEDDING = "EntityEmbedding"
 L_SCHEMA = "GraphSchema"
 L_EDGE_KEY = "EdgeKey"
 L_WRITE_GENERATION = "WriteGeneration"
+L_SCHEDULE = "GraphSchedule"
 ABOUT_DROPPED = "about_dropped"
 
 R_HAS_PROFILE = "HAS_PROFILE"
@@ -69,6 +70,7 @@ LABELS = (
     L_SCHEMA,
     L_EDGE_KEY,
     L_WRITE_GENERATION,
+    L_SCHEDULE,
 )
 EDGE_TYPES = frozenset(
     {
@@ -120,15 +122,17 @@ def child_edge_id(edge_type: str, child_id: str) -> str:
 
 _LAST_NOW = [datetime.min.replace(tzinfo=timezone.utc)]
 _NOW_LOCK = threading.Lock()
+_CLOCK_SLACK = timedelta(seconds=1)
 
 
 def now() -> datetime:
-    """The current UTC time, a microsecond past the last one this process took when the clock has not moved.
+    """The current UTC time, a microsecond past the last one taken unless the clock went back more than a second.
 
     @return (datetime): the aware UTC time.
     """
     with _NOW_LOCK:
-        _LAST_NOW[0] = max(datetime.now(timezone.utc), _LAST_NOW[0] + timedelta(microseconds=1))
+        wall, last = datetime.now(timezone.utc), _LAST_NOW[0]
+        _LAST_NOW[0] = wall if wall + _CLOCK_SLACK < last else max(wall, last + timedelta(microseconds=1))
         return _LAST_NOW[0]
 
 

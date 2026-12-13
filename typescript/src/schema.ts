@@ -205,6 +205,69 @@ export function requireSchemaForMode(mode: unknown, schema: unknown): void {
 }
 
 /**
+ * Split a dotted numeric schema version into its parts without leading zeros.
+ *
+ * @param version (unknown): the version.
+ * @return (string[] | null): the parts, or null when the version is not dotted digits.
+ */
+function versionParts(version: unknown): string[] | null {
+  if (typeof version !== "string") return null;
+  const parts = version.split(".");
+  if (!parts.every((p) => /^[0-9]+$/.test(p))) return null;
+  return parts.map((p) => p.replace(/^0+/, "") || "0");
+}
+
+/**
+ * Tell whether a dotted numeric version is lower than another, missing parts counting as zero.
+ *
+ * @param version (unknown): the version to test.
+ * @param than (unknown): the version to compare against.
+ * @return (boolean): true when both are dotted digits and the first is lower.
+ */
+function olderVersion(version: unknown, than: unknown): boolean {
+  const a = versionParts(version);
+  const b = versionParts(than);
+  if (a === null || b === null) return false;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] ?? "0";
+    const y = b[i] ?? "0";
+    if (x !== y) return x.length !== y.length ? x.length < y.length : x < y;
+  }
+  return false;
+}
+
+/**
+ * Describe a stored schema whose version is higher than the graph's, or return null when it is not.
+ *
+ * @param ns (string): the namespace.
+ * @param schema (ParsedSchema): the graph's schema.
+ * @param stored (JsonObject | null): the stored schema document, or null.
+ * @return (string | null): the description, or null when the graph's version is not lower.
+ */
+export function outdatedSchema(ns: string, schema: ParsedSchema, stored: JsonObject | null): string | null {
+  const newer = stored?.version;
+  if (!olderVersion(schema.version, newer)) return null;
+  return `namespace ${pyRepr(ns)} stores schema version ${pyRepr(newer)}, newer than this graph's schema version ${pyRepr(schema.version)}`;
+}
+
+/**
+ * Refuse to replace a namespace's stored schema with one of a lower version.
+ *
+ * @param ns (string): the namespace.
+ * @param schema (ParsedSchema): the graph's schema.
+ * @param stored (JsonObject | null): the stored schema document, or null.
+ */
+export function requireSchemaNotOlder(ns: string, schema: ParsedSchema, stored: JsonObject | null): void {
+  const outdated = outdatedSchema(ns, schema, stored);
+  if (outdated !== null) {
+    throw new ValidationError(`${outdated}; the stored schema was not replaced`, {
+      code: "schema_outdated",
+      field: "schema",
+    });
+  }
+}
+
+/**
  * Reject a contradiction mode other than off, warn, supersede, or llm.
  *
  * @param mode (unknown): the contradiction mode.
@@ -253,8 +316,82 @@ export function entityIndex(schema: ParsedSchema): Map<string, ParsedEntityType>
 }
 
 /**
- * Find the first inconsistency in a schema: a duplicate type, an alias or synonym of another type, an unknown or cyclic parent,
- * an unknown endpoint type, or a bad count.
+ * Find a property declared twice on one type, or declared with another type than its parent type gives it.
+ *
+ * @param path (Array<string | number>): the type's location.
+ * @param specs (ParsedPropertySpec[]): the type's own property specs.
+ * @param inherited (ParsedPropertySpec[]): the parent type's property specs, own and inherited.
+ * @param parent (string | null): the parent type name, or null.
+ * @return ([Array<string | number>, string] | null): the path and message of the first problem, or null.
+ */
+function propertyProblem(
+  path: Array<string | number>,
+  specs: ParsedPropertySpec[],
+  inherited: ParsedPropertySpec[],
+  parent: string | null,
+): [Array<string | number>, string] | null {
+  const given = new Map(inherited.map((spec) => [spec.name, spec.type]));
+  const seen = new Set<string>();
+  for (const [j, spec] of specs.entries()) {
+    if (seen.has(spec.name)) return [[...path, "properties", j, "name"], `duplicate property ${pyRepr(spec.name)}`];
+    seen.add(spec.name);
+    const expected = given.get(spec.name) ?? spec.type;
+    if (expected !== spec.type) {
+      return [
+        [...path, "properties", j, "type"],
+        `property ${pyRepr(spec.name)} is ${pyRepr(expected)} in parent type ${pyRepr(parent)}, got ${pyRepr(spec.type)}`,
+      ];
+    }
+  }
+  return null;
+}
+
+/**
+ * Find a blank entity or relation type alias.
+ *
+ * @param types (ReadonlyArray<{ aliases: string[] }>): the entity or relation types.
+ * @param kind (string): their key in the schema, entities or relations.
+ * @return ([Array<string | number>, string] | null): the path and message of the first blank alias, or null.
+ */
+function blankAlias(
+  types: ReadonlyArray<{ aliases: string[] }>,
+  kind: string,
+): [Array<string | number>, string] | null {
+  for (const [i, item] of types.entries()) {
+    for (const [j, alias] of item.aliases.entries()) {
+      if (!pyStrip(alias)) return [[kind, i, "aliases", j], `must be a non-empty string, got ${pyRepr(alias)}`];
+    }
+  }
+  return null;
+}
+
+/**
+ * Find a property problem on any entity or relation type.
+ *
+ * @param schema (z.output<typeof SchemaObject>): the schema, with parents resolved.
+ * @param index (Map<string, ParsedEntityType>): the entity type index.
+ * @return ([Array<string | number>, string] | null): the path and message of the first problem, or null.
+ */
+function schemaPropertyProblem(
+  schema: z.output<typeof SchemaObject>,
+  index: Map<string, ParsedEntityType>,
+): [Array<string | number>, string] | null {
+  for (const [i, entity] of schema.entities.entries()) {
+    const parent = entity.parent == null ? undefined : index.get(entity.parent);
+    const inherited = parent === undefined ? [] : propertySpecs(parent, index);
+    const problem = propertyProblem(["entities", i], entity.properties, inherited, entity.parent ?? null);
+    if (problem !== null) return problem;
+  }
+  for (const [i, relation] of schema.relations.entries()) {
+    const problem = propertyProblem(["relations", i], relation.properties, [], null);
+    if (problem !== null) return problem;
+  }
+  return null;
+}
+
+/**
+ * Find the first inconsistency in a schema: a duplicate type or property, a blank alias, an alias or synonym of another type,
+ * an unknown or cyclic parent, a property retyped from its parent type, an unknown endpoint type, or a bad count.
  *
  * @param schema (z.output<typeof SchemaObject>): the schema.
  * @return ([Array<string | number>, string] | null): the path and message of the first problem, or null.
@@ -267,6 +404,8 @@ function schemaProblem(schema: z.output<typeof SchemaObject>): [Array<string | n
     }
     names.add(casefold(entity.name));
   }
+  const blank = blankAlias(schema.entities, "entities") ?? blankAlias(schema.relations, "relations");
+  if (blank !== null) return blank;
   const owners = new Map<string, number>(schema.entities.map((entity, i) => [casefold(entity.name), i]));
   for (const [i, entity] of schema.entities.entries()) {
     for (const [j, alias] of entity.aliases.entries()) {
@@ -318,6 +457,8 @@ function schemaProblem(schema: z.output<typeof SchemaObject>): [Array<string | n
       current = current.parent == null ? undefined : index.get(current.parent);
     }
   }
+  const propertyIssue = schemaPropertyProblem(schema, index);
+  if (propertyIssue !== null) return propertyIssue;
   const types = new Map<string, number>();
   for (const [i, relation] of schema.relations.entries()) {
     let rtype: string;
@@ -441,6 +582,21 @@ export function canonicalRelationType(rtype: string, schema: ParsedSchema | null
   const matched = schema === null ? undefined : relationIndex(schema).get(normalizeRelType(rtype));
   if (matched === undefined || normalizeRelType(matched.type) === normalizeRelType(rtype)) return rtype;
   return normalizeRelType(matched.type);
+}
+
+/**
+ * The normalized stored relation types a type filter matches: its schema type and aliases, else itself.
+ *
+ * @param rtype (string): the relation type.
+ * @param schema (ParsedSchema | null): the active schema.
+ * @return (Set<string>): the normalized types.
+ */
+export function relationTypeForms(rtype: string, schema: ParsedSchema | null): Set<string> {
+  const given = normalizeRelType(rtype);
+  const index = schema === null ? new Map<string, ParsedRelationType>() : relationIndex(schema);
+  const matched = index.get(given);
+  if (matched === undefined) return new Set([given]);
+  return new Set([...index].filter(([, rel]) => rel === matched).map(([form]) => form));
 }
 
 /**

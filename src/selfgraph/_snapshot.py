@@ -1,15 +1,41 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import partial
 from typing import Any
 
 from . import _ops
-from ._serde import L_EDGE_KEY, L_ENTITY, L_SCHEMA, L_WRITE_GENERATION, LABELS
-from .errors import ValidationError
+from ._serde import (
+    EDGE_TYPES,
+    L_EDGE_KEY,
+    L_ENTITY,
+    L_EVIDENCE,
+    L_PROFILE,
+    L_SCHEMA,
+    L_SOURCE_VERSION,
+    L_TOMBSTONE,
+    L_TRACE,
+    L_WRITE_GENERATION,
+    LABELS,
+    decode_entity,
+    decode_evidence,
+    decode_source_version,
+    decode_tombstone,
+    decode_trace,
+    preference_stance_of,
+)
+from .errors import StoreError, ValidationError
 from .ids import type_name
 
 SNAPSHOT_VERSION = 1
 _SNAPSHOT_LABELS = tuple(label for label in LABELS if label not in (L_EDGE_KEY, L_WRITE_GENERATION))
+_NODE_DECODERS = {
+    L_ENTITY: decode_entity,
+    L_EVIDENCE: decode_evidence,
+    L_SOURCE_VERSION: decode_source_version,
+    L_TOMBSTONE: decode_tombstone,
+    L_TRACE: partial(decode_trace, steps=[]),
+}
 
 
 def _local(props: dict) -> dict:
@@ -26,7 +52,7 @@ async def snapshot_rows(reader: Any, ns: str) -> list[dict[str, Any]]:
 
     @param reader (Any): graph runner.
     @param ns (str): namespace.
-    @return (list[dict[str, Any]]): the header row, then nodes by label and id, then edges by label pair.
+    @return (list[dict[str, Any]]): the header row, nodes by label and id, edges by label pair, then the end row.
     """
     rows: list[dict[str, Any]] = [{"kind": "snapshot", "version": SNAPSHOT_VERSION, "namespace": ns}]
     held = []
@@ -49,7 +75,8 @@ async def snapshot_rows(reader: Any, ns: str) -> list[dict[str, Any]]:
                 }
                 for edge in edges
             )
-    return rows
+    kinds = [row["kind"] for row in rows]
+    return [*rows, {"kind": "end", "nodes": kinds.count("node"), "edges": kinds.count("edge")}]
 
 
 def _valid_row(row: Any) -> bool:
@@ -73,8 +100,68 @@ def _valid_row(row: Any) -> bool:
     )
 
 
+def _row_decoder(row: dict) -> Callable[[dict], Any] | None:
+    """The decoder a read applies to a node or edge row, or None for a row no typed read decodes.
+
+    @param row (dict): a node or edge row.
+    @return (Callable[[dict], Any] | None): the decoder, given the node's props or the edge row.
+    """
+    if row["kind"] == "node":
+        decode = _NODE_DECODERS.get(row["label"])
+        return decode and (lambda node: decode(node["props"]))
+    if row["from_label"] == row["to_label"] == L_ENTITY and row["type"] not in EDGE_TYPES:
+        return _ops._relation_of
+    if row["from_label"] == L_PROFILE and preference_stance_of(row["type"]):
+        return _ops._preference_of
+    return None
+
+
+def _check_decodes(i: int, row: dict) -> None:
+    """Decode a node or edge row the way a read decodes it, so a malformed row fails before anything is written.
+
+    @param i (int): the row's index in the snapshot.
+    @param row (dict): a node or edge row.
+    @return (None): raises ValidationError naming the row when a read would reject it.
+    """
+    decode = _row_decoder(row)
+    try:
+        if decode is not None:
+            decode(row)
+    except StoreError:
+        what = f"{row['label']} node" if row["kind"] == "node" else f"{row['type']} edge"
+        raise ValidationError(
+            f"snapshot row {i} holds a malformed {what} {row['props'].get('id')!r} that reads would reject; "
+            "nothing was written",
+            field="snapshot",
+        ) from None
+
+
+def _check_end(rows: list | tuple) -> None:
+    """Check that the snapshot closes with an end row whose counts match its node and edge rows.
+
+    @param rows (list | tuple): the rows, header first.
+    @return (None): raises ValidationError for a missing end row or a count that differs.
+    """
+    end = rows[-1] if len(rows) > 1 and isinstance(rows[-1], dict) else {}
+    counts = [end.get(key) for key in ("nodes", "edges")]
+    if end.get("kind") != "end" or not all(type(n) is int for n in counts):
+        raise ValidationError(
+            "snapshot has no end row with kind 'end' and its node and edge counts, so it may be cut off; "
+            "nothing was written",
+            field="snapshot",
+        )
+    kinds = [row.get("kind") if isinstance(row, dict) else None for row in rows[1:-1]]
+    held = [kinds.count("node"), kinds.count("edge")]
+    if counts != held:
+        raise ValidationError(
+            f"snapshot end row counts {counts[0]} nodes and {counts[1]} edges, but the snapshot holds "
+            f"{held[0]} nodes and {held[1]} edges, so it may be cut off; nothing was written",
+            field="snapshot",
+        )
+
+
 def check_snapshot(rows: Any) -> list[dict[str, Any]]:
-    """Validate snapshot rows: a version 1 header, then node rows and edge rows between those nodes.
+    """Validate snapshot rows: a version 1 header, node rows, edge rows between those nodes, and a matching end row.
 
     @param rows (Any): the rows, as export_snapshot returns them.
     @return (list[dict[str, Any]]): the node and edge rows.
@@ -87,11 +174,12 @@ def check_snapshot(rows: Any) -> list[dict[str, Any]]:
         raise ValidationError(
             f"snapshot row 0 must be a header with kind 'snapshot' and version {SNAPSHOT_VERSION}", field="snapshot"
         )
-    for i, row in enumerate(rows[1:], 1):
+    _check_end(rows)
+    for i, row in enumerate(rows[1:-1], 1):
         if not _valid_row(row):
             raise ValidationError(f"snapshot row {i} is not a valid node or edge row", field="snapshot")
-    held = {(row["label"], row["props"]["id"]) for row in rows[1:] if row["kind"] == "node"}
-    for i, row in enumerate(rows[1:], 1):
+    held = {(row["label"], row["props"]["id"]) for row in rows[1:-1] if row["kind"] == "node"}
+    for i, row in enumerate(rows[1:-1], 1):
         for end in ("from", "to") if row["kind"] == "edge" else ():
             label, node_id = row[f"{end}_label"], row[f"{end}_id"]
             if (label, node_id) not in held:
@@ -100,7 +188,21 @@ def check_snapshot(rows: Any) -> list[dict[str, Any]]:
                     "is not a node row in the snapshot",
                     field="snapshot",
                 )
-    return list(rows[1:])
+        _check_decodes(i, row)
+    return list(rows[1:-1])
+
+
+async def holds_rows(runner: Any, ns: str) -> bool:
+    """Whether a namespace holds any stored row other than its schema, deletion records included.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @return (bool): True when a snapshot could not restore into it.
+    """
+    for label in _SNAPSHOT_LABELS:
+        if label != L_SCHEMA and await runner.match_nodes(ns, label, limit=1):
+            return True
+    return False
 
 
 async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> dict[str, int]:
@@ -111,13 +213,11 @@ async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> dict
     @param rows (list[dict[str, Any]]): node and edge rows from check_snapshot.
     @return (dict[str, int]): the nodes and edges written.
     """
-    for label in _SNAPSHOT_LABELS:
-        if label != L_SCHEMA and await runner.match_nodes(ns, label, limit=1):
-            raise ValidationError(
-                f"cannot import a snapshot into namespace {ns!r}: it already holds data; "
-                "import into an empty namespace",
-                field="namespace",
-            )
+    if await holds_rows(runner, ns):
+        raise ValidationError(
+            f"cannot import a snapshot into namespace {ns!r}: it already holds data; import into an empty namespace",
+            field="namespace",
+        )
     nodes: dict[tuple[str, str | None], list[tuple[str, dict]]] = {}
     edges: dict[tuple[str, str], list[tuple[str, str, str, dict]]] = {}
     if await runner.get_node(ns, L_SCHEMA, L_SCHEMA) is not None:

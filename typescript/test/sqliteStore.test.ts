@@ -1,11 +1,15 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
 import { KuzuStore, type LLMClient, SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
 import { storePackage } from "../src/install.js";
-import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath, storeKind } from "../src/runtime.js";
+import { sleep } from "../src/internal/time.js";
+import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath } from "../src/runtime.js";
+import { LocalHydraDBStore } from "../src/stores/localHydradb.js";
 import { tempDir } from "./helpers.js";
 
 const sqlite = process.getBuiltinModule?.("node:sqlite") as typeof import("node:sqlite") | undefined;
@@ -15,6 +19,42 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+const SQL_PROCESS = `
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+const { createInterface } = await import("node:readline");
+const db = new DatabaseSync(process.argv[1]);
+for await (const line of createInterface({ input: process.stdin })) {
+  db.exec(line);
+  console.log("ok");
+}
+`;
+
+/**
+ * Open a SQLite file in another process that runs each statement it is sent, as another writer would.
+ *
+ * @param path (string): the database file.
+ * @return ({ sql, end }): sql runs statements there one at a time, end closes that process.
+ */
+function otherProcess(path: string) {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", SQL_PROCESS, path], {
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  return {
+    async sql(...statements: string[]): Promise<void> {
+      for (const statement of statements) {
+        child.stdin.write(`${statement}\n`);
+        expect((await lines.next()).value).toBe("ok");
+      }
+    },
+    async end(): Promise<void> {
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.stdin.end();
+      await exited;
+    },
+  };
+}
 
 it("raises missing_package on a Node older than 22.13", () => {
   vi.stubGlobal("process", { ...process, versions: { ...process.versions, node: "22.12.0" } });
@@ -26,6 +66,30 @@ it("raises missing_package on a Node older than 22.13", () => {
         'or pass store: "kuzu" (or SELFGRAPH_STORE=kuzu)',
     }),
   );
+});
+
+it("does not make a home folder that is a git repo every folder's project", () => {
+  const home = join(dir, "dotfiles");
+  mkdirSync(join(home, ".git"), { recursive: true });
+  mkdirSync(join(home, "notes", "a"), { recursive: true });
+  mkdirSync(join(home, "client"));
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
+  const cwd = vi.spyOn(process, "cwd");
+  const defaultIn = (folder: string) => {
+    cwd.mockReturnValue(folder);
+    return defaultStorePath("sqlite");
+  };
+  try {
+    const projects = join(home, ".selfgraph", "projects");
+    const [notes, client] = [defaultIn(join(home, "notes", "a")), defaultIn(join(home, "client"))];
+    expect([dirname(notes), dirname(client)]).toEqual([projects, projects]);
+    expect([basename(notes).startsWith("a-"), basename(client).startsWith("client-")]).toEqual([true, true]);
+    expect(defaultIn(home)).toBe(join(home, ".selfgraph", "default.sqlite"));
+  } finally {
+    cwd.mockRestore();
+    vi.unstubAllEnvs();
+  }
 });
 
 describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
@@ -71,7 +135,7 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     }
   });
 
-  it("is the default store and refuses while only the project's Kuzu file exists", async () => {
+  it("keeps the project's SQLite file and refuses while only its Kuzu file exists", async () => {
     const home = join(dir, "left");
     const app = join(home, "app");
     mkdirSync(join(app, ".git"), { recursive: true });
@@ -92,23 +156,236 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     const err = vi.spyOn(process.stderr, "write").mockImplementation(capture("err"));
     try {
       const [kuzu, path] = [defaultStorePath(), defaultStorePath("sqlite")];
-      expect(storeKind(DEFAULT_SETTINGS)).toBe("sqlite");
       expect(await main(["--store", "kuzu", "entity", "create", "--name", "Ann", "--type", "Person"])).toBe(0);
       chunks.err.length = 0;
       expect(await main(["entity", "get", "person:ann"])).toBe(2);
       expect(chunks.err.join("").split("\n")[0]).toBe(
-        `error[store_migration_required]: no store is set, so SelfGraph now uses SQLite at '${path}', but this ` +
-          `project's graph is in the Kuzu file '${kuzu}'; run selfgraph migrate to copy it into SQLite, or pass ` +
-          "--store kuzu (or SELFGRAPH_STORE=kuzu)",
+        "error[store_migration_required]: no store is set, so SelfGraph now uses HydraDB, but this project's graph " +
+          `is in the Kuzu file '${kuzu}'; run selfgraph migrate to copy it into HydraDB, or pass --store kuzu (or ` +
+          "SELFGRAPH_STORE=kuzu)",
       );
       expect([chunks.err.join("").includes("field: store"), existsSync(path)]).toEqual([true, false]);
-      expect(await main(["migrate"])).toBe(0);
+      expect(await main(["migrate", "--to", path])).toBe(0);
       chunks.out.length = 0;
+      chunks.err.length = 0;
       expect(await main(["entity", "get", "person:ann"])).toBe(0);
       expect(JSON.parse(chunks.out.join("")).id).toBe("person:ann");
+      expect(chunks.err.join("")).toContain(
+        `this project's graph is in the SQLite file '${path}', so SelfGraph keeps using it; run selfgraph migrate ` +
+          "to copy it into HydraDB, the default store",
+      );
       const store = buildStore(DEFAULT_SETTINGS) as SQLiteStore;
       expect([store instanceof SQLiteStore, store.path]).toEqual([true, path]);
       await store.close();
+      mkdirSync(defaultStorePath("hydradb"), { recursive: true });
+      writeFileSync(join(defaultStorePath("hydradb"), "migrated"), path);
+      const local = buildStore(DEFAULT_SETTINGS) as LocalHydraDBStore;
+      expect(local).toBeInstanceOf(LocalHydraDBStore);
+      await local.close();
+    } finally {
+      out.mockRestore();
+      err.mockRestore();
+      cwd.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("finds the shared Kuzu file of earlier releases from any project", async () => {
+    const home = join(dir, "shared");
+    const app = join(home, "app");
+    mkdirSync(join(app, ".git"), { recursive: true });
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    vi.stubEnv("SELFGRAPH_STORE", undefined);
+    vi.stubEnv("SELFGRAPH_URI", undefined);
+    const shared = join(home, ".selfgraph", "default.kuzu");
+    const chunks: Record<"out" | "err", string[]> = { out: [], err: [] };
+    const capture =
+      (key: "out" | "err") =>
+      (chunk: unknown, ...rest: unknown[]) => {
+        chunks[key].push(String(chunk));
+        (rest.find((r) => typeof r === "function") as (() => void) | undefined)?.();
+        return true;
+      };
+    const out = vi.spyOn(process.stdout, "write").mockImplementation(capture("out"));
+    const err = vi.spyOn(process.stderr, "write").mockImplementation(capture("err"));
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(app);
+    const reset = () => {
+      chunks.out.length = 0;
+      chunks.err.length = 0;
+    };
+    try {
+      const create = ["--store", "kuzu", "--uri", shared, "entity", "create", "--name", "Ann", "--type", "Person"];
+      expect(await main(create)).toBe(0);
+      reset();
+      expect(await main(["entity", "get", "person:ann"])).toBe(2);
+      expect(chunks.err.join("")).toContain(
+        "error[store_migration_required]: no store is set, so SelfGraph now uses HydraDB, but this project's graph " +
+          `is in the Kuzu file '${shared}'; run selfgraph migrate`,
+      );
+      expect(existsSync(defaultStorePath("hydradb"))).toBe(false);
+      reset();
+      expect(await main(["--store", "kuzu", "entity", "get", "person:ann"])).toBe(0);
+      expect(JSON.parse(chunks.out.join("")).id).toBe("person:ann");
+      expect(chunks.err.join("")).toContain(`this project has no Kuzu file, so SelfGraph opens '${shared}'`);
+      expect(existsSync(defaultStorePath())).toBe(false);
+      reset();
+      expect(await main(["migrate", "--to", join(home, "out.sqlite")])).toBe(0);
+      expect(JSON.parse(chunks.out.join("")).from).toBe(shared);
+    } finally {
+      out.mockRestore();
+      err.mockRestore();
+      cwd.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("keeps a project that started on its node there when its SQLite file appears", async () => {
+    const home = join(dir, "node");
+    const app = join(home, "app");
+    mkdirSync(join(app, ".git"), { recursive: true });
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    vi.stubEnv("SELFGRAPH_STORE", undefined);
+    vi.stubEnv("SELFGRAPH_URI", undefined);
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(app);
+    const chunks: Record<"out" | "err", string[]> = { out: [], err: [] };
+    const capture =
+      (key: "out" | "err") =>
+      (chunk: unknown, ...rest: unknown[]) => {
+        chunks[key].push(String(chunk));
+        (rest.find((r) => typeof r === "function") as (() => void) | undefined)?.();
+        return true;
+      };
+    const out = vi.spyOn(process.stdout, "write").mockImplementation(capture("out"));
+    const err = vi.spyOn(process.stderr, "write").mockImplementation(capture("err"));
+    vi.resetModules();
+    vi.doMock("../src/stores/localHydradb.js", async () => {
+      const { SQLiteStore: FileStore } = await import("../src/stores/sqlite.js");
+      return {
+        LocalHydraDBStore: class extends FileStore {
+          constructor(folder: string) {
+            super(join(folder, "node.sqlite"));
+          }
+        },
+      };
+    });
+    try {
+      const fresh = await import("../src/cli.js");
+      expect(await fresh.main(["entity", "create", "--name", "Ann", "--type", "Person"])).toBe(0);
+      expect(existsSync(join(defaultStorePath("hydradb"), "migrated"))).toBe(true);
+      expect(await fresh.main(["--store", "sqlite", "entity", "create", "--name", "Zed", "--type", "Person"])).toBe(0);
+      expect(existsSync(defaultStorePath("sqlite"))).toBe(true);
+      chunks.out.length = 0;
+      chunks.err.length = 0;
+      expect(await fresh.main(["entity", "get", "person:ann"])).toBe(0);
+      expect([JSON.parse(chunks.out.join("")).id, chunks.err.join("").includes("keeps using it")]).toEqual([
+        "person:ann",
+        false,
+      ]);
+    } finally {
+      vi.doUnmock("../src/stores/localHydradb.js");
+      vi.resetModules();
+      out.mockRestore();
+      err.mockRestore();
+      cwd.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("opens the node of a project started with --store hydradb beside the shared Kuzu file", async () => {
+    const home = join(dir, "beside");
+    const shared = join(home, ".selfgraph", "default.kuzu");
+    for (const name of ["app", "new"]) mkdirSync(join(home, name, ".git"), { recursive: true });
+    mkdirSync(join(home, ".selfgraph"));
+    writeFileSync(shared, "");
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    vi.stubEnv("SELFGRAPH_STORE", undefined);
+    vi.stubEnv("SELFGRAPH_URI", undefined);
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(join(home, "app"));
+    const chunks: Record<"out" | "err", string[]> = { out: [], err: [] };
+    const capture =
+      (key: "out" | "err") =>
+      (chunk: unknown, ...rest: unknown[]) => {
+        chunks[key].push(String(chunk));
+        (rest.find((r) => typeof r === "function") as (() => void) | undefined)?.();
+        return true;
+      };
+    const out = vi.spyOn(process.stdout, "write").mockImplementation(capture("out"));
+    const err = vi.spyOn(process.stderr, "write").mockImplementation(capture("err"));
+    const reset = () => {
+      chunks.out.length = 0;
+      chunks.err.length = 0;
+    };
+    vi.resetModules();
+    vi.doMock("../src/stores/localHydradb.js", async () => {
+      const { SQLiteStore: FileStore } = await import("../src/stores/sqlite.js");
+      return {
+        LocalHydraDBStore: class extends FileStore {
+          constructor(folder: string) {
+            super(join(folder, "node.sqlite"));
+          }
+        },
+      };
+    });
+    try {
+      const fresh = await import("../src/cli.js");
+      expect(await fresh.main(["entity", "get", "person:ann"])).toBe(2);
+      expect(chunks.err.join("")).toContain(
+        "error[store_migration_required]: no store is set, so SelfGraph now uses HydraDB, but this project's graph " +
+          `is in the Kuzu file '${shared}'; run selfgraph migrate to copy it into HydraDB, or pass --store kuzu ` +
+          "(or SELFGRAPH_STORE=kuzu); it is the file every project shared in earlier releases, so pass --store hydradb " +
+          "(or SELFGRAPH_STORE=hydradb) to start this project empty\n",
+      );
+      expect(await fresh.main(["--store", "hydradb", "entity", "create", "--name", "Ann", "--type", "Person"])).toBe(0);
+      reset();
+      expect(await fresh.main(["entity", "get", "person:ann"])).toBe(0);
+      expect(JSON.parse(chunks.out.join("")).id).toBe("person:ann");
+      cwd.mockReturnValue(join(home, "new"));
+      reset();
+      expect(await fresh.main(["entity", "get", "person:ann"])).toBe(2);
+      expect(chunks.err.join("")).toContain("error[store_migration_required]");
+    } finally {
+      vi.doUnmock("../src/stores/localHydradb.js");
+      vi.resetModules();
+      out.mockRestore();
+      err.mockRestore();
+      cwd.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("init names the project's SQLite file and warns that --database is ignored", async () => {
+    const home = join(dir, "init");
+    const app = join(home, "app");
+    mkdirSync(join(app, ".git"), { recursive: true });
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    for (const key of ["SELFGRAPH_STORE", "SELFGRAPH_URI", "SELFGRAPH_DATABASE", "SELFGRAPH_NAMESPACE"])
+      vi.stubEnv(key, undefined);
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(app);
+    const chunks: Record<"out" | "err", string[]> = { out: [], err: [] };
+    const capture =
+      (key: "out" | "err") =>
+      (chunk: unknown, ...rest: unknown[]) => {
+        chunks[key].push(String(chunk));
+        (rest.find((r) => typeof r === "function") as (() => void) | undefined)?.();
+        return true;
+      };
+    const out = vi.spyOn(process.stdout, "write").mockImplementation(capture("out"));
+    const err = vi.spyOn(process.stderr, "write").mockImplementation(capture("err"));
+    try {
+      expect(await main(["--store", "sqlite", "entity", "create", "--name", "Ann", "--type", "Person"])).toBe(0);
+      chunks.out.length = 0;
+      chunks.err.length = 0;
+      expect(await main(["--database", "other", "init"])).toBe(0);
+      expect(JSON.parse(chunks.out.join(""))).toEqual({ ok: true, store: "sqlite", namespace: "default" });
+      const warned = chunks.err.join("");
+      expect([
+        warned.startsWith("warning: --database is ignored by store sqlite\n"),
+        warned.includes("so SelfGraph keeps using it"),
+      ]).toEqual([true, true]);
     } finally {
       out.mockRestore();
       err.mockRestore();
@@ -219,6 +496,43 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     expect(await writes).toEqual([undefined, 0]);
     expect(await store.getNode("ns", "Entity", "x:y")).toMatchObject({ id: "x:y" });
     await store.close();
+  });
+
+  it("opens and reads while another process writes", async () => {
+    const path = join(dir, "other-writer.sqlite");
+    const g = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+    await g.insert.facts({ entities: [{ type: "Person", name: "Ann" }] });
+    await g.close();
+    const other = otherProcess(path);
+    await other.sql("BEGIN IMMEDIATE");
+    const started = Date.now();
+    const again = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+    expect((await again.entities.list()).items.map((e) => e.name)).toEqual(["Ann"]);
+    expect(Date.now() - started).toBeLessThan(2000);
+    await again.close();
+    await other.end();
+  });
+
+  it("opens a new file while another process creates it and keeps writing", async () => {
+    const scratch = new SQLiteStore(join(dir, "schema.sqlite"));
+    await scratch.initialize();
+    await scratch.close();
+    const reader = new sqlite!.DatabaseSync(join(dir, "schema.sqlite"));
+    const schema = reader
+      .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")
+      .all()
+      .map((row) => String(row.sql));
+    reader.close();
+    const path = join(dir, "created.sqlite");
+    const other = otherProcess(path);
+    await other.sql("PRAGMA journal_mode = WAL", "BEGIN IMMEDIATE");
+    const g = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+    const listed = g.entities.list();
+    await sleep(300);
+    await other.sql(...schema, "COMMIT", "BEGIN IMMEDIATE");
+    expect((await listed).items).toEqual([]);
+    await g.close();
+    await other.end();
   });
 
   it("raises a retryable write_conflict once the wait for a writer runs out", async () => {
@@ -369,6 +683,26 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     } finally {
       chmodSync(path, 0o600);
     }
+  });
+
+  it("refuses writes and keeps reads under the read_only setting", async () => {
+    const path = join(dir, "read-only-setting.sqlite");
+    let g = SelfGraph.connect({ store: "sqlite", uri: path, namespace: "sq" });
+    await g.insert.facts({ entities: [{ type: "Person", name: "Jane Doe" }] });
+    await g.close();
+    g = SelfGraph.connect({ store: "sqlite", uri: path, namespace: "sq", read_only: true });
+    try {
+      expect((await g.entities.get("person:jane-doe"))?.name).toBe("Jane Doe");
+      await expect(g.insert.facts({ entities: [{ type: "Person", name: "Bob Roe" }] })).rejects.toMatchObject({
+        code: "read_only_store",
+        message: "SQLite statement failed: this SQLite database is open read-only and refuses writes",
+      });
+    } finally {
+      await g.close();
+    }
+    g = SelfGraph.connect({ store: "sqlite", uri: path, namespace: "sq" });
+    expect(await g.entities.get("person:bob-roe")).toBeNull();
+    await g.close();
   });
 
   it("filters on indexed properties as a full scan does", async () => {

@@ -286,6 +286,52 @@ def test_check_answerable_and_retrieve_agree_on_a_multi_word_synonym():
         assert report.verdict == "answerable" and report.terms[0].matches == [etype]
 
 
+def test_check_answerable_needs_every_word_of_a_multi_word_relation_synonym_in_order():
+    schema = {
+        "entities": [{"name": "Drug"}, {"name": "Disease"}, {"name": "Company"}, {"name": "Person"}],
+        "relations": [
+            {"type": "TREATS", "synonyms": ["used for"]},
+            {"type": "BOUGHT_BY", "synonyms": ["used by"]},
+            {"type": "LEADS", "synonyms": ["chief executive"]},
+        ],
+    }
+    g = fresh_graph("phrase", schema=schema)
+    run(
+        g.insert.facts(
+            {
+                "entities": [
+                    {"name": "Aspirin", "type": "Drug"},
+                    {"name": "Pain", "type": "Disease"},
+                    {"name": "Bayer", "type": "Company"},
+                    {"name": "Bill", "type": "Person"},
+                ],
+                "relations": [
+                    {"type": "TREATS", "from_entity": "drug:aspirin", "to_entity": "disease:pain"},
+                    {"type": "BOUGHT_BY", "from_entity": "drug:aspirin", "to_entity": "company:bayer"},
+                    {"type": "LEADS", "from_entity": "person:bill", "to_entity": "company:bayer"},
+                ],
+            }
+        )
+    )
+    cases = [
+        ("what is aspirin used for", None, ["TREATS"]),
+        ("who is aspirin used by", None, ["BOUGHT_BY"]),
+        ("who is the chief executive of Bayer", None, ["LEADS"]),
+        ("who are the chief executives of Bayer", None, ["LEADS"]),
+        ("who is the executive of Bayer", None, []),
+        ("who is the executive chief of Bayer", None, []),
+        ("what is aspirin used for", ["used"], ["TREATS"]),
+        ("aspirin", ["used for"], ["TREATS"]),
+        ("aspirin", ["used"], []),
+    ]
+    for question, terms, relations in cases:
+        report = run(g.check_answerable(question, terms=terms))
+        assert [t.matches for t in report.terms if t.status == "relation"] == ([relations] if relations else []), (
+            question,
+            terms,
+        )
+
+
 def test_certified_relations_survive_supersede_and_lead_retrieval():
     for action in ("uncertify", "update"):
         g = employment_graph("cert", contradiction="supersede")
@@ -296,7 +342,9 @@ def test_certified_relations_survive_supersede_and_lead_retrieval():
         result = run(g.insert.facts({"relations": [works_at("globex", 2025)]}))
         assert [w.code for w in result.warnings] == ["certified_kept"]
         assert run(g.relations.get(old.id)).is_current
-        assert "GRAPH [certified] | Ann -[WORKS_AT]-> Acme" in run(g.retrieve("Ann")).context
+        context = run(g.retrieve("Ann")).context
+        assert "GRAPH [certified] [conflict] | Ann -[WORKS_AT]-> Acme" in context
+        assert "GRAPH [conflict] | Ann -[WORKS_AT]-> Globex" in context
         bumped = run(
             g.relations.uncertify(old.id)
             if action == "uncertify"
@@ -307,6 +355,7 @@ def test_certified_relations_survive_supersede_and_lead_retrieval():
         newer = result.relations[0]
         assert (bumped.is_current, bumped.invalidated_by, bumped.invalidated_at) == (False, newer.id, newer.event_time)
         assert [r.id for r in run(g.relations.list(from_entity="person:ann")).items] == [newer.id]
+        assert "[conflict]" not in run(g.retrieve("Ann")).context
         with pytest.raises(ValidationError, match="certified_by must be a non-empty string"):
             run(g.relations.certify(old.id, by=" "))
         with pytest.raises(NotFoundError):
@@ -703,6 +752,29 @@ def test_an_update_or_delete_of_a_certified_relation_warns_the_mark_is_gone():
     assert run(g.entities.delete("company:globex")).warnings == []
 
 
+def test_renaming_an_endpoint_of_a_certified_relation_is_refused():
+    g = employment_graph("cert-rename")
+    rel = run(g.insert.facts({"relations": [works_at("acme", 2024)]})).relations[0]
+    run(g.relations.certify(rel.id, by="hr"))
+    with pytest.raises(ValidationError) as err:
+        run(g.entities.update("company:acme", name="Globex Holdings"))
+    assert (err.value.code, err.value.field, str(err.value).splitlines()[0]) == (
+        "relation_certified",
+        "name",
+        f"relation {rel.id} is certified, and renaming 'company:acme' to 'Globex Holdings' would change it",
+    )
+    with pytest.raises(ValidationError, match="renaming 'person:ann'"):
+        run(g.entities.update_many([{"id": "company:globex", "name": "Initech"}, {"id": "person:ann", "name": "Bo"}]))
+    assert [run(g.entities.get(eid)).name for eid in ("company:acme", "company:globex", "person:ann")] == [
+        "Acme",
+        "Globex",
+        "Ann",
+    ]
+    assert run(g.entities.update("company:acme", name="ACME", properties={"hq": "Oslo"})).name == "ACME"
+    run(g.relations.uncertify(rel.id))
+    assert run(g.entities.update("company:acme", name="Globex Holdings")).name == "Globex Holdings"
+
+
 def test_replace_source_ignores_support_from_a_replaced_version_of_another_source():
     g = fresh_graph("replace-two", extractor=LineExtractor())
     rid = run(g.insert.text("ann WORKS_AT acme", source_id="hr", event_time=utc(2024))).relations[0].id
@@ -1053,3 +1125,47 @@ def test_uncertify_retry_finishes_failed_settlement(monkeypatch):
     assert result.certified_by is None
     assert (result.is_current, result.invalidated_by) == (False, newer.id)
     assert [rel.id for rel in run(g.relations.list()).items] == [newer.id]
+
+
+def test_check_answerable_covers_terms_held_only_in_passage_text():
+    g = fresh_graph("trust")
+    none = {"entities": [], "relations": []}
+    run(g.insert.text("Backups run nightly at 02:00 UTC.", source_id="ops", facts=none))
+    report = run(g.check_answerable("When do backups run?"))
+    assert (report.verdict, report.missing) == ("answerable", [])
+    assert [(t.term, t.status) for t in report.terms] == [("backups", "passage"), ("run", "passage")]
+    assert report.terms[0].matches == report.terms[1].matches != []
+    assert "SOURCE | Backups run nightly" in run(g.retrieve("When do backups run?")).context
+    partial = run(g.check_answerable("When do backups fail?"))
+    assert (partial.verdict, partial.missing) == ("partial", ["fail"])
+    assert run(g.check_answerable("x", terms=["backup run"])).verdict == "answerable"
+    assert run(g.check_answerable("x", terms=["back"])).missing == ["back"]
+    run(g.insert.text("The Zürich office signs reports.", source_id="hr", facts=none))
+    assert run(g.check_answerable("Where is the Zurich office?")).verdict == "answerable"
+    spread = run(g.check_answerable("Who signs the backup reports?"))
+    assert (spread.verdict, spread.connected, spread.missing) == ("uncertain", False, [])
+    run(g.insert.text("Restores are tested weekly.", source_id="ops", facts=none, replace_source=True))
+    assert run(g.check_answerable("When do backups run?")).verdict == "not_answerable"
+    assert run(g.check_answerable("When are restores tested?")).verdict == "answerable"
+
+
+def test_check_answerable_quotes_a_passage_only_when_it_names_a_matched_entity():
+    g = fresh_graph("trust")
+    for text, a, rtype, b in [
+        ("Tim lives in Paris.", "Tim", "LIVES_IN", "Paris"),
+        ("Smith works at Acme.", "Smith", "WORKS_AT", "Acme"),
+    ]:
+        entities = [{"type": "Person", "name": a}, {"type": "Place", "name": b}]
+        relation = {"from_entity": f"person:{a.lower()}", "type": rtype, "to_entity": f"place:{b.lower()}"}
+        run(g.insert.text(text, source_id=a, facts={"entities": entities, "relations": [relation]}))
+    smith = run(g.check_answerable("Where does Smith live?"))
+    assert (smith.verdict, smith.missing) == ("partial", ["live"])
+    tim = run(g.check_answerable("Who does Tim work for?"))
+    assert (tim.verdict, tim.missing) == ("partial", ["work"])
+    assert run(g.check_answerable("Where does Smith work?")).verdict == "answerable"
+    run(g.insert.text("Smith lives in Rome.", source_id="rome", facts={"entities": [], "relations": []}))
+    rome = run(g.check_answerable("Where does Smith live?"))
+    assert (rome.verdict, [(t.term, t.status) for t in rome.terms]) == (
+        "answerable",
+        [("smith", "entity"), ("live", "passage")],
+    )

@@ -1,14 +1,7 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { HINTS, WARNING_HINTS } from "../src/errors.js";
-import {
-  buildGraph,
-  DEFAULT_SETTINGS,
-  type GraphSettings,
-  type GraphStore,
-  SelfGraph,
-  toNeo4jOntology,
-} from "../src/index.js";
+import { buildGraph, DEFAULT_SETTINGS, type GraphSettings, SelfGraph, toNeo4jOntology } from "../src/index.js";
 import {
   boundedInsert,
   buildServer,
@@ -22,7 +15,7 @@ import {
 } from "../src/mcp.js";
 import { DEFAULT_PAGE_LIMIT } from "../src/resources/common.js";
 import { checkSettings } from "../src/runtime.js";
-import { A_KNOWS_B, ANN_AT_ACME, errorLinks, SINGLE_EMPLOYER, tempKuzu, uniqueNs } from "./helpers.js";
+import { A_KNOWS_B, ANN_AT_ACME, errorLinks, SINGLE_EMPLOYER, stubStore, tempKuzu, uniqueNs } from "./helpers.js";
 
 const BYPASSES = [
   "WITH 1 AS x insert (m:X) RETURN 1",
@@ -230,7 +223,7 @@ it("retrieve sends context and seed ids, and the subgraph only on request", asyn
     subgraph: { relations: { id: string }[] };
     context_records: unknown[];
   }>("retrieve", { ...args, include_subgraph: true });
-  expect(Object.keys(lean)).toEqual(["reason", "query", "strategy", "seeds", "context", "tiers", "hubs"]);
+  expect(Object.keys(lean)).toEqual(["reason", "query", "strategy", "seeds", "context", "tiers", "hubs", "conflicts"]);
   const { subgraph: _subgraph, context_records: _records, ...rest } = full;
   expect(lean).toEqual({ ...rest, seeds: full.seeds.map(({ id, score }) => ({ id, score })) });
   expect(full.subgraph.relations.map((r) => r.id)).toEqual(["relation:ab"]);
@@ -288,6 +281,16 @@ it("insert_text cuts the source diff and counts it", async () => {
   const replaced = await mcpOk<InsertReply>("insert_text", args);
   expect(replaced.counts.source_diff).toEqual({ kept: 0, added: 0, retired: DEFAULT_PAGE_LIMIT + 5 });
   expect([replaced.source_diff!.retired.length, replaced.truncated]).toEqual([DEFAULT_PAGE_LIMIT, true]);
+});
+
+it("1296 insert_text skips a source that already holds the text unless forced", async () => {
+  await configure({ namespace: uniqueNs("mcp_insert_same") });
+  const args = { text: "Acme Corp hired Jane Doe.", source_id: "note" };
+  expect((await mcpOk<InsertReply>("insert_text", args)).counts.relations).toBeGreaterThan(0);
+  const again = await mcpOk<InsertReply>("insert_text", args);
+  expect([again.counts.relations, again.warnings.map((w) => w.code)]).toEqual([0, ["source_unchanged"]]);
+  const forced = await mcpOk<InsertReply>("insert_text", { ...args, force: true });
+  expect(forced.counts.relations).toBeGreaterThan(0);
 });
 
 it("insert reply keeps one warning of each code", () => {
@@ -360,12 +363,12 @@ describe("MCP run_cypher guard", () => {
 
 it("enforces raw Cypher limits before store dispatch", async () => {
   const result = { columns: [], rows: [], counters: {}, warnings: [] };
-  const store = {
+  const store = stubStore({
     initialize: vi.fn().mockResolvedValue(undefined),
     getNode: vi.fn().mockResolvedValue(null),
     runCypher: vi.fn().mockResolvedValue(result),
-  };
-  const graph = new SelfGraph(store as unknown as GraphStore);
+  });
+  const graph = new SelfGraph(store);
   const prefix = "RETURN 1 // ";
   const exactBytes = prefix + "é".repeat((65_536 - prefix.length) / 2);
   for (const [query, limit] of [
@@ -484,7 +487,7 @@ describe("MCP tools over Kuzu", () => {
     await configure();
     const keys = (name: string) => Object.keys(mcpTool(name).input).sort();
     expect(keys("insert_text")).toEqual(
-      "chunking contradiction event_time facts full_result instructions metadata prompts replace_source resolver schema schema_mode source_id text".split(
+      "chunking contradiction event_time facts force full_result instructions metadata prompts replace_source resolver schema schema_mode source_id text".split(
         " ",
       ),
     );

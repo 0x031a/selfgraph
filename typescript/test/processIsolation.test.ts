@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { FalkorDBStore, HydraDBStore, KuzuStore, SelfGraph, SQLiteStore } from "../src/index.js";
 import type { GraphStore } from "../src/protocols.js";
-import { captureLog, tempDir } from "./helpers.js";
+import { captureLog, stubStore, tempDir } from "./helpers.js";
 
 const WARNING =
   "isolates writes only within one store object in one process; writers in other processes or " +
@@ -32,24 +32,25 @@ class FakeStore {
 }
 
 async function warnings(store: FakeStore | GraphStore): Promise<string[]> {
+  const full = stubStore(store);
   const { logged } = await captureLog(async () => {
-    const first = new SelfGraph(store as unknown as GraphStore);
+    const first = new SelfGraph(full);
     await first.initialize();
     await first.initialize();
-    await new SelfGraph(store as unknown as GraphStore, { namespace: "other" }).relations.list();
+    await new SelfGraph(full, { namespace: "other" }).relations.list();
   });
   return logged;
 }
 
 describe("process isolation warning", () => {
-  it("marks only HydraDB among the server and Kuzu auto-commit stores as not isolating processes", () => {
+  it("marks every server and Kuzu auto-commit store as isolating processes", () => {
     const stores = [
       new FalkorDBStore("localhost", 1, { graph: "unused" }),
       new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] }),
       new KuzuStore(":memory:"),
     ];
     closing.push(...stores);
-    expect(stores.map((s) => s.isolatesProcesses)).toEqual([true, false, true]);
+    expect(stores.map((s) => s.isolatesProcesses)).toEqual([true, true, true]);
   });
 
   it("warns once at startup only for a store that does not isolate processes", async () => {

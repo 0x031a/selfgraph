@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import secrets
+import signal
 import sys
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
@@ -70,7 +71,7 @@ from ..runtime import (
     sync_glob,
     to_jsonable,
 )
-from ..schema import ContradictionMode, Schema, SchemaMode
+from ..schema import ContradictionMode, Schema, SchemaMode, as_schema, contradiction_caps
 from ..tiers import RerankTier, SeedTier
 
 __all__ = ["configure", "close", "build_server", "run_stdio", "run_http", "TOOLS"]
@@ -109,6 +110,7 @@ _WORD_OR_NUMBER = re.compile(
 _READ_OPENERS = re.compile(r"(MATCH|OPTIONAL|WITH|UNWIND|RETURN|EXPLAIN|PROFILE)\b", re.IGNORECASE)
 _LEADING_BLANK = re.compile(r"^[\s\x00]+")
 _MIN_TOKEN = 16
+_CLOSE_GRACE = 5.0
 
 
 def _mask_cypher_names(query: str) -> str:
@@ -439,14 +441,15 @@ async def check_answerable(
 ) -> dict[str, Any]:
     """Check whether the graph holds what a question asks about before retrieving or answering. terms are the
     key phrases of the question (names, types, attributes); pass them when you can, else they are read from the
-    question. Each term is matched to entities, types, definitions, relation types, or property keys; a schema term
-    with nothing stored for it is schema_only and counts as missing. verdict is answerable, partial (missing lists
-    what the graph lacks), uncertain (matched entities are not connected within depth hops, or only through a hub),
-    or not_answerable. A note means the check is lexical and embedding seeds may still find the missing terms, so
-    try retrieve before concluding. truncated true means the store judged only the rows the question names and those
-    within depth hops, so a missing term may still be stored. as_of (ISO 8601 or relative such as 7d) judges the graph
-    as it stood then; known_at judges only what the graph held at that time, leaving out facts and corrections written
-    later."""
+    question. Each term is matched to entities, types, definitions, relation types, property keys, or a quotable
+    source passage holding all its words; a schema term with nothing stored for it is schema_only and counts as
+    missing. verdict is answerable, partial (missing lists what the graph lacks), uncertain (matched entities are
+    not connected within depth hops, or only through a hub, or the terms passages cover share no passage), or
+    not_answerable. A note means the check is lexical and embedding seeds may still find the missing terms, so try
+    retrieve before concluding. truncated true means the store judged only the rows the question names and those
+    within depth hops, so a missing term may still be stored.
+    as_of (ISO 8601 or relative such as 7d) judges the graph as it stood then; known_at judges only what the graph
+    held at that time, leaving out facts and corrections written later."""
     g = await _graph_handle()
     return to_jsonable(
         await g.check_answerable(
@@ -548,6 +551,7 @@ async def _check_write_policy(
     facts: Any,
     schema: dict | None,
     schema_mode: SchemaMode | None,
+    contradiction: ContradictionMode | None,
     replace_source: bool = False,
 ) -> None:
     """Refuse write arguments that would loosen the server's policy under its tool profile.
@@ -555,6 +559,7 @@ async def _check_write_policy(
     @param facts (Any): the facts argument, or None.
     @param schema (dict | None): the per-call schema, or None.
     @param schema_mode (SchemaMode | None): the per-call schema mode, or None.
+    @param contradiction (ContradictionMode | None): the per-call contradiction mode, or None.
     @param replace_source (bool): whether the call replaces a source.
     @return (None): nothing; raises profile_required for an argument the profile does not allow.
     """
@@ -583,6 +588,17 @@ async def _check_write_policy(
     for index, relation in enumerate(relations if isinstance(relations, list) else []):
         if isinstance(relation, dict) and relation.get("certifications") not in (None, []):
             raise refuse(f"facts.relations[{index}] lists certifications", "admin", "facts")
+    if rank >= 1:
+        return
+    ladder = get_args(ContradictionMode)
+    server_mode = (await _graph_handle())._contradiction
+    if contradiction is not None and ladder.index(contradiction) > max(ladder.index(server_mode), 1):
+        reason = f"contradiction '{contradiction}' is stronger than the server's '{server_mode}' and can retire"
+        raise refuse(f"{reason} relations other writers stated", "write", "contradiction")
+    mode = contradiction or server_mode
+    if schema is not None and ladder.index(mode) > 1 and contradiction_caps(as_schema(schema)):
+        reason = f"schema sets a max_count that contradiction '{mode}' enforces by retiring relations other writers"
+        raise refuse(f"{reason} stated", "write", "schema")
 
 
 async def insert_text(
@@ -599,6 +615,7 @@ async def insert_text(
     replace_source: StrictBool = False,
     chunking: Chunking = "tokens",
     facts: dict | None = None,
+    force: StrictBool = False,
     full_result: StrictBool = False,
 ) -> dict[str, Any]:
     """Extract and upsert facts from text. Uses the
@@ -609,12 +626,16 @@ async def insert_text(
     the default valid time for what is extracted; metadata is stored on the source.
 
     Idempotent: ids are derived deterministically from content, so re-inserting the
-    same text converges on the same graph instead of duplicating it. Safe to retry. resolver (exact, default,
+    same text converges on the same graph instead of duplicating it. Safe to retry: text a source already holds,
+    with the same event_time and metadata and extracted with the same settings, is not extracted or written again
+    unless force is set. resolver (exact, default,
     fuzzy, or llm) overrides the server's entity resolution for this call. contradiction (off, warn, supersede, llm)
     overrides how a relation that breaks a schema max_count is handled. schema (a SelfGraph schema object) and
     schema_mode (off, warn, strict) override the server's for this call. Below the admin tool profile, schema_mode
     cannot be looser than the server's, schema is refused when the server has one, and relations in facts cannot list
-    certifications. instructions and prompts override the extraction instructions and prompt templates for this call.
+    certifications. In the core profile, contradiction cannot be supersede or llm above the server's, and schema cannot
+    set a max_count while the mode in effect retires relations. instructions and prompts override the extraction
+    instructions and prompt templates for this call.
     replace_source (needs source_id and the write tool profile) treats the text as the new content of that source:
     relations only its older versions stated are retired, and source_diff lists the kept, added, and retired relation
     ids. chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows
@@ -623,7 +644,7 @@ async def insert_text(
     warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
     list in counts, and sets truncated when a list was cut; full_result returns every full record.
     """
-    await _check_write_policy(facts, schema, schema_mode, replace_source)
+    await _check_write_policy(facts, schema, schema_mode, contradiction, replace_source)
     g = await _graph_handle()
     data = to_jsonable(
         surfaced(
@@ -641,6 +662,7 @@ async def insert_text(
                 replace_source=replace_source,
                 chunking=chunking,
                 facts=facts,
+                force=force,
             )
         )
     )
@@ -673,15 +695,16 @@ async def insert_facts(
     is handled: warn keeps both and reports it, supersede retires the older relation. schema (a SelfGraph schema object)
     and schema_mode (off, warn, strict) override the server's for this call. Below the admin tool profile, schema_mode
     cannot be looser than the server's, schema is refused when the server has one, and relations in facts cannot list
-    certifications. placeholders stores a placeholder entity for a reference that is neither in the facts nor in the
-    graph, instead of failing, and reports each one as a placeholder_created warning; inserting an entity with that id
-    later fills it in. Evidence without a source_id cites source_id. To keep the source text for passages and
-    citations, pass it with these facts to insert_text.
+    certifications. In the core profile, contradiction cannot be supersede or llm above the server's, and schema cannot
+    set a max_count while the mode in effect retires relations. placeholders stores a placeholder entity for a
+    reference that is neither in the facts nor in the graph, instead of failing, and reports each one as a
+    placeholder_created warning; inserting an entity with that id later fills it in. Evidence without a source_id
+    cites source_id. To keep the source text for passages and citations, pass it with these facts to insert_text.
     The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
     warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
     list in counts, and sets truncated when a list was cut; full_result returns every full record.
     """
-    await _check_write_policy(facts, schema, schema_mode)
+    await _check_write_policy(facts, schema, schema_mode, contradiction)
     at = parse_time(event_time, "event_time")
     g = await _graph_handle()
     data = to_jsonable(
@@ -768,13 +791,15 @@ async def sync_folder(
 
 
 async def code_impact(
-    entity_id: str,
+    entity_id: str | None = None,
     direction: Literal["in", "out"] = "in",
     types: list[str] | None = None,
     max_depth: PositiveInteger | None = None,
     limit: PositiveInteger = 500,
     as_of: str | None = None,
     known_at: str | None = None,
+    changes: str | dict[str, list[list[int]]] | None = None,
+    at_commit: str | None = None,
 ) -> dict[str, Any]:
     """Follow CALLS and CONSTRUCTS from a code entity, such as a function id from index_code, transitively and
     beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact of a change, and out
@@ -782,19 +807,25 @@ async def code_impact(
     types follows these relation types instead. max_depth bounds the hops (default: until nothing
     new is reached). reached lists {entity, distance, via}, nearest first, then by id, where via is the relation
     that first reached it; truncated is true when limit cut the list. as_of and known_at read the graph at a time,
-    as in retrieve."""
+    as in retrieve. Instead of entity_id, changes takes unified diff text, such as git diff prints, or each path's
+    changed [start, end] line ranges: changed lists the innermost declarations they touch, or the file when none
+    does, reached what reaches any of them, deleted the ids of the declarations the diff removed, and notices each
+    unknown path or range in no declaration. at_commit reads the graph as indexed at a git commit, as in retrieve."""
+    if (entity_id is None) == (changes is None):
+        raise ValidationError("code_impact takes entity_id or changes, exactly one of them", field="changes")
     g = await _graph_handle()
-    return to_jsonable(
-        await g.code.impact(
-            entity_id,
-            direction=direction,
-            types=types,
-            max_depth=max_depth,
-            limit=limit,
-            as_of=as_of,
-            known_at=known_at,
-        )
-    )
+    options: dict[str, Any] = {
+        "direction": direction,
+        "types": types,
+        "max_depth": max_depth,
+        "limit": limit,
+        "as_of": as_of,
+        "known_at": known_at,
+        "at_commit": at_commit,
+    }
+    if entity_id is not None:
+        return to_jsonable(await g.code.impact(entity_id, **options))
+    return to_jsonable(await g.code.change_impact(changes or {}, **options))
 
 
 async def create_entity(
@@ -965,9 +996,14 @@ async def list_relations(
     limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: str | None = None,
     include_invalidated: StrictBool = False,
+    valid_from: str | None = None,
+    valid_to: str | None = None,
+    valid_mode: Literal["overlaps", "starts"] = "overlaps",
 ) -> dict[str, Any]:
     """List current relationships, optionally filtered by endpoints and/or type. include_invalidated also lists
-    relationships a contradiction retired, with invalidated_at and invalidated_by set."""
+    relationships a contradiction retired, with invalidated_at and invalidated_by set. valid_from (inclusive) and
+    valid_to (exclusive), ISO 8601 or relative such as 7d, list instead the versions valid at some time in that
+    event-time range; valid_mode starts keeps only those that took effect in it."""
     g = await _graph_handle()
     return to_jsonable(
         await g.relations.list(
@@ -977,6 +1013,9 @@ async def list_relations(
             limit=limit,
             cursor=cursor,
             include_invalidated=include_invalidated,
+            valid_from=valid_from,
+            valid_to=valid_to,
+            valid_mode=valid_mode,
         )
     )
 
@@ -1245,26 +1284,34 @@ async def retrieve(
     budget_tokens: PositiveInteger = 3000,
     as_of: str | None = None,
     known_at: str | None = None,
+    valid_from: str | None = None,
+    valid_to: str | None = None,
+    valid_mode: Literal["overlaps", "starts"] = "overlaps",
     seeds: SeedTier | None = None,
     skip_hubs: StrictBool = False,
     numbered: StrictBool = False,
     rerank: RerankTier | None = None,
     context_format: ContextFormat = "prompt",
     include_subgraph: StrictBool = False,
+    at_commit: str | None = None,
 ) -> dict[str, Any]:
     """Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking.
     as_of (ISO 8601, no offset means UTC, or relative such as 7d) reads the graph as it stood at that time. known_at
     reads only what the graph held at that time, leaving out facts and corrections written later; alone it also sets
-    as_of. strategy, seeds (bm25, synonyms, embeddings), and rerank (off, lexical, embeddings), which reorders passages
-    and graph records by relevance before the budget, default to the server's level. hubs lists entities with 50 or more
-    relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the walk
-    at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds.
+    as_of. valid_from (inclusive) and valid_to (exclusive) read instead the relations and preferences valid at some
+    time in that event-time range, with passages and decisions as as_of valid_to reads them; valid_mode starts keeps
+    only the versions that took effect in it. at_commit (a git commit SHA, or a unique prefix) reads the code graph as
+    indexed at that commit, or at its nearest indexed ancestor, by setting known_at. strategy, seeds (bm25, synonyms,
+    embeddings), and rerank (off, lexical, embeddings), which reorders passages and graph records by relevance before
+    the budget, default to the server's level. hubs lists entities with 50 or more relations the walk reached; context
+    lines through one are marked (via hub), as weak links. skip_hubs stops the walk at hubs. Pass entity_ids (from
+    find_entities) instead of query to start from those entities as the seeds.
     context_format can be prompt (default), compact, markdown, or json.
     numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id,
     text}, continuing from the last number of this session, so cite records as [n] and check with check_citations.
-    The result holds context, seeds as {id, score}, hubs, tiers, and reason, so its size follows budget_tokens.
-    include_subgraph also returns subgraph (every collected record, bounded by max_nodes, not by budget_tokens),
-    each seed's entity, and context_records."""
+    The result holds context, seeds as {id, score}, hubs, conflicts, tiers, and reason, so its size follows
+    budget_tokens. include_subgraph also returns subgraph (every collected record, bounded by max_nodes, not by
+    budget_tokens), each seed's entity, and context_records."""
     g = await _graph_handle()
     held = _session_evidence.get(_evidence)
     async with held.lock if numbered else contextlib.nullcontext():
@@ -1278,6 +1325,10 @@ async def retrieve(
             budget_tokens=budget_tokens,
             as_of=as_of,
             known_at=known_at,
+            valid_from=valid_from,
+            valid_to=valid_to,
+            valid_mode=valid_mode,
+            at_commit=at_commit,
             seeds=seeds,
             skip_hubs=skip_hubs,
             numbered=len(held) + 1 if numbered else False,
@@ -1311,14 +1362,30 @@ async def search(
     rerank: RerankTier | None = None,
     as_of: str | None = None,
     known_at: str | None = None,
+    valid_from: str | None = None,
+    valid_to: str | None = None,
+    valid_mode: Literal["overlaps", "starts"] = "overlaps",
 ) -> dict[str, Any]:
     """Rank the entities and source passages matching a query, best first, without walking the graph or building
     context. Each hit has kind (entity or passage), id, score, matched (the query words it holds), and the entity or
     passage. kinds limits the hit kinds and types the entity types. seeds and rerank are tiers as in retrieve. Use it
-    to find ids for neighbors, find_path, or retrieve with entity_ids. as_of and known_at work as in retrieve."""
+    to find ids for neighbors, find_path, or retrieve with entity_ids. as_of, known_at, valid_from, valid_to, and
+    valid_mode work as in retrieve."""
     g = await _graph_handle()
     return to_jsonable(
-        await g.search(query, types=types, kinds=kinds, k=k, seeds=seeds, rerank=rerank, as_of=as_of, known_at=known_at)
+        await g.search(
+            query,
+            types=types,
+            kinds=kinds,
+            k=k,
+            seeds=seeds,
+            rerank=rerank,
+            as_of=as_of,
+            known_at=known_at,
+            valid_from=valid_from,
+            valid_to=valid_to,
+            valid_mode=valid_mode,
+        )
     )
 
 
@@ -1330,11 +1397,15 @@ async def neighbors(
     limit: PositiveInteger = 100,
     as_of: str | None = None,
     known_at: str | None = None,
+    valid_from: str | None = None,
+    valid_to: str | None = None,
+    valid_mode: Literal["overlaps", "starts"] = "overlaps",
+    at_commit: str | None = None,
 ) -> dict[str, Any]:
     """List the entities within depth hops (1 to 4) of an entity, nearest first, with their distance and the
     relations walked. direction is out (what it points at), in (what points at it, for impact), or both. types
-    limits the relation types followed. truncated is true when limit cut the list. as_of and known_at read the graph
-    at a time, as in retrieve."""
+    limits the relation types followed. truncated is true when limit cut the list. as_of, known_at, and at_commit read
+    the graph at a time, and valid_from, valid_to, and valid_mode over a range of event time, as in retrieve."""
     g = await _graph_handle()
     return to_jsonable(
         await g.neighbors(
@@ -1345,6 +1416,10 @@ async def neighbors(
             limit=limit,
             as_of=as_of,
             known_at=known_at,
+            valid_from=valid_from,
+            valid_to=valid_to,
+            valid_mode=valid_mode,
+            at_commit=at_commit,
         )
     )
 
@@ -1404,9 +1479,11 @@ async def maintenance_prune(
     """Remove entities and relations below min_relevance (set by maintenance_decay) and/or last touched
     before older_than (ISO 8601 or relative such as 7d); types narrows entities and relation_types relations (given only
     one, the other kind is not matched). orphaned keeps only entities nothing references. retired_before also drops
-    relation versions retired before that time (retired_versions counts them per relation). A relation, current or
-    retired, last touched at or after older_than keeps both its endpoints; newer preferences and decisions still go
-    with their entities. Needs min_relevance,
+    relation versions retired, with the retirement in effect, before that time (retired_versions counts them per
+    relation). A relation, current or retired, last touched at or after older_than keeps both its endpoints; newer
+    preferences and decisions still go with their entities. An item written since decay scored it does not match
+    min_relevance, and such a current relation keeps both its endpoints. A relation or preference version that takes
+    effect or is retired later than now is never removed and keeps its entities. Needs min_relevance,
     older_than, orphaned, or retired_before. Certified relations and the entities they
     connect are kept (listed in certified) unless include_certified is true; merge_ids lists merge records whose unmerge
     a removal would lose. Dry run by default: returns the plan; pass dry_run false to delete, which cascades like
@@ -1676,7 +1753,8 @@ _IDEMPOTENT = frozenset(
 INSTRUCTIONS = (
     "SelfGraph is a knowledge graph built from text. To answer from it: call check_readiness once to confirm the "
     "graph is reachable and holds data; call check_answerable with the question and its key terms; if the verdict "
-    "is not_answerable, say the graph does not hold the answer instead of guessing, and if it is partial, say "
+    "is not_answerable (no term is in its facts or source passages), say the graph does not hold the answer "
+    "instead of guessing, and if it is partial, say "
     "which terms are missing; then call retrieve and answer only from the facts and passages it returns. From a "
     "known entity id, neighbors lists what it links to or what points at it, and find_path shows how two connect; "
     "find_entities turns a name or alias into those ids, retrieve with entity_ids gives the context around them, "
@@ -1859,11 +1937,15 @@ def build_server(name: str = "selfgraph"):
     read_only = _switch(settings.read_only)
     instructions = READ_ONLY_INSTRUCTIONS if read_only else INSTRUCTIONS
     server_class = _server_class()
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
     if "version" in inspect.signature(server_class).parameters:
         server = server_class(name, version=__version__, instructions=instructions, log_level="WARNING")
     else:
         server = server_class(name, instructions=instructions, log_level="WARNING")
         server._mcp_server.version = __version__
+    root.handlers[:] = handlers
+    root.setLevel(level)
     logging.getLogger("mcp").setLevel(logging.WARNING)
     options = inspect.signature(server.tool).parameters
     hinted: set[str] = set()
@@ -1941,6 +2023,31 @@ async def _maintained(serve: Callable[[], Awaitable[Any]], schedule: tuple[float
             await asyncio.wait([task])
 
 
+async def _until_interrupted(serve: Callable[[], Awaitable[Any]]) -> None:
+    """Serve until the transport stops, or until SIGINT closes the graph and exits with status 130.
+
+    @param serve (Callable[[], Awaitable[Any]]): starts the transport and returns when it stops.
+    @return (None): nothing.
+    """
+    loop = asyncio.get_running_loop()
+    interrupted = loop.create_future()
+    try:
+        loop.add_signal_handler(signal.SIGINT, lambda: interrupted.done() or interrupted.set_result(None))
+    except (NotImplementedError, RuntimeError, ValueError):
+        await serve()
+        return
+    serving = asyncio.ensure_future(serve())
+    await asyncio.wait([serving, interrupted], return_when=asyncio.FIRST_COMPLETED)
+    loop.remove_signal_handler(signal.SIGINT)
+    if serving.done():
+        serving.result()
+        return
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(close(), _CLOSE_GRACE)
+    sys.stderr.flush()
+    os._exit(130)
+
+
 def run_stdio(
     settings: GraphSettings | None = None,
     *,
@@ -1958,7 +2065,7 @@ def run_stdio(
     checked = check_settings(settings or settings_from_env())
     schedule = _schedule(checked, maintenance_every, maintenance_prune)
     asyncio.run(configure(checked))
-    asyncio.run(_maintained(build_server().run_stdio_async, schedule))
+    asyncio.run(_until_interrupted(functools.partial(_maintained, build_server().run_stdio_async, schedule)))
 
 
 def _is_loopback(name: str | None) -> bool:

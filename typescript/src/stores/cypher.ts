@@ -1,6 +1,6 @@
 import type { Driver, Session, Transaction } from "neo4j-driver";
 
-import { errorMessage, SelfGraphError, StoreError, TransientError } from "../errors.js";
+import { errorMessage, maskUri, SelfGraphError, StoreError, TransientError } from "../errors.js";
 import { contentHash } from "../ids.js";
 import { type CypherLimits, cypherTimeoutError, timeoutMs } from "../internal/cypherGuard.js";
 import { utf8 } from "../internal/py.js";
@@ -20,7 +20,7 @@ import {
   syntaxDetail,
   toBoltParams,
 } from "./bolt.js";
-import { CypherPrimitives } from "./cypherPrimitives.js";
+import { CypherPrimitives, checkReadTimeout, READ_TIMEOUT, within } from "./cypherPrimitives.js";
 
 const INIT_ATTEMPTS = 5;
 const INIT_BASE_DELAY_MS = 50;
@@ -29,20 +29,44 @@ const SHOW_CONSTRAINTS = ["SHOW CONSTRAINTS", "SHOW CONSTRAINT INFO"];
 const SYNTAX_MARKERS = ["syntaxerror", "parsing error"];
 const HYDRADB_HINT = "; if this is a HydraDB server use store 'hydradb'";
 const CONFLICT_MARKERS = ["constraintvalidationfailed", "unique constraint violation"];
+const OWN_KEY_MARKERS = ["(id, ns)", "(ns, id)"];
 
 /**
- * Report whether a lowercased Cypher error is a retryable race. A uniqueness violation surfaces only after a managed write has passed its pre-existence check, so it is a lost race; a syntax error is never retried, even when Memgraph's message lists CONSTRAINT and UNIQUE among the keywords it expected.
+ * Report whether a lowercased uniqueness violation is on SelfGraph's own (id, ns) key in Neo4j or Memgraph words.
+ *
+ * @param lowered (string): the lowercased error code and message.
+ * @return (boolean): true when the violated constraint is the (id, ns) key.
+ */
+function ownKeyConflict(lowered: string): boolean {
+  return (
+    OWN_KEY_MARKERS.some((k) => lowered.includes(k)) || (lowered.includes("`id` = ") && lowered.includes("`ns` = "))
+  );
+}
+
+/**
+ * Report whether a lowercased Cypher error is a retryable race. A violation of SelfGraph's own (id, ns) key surfaces only after a managed write has passed its pre-existence check, so it is a lost race; any other constraint, such as one the user added, fails the same way on every attempt, so it is not retried, and neither is a syntax error that lists CONSTRAINT and UNIQUE as expected keywords.
  *
  * @param lowered (string): the lowercased error code and message.
  * @return (boolean): true when the error is a lost race or a transient conflict.
  */
-function cypherTransient(lowered: string): boolean {
+export function cypherTransient(lowered: string): boolean {
   if (SYNTAX_MARKERS.some((k) => lowered.includes(k))) return false;
+  if (CONFLICT_MARKERS.some((k) => lowered.includes(k))) return ownKeyConflict(lowered);
   return (
-    CONFLICT_MARKERS.some((k) => lowered.includes(k)) ||
     (lowered.includes("constraint") && lowered.includes("already exists")) ||
     ["transient", "serializ", "conflicting transactions", "cannot get"].some((k) => lowered.includes(k))
   );
+}
+
+/**
+ * Wait for a session or transaction to wind down, ignoring its error, unless the server stalled and it never would.
+ *
+ * @param closing (Promise<unknown>): the close or rollback.
+ * @param stalled (boolean): whether a call on it ran out of time waiting for the server.
+ */
+async function settle(closing: Promise<unknown>, stalled: boolean): Promise<void> {
+  const quiet = closing.catch(() => undefined);
+  if (!stalled) await quiet;
 }
 
 const translateCypherError = (exc: unknown, uri: string, database: string | null): StoreError =>
@@ -66,7 +90,9 @@ export function uniqueLabels(rows: Record<string, unknown>[]): Set<string> {
   return out;
 }
 
-export type CypherStoreOptions = BoltStoreOptions;
+export interface CypherStoreOptions extends BoltStoreOptions {
+  read_timeout?: number | null;
+}
 
 class CypherWriter extends CypherPrimitives {
   protected override readonly nodePageMaps = true;
@@ -76,8 +102,11 @@ class CypherWriter extends CypherPrimitives {
     private readonly tx: Transaction,
     private readonly uri: SecretStr,
     private readonly database: string | null,
+    readTimeout: number | null,
+    private readonly onStall: () => void,
   ) {
     super();
+    this.readTimeout = readTimeout;
   }
 
   async lockAndGetNode(ns: string, label: string, id: string): Promise<Props | null> {
@@ -130,7 +159,13 @@ class CypherWriter extends CypherPrimitives {
 
   protected async _run(query: string, params?: Record<string, unknown> | null): Promise<CypherResult> {
     try {
-      return await recordsToResult(this.tx.run(query, toBoltParams(params)));
+      const server = maskUri(this.uri.getSecretValue());
+      return await within(
+        recordsToResult(this.tx.run(query, toBoltParams(params))),
+        this.deadline(),
+        server,
+        this.onStall,
+      );
     } catch (exc) {
       if (exc instanceof SelfGraphError) throw exc;
       throw translateCypherError(exc, this.uri.getSecretValue(), this.database);
@@ -150,11 +185,12 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
    * A store for the Bolt and openCypher family (Neo4j, Memgraph, and compatible engines).
    *
    * @param uri (string): the Bolt URI, e.g. bolt://localhost:7687.
-   * @param options (CypherStoreOptions): auth as [user, password] or a driver token, an optional database, and any neo4j-driver config.
+   * @param options (CypherStoreOptions): auth as [user, password] or a driver token, an optional database, read_timeout in seconds a call waits for a reply past its own query timeout (30 by default, null waits for ever), and any neo4j-driver config.
    */
   constructor(uri: string, options: CypherStoreOptions = {}) {
     super();
-    const { auth, database, ...config } = options;
+    const { auth, database, read_timeout = READ_TIMEOUT, ...config } = options;
+    this.readTimeout = checkReadTimeout(read_timeout);
     const withQuietNotifications: BoltDriverConfig = {
       notificationFilter: { minimumSeverityLevel: "OFF" },
       ...config,
@@ -183,9 +219,13 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
     timeout: number | null = null,
   ): Promise<CypherResult> {
     const session = this.session();
+    let stalled = false;
     try {
       const config = timeout === null ? undefined : { timeout: timeoutMs(timeout) };
-      return await recordsToResult(session.run(query, toBoltParams(params), config));
+      const work = recordsToResult(session.run(query, toBoltParams(params), config));
+      return await within(work, this.deadline(timeout), maskUri(this.uri.getSecretValue()), () => {
+        stalled = true;
+      });
     } catch (exc) {
       if (exc instanceof SelfGraphError) throw exc;
       if (
@@ -202,7 +242,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
         this.database,
       );
     } finally {
-      await session.close().catch(() => undefined);
+      await settle(session.close(), stalled);
     }
   }
 
@@ -372,20 +412,26 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
 
   async transaction<T>(fn: (tx: GraphPrimitives) => Promise<T>): Promise<T> {
     const session = this.session();
+    const server = maskUri(this.uri.getSecretValue());
+    let stalled = false;
+    const onStall = () => {
+      stalled = true;
+    };
     try {
       const tx = session.beginTransaction();
       let result: T;
       try {
-        const writer = new CypherWriter(tx, this.uri, this.database);
+        const writer = new CypherWriter(tx, this.uri, this.database, this.deadline(), onStall);
         result = await fn(writer);
         await writer.releaseKeys();
       } catch (exc) {
-        await tx.rollback().catch(() => undefined);
+        await settle(tx.rollback(), stalled);
         throw await confirmLost(exc, this.driver, this.uri.getSecretValue(), this.database);
       }
       try {
-        await tx.commit();
+        await within(tx.commit(), this.deadline(), server, onStall);
       } catch (exc) {
+        if (exc instanceof SelfGraphError) throw exc;
         throw await confirmLost(
           translateCypherError(exc, this.uri.getSecretValue(), this.database),
           this.driver,
@@ -395,7 +441,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       }
       return result;
     } finally {
-      await session.close().catch(() => undefined);
+      await settle(session.close(), stalled);
     }
   }
 

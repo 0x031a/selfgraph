@@ -38,6 +38,7 @@ from .models import (
     AnswerabilityReport,
     Certification,
     CertificationInput,
+    ChangeImpactResult,
     CitationReport,
     CodeFile,
     CodeIndexResult,
@@ -89,6 +90,7 @@ from .models import (
     PruneResult,
     Readiness,
     Relation,
+    RelationConflict,
     RelationInput,
     RenameTypeResult,
     RetrievalResult,
@@ -108,7 +110,17 @@ from .models import (
     UnmergeResult,
     UnsupportedSentence,
 )
-from .protocols import Embedder, EmbeddingVectors, Extractor, GraphStore, LLMClient, Provider, Reranker, RerankScores
+from .protocols import (
+    Embedder,
+    EmbeddingVectors,
+    Extractor,
+    GraphPrimitives,
+    GraphStore,
+    LLMClient,
+    Provider,
+    Reranker,
+    RerankScores,
+)
 from .resolution import DefaultResolver, EntityResolver, LLMResolver, ResolutionDecision, ResolverMode, SameEntity
 from .schema import Definition, EntityType, PropertySpec, RelationEndpoint, RelationType, Schema, TermMapping
 from .sync import SyncSelfGraph
@@ -122,6 +134,7 @@ if TYPE_CHECKING:
     from .stores.falkordb import FalkorDBStore
     from .stores.hydradb import HydraDBStore
     from .stores.kuzu import KuzuStore
+    from .stores.ladybug import LadybugStore
     from .stores.sqlite import SQLiteStore
 
 _LAZY = {
@@ -131,6 +144,7 @@ _LAZY = {
     "FalkorDBStore": ("selfgraph.stores.falkordb", "FalkorDBStore"),
     "HydraDBStore": ("selfgraph.stores.hydradb", "HydraDBStore"),
     "KuzuStore": ("selfgraph.stores.kuzu", "KuzuStore"),
+    "LadybugStore": ("selfgraph.stores.ladybug", "LadybugStore"),
     "SQLiteStore": ("selfgraph.stores.sqlite", "SQLiteStore"),
 }
 
@@ -158,8 +172,10 @@ __all__ = [
     "FalkorDBStore",
     "HydraDBStore",
     "KuzuStore",
+    "LadybugStore",
     "SQLiteStore",
     "GraphStore",
+    "GraphPrimitives",
     "LLMClient",
     "SameEntity",
     "Verdict",
@@ -213,6 +229,7 @@ __all__ = [
     "ParsedDocument",
     "RetrievalResult",
     "RetrievalSeed",
+    "RelationConflict",
     "SearchResult",
     "SearchHit",
     "SearchPassage",
@@ -249,6 +266,7 @@ __all__ = [
     "CodeIndexResult",
     "ImpactResult",
     "ImpactedEntity",
+    "ChangeImpactResult",
     "TimelineEvent",
     "Tombstone",
     "EntityResolver",

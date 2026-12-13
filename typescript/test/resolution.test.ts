@@ -22,7 +22,15 @@ import { pySplitLines } from "../src/internal/py.js";
 import { distinctNames, nameSimilarity } from "../src/resolution.js";
 import { CypherPrimitives } from "../src/stores/cypherPrimitives.js";
 import { surrogateKey } from "../src/stores/hydradb.js";
-import { forEachStore, freshGraphs, SINGLE_EMPLOYER, type StoreSpec, storedEntity, worksAt } from "./helpers.js";
+import {
+  forEachStore,
+  freshGraphs,
+  SINGLE_EMPLOYER,
+  type StoreSpec,
+  storedEntity,
+  stubStore,
+  worksAt,
+} from "./helpers.js";
 
 const IBM = entityId("Company", "International Business Machines");
 const BIG_BLUE = entityId("Company", "Big Blue");
@@ -221,7 +229,7 @@ describe("DefaultResolver", () => {
     expect(() => new DefaultResolver({ threshold: 0 })).toThrow(ValidationError);
     expect(() => new DefaultResolver({ threshold: 1.5 })).toThrow(ValidationError);
     expect(() => new LLMResolver(new FakeLLM(true), { band: [0.9, 0.8] })).toThrow(ValidationError);
-    const store = {} as never;
+    const store = stubStore({});
     expect(() => new SelfGraph(store, { resolver: "fuzzier" as never })).toThrow(/one of exact, default, fuzzy, llm/);
     expect(() => new SelfGraph(store, { resolver: {} as never })).toThrow(ValidationError);
     expect(() => new SelfGraph(store, { resolver: "llm" })).toThrow(/needs an LLM/);
@@ -349,7 +357,16 @@ function suite(spec: StoreSpec) {
     });
     const [record] = (await g.entities.merges("person:ann-lee")).items;
     const [rewrite] = record!.rewrites;
-    expect(Object.keys(rewrite!)).toEqual(["kind", "id", "original", "rewritten", "existed", "dropped", "evidence"]);
+    expect(Object.keys(rewrite!)).toEqual([
+      "kind",
+      "id",
+      "original",
+      "rewritten",
+      "existed",
+      "dropped",
+      "evidence",
+      "evidence_via",
+    ]);
     expect(rewrite!.evidence.map((ev) => Object.keys(ev))).toEqual([
       ["source_id", "source_version", "chunk_id", "quote", "start_offset", "end_offset", "confidence"],
     ]);
@@ -576,6 +593,33 @@ function suite(spec: StoreSpec) {
     const res = await g.insert.facts({ entities: ["C++", "C#", "C"].map((name) => ({ type: "Language", name })) });
     expect(res.merges).toEqual([]);
     expect(await ids(g)).toEqual(["language:c", "language:c-plus-plus", "language:c-sharp"]);
+  });
+
+  it("keeps regnal numbers apart when fuzzy", async () => {
+    expect(distinctNames("Henry VII", "Henry VIII")).toBe(true);
+    expect(distinctNames("Henry V", "Henry VI")).toBe(true);
+    expect(distinctNames("Henry VIII", "henry viii")).toBe(false);
+    const names = ["Henry VII", "Henry VIII", "Louis XV", "Louis XVI", "Pope Pius XI", "Pope Pius XII"];
+    const g = open({ resolver: "fuzzy" });
+    const res = await g.insert.facts({ entities: names.map((name) => ({ type: "Person", name })) });
+    expect(res.merges).toEqual([]);
+    expect(await ids(g)).toHaveLength(names.length);
+  });
+
+  it("keeps names ending in different capitals apart", () => {
+    for (const [a, b] of [
+      ["CompanyA", "CompanyB"],
+      ["CompanyA", "Company B"],
+      ["\u00c9quipe\u0394", "\u00c9quipe\u03a3"],
+    ])
+      expect(distinctNames(a!, b!), `${a} ${b}`).toBe(true);
+    for (const [a, b] of [
+      ["CompanyA", "Company A"],
+      ["CompanyA", "Companya"],
+      ["SpaceX", "SpaceX Corp"],
+      ["OpenAI", "OpenAl"],
+    ])
+      expect(distinctNames(a!, b!), `${a} ${b}`).toBe(false);
   });
 
   it("keeps .NET and NET apart when fuzzy", async () => {
@@ -1639,6 +1683,26 @@ function suite(spec: StoreSpec) {
     expect([pref!.subject_entity, pref!.value_entity, pref!.about_entity]).toEqual([BOB, ADA, null]);
     const [dec] = out.decisions;
     expect([dec!.actor_entity, dec!.alternative_entities]).toEqual([BOB, [ADA]]);
+  });
+
+  it("brings back the survivor preference the merge superseded on unmerge", async () => {
+    const g = open({ resolver: "default" });
+    await seed(g, { type: "Person", name: "Robert", aliases: ["Bob"] }, { type: "Tool", name: "Hammer" });
+    const kept = await g.preferences.create(ROBERT, "tool", TOOL);
+    const pref = { subject_entity: BOB, stance: "disinterest" as const, key: "tool", value_entity: TOOL };
+    const res = await g.insert.facts({ entities: [{ type: "Person", name: "Bob" }], preferences: [pref] });
+    expect(res.warnings.map((w) => w.code)).toContain("preference_superseded");
+    expect(await g.preferences.get(kept.id)).toBeNull();
+
+    await g.entities.unmerge(res.merges[0]!.id);
+
+    const back = await g.preferences.get(kept.id);
+    expect([back?.revision, back?.is_current, back?.invalidated_by]).toEqual([kept.revision, true, null]);
+    const current = (await g.preferences.list({ limit: 100 })).items.map((p) => [p.subject_entity, p.stance]);
+    expect(current.sort()).toEqual([
+      [BOB, "disinterest"],
+      [ROBERT, "preference"],
+    ]);
   });
 
   it("restores a retired merge relation on unmerge without superseding", async () => {

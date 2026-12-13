@@ -4,6 +4,8 @@ import os
 import random
 import re
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -13,6 +15,7 @@ from helpers import AB_FACTS, extracting_llm, run
 
 from selfgraph import SelfGraph, SQLiteStore
 from selfgraph.errors import StoreError, TransientError
+from selfgraph.stores.sqlite import _PROPERTY_INDEXES, _SCHEMA
 
 
 def test_sqlite_store_persists_a_graph_across_reopen(tmp_path):
@@ -193,6 +196,111 @@ def test_sqlite_store_cancelled_while_its_commit_is_queued_still_commits(tmp_pat
     run(again.close())
 
 
+_SQL_PROCESS = """
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+for line in sys.stdin:
+    conn.execute(line)
+    print("ok", flush=True)
+"""
+
+
+@contextmanager
+def _other_process(path):
+    child = subprocess.Popen(
+        [sys.executable, "-c", _SQL_PROCESS, path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+
+    def sql(*statements):
+        for statement in statements:
+            child.stdin.write(statement + "\n")
+            child.stdin.flush()
+            assert child.stdout.readline() == "ok\n"
+
+    try:
+        yield sql
+    finally:
+        child.stdin.close()
+        child.wait(10)
+
+
+def test_sqlite_store_opens_and_reads_while_another_process_writes(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    run(g.insert.facts(AB_FACTS))
+    run(g.close())
+    with _other_process(path) as sql:
+        sql("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+        assert [e.name for e in run(g.entities.list()).items] == ["A", "B"]
+        run(g.close())
+        assert time.monotonic() - started < 2
+
+
+def test_sqlite_store_opens_a_new_file_while_another_process_creates_it_and_keeps_writing(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    with _other_process(path) as sql:
+        sql("PRAGMA journal_mode = WAL", "BEGIN IMMEDIATE")
+
+        async def open_while_created():
+            g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+            listed = asyncio.create_task(g.entities.list())
+            await asyncio.sleep(0.3)
+            sql(*_SCHEMA, *_PROPERTY_INDEXES, "COMMIT", "BEGIN IMMEDIATE")
+            try:
+                return (await listed).items
+            finally:
+                await g.close()
+
+        assert run(open_while_created()) == []
+
+
+_FIRST_WRITE = """
+import asyncio, sys
+from selfgraph import SelfGraph, SQLiteStore, _unicode
+
+compiled, held = [], [False]
+begin, end, compile_ = SQLiteStore._begin, SQLiteStore._end, _unicode.LazyPattern.__getattr__
+SQLiteStore._begin = lambda self: held.__setitem__(0, True) or begin(self)
+SQLiteStore._end = lambda self, commit: held.__setitem__(0, False) or end(self, commit)
+
+
+def recorded(self, name):
+    if held[0] and self.__dict__.get("_compiled") is None:
+        compiled.append(self._source[:20])
+    return compile_(self, name)
+
+
+_unicode.LazyPattern.__getattr__ = recorded
+
+
+async def main():
+    g = SelfGraph(store=SQLiteStore(sys.argv[1]), namespace="sq")
+    await g.insert.facts({"entities": [{"type": "Person", "name": "Ann Lee"}, {"type": "Company", "name": "Acme Inc."}]})
+    await g.close()
+
+
+asyncio.run(main())
+print(len(compiled))
+"""
+
+
+def test_sqlite_first_write_compiles_no_name_pattern_while_it_holds_the_write_lock(tmp_path):
+    import selfgraph
+
+    src = os.path.dirname(os.path.dirname(selfgraph.__file__))
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([src, os.environ.get("PYTHONPATH", "")])}
+    out = subprocess.run(
+        [sys.executable, "-c", _FIRST_WRITE, str(tmp_path / "graph.sqlite")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == "0"
+
+
 def test_sqlite_edge_versions_reads_many_ids_like_one_read_per_id():
     rng = random.Random(7)
     store = SQLiteStore(":memory:")
@@ -333,3 +441,22 @@ def test_sqlite_store_reads_a_read_only_file_made_before_the_property_indexes(tm
         run(g.close())
     finally:
         os.chmod(path, 0o600)
+
+
+def test_sqlite_read_only_setting_refuses_writes_and_keeps_reads(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+
+    async def scenario():
+        async with SelfGraph.connect(store="sqlite", uri=path, namespace="sq") as g:
+            await g.insert.facts(AB_FACTS)
+        async with SelfGraph.connect(store="sqlite", uri=path, namespace="sq", read_only=True) as g:
+            assert (await g.entities.get("t:a")).name == "A"
+            with pytest.raises(StoreError) as caught:
+                await g.insert.facts({"entities": [{"type": "Person", "name": "Bob Roe"}]})
+        async with SelfGraph.connect(store="sqlite", uri=path, namespace="sq") as g:
+            return caught.value, await g.entities.get("person:bob-roe")
+
+    err, bob = run(scenario())
+    assert err.code == "read_only_store"
+    assert str(err) == "SQLite statement failed: this SQLite database is open read-only and refuses writes"
+    assert bob is None
