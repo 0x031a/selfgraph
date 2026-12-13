@@ -46,6 +46,7 @@ ErrorCode = Literal[
     "read_only_query",
     "remote_code_disabled",
     "profile_required",
+    "tool_not_served",
     "cypher_query_limit",
     "cypher_run_limit",
     "scan_too_large",
@@ -168,6 +169,11 @@ HINTS: dict[ErrorCode, str] = {
     "profile_required": (
         "This MCP server's tool profile does not allow the argument named by `field`. Leave the argument out, or ask "
         "the user to restart the server with the `--tools` profile the message names or `SELFGRAPH_TOOLS`."
+    ),
+    "tool_not_served": (
+        "This MCP server leaves the tool out on purpose: it is read-only, or it keeps every session in one "
+        "namespace. Do not retry the call under another name; use the tools it lists, or ask the user to restart "
+        "the server with the flag the message names."
     ),
     "cypher_query_limit": "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
     "cypher_run_limit": (

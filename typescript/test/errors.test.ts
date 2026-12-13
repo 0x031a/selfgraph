@@ -35,7 +35,7 @@ import {
 import { planInstall } from "../src/install.js";
 import { Lazy } from "../src/internal/lazy.js";
 import { buildLlmClient } from "../src/llm/index.js";
-import { callTool, configure, TOOLS } from "../src/mcp.js";
+import { callTool, configure, TOOLS, unknownTool } from "../src/mcp.js";
 import { parseOrThrow } from "../src/models.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath, settingsFromEnv } from "../src/runtime.js";
 import { decodeEntity } from "../src/serde.js";
@@ -312,6 +312,7 @@ describe("error codes", () => {
           await configure();
         }
       },
+      tool_not_served: () => raise(unknownTool("insert_text", true, "core", true)),
       cypher_query_limit: () => g.runCypher(`RETURN 1 // ${" ".repeat(65_536)}`),
       cypher_run_limit: () => g.runCypher("UNWIND range(1, 2) AS i RETURN i", null, { max_rows: 1 }),
       scan_too_large: () => g.maintenance.duplicateEntities({ max_comparisons: 1 }),

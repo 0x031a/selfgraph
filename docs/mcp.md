@@ -364,8 +364,8 @@ read the graph but not change it.
   `false`, `no`, `off`, or empty to leave it off, in any letter case. Anything
   else fails at startup with `invalid_setting`.
 - The upsert, insert, create, update, delete, merge, certify, `index_code`, and writing
-  maintenance tools are not listed. Calling one by name fails as an
-  [unknown tool](#errors).
+  maintenance tools are not listed. Calling one by name fails with
+  [`tool_not_served`](errors.md#tool_not_served) and `field="read_only"`.
 - With `--no-pin-namespace`, `run_cypher` and `use_namespace` are served too.
   `run_cypher` keeps its keyword guard, which is not a sandbox. For a hard
   guarantee, connect as a store user that can only read.
@@ -623,7 +623,8 @@ shared by a team that should see one graph only.
 
 - `list_namespaces` lists only that namespace.
 - `use_namespace` and `run_cypher`, which reads every namespace, are not served.
-  Calling one fails as an [unknown tool](#errors).
+  Calling one fails with [`tool_not_served`](errors.md#tool_not_served) and
+  `field="pin_namespace"`.
 - [Read-only mode](#read-only-mode) pins by default. `--no-pin-namespace`, or
   `SELFGRAPH_PIN_NAMESPACE=0`, turns it off.
 - The variable takes the same words as `SELFGRAPH_READ_ONLY`; empty follows
