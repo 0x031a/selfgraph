@@ -147,6 +147,32 @@ def test_change_impact_rejects_bad_changes():
         run(g.code.change_impact(DIFF, limit=0))
 
 
+RENAMED = (
+    "diff --git a/old.py b/stats.py\nsimilarity index 100%\nrename from old.py\nrename to stats.py\n"
+    "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-from old import avg\n+from stats import avg\n"
+)
+
+
+def test_a_renamed_file_counts_as_changed_and_its_old_declarations_as_deleted():
+    g = fresh_graph("change-rename", extractor=Declarations())
+    run(g.insert.text("old.py\ntotal 1 2\n", source_id="old.py", replace_source=True))
+    run(g.insert.text("old.py\n", source_id="old.py", replace_source=True))
+    run(g.insert.text(STATS, source_id="stats.py", replace_source=True))
+    run(g.insert.text(APP, source_id="app.py", replace_source=True))
+    result = run(g.code.change_impact(RENAMED))
+    declared = ["avg", "helper", "helper.inner", "total"]
+    assert ids(result.changed) == ["file:app.py", *(f"function:stats.py:{name}" for name in declared)]
+    assert reached(result) == [("function:app.py:report", 1)]
+    assert result.deleted == ["function:old.py:total"]
+    assert [(n.path, n.code) for n in result.notices] == [("app.py", "no_declaration")]
+
+
+def test_a_rename_is_read_only_from_a_git_header():
+    read = diff_changes("rename to prose.py\n" + RENAMED + "rename to prose.py\n")
+    assert read.renamed == {"stats.py"}
+    assert list(read.removed) == ["app.py", "old.py"]
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_git_diff_honours_the_users_global_safe_directory(tmp_path, monkeypatch):
     repo, home = tmp_path / "repo", tmp_path / "home"
