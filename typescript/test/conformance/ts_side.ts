@@ -284,6 +284,7 @@ const FENCED_TEXTS = [
 const TERM_QUESTIONS = [
   "What is the staff size of the firm Acme by ad spend?",
   "users employed by employers",
+  "who was employed at Acme",
   "which employers hired staff members named Hopper",
   "total for invoice lines and Works At",
   "Zoë ÅNGSTRÖM",

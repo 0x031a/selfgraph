@@ -413,6 +413,50 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("needs every word of a multi-word relation synonym, in order, in check_answerable", async () => {
+    const g = open({
+      schema: {
+        entities: [{ name: "Drug" }, { name: "Disease" }, { name: "Company" }, { name: "Person" }],
+        relations: [
+          { type: "TREATS", synonyms: ["used for"] },
+          { type: "BOUGHT_BY", synonyms: ["used by"] },
+          { type: "LEADS", synonyms: ["chief executive"] },
+        ],
+      },
+    });
+    await g.insert.facts({
+      entities: [
+        { name: "Aspirin", type: "Drug" },
+        { name: "Pain", type: "Disease" },
+        { name: "Bayer", type: "Company" },
+        { name: "Bill", type: "Person" },
+      ],
+      relations: [
+        { type: "TREATS", from_entity: "drug:aspirin", to_entity: "disease:pain" },
+        { type: "BOUGHT_BY", from_entity: "drug:aspirin", to_entity: "company:bayer" },
+        { type: "LEADS", from_entity: "person:bill", to_entity: "company:bayer" },
+      ],
+    });
+    const cases: Array<[string, string[] | undefined, string[]]> = [
+      ["what is aspirin used for", undefined, ["TREATS"]],
+      ["who is aspirin used by", undefined, ["BOUGHT_BY"]],
+      ["who is the chief executive of Bayer", undefined, ["LEADS"]],
+      ["who are the chief executives of Bayer", undefined, ["LEADS"]],
+      ["who is the executive of Bayer", undefined, []],
+      ["who is the executive chief of Bayer", undefined, []],
+      ["what is aspirin used for", ["used"], ["TREATS"]],
+      ["aspirin", ["used for"], ["TREATS"]],
+      ["aspirin", ["used"], []],
+    ];
+    for (const [question, terms, relations] of cases) {
+      const report = await g.checkAnswerable(question, terms ? { terms } : {});
+      expect(
+        report.terms.filter((t) => t.status === "relation").map((t) => t.matches),
+        `${question} ${terms}`,
+      ).toEqual(relations.length ? [relations] : []);
+    }
+  });
+
   it("lists hubs, marks lines through them, and can skip them", async () => {
     const g = open();
     const names = ["Ada", "Bo", ...Array.from({ length: HUB_DEGREE }, (_, i) => `Leaf${i}`)];

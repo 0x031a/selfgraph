@@ -51,7 +51,7 @@ import * as ops from "./ops.js";
 import type { Embedder, GraphPrimitives, Props } from "./protocols.js";
 import { canonicalEntityType, type ParsedSchema, relationTypeForms } from "./schema.js";
 import { decodeEntity } from "./serde.js";
-import { definitionIndex, expandTokens, groundedTerms, schemaForms, spells, stem } from "./terms.js";
+import { definitionIndex, expandTokens, groundedTerms, relationPhrases, schemaForms, spells, stem } from "./terms.js";
 import type { RerankTier, SeedTier } from "./tiers.js";
 import { checkOptions, keysOf, requireBool, requireInt, requireList, typeName } from "./validate.js";
 
@@ -3050,6 +3050,20 @@ function covers(words: string[], text: string, substring = true): boolean {
   return words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0));
 }
 
+/** Split text into its accent-free words in order, each without a plain plural ending, stopwords kept. */
+function phrase(text: string): string[] {
+  return wordRuns(fold(text).replace(CLITIC, "")).map((w) => stem(plain(w)));
+}
+
+/** Report whether a form is no multi-word synonym, or one of the word lists holds all its words side by side. */
+function says(form: string, phrases: ReadonlyMap<string, string[]>, said: readonly string[][]): boolean {
+  const words = phrases.get(form);
+  if (words === undefined) return true;
+  return said.some((heard) =>
+    heard.some((_, i) => i + words.length <= heard.length && words.every((w, j) => heard[i + j] === w)),
+  );
+}
+
 /**
  * Collect the entities at most hops away from a set of entities.
  *
@@ -3131,6 +3145,8 @@ export function answerability(
   const entities = given.filter((e) => !e.placeholder);
   const definitions = definitionIndex(schema);
   const found = schemaForms(schema, definitions);
+  const phrases = relationPhrases(schema, phrase);
+  const spoken = phrase(question);
   const explicit = terms !== null;
   const asked =
     terms ??
@@ -3208,11 +3224,12 @@ export function answerability(
       let declared: Array<readonly [string, boolean]> = [];
       const stems = stemSet([...tokens(question), ...tokens(term)]);
       const need = stemSet(words);
+      const heard = [spoken, phrase(term)];
       const names = (kind: TermCoverage["status"], form: string): boolean =>
         kind === "passage"
           ? [...need].every((s) => said.get(form)!.has(s))
           : kind !== "type" || typeNames.has(form)
-            ? covers(words, form)
+            ? covers(words, form) && (kind !== "relation" || says(form, phrases, heard))
             : covers(words, form, false) && spells(form, stems, tokens);
       for (const [kind, named] of kinds) {
         const covered = words.length ? [...named.keys()].filter((form) => names(kind, form)) : [];
