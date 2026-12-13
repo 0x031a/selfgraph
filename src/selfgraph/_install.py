@@ -42,7 +42,7 @@ _READ_ONLY_MEMORY = "references/memory-read-only.md"
 _WRITE_MEMORY = "references/memory-write.md"
 _RECORD = ".selfgraph-install.json"
 _SECRETS = ("auth", "llm_api_key")
-_CONNECTION_ENV = ("SELFGRAPH_URI", "SELFGRAPH_AUTH", "SELFGRAPH_DATABASE")
+_CONNECTION_ENV = ("SELFGRAPH_URI", "SELFGRAPH_AUTH", "SELFGRAPH_DATABASE", "SELFGRAPH_START_LOCAL")
 _TOML_TABLE = ("mcp_servers", _SERVER)
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 _HOOKS = ("post-commit", "post-merge", "post-checkout")
@@ -297,6 +297,18 @@ def _entry_store(text: str, key: str | None) -> str:
 
 
 _ARG_SETTINGS = ("store", "uri", "database", "namespace")
+
+
+def _opens_local_node(text: str, key: str | None) -> bool:
+    """Whether an entry opens this project's local HydraDB node and leaves start_local unset.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (bool): True when nothing in the entry starts the node.
+    """
+    found = entry_settings(text, key)
+    kind = store_kind(GraphSettings(store=found.get("store") or None))
+    return kind == "hydradb" and not found.get("uri") and "start_local" not in found
 
 
 def entry_settings(text: str, key: str | None) -> dict[str, str]:
@@ -1099,6 +1111,9 @@ def plan_install(
                 )
                 if entry is not None and moved:
                     entry["env"] = {**dict.fromkeys(_CONNECTION_ENV), **entry.get("env", {})}
+                    new = _merge_entry(old, agent.key, entry, shown, drop)
+                if entry is not None and new is not None and not existing_only and _opens_local_node(new, agent.key):
+                    entry["env"] = {**entry.get("env", {}), "SELFGRAPH_START_LOCAL": "1"}
                     new = _merge_entry(old, agent.key, entry, shown, drop)
                 if entry is not None and new is not None:
                     store = _entry_store(new, agent.key)

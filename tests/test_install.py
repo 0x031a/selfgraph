@@ -54,6 +54,21 @@ def test_install_with_another_store_drops_the_old_stores_connection(capsys, dirs
     assert "graph.sqlite" in (project / rel).read_text()
 
 
+@pytest.mark.parametrize("agent,rel", [("claude", ".mcp.json"), ("codex", ".codex/config.toml")])
+def test_install_lets_the_server_start_the_local_node_unless_the_entry_says_otherwise(capsys, dirs, agent, rel):
+    path = dirs[0] / rel
+
+    def start_local():
+        return _install.entry_settings(path.read_text(), None if agent == "codex" else "mcpServers").get("start_local")
+
+    assert install(capsys, agent)[0] == 0 and start_local() == "1"
+    assert install(capsys, agent, "--store", "sqlite")[0] == 0 and start_local() is None
+    assert install(capsys, agent, "--store", "hydradb")[0] == 0 and start_local() == "1"
+    path.write_text(path.read_text().replace('"1"', '"0"'))
+    assert install(capsys, agent)[1][0] == f"{agent}: unchanged {rel}" and start_local() == "0"
+    assert install(capsys, agent, "--store", "kuzu", "--uri", "graph.kuzu")[0] == 0 and start_local() is None
+
+
 def test_llm_enable_installs_merges_and_references_the_key(capsys, dirs, monkeypatch):
     project, _ = dirs
     assert install(capsys, "cursor", "--store", "kuzu", "--uri", "graph.kuzu")[0] == 0
@@ -338,7 +353,8 @@ def test_install_takes_and_keeps_tools_and_read_only(capsys, dirs):
     path.write_text(json.dumps({"mcpServers": {"selfgraph": entry}}))
     assert install(capsys, "claude")[0] == 0
     server = json.loads(path.read_text())["mcpServers"]["selfgraph"]
-    assert server == {**entry, "type": "stdio", "args": ["mcp", "--tools", "write", "--read-only"]}
+    env = {"V": "x", "SELFGRAPH_START_LOCAL": "1"}
+    assert server == {**entry, "type": "stdio", "args": ["mcp", "--tools", "write", "--read-only"], "env": env}
     assert (project / ".claude/skills/selfgraph/references/memory.md").read_text(encoding="utf-8") == READ_ONLY_MEMORY
     assert install(capsys, "claude", "--tools", "Admin")[0] == 0
     assert json.loads(path.read_text())["mcpServers"]["selfgraph"]["args"] == ["mcp", "--tools", "admin", "--read-only"]
@@ -419,6 +435,7 @@ def test_codex_rerun_keeps_a_comment_above_the_env(capsys, dirs, env):
     assert install(capsys, "codex")[0] == 0
     assert path.read_text().endswith(
         '\ncwd = "/srv/team"\n# enabled = false\n\n[mcp_servers.selfgraph.env]\nSELFGRAPH_READ_ONLY = "1"\n'
+        'SELFGRAPH_START_LOCAL = "1"\n'
     )
     assert install(capsys, "codex")[1][0] == "codex: unchanged .codex/config.toml"
 
@@ -793,8 +810,9 @@ def test_writes_each_agents_file_shape(capsys, dirs):
         "codex: wrote AGENTS.md",
         "Restart or reload the agent to pick up the change.",
     ]
-    stdio = {"type": "stdio", "command": "selfgraph", "args": ["mcp"]}
-    plain = {"command": "selfgraph", "args": ["mcp"]}
+    env = {"SELFGRAPH_START_LOCAL": "1"}
+    stdio = {"type": "stdio", "command": "selfgraph", "args": ["mcp"], "env": env}
+    plain = {"command": "selfgraph", "args": ["mcp"], "env": env}
     for path, key, entry in [
         (project / ".mcp.json", "mcpServers", stdio),
         (project / ".cursor/mcp.json", "mcpServers", stdio),
@@ -804,7 +822,7 @@ def test_writes_each_agents_file_shape(capsys, dirs):
     ]:
         assert path.read_text(encoding="utf-8") == json.dumps({key: {"selfgraph": entry}}, indent=2) + "\n"
     assert (project / ".claude/skills/selfgraph/SKILL.md").read_text(encoding="utf-8") == SKILL
-    toml = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n'
+    toml = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[mcp_servers.selfgraph.env]\nSELFGRAPH_START_LOCAL = "1"\n'
     assert (project / ".codex/config.toml").read_text(encoding="utf-8") == toml
 
 

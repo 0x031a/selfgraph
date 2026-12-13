@@ -9,10 +9,11 @@ library.
 | Python | `pip install "selfgraph[mcp]"` |
 | TypeScript | the `@modelcontextprotocol/sdk` peer package |
 
-The default store is a [local HydraDB node per project](backends.md#the-local-hydradb-node), and the first
-tool call fails with [`store_not_started`](errors.md#store_not_started) until it runs. Set
-`SELFGRAPH_START_LOCAL=1` in the entry's `env` (or pass `--start-local` before `mcp`) and the server starts it
-with HydraDB's `graph-node` or Docker from `PATH`, or start it yourself with the command `check_readiness`
+The default store is a [local HydraDB node per project](backends.md#the-local-hydradb-node).
+`selfgraph install` writes `SELFGRAPH_START_LOCAL=1` into the entry's `env` for it, so the server starts the node
+on the first tool call with HydraDB's `graph-node` or Docker from `PATH`. An entry you write by hand needs the same
+(or `--start-local` before `mcp`); without it the first tool call fails with
+[`store_not_started`](errors.md#store_not_started) until you start the node with the command `check_readiness`
 reports. For a store that needs nothing running, use embedded SQLite with `selfgraph --store sqlite install`
 (on Node 22.13 or later for TypeScript).
 
@@ -81,6 +82,10 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
 - Connection flags you pass, such as `--store`, `--uri`, `--namespace`, and
   `--schema`, go into the entry's `env` as `SELFGRAPH_*` variables, as written.
   Variables set only in your shell are not copied.
+- When the entry opens the local HydraDB node (no store and no URI, or
+  `hydradb` with no URI), install also writes `SELFGRAPH_START_LOCAL=1` into its
+  `env`, unless the entry already sets `SELFGRAPH_START_LOCAL`, so a value such
+  as `0` you wrote is kept. Moving the entry to another store drops it again.
 - A credential (`--auth`, `--llm-api-key`, or a URI with a user or password) is
   never written to a project file, since those are often committed. Pass
   `--global` to write it to your user config instead.
