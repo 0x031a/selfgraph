@@ -2781,6 +2781,56 @@ export async function sqliteRead(path: string): Promise<{ nodes: Props[]; edges:
 }
 
 /**
+ * Report busyTimeout parsing and the locked-write message for one SQLite file prefix.
+ *
+ * @param path (string): the file prefix both sides' cases derive their paths from.
+ * @return (Record<string, unknown>): each value's accepted seconds or error fields, and the locked write's error.
+ */
+export async function sqliteBusyTimeout(path: string): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = {};
+  const cases: Array<[string, unknown]> = [
+    ["neg", -1],
+    ["text", "30"],
+    ["inf", Number.POSITIVE_INFINITY],
+    ["frac", 1.5],
+    ["big", 1234567],
+    ["tiny", 0.000001],
+  ];
+  for (const [label, value] of cases) {
+    try {
+      const store = new SQLiteStore(`${path}-${label}.sqlite`, { busyTimeout: value as number });
+      out[label] = store.busyTimeout;
+      await store.close();
+    } catch (exc) {
+      const err = exc as { code?: string; field?: string; message: string };
+      out[label] = { code: err.code, field: err.field, error: err.message };
+    }
+  }
+  const lockedPath = `${path}-locked.sqlite`;
+  const store = new SQLiteStore(lockedPath, { busyTimeout: 0.000001 });
+  await store.initialize();
+  const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+  const holder = new sqlite.DatabaseSync(lockedPath);
+  holder.exec("BEGIN IMMEDIATE");
+  const locked = (await errorOf(() => store.upsertNode("conf", "Entity", "x:y", { id: "x:y", ns: "conf" }))) as Record<
+    string,
+    unknown
+  >;
+  holder.exec("ROLLBACK");
+  holder.close();
+  await store.close();
+  if (typeof locked.error === "string") {
+    locked.error = locked.error
+      .split(lockedPath.replaceAll("\\", "\\\\"))
+      .join("<path>")
+      .split(lockedPath)
+      .join("<path>");
+  }
+  out.locked = locked;
+  return out;
+}
+
+/**
  * Dump the schema and every row of a SQLite store file as stored.
  *
  * @param path (string): the database file.

@@ -381,8 +381,11 @@ A concurrent write conflicted and the SDK's own retries ran out. Run the same
 call again: ids are deterministic and inserts are upserts, so a retry does not
 duplicate anything.
 
-On SQLite the message names the locked file. The store waits up to 5 seconds
-for the other writer and the SDK does not retry on top of that wait.
+On SQLite the message names the locked file and the busy timeout setting.
+The store waits up to that timeout (5 seconds by default, set with
+`busy_timeout` / `busyTimeout`, `--sqlite-busy-timeout`, or
+`SELFGRAPH_SQLITE_BUSY_TIMEOUT`) for the other writer and the SDK does not
+retry on top of that wait.
 On FalkorDB the message names the graph, and on HydraDB the database, whose
 write lease another writer holds. The store waits up to 5 seconds per try and
 the SDK retries, as [Concurrency](backends.md#concurrency) describes. On HydraDB

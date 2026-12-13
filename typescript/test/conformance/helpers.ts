@@ -60,7 +60,8 @@ export function py(
     | "kuzu_read_only"
     | "stored_schema"
     | "token_chunks"
-    | "sqlite_files",
+    | "sqlite_files"
+    | "sqlite_busy_timeout",
   store: string,
   ns: string,
 ): unknown {

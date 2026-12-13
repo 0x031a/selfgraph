@@ -2263,6 +2263,44 @@ async def sqlite_read(path):
     return {"nodes": nodes, "edges": edges}
 
 
+async def sqlite_busy_timeout(path):
+    """Report busy_timeout parsing and the locked-write message for one SQLite file prefix.
+
+    @param path (str): the file prefix both sides' cases derive their paths from.
+    @return (dict): each value's accepted seconds or error fields, and the locked write's error.
+    """
+    out = {}
+    for label, value in (
+        ("neg", -1),
+        ("text", "30"),
+        ("inf", float("inf")),
+        ("frac", 1.5),
+        ("big", 1234567),
+        ("tiny", 0.000001),
+    ):
+        file = f"{path}-{label}.sqlite"
+        try:
+            store = SQLiteStore(file, busy_timeout=value)
+        except SelfGraphError as exc:
+            out[label] = {"code": exc.code, "field": exc.field, "error": str(exc)}
+        else:
+            out[label] = store.busy_timeout
+            await store.close()
+    locked_path = f"{path}-locked.sqlite"
+    store = SQLiteStore(locked_path, busy_timeout=0.000001)
+    await store.initialize()
+    holder = sqlite3.connect(locked_path, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    locked = await error_of(store.upsert_node("conf", "Entity", "x:y", {"id": "x:y", "ns": "conf"}))
+    holder.rollback()
+    holder.close()
+    await store.close()
+    if isinstance(locked, dict):
+        locked["error"] = locked["error"].replace(repr(locked_path)[1:-1], "<path>").replace(locked_path, "<path>")
+    out["locked"] = locked
+    return out
+
+
 def sqlite_rows(path):
     """Dump the schema and every row of a SQLite store file as stored.
 
@@ -7105,6 +7143,9 @@ async def main():
         return
     if cmd == "sqlite_files":
         json.dump(await sqlite_files(sys.argv[2], sys.argv[3]), sys.stdout, ensure_ascii=False)
+        return
+    if cmd == "sqlite_busy_timeout":
+        json.dump(await sqlite_busy_timeout(sys.argv[2]), sys.stdout, ensure_ascii=False)
         return
     if cmd == "hydradb_versions":
         json.dump(await hydradb_versions(), sys.stdout)

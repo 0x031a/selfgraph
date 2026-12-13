@@ -581,7 +581,7 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     expect(exc).toBeInstanceOf(TransientError);
     expect(exc).toMatchObject({
       code: "write_conflict",
-      message: `SQLite database '${path}' is locked by another writer`,
+      message: `SQLite database '${path.replaceAll("\\", "\\\\")}' is locked by another writer; wait longer with busy_timeout (currently 5 seconds)`,
     });
     expect((exc as TransientError).hint).toMatch(/^A concurrent write conflicted/);
     holder.exec("ROLLBACK");
@@ -603,11 +603,98 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     expect(exc).toBeInstanceOf(TransientError);
     expect(exc).toMatchObject({
       code: "write_conflict",
-      message: `SQLite database '${path}' is locked by another writer`,
+      message: `SQLite database '${path.replaceAll("\\", "\\\\")}' is locked by another writer; wait longer with busy_timeout (currently 5 seconds)`,
     });
     holder.exec("ROLLBACK");
     holder.close();
     await g.close();
+  });
+
+  it("fails at once with busyTimeout 0 and names the setting in the write_conflict", async () => {
+    const path = join(dir, "busy-zero.sqlite");
+    const store = new SQLiteStore(path, { busyTimeout: 0 });
+    await store.initialize();
+    const holder = new sqlite!.DatabaseSync(path);
+    holder.exec("BEGIN IMMEDIATE");
+    const started = Date.now();
+    const exc = await store.upsertNode("ns", "Entity", "x:y", { id: "x:y", ns: "ns" }).catch((e: unknown) => e);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(exc).toMatchObject({
+      code: "write_conflict",
+      message: `SQLite database '${path.replaceAll("\\", "\\\\")}' is locked by another writer; wait longer with busy_timeout (currently 0 seconds)`,
+    });
+    holder.exec("ROLLBACK");
+    holder.close();
+    await store.close();
+  });
+
+  it("waits for a writer that releases the file within busyTimeout", async () => {
+    const path = join(dir, "busy-wait.sqlite");
+    const store = new SQLiteStore(path, { busyTimeout: 2 });
+    expect(store.busyTimeout).toBe(2);
+    await store.initialize();
+    const holder = new sqlite!.DatabaseSync(path);
+    holder.exec("BEGIN IMMEDIATE");
+    setTimeout(() => holder.exec("ROLLBACK"), 100);
+    await store.upsertNode("ns", "Entity", "x:y", { id: "x:y", ns: "ns" });
+    holder.close();
+    expect(await store.getNode("ns", "Entity", "x:y")).toMatchObject({ id: "x:y" });
+    await store.close();
+  });
+
+  it("fails fast opening a locked file when busyTimeout is 0", async () => {
+    const path = join(dir, `busy-locked-${process.pid}-${Math.random()}.sqlite`);
+    const ready = new SQLiteStore(path);
+    await ready.initialize();
+    await ready.close();
+    const holder = new sqlite!.DatabaseSync(path);
+    holder.exec("PRAGMA journal_mode = DELETE");
+    holder.exec("BEGIN IMMEDIATE");
+    const started = Date.now();
+    expect(() => new SQLiteStore(path, { busyTimeout: 0 })).toThrow(
+      expect.objectContaining({ code: "store_unreachable" }),
+    );
+    expect(Date.now() - started).toBeLessThan(2000);
+    holder.exec("ROLLBACK");
+    holder.close();
+  });
+
+  it("rejects a busyTimeout that is not a non-negative number of seconds", () => {
+    const cases: Array<[number, string]> = [
+      [-1, "-1"],
+      [-0.5, "-0.5"],
+      [Number.NaN, "nan"],
+      [Number.POSITIVE_INFINITY, "inf"],
+    ];
+    for (const [given, shown] of cases) {
+      expect(() => new SQLiteStore(":memory:", { busyTimeout: given })).toThrow(
+        expect.objectContaining({
+          code: "invalid_setting",
+          field: "busy_timeout",
+          message: `busy_timeout must be a non-negative number of seconds, got ${shown}`,
+        }),
+      );
+    }
+  });
+
+  it("passes the sqlite_busy_timeout setting to the store", async () => {
+    const path = join(dir, "busy-setting.sqlite");
+    const store = buildStore({
+      ...DEFAULT_SETTINGS,
+      store: "sqlite",
+      uri: path,
+      sqlite_busy_timeout: "30",
+    }) as SQLiteStore;
+    expect(store).toBeInstanceOf(SQLiteStore);
+    expect(store.busyTimeout).toBe(30);
+    await store.close();
+    expect(() => checkSettings({ ...DEFAULT_SETTINGS, sqlite_busy_timeout: "-1" })).toThrow(
+      expect.objectContaining({
+        code: "invalid_setting",
+        field: "sqlite_busy_timeout",
+        message: "sqlite_busy_timeout must be a non-negative number of seconds, got '-1'",
+      }),
+    );
   });
 
   it("leaves an empty target file empty when a migrate copy fails", async () => {

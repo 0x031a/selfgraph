@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import pathlib
 import random
@@ -17,7 +18,7 @@ from typing import Any
 
 from .._serde import L_ENTITY
 from ..errors import StoreError, TransientError, mask_uri, split_scheme
-from ..ids import quote_label, require_identifier
+from ..ids import MAX_SAFE_INTEGER, quote_label, require_identifier
 from ..models import CypherResult, JsonValue
 from ..retrieval import answer_keys
 from ._cypher import AutoCommitStore, entity_keys, require_keys
@@ -148,13 +149,14 @@ def _nodes_from(indexed: frozenset[str], equals: dict | None, any_of: dict | Non
     return "nodes n" if key is None else f"nodes n INDEXED BY nodes_{key}"
 
 
-def _while_locked(call: Callable[[], Any]) -> Any:
+def _while_locked(call: Callable[[], Any], timeout_ms: int = _BUSY_MS) -> Any:
     """Run a call, retrying it after a short random pause while the file is locked, until the busy timeout runs out.
 
     @param call (Callable[[], Any]): the work, which may raise a locked error at once instead of waiting.
+    @param timeout_ms (int): how long to keep retrying, in milliseconds.
     @return (Any): its result.
     """
-    deadline = time.monotonic() + _BUSY_MS / 1000
+    deadline = time.monotonic() + timeout_ms / 1000
     while True:
         try:
             return call()
@@ -165,18 +167,38 @@ def _while_locked(call: Callable[[], Any]) -> Any:
         time.sleep(random.uniform(0.001, 0.02))
 
 
-def _connect(path: str, read_only: bool = False) -> sqlite3.Connection:
+def _seconds_text(seconds: float) -> str:
+    """Render a seconds value for error messages: Python's float text without a trailing .0.
+
+    @param seconds (float): the value in seconds.
+    @return (str): its text.
+    """
+    text = repr(seconds)
+    return text[:-2] if text.endswith(".0") else text
+
+
+def _busy_ms(busy_timeout: float) -> int:
+    """Convert the busy_timeout setting in seconds to the milliseconds SQLite takes.
+
+    @param busy_timeout (float): seconds a writer waits for the file lock; 0 waits not at all.
+    @return (int): the timeout in milliseconds.
+    """
+    return MAX_SAFE_INTEGER if busy_timeout > MAX_SAFE_INTEGER / 1000 else int(round(busy_timeout * 1000))
+
+
+def _connect(path: str, read_only: bool = False, busy_ms: int = 5000) -> sqlite3.Connection:
     """Open the store's one connection, on the worker thread that runs all its statements.
 
     @param path (str): the database file, or ":memory:".
     @param read_only (bool): open an existing file read-only, so SQLite refuses every write.
+    @param busy_ms (int): how long a writer waits for the file lock, in milliseconds.
     @return (sqlite3.Connection): the connection, in WAL mode for a file opened to write.
     """
     target = pathlib.Path(path).as_uri() + "?mode=ro" if read_only else path
     conn = sqlite3.connect(target, isolation_level=None, check_same_thread=False, uri=read_only)
-    conn.execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
+    conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
     if path != ":memory:" and not read_only:
-        _while_locked(lambda: conn.execute("PRAGMA journal_mode = WAL"))
+        _while_locked(lambda: conn.execute("PRAGMA journal_mode = WAL"), busy_ms)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -202,13 +224,37 @@ class SQLiteStore(AutoCommitStore):
     _worker: ThreadPoolExecutor | None = None
     _conn: Any = None
 
-    def __init__(self, path: str = "selfgraph.sqlite", *, read_only: bool = False) -> None:
+    def __init__(self, path: str = "selfgraph.sqlite", *, read_only: bool = False, busy_timeout: float = 5.0) -> None:
         """Open a SQLite store on a file path, or ":memory:" for a database that lives only in this store.
 
         @param path (str): the database file, created with its folder when missing unless read_only is set.
         @param read_only (bool): open an existing file read-only, so every write raises read_only_store.
+        @param busy_timeout (float): seconds a statement waits for another writer's lock before write_conflict;
+            0 waits not at all.
         @return (None): nothing.
         """
+        given = busy_timeout
+        if isinstance(busy_timeout, bool) or not isinstance(busy_timeout, int | float):
+            raise StoreError(
+                f"busy_timeout must be a non-negative number of seconds, got {given!r}",
+                code="invalid_setting",
+                field="busy_timeout",
+            )
+        try:
+            busy_timeout = float(busy_timeout)
+        except OverflowError:
+            raise StoreError(
+                f"busy_timeout must be a non-negative number of seconds, got {given!r}",
+                code="invalid_setting",
+                field="busy_timeout",
+            ) from None
+        if not math.isfinite(busy_timeout) or busy_timeout < 0:
+            raise StoreError(
+                f"busy_timeout must be a non-negative number of seconds, got {given!r}",
+                code="invalid_setting",
+                field="busy_timeout",
+            )
+        self.busy_timeout = busy_timeout
         if split_scheme(path)[0]:
             raise StoreError(
                 f"SQLiteStore takes a local path, not the server URI {mask_uri(path)!r}; pass a file path for SQLite",
@@ -235,7 +281,9 @@ class SQLiteStore(AutoCommitStore):
                 if self._conn is None:
                     if self.path != ":memory:" and not self._read_only:
                         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-                    self._conn = worker.submit(_connect, self.path, self._read_only).result()
+                    self._conn = worker.submit(
+                        _connect, self.path, self._read_only, _busy_ms(self.busy_timeout)
+                    ).result()
             except (OSError, sqlite3.Error) as exc:
                 worker.shutdown(wait=False)
                 raise StoreError(f"could not open SQLite database {self.path!r}", code="store_unreachable") from exc
@@ -297,7 +345,9 @@ class SQLiteStore(AutoCommitStore):
         except sqlite3.Error as exc:
             if "database is locked" in str(exc):
                 raise TransientError(
-                    f"SQLite database {self.path!r} is locked by another writer", code="write_conflict"
+                    f"SQLite database {self.path!r} is locked by another writer; wait longer with busy_timeout "
+                    f"(currently {_seconds_text(self.busy_timeout)} seconds)",
+                    code="write_conflict",
                 ) from None
             if _READONLY in str(exc):
                 raise StoreError(
@@ -426,9 +476,9 @@ class SQLiteStore(AutoCommitStore):
         """Set up the schema, rechecking it between lock attempts so processes opening a new file at once pass."""
         self._execute("PRAGMA busy_timeout = 0")
         try:
-            names = _while_locked(self._ensure_schema)
+            names = _while_locked(self._ensure_schema, _busy_ms(self.busy_timeout))
         finally:
-            self._execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
+            self._execute(f"PRAGMA busy_timeout = {_busy_ms(self.busy_timeout)}")
         self._indexed = frozenset(key for key in _INDEXED if f"nodes_{key}" in names)
         self._keyed = "nodes_drop_keys" in names
         self._termed = names >= _TERM_NAMES

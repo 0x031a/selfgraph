@@ -152,10 +152,15 @@ same ids and records as every other store.
 - It runs in write-ahead log mode, so other processes can open and read the
   file while one writes. Opening a file that already has its tables only reads
   it; processes that open a new file together wait for the first to create
-  them. A second writer waits up to 5 seconds for the first (in
+  them. A second writer waits up to the busy timeout for the first (in
   TypeScript without blocking the event loop), then raises
-  [`write_conflict`](errors.md#write_conflict) naming the file. SelfGraph does
-  not retry it, so the whole wait stays about 5 seconds.
+  [`write_conflict`](errors.md#write_conflict) naming the file and the setting.
+  SelfGraph does not retry it, so the whole wait stays about that long. The
+  timeout is 5 seconds by default and 0 waits not at all: pass
+  `busy_timeout` in Python (`SQLiteStore(path, busy_timeout=30)`) or
+  `busyTimeout` in TypeScript (`new SQLiteStore(path, { busyTimeout: 30 })`),
+  or set `--sqlite-busy-timeout` / `SELFGRAPH_SQLITE_BUSY_TIMEOUT` for stores
+  the CLI, MCP server, or settings open.
 - `transaction()` is a SQLite transaction, so a failed insert rolls back as one
   unit. Write groups in one process run one at a time.
 - In Python, a store runs its SQLite calls on one worker thread, so a long write
