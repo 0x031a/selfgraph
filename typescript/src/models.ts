@@ -788,6 +788,7 @@ export const Extraction = z.strictObject({
 });
 export type Extraction = DeepReadonly<z.input<typeof Extraction>>;
 export type ParsedExtraction = z.output<typeof Extraction>;
+export type ExportFacts = Extraction;
 export type FactsInput = Omit<Extraction, "relations"> & {
   readonly relations?: ReadonlyArray<
     Omit<RelationInput, "evidence"> & {

@@ -4,8 +4,20 @@ from pathlib import Path
 
 import pytest
 from helpers import WORKS_AT_SPEC, cli, fresh_graph, instant, run, utc, works_at
+from pydantic import TypeAdapter
 
-from selfgraph import SelfGraph, SQLiteStore, ValidationError, relation_id
+from selfgraph import (
+    SelfGraph,
+    SnapshotEdge,
+    SnapshotEnd,
+    SnapshotHeader,
+    SnapshotImport,
+    SnapshotNode,
+    SnapshotRow,
+    SQLiteStore,
+    ValidationError,
+    relation_id,
+)
 from selfgraph._serde import (
     L_CHUNK,
     L_ENTITY,
@@ -41,6 +53,10 @@ def _filled(g=None):
     return g, instant()
 
 
+def _rows(g):
+    return [row.model_dump() for row in run(g.export_snapshot())]
+
+
 def _view(g, held):
     def ids(**at):
         return sorted(r.id for r in run(g.retrieve("Ann", **at)).subgraph.relations)
@@ -58,9 +74,9 @@ def test_snapshot_restores_sources_passages_versions_merges_and_timestamps():
     g, held = _filled()
     rows = run(g.export_snapshot())
     back = _graph()
-    assert run(back.import_snapshot(rows)) == {"nodes": len(rows) - 1 - 4 - 1 - 1, "edges": 4}
+    assert run(back.import_snapshot(rows)) == SnapshotImport(nodes=len(rows) - 1 - 4 - 1 - 1, edges=4)
     again = run(back.export_snapshot())
-    assert again[0] == {"kind": "snapshot", "version": 1, "namespace": back.namespace}
+    assert again[0] == SnapshotHeader(version=1, namespace=back.namespace)
     assert again[1:] == rows[1:]
     view = _view(back, held)
     assert view == _view(g, held)
@@ -71,9 +87,20 @@ def test_snapshot_restores_sources_passages_versions_merges_and_timestamps():
     assert view["merges"][0]["absorbed_id"] == "person:annie"
 
 
-def test_import_snapshot_needs_an_empty_namespace_and_valid_rows():
+def test_snapshot_rows_and_import_counts_are_typed_and_dump_to_the_jsonl_rows():
     g, _ = _filled()
     rows = run(g.export_snapshot())
+    kinds = [SnapshotHeader, SnapshotNode, SnapshotEdge, SnapshotEnd]
+    assert [type(rows[i]) for i in (0, 1, -2, -1)] == kinds
+    assert TypeAdapter(list[SnapshotRow]).validate_python(_rows(g)) == rows
+    end = rows[-1]
+    assert isinstance(end, SnapshotEnd)
+    assert run(_graph().import_snapshot(_rows(g))) == SnapshotImport(nodes=end.nodes - 1, edges=end.edges)
+
+
+def test_import_snapshot_needs_an_empty_namespace_and_valid_rows():
+    g, _ = _filled()
+    rows = _rows(g)
     with pytest.raises(ValidationError, match="it already holds data") as err:
         run(g.import_snapshot(rows))
     assert (err.value.code, err.value.field) == ("invalid_argument", "namespace")
@@ -100,7 +127,7 @@ def test_import_snapshot_needs_an_empty_namespace_and_valid_rows():
 def test_import_snapshot_rejects_an_edge_whose_endpoint_is_not_a_node_row():
     g = _graph()
     run(g.insert.facts({"entities": ENTITIES, "relations": [works_at("acme", 2020)]}))
-    rows = run(g.export_snapshot())
+    rows = _rows(g)
     kept = [r for r in rows[:-1] if not (r["kind"] == "node" and r["props"]["id"] == "company:acme")]
     kept.append({**rows[-1], "nodes": rows[-1]["nodes"] - 1})
     edge = next(i for i, r in enumerate(kept) if r["kind"] == "edge" and r["to_id"] == "company:acme")
@@ -115,7 +142,7 @@ def test_import_snapshot_rejects_an_edge_whose_endpoint_is_not_a_node_row():
 
 def test_cli_exports_snapshot_jsonl_that_import_snapshot_restores(capsys, tmp_path):
     g, _ = _filled()
-    rows = run(g.export_snapshot())
+    rows = _rows(g)
     from selfgraph.cli import build_parser, dispatch
 
     run(dispatch(g, build_parser().parse_args(["export", "snapshot"])))
@@ -125,21 +152,21 @@ def test_cli_exports_snapshot_jsonl_that_import_snapshot_restores(capsys, tmp_pa
     assert cli(g, ["export", "snapshot", path], capsys) == {"file": path, **counts}
     back = _graph()
     assert cli(back, ["import", "snapshot", path], capsys) == {"file": path, **counts, "nodes": len(rows) - 7}
-    assert run(back.export_snapshot())[1:] == rows[1:]
+    assert _rows(back)[1:] == rows[1:]
 
 
 def test_cli_exports_snapshot_and_facts_to_stdout_for_a_dash(capsys, monkeypatch, tmp_path):
     g, _ = _filled()
     monkeypatch.chdir(tmp_path)
     run(dispatch(g, build_parser().parse_args(["export", "snapshot", "-"])))
-    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == run(g.export_snapshot())
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == _rows(g)
     assert cli(g, ["export", "facts", "-"], capsys) == to_jsonable(run(g.export_facts()))
     assert list(tmp_path.iterdir()) == []
 
 
 def test_import_snapshot_refuses_a_cut_off_snapshot_before_writing():
     g, _ = _filled()
-    rows = run(g.export_snapshot())
+    rows = _rows(g)
     back = _graph()
     held = rows[-1]["nodes"], rows[-1]["edges"]
     cut = [
@@ -155,15 +182,15 @@ def test_import_snapshot_refuses_a_cut_off_snapshot_before_writing():
         with pytest.raises(ValidationError, match=message) as err:
             run(back.import_snapshot(given))
         assert (err.value.code, err.value.field) == ("invalid_argument", "snapshot")
-    assert run(back.export_snapshot())[1:] == [END]
-    assert run(back.import_snapshot(rows)) == {"nodes": held[0] - 1, "edges": held[1]}
+    assert _rows(back)[1:] == [END]
+    assert run(back.import_snapshot(rows)) == SnapshotImport(nodes=held[0] - 1, edges=held[1])
 
 
 def test_import_snapshot_refuses_a_row_a_read_would_reject_before_writing():
     g, _ = _filled()
     run(g.preferences.create("person:ann", "employer", "company:acme"))
     run(g.decisions.create("Join Acme", steps=[ANN_ACME], actor_entity="person:ann"))
-    rows = run(g.export_snapshot())
+    rows = _rows(g)
     back = _graph()
     picks = [
         next(i for i, r in enumerate(rows) if r.get("label") == L_ENTITY),
@@ -183,9 +210,9 @@ def test_import_snapshot_refuses_a_row_a_read_would_reject_before_writing():
             "invalid_argument",
             "snapshot",
         )
-    assert run(back.export_snapshot())[1:] == [END]
-    assert run(back.import_snapshot(rows))["edges"] == rows[-1]["edges"]
-    assert run(back.export_snapshot())[1:] == rows[1:]
+    assert _rows(back)[1:] == [END]
+    assert run(back.import_snapshot(rows)).edges == rows[-1]["edges"]
+    assert _rows(back)[1:] == rows[1:]
 
 
 def test_cli_import_snapshot_fails_on_a_file_cut_at_a_line(capsys, tmp_path):
@@ -193,13 +220,13 @@ def test_cli_import_snapshot_fails_on_a_file_cut_at_a_line(capsys, tmp_path):
     path = tmp_path / "graph.jsonl"
     cli(g, ["export", "snapshot", str(path)], capsys)
     lines = path.read_text(encoding="utf-8").splitlines()
-    assert json.loads(lines[-1]) == run(g.export_snapshot())[-1]
+    assert json.loads(lines[-1]) == _rows(g)[-1]
     cut = tmp_path / "cut.jsonl"
     cut.write_text("\n".join(lines[:5]) + "\n", encoding="utf-8")
     back = _graph()
     with pytest.raises(ValidationError, match="it may be cut off; nothing was written"):
         cli(back, ["import", "snapshot", str(cut)], capsys)
-    assert run(back.export_snapshot())[1:] == [END]
+    assert _rows(back)[1:] == [END]
 
 
 async def _stored(store, ns):
@@ -226,10 +253,10 @@ def test_drop_namespace_deletes_a_populated_graph_and_leaves_other_namespaces(ca
     assert run(g.diff(since)).entities_deleted
     other = (run(kept.export_snapshot()), run(_stored(kept.store, kept.namespace)))
     rows = run(g.export_snapshot())
-    nodes = sum(row["kind"] == "node" for row in rows)
+    nodes = sum(row.kind == "node" for row in rows)
     assert run(g.drop_namespace()).nodes == nodes
     assert run(_stored(g.store, g.namespace)) == {}
-    assert run(g.export_snapshot())[1:] == [END]
+    assert _rows(g)[1:] == [END]
     assert run(g.diff(since)).entities_deleted == []
     assert (run(kept.export_snapshot()), run(_stored(kept.store, kept.namespace))) == other
     assert [n.namespace for n in run(g.namespaces()) if n.namespace in (g.namespace, kept.namespace)] == [

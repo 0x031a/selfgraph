@@ -751,7 +751,10 @@ await other_graph.insert.facts(facts, placeholders=True)
 ```
 
 `export_facts` returns the namespace's current state in the shape
-[`insert.facts`](inserting.md#from-facts) reads, and writes nothing.
+[`insert.facts`](inserting.md#from-facts) reads, and writes nothing. In Python
+it is an `ExportFacts`, an `Extraction` whose `model_dump()` keeps only the
+fields the export set; use `model_dump(mode="json")` or `model_dump_json()` for
+JSON, since times are `datetime` objects. In TypeScript it is an `ExportFacts` object.
 `selfgraph export facts FILE` writes it to `FILE`, or to stdout without one or for `-`.
 
 - It lists entities with their aliases, external ids, and properties; current
@@ -787,6 +790,11 @@ for moving a namespace to another store.
   `from_id`, `to_label`, `to_id`, and `props`. The last row is
   `{"kind": "end", "nodes": N, "edges": M}`, with the number of node and edge
   rows.
+- Each row is a `SnapshotRow`: a `SnapshotHeader`, `SnapshotNode`,
+  `SnapshotEdge`, or `SnapshotEnd`, in both SDKs (pydantic models in Python,
+  `row.model_dump()` gives the JSON object). `import_snapshot` takes these rows
+  or their JSON objects and returns a `SnapshotImport` with the `nodes` and
+  `edges` it wrote.
 - `import_snapshot` checks every row before it writes any. A snapshot without
   the end row, or whose end row counts other than the node and edge rows it
   holds, fails with `invalid_argument` on field `snapshot` and writes nothing,

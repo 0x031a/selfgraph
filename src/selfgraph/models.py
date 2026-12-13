@@ -1184,6 +1184,60 @@ class Extraction(TopInputModel):
     decisions: list[DecisionTraceInput] = Field(default_factory=list)
 
 
+class ExportFacts(Extraction):
+    def model_dump(self, **kwargs: Any) -> dict[str, Any]:
+        """Dump only the fields the export set, the facts JSON insert.facts reads.
+
+        @param kwargs (Any): model_dump options.
+        @return (dict[str, Any]): the facts.
+        """
+        return super().model_dump(**{"exclude_unset": True, **kwargs})
+
+    def model_dump_json(self, **kwargs: Any) -> str:
+        """Dump only the fields the export set, as JSON text.
+
+        @param kwargs (Any): model_dump_json options.
+        @return (str): the facts JSON.
+        """
+        return super().model_dump_json(**{"exclude_unset": True, **kwargs})
+
+
+class SnapshotHeader(BaseModel):
+    kind: Literal["snapshot"] = "snapshot"
+    version: int
+    namespace: str
+
+
+class SnapshotNode(BaseModel):
+    kind: Literal["node"] = "node"
+    label: str
+    props: dict[str, Any]
+
+
+class SnapshotEdge(BaseModel):
+    kind: Literal["edge"] = "edge"
+    type: str
+    from_label: str
+    from_id: str
+    to_label: str
+    to_id: str
+    props: dict[str, Any]
+
+
+class SnapshotEnd(BaseModel):
+    kind: Literal["end"] = "end"
+    nodes: int
+    edges: int
+
+
+SnapshotRow = Annotated[SnapshotHeader | SnapshotNode | SnapshotEdge | SnapshotEnd, Field(discriminator="kind")]
+
+
+class SnapshotImport(BaseModel):
+    nodes: int = 0
+    edges: int = 0
+
+
 LLM_TIMEOUT = 120.0
 LLM_CONCURRENCY = 4
 _DIRECT_PROVIDERS = frozenset(

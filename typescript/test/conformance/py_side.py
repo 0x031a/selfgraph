@@ -6010,7 +6010,7 @@ async def export_round_trip(graph):
     await g.insert.facts(EXPORT_LATER)
     first = await g.export_facts()
     await back.insert.facts(first, placeholders=True)
-    return {"first": first, "second": await back.export_facts()}
+    return to_jsonable({"first": first, "second": await back.export_facts()})
 
 
 async def snapshot_case(graph):
@@ -6020,7 +6020,7 @@ async def snapshot_case(graph):
     @return (dict): each row's shape, the drop dry run's counts, and each error's fields.
     """
     exported = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_export")
-    rows = await exported.export_snapshot()
+    rows = [row.model_dump() for row in await exported.export_snapshot()]
     empty = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_snapshot")
     entity = next(r for r in rows if r.get("label") == "Entity")
     bad = [
@@ -6484,7 +6484,7 @@ async def dump(graph, ns):
             },
             "raw_steps": sorted(await store.match_nodes(ns, "DecisionStep"), key=lambda row: row["id"]),
             "raw_entities": raw_entities,
-            "export_facts": await graph.export_facts(),
+            "export_facts": to_jsonable(await graph.export_facts()),
             "filters": filters,
             "evidence": evidence,
             "raw_evidence": sorted(raw_evidence, key=lambda r: r["id"]),
