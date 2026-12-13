@@ -7,12 +7,12 @@ import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import date, datetime
-from functools import partial
+from functools import cache, partial
 from typing import Any, Literal, TypedDict, overload
 
 from typing_extensions import Unpack
 
-from . import _ops, tiers
+from . import _ops, ids, resolution, retrieval, tiers
 from ._context import ContextFormat, ContextRenderer, validate_context_format
 from ._cypher_guard import (
     CYPHER_MAX_ROWS,
@@ -29,6 +29,7 @@ from ._redact import Redact, redactor
 from ._serde import L_EVIDENCE, L_SOURCE_VERSION, L_TRACE, aware, decode_evidence, now
 from ._snapshot import check_snapshot, drop_rows, restore_rows, snapshot_rows
 from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, search_attributes, traced_method
+from ._unicode import warm
 from .citations import CitationEvidence, check_citations
 from .code import Code
 from .code._git import commit_known_at
@@ -132,6 +133,12 @@ _LEXICAL_NOTE = "the check is lexical; embedding seeds may still find what the m
 
 _log = logging.getLogger("selfgraph")
 _UNISOLATED_WARNED: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+
+
+@cache
+def _warm_write_patterns() -> None:
+    """Compile the name patterns a write uses before its transaction, so a first write does not hold a lock for it."""
+    warm(_ops, ids, resolution, retrieval)
 
 
 def _warn_unisolated(store: Any) -> None:
@@ -1333,6 +1340,7 @@ class SelfGraph:
         """
         async with self._writing():
             await self._ensure_ready()
+            _warm_write_patterns()
             return await self._run_tx(fn, bump)
 
     async def _run_tx(self, fn: Callable[[Any], Awaitable[Any]], bump: bool) -> Any:

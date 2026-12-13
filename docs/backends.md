@@ -147,8 +147,10 @@ same ids and records as every other store.
   about 530 MB.
 - Disk size: about 0.9 MB for 1,000 entities and 1,000 relations, where Kuzu
   takes about 11 MB for the same graph.
-- It runs in write-ahead log mode, so other processes can read the file while
-  one writes. A second writer waits up to 5 seconds for the first (in
+- It runs in write-ahead log mode, so other processes can open and read the
+  file while one writes. Opening a file that already has its tables only reads
+  it; processes that open a new file together wait for the first to create
+  them. A second writer waits up to 5 seconds for the first (in
   TypeScript without blocking the event loop), then raises
   [`write_conflict`](errors.md#write_conflict) naming the file. SelfGraph does
   not retry it, so the whole wait stays about 5 seconds.

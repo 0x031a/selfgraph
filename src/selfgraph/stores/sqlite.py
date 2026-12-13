@@ -4,7 +4,10 @@ import asyncio
 import json
 import os
 import pathlib
+import random
+import re
 import sqlite3
+import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
@@ -36,8 +39,10 @@ _INDEXED = ("source_id", "target_id")
 _PROPERTY_INDEXES = tuple(
     f"CREATE INDEX IF NOT EXISTS nodes_{key} ON nodes(label, json_extract(doc, '$.{key}'))" for key in _INDEXED
 )
+_SCHEMA_NAMES = frozenset(re.findall(r"EXISTS (\w+)", " ".join((*_SCHEMA, *_PROPERTY_INDEXES))))
 _READONLY = "attempt to write a readonly database"
 _BATCH = 500
+_BUSY_MS = 5000
 _NO_CYPHER = "the sqlite store cannot run Cypher; it has no Cypher engine, so read through the typed calls"
 
 
@@ -96,6 +101,23 @@ def _nodes_from(indexed: frozenset[str], equals: dict | None, any_of: dict | Non
     return "nodes n" if key is None else f"nodes n INDEXED BY nodes_{key}"
 
 
+def _while_locked(call: Callable[[], Any]) -> Any:
+    """Run a call, retrying it after a short random pause while the file is locked, until the busy timeout runs out.
+
+    @param call (Callable[[], Any]): the work, which may raise a locked error at once instead of waiting.
+    @return (Any): its result.
+    """
+    deadline = time.monotonic() + _BUSY_MS / 1000
+    while True:
+        try:
+            return call()
+        except (sqlite3.OperationalError, TransientError) as exc:
+            locked = isinstance(exc, TransientError) or "database is locked" in str(exc)
+            if not locked or time.monotonic() >= deadline:
+                raise
+        time.sleep(random.uniform(0.001, 0.02))
+
+
 def _connect(path: str, read_only: bool = False) -> sqlite3.Connection:
     """Open the store's one connection, on the worker thread that runs all its statements.
 
@@ -105,9 +127,9 @@ def _connect(path: str, read_only: bool = False) -> sqlite3.Connection:
     """
     target = pathlib.Path(path).as_uri() + "?mode=ro" if read_only else path
     conn = sqlite3.connect(target, isolation_level=None, check_same_thread=False, uri=read_only)
-    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
     if path != ":memory:" and not read_only:
-        conn.execute("PRAGMA journal_mode = WAL")
+        _while_locked(lambda: conn.execute("PRAGMA journal_mode = WAL"))
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -283,8 +305,17 @@ class SQLiteStore(AutoCommitStore):
     ) -> CypherResult:
         raise StoreError(_NO_CYPHER, code="unsupported_read")
 
-    def _create_schema(self) -> None:
-        """Create the tables and indexes, skipping the property indexes on a read-only file, and note which exist."""
+    def _schema_names(self) -> set[str]:
+        return {r["name"] for r in self._fetch("SELECT name FROM sqlite_master")}
+
+    def _ensure_schema(self) -> set[str]:
+        """Create any missing tables and indexes, skipping the property indexes on a read-only file.
+
+        @return (set[str]): the table and index names, read without the write lock when none is missing.
+        """
+        names = self._schema_names()
+        if names >= _SCHEMA_NAMES:
+            return names
         with self._atomic():
             for stmt in _SCHEMA:
                 self._execute(stmt)
@@ -294,7 +325,15 @@ class SQLiteStore(AutoCommitStore):
                 except StoreError as exc:
                     if exc.code != "read_only_store":
                         raise
-        names = {r["name"] for r in self._fetch("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        return self._schema_names()
+
+    def _create_schema(self) -> None:
+        """Set up the schema, rechecking it between lock attempts so processes opening a new file at once pass."""
+        self._execute("PRAGMA busy_timeout = 0")
+        try:
+            names = _while_locked(self._ensure_schema)
+        finally:
+            self._execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
         self._indexed = frozenset(key for key in _INDEXED if f"nodes_{key}" in names)
 
     async def initialize(self) -> None:
