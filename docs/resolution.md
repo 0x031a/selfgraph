@@ -265,7 +265,9 @@ absorbed id would fold them, so unmerging restores them too.
   existed before the merge goes back to the revision it had when only the merge
   wrote after it, nothing certified it, and no other live merge or statement
   backs it, so one the merge made current again goes back retired. A survivor
-  relation a removed relation retired is current again.
+  relation a removed relation retired, by a `max_count` cap or the
+  [LLM judge](schema.md#llm-judged-contradictions), is current again, and so
+  is one the judge retired for a relation whose merge revision is undone.
   One a contradiction retired comes back current, since the conflict came from
   the merged identity. Likewise a survivor preference that a moved opposite
   stance superseded is current again.
