@@ -1527,6 +1527,7 @@ function credentialMasking(): { mask: string; redact: string; redact_many: strin
 
 const CODE_IGNORE_CASES: Array<[Array<[string, string]>, string[]]> = [
   [[["*.log\n!keep.log\n/build\nout/", ""]], ["a.log", "d/keep.log", "build/", "s/build/", "out", "s/out/"]],
+  [[["\uFEFFvendor_stuff/\n*.log", ""]], ["vendor_stuff/", "s/vendor_stuff/", "a.log", "app.py"]],
   [
     [["docs/**/*.md\n**/tmp\nvendor/**\na/**/b", ""]],
     ["docs/x/y.md", "o/docs/y.md", "p/tmp/", "vendor/", "vendor/x", "a/b"],
