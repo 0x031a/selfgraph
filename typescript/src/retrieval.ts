@@ -1769,7 +1769,7 @@ async function assemble(
     id: string,
     text: string,
     labels: ContextLabel[] = [],
-  ): ContextRecord => ({ kind, id, text, labels, n: null });
+  ): ContextRecord => ({ kind, id, text, labels, n: null, source_id: null, source_version: null, source_ids: [] });
   let records = Array.from(passages, ([text, id]) => record("passage", id, text));
 
   const distOf = distanceIn(dist);
@@ -1830,6 +1830,50 @@ async function assemble(
 
   const prompt = lines.length || first === null ? lines.join("\n") : truncate(first, budgetTokens, countTokens);
   return [prompt, selected];
+}
+
+/**
+ * Set each record's sources: a passage's source and version, else the sources of its evidence quotable at asOf.
+ *
+ * @param store (GraphPrimitives): the graph to read.
+ * @param ns (string): the namespace to read.
+ * @param records (ContextRecord[]): the admitted records, updated in place.
+ * @param asOf (AsOf | null): the point in time read, or null for now.
+ * @return (Promise<void>): the records carry source_id, source_version, and source_ids.
+ */
+async function attachSources(
+  store: GraphPrimitives,
+  ns: string,
+  records: ContextRecord[],
+  asOf: ops.AsOf | null,
+): Promise<void> {
+  const facts = records.filter((r) => r.kind !== "passage").map((r) => r.id);
+  const rows = facts.length ? await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", facts) : [];
+  const versionOf = (id: string): string => id.slice(0, id.lastIndexOf(":chunk:"));
+  const chunked = records.filter((r) => r.kind === "passage").map((r) => versionOf(r.id));
+  const wanted = [...new Set([...chunked, ...rows.map((row) => row.source_version as string)])];
+  const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, wanted);
+  const sources = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const version = versions.get(row.source_version as string);
+    if (
+      (version === undefined || quotable(version, asOf)) &&
+      (asOf === null || ops.knownBy(fromIso(row.created_at), asOf.known))
+    ) {
+      const found = sources.get(row.target_id as string) ?? new Set<string>();
+      sources.set(row.target_id as string, found.add(row.source_id as string));
+    }
+  }
+  for (const record of records) {
+    if (record.kind === "passage") {
+      record.source_version = versionOf(record.id);
+      const version = versions.get(record.source_version);
+      record.source_ids = version ? [version.source_id as string] : [];
+    } else {
+      record.source_ids = [...(sources.get(record.id) ?? [])].sort(comparePy);
+    }
+    record.source_id = record.source_ids[0] ?? null;
+  }
 }
 
 /**
@@ -2143,8 +2187,9 @@ async function run(
     seedIds,
     new Set(conflicts.flatMap((c) => c.relations)),
   );
+  await attachSources(store, ns, admitted, asOf);
   const [context, records] = fitContext(format, { subgraph, records: admitted }, prompt, budgetTokens, countTokens);
-  const evidence = records.flatMap(({ n, kind, id, text }) => (n === null ? [] : [{ n, kind, id, text }]));
+  const evidence = records.flatMap(({ labels: _, n, ...rest }) => (n === null ? [] : [{ n, ...rest }]));
 
   const reason = records.length
     ? null

@@ -1685,6 +1685,37 @@ async def _assemble(
     return prompt, selected
 
 
+async def _attach_sources(graph: SelfGraph, ns: str, records: list[ContextRecord], as_of: AsOf | None) -> None:
+    """Set each record's sources: a passage's source and version, else the sources of its evidence quotable at as_of.
+
+    @param graph (SelfGraph): the open graph to read.
+    @param ns (str): the namespace to read.
+    @param records (list[ContextRecord]): the admitted records, updated in place.
+    @param as_of (AsOf | None): the point in time read, or None for now.
+    @return (None): the records carry source_id, source_version, and source_ids.
+    """
+    facts = [r.id for r in records if r.kind != "passage"]
+    rows = await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", facts) if facts else []
+    chunked = [r.id.rpartition(":chunk:")[0] for r in records if r.kind == "passage"]
+    wanted = _ops._dedup_list([*chunked, *(row["source_version"] for row in rows)])
+    versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, wanted)
+    sources: dict[str, set[str]] = {}
+    for row in rows:
+        version = versions.get(row["source_version"])
+        if (version is None or _quotable(version, as_of)) and (
+            as_of is None or _ops._known_by(from_iso(row.get("created_at")), as_of.known)
+        ):
+            sources.setdefault(row["target_id"], set()).add(row["source_id"])
+    for record in records:
+        if record.kind == "passage":
+            record.source_version = record.id.rpartition(":chunk:")[0]
+            version = versions.get(record.source_version)
+            record.source_ids = [version["source_id"]] if version else []
+        else:
+            record.source_ids = sorted(sources.get(record.id, ()))
+        record.source_id = record.source_ids[0] if record.source_ids else None
+
+
 def _truncate(text: str, budget: int) -> str:
     """Cut text to its longest prefix, in characters, whose token count fits the budget.
 
@@ -1881,12 +1912,13 @@ async def retrieve(
         seed_ids,
         {rid for c in conflicts for rid in c.relations},
     )
+    await _attach_sources(graph, ns, records, as_of)
     subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)
     context, records = fit_context(
         context_format, ContextData(subgraph=subgraph, records=records), prompt, budget_tokens
     )
     evidence = (
-        [ContextEvidence(n=r.n, kind=r.kind, id=r.id, text=r.text) for r in records if r.n is not None]
+        [ContextEvidence.model_validate(r.model_dump(exclude={"labels"})) for r in records if r.n is not None]
         if numbered
         else None
     )

@@ -1309,7 +1309,8 @@ async def retrieve(
     find_entities) instead of query to start from those entities as the seeds.
     context_format can be prompt (default), compact, markdown, or json.
     numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id,
-    text}, continuing from the last number of this session, so cite records as [n] and check with check_citations.
+    text, source_id, source_version, source_ids}, continuing from the last number of this session, so cite records as
+    [n] and check with check_citations.
     The result holds context, seeds as {id, score}, hubs, conflicts, tiers, and reason, so its size follows
     budget_tokens. include_subgraph also returns subgraph (every collected record, bounded by max_nodes, not by
     budget_tokens), each seed's entity, and context_records."""

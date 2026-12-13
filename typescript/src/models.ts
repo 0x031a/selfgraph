@@ -830,6 +830,9 @@ export interface ContextEvidence {
   kind: "passage" | "relation" | "preference" | "decision" | "entity";
   id: string;
   text: string;
+  source_id: string | null;
+  source_version: string | null;
+  source_ids: string[];
 }
 
 export type CitationEvidence =
@@ -848,6 +851,9 @@ export interface ContextRecord {
   text: string;
   labels: ContextLabel[];
   n: number | null;
+  source_id: string | null;
+  source_version: string | null;
+  source_ids: string[];
 }
 
 export interface ContextData {
