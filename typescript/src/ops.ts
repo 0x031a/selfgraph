@@ -4760,7 +4760,7 @@ export async function listRelations(
   if (args.from_in != null) requireList("from_in filter", args.from_in);
   if (args.to_in != null) requireList("to_in filter", args.to_in);
   const all = args.include_invalidated === true;
-  const rtype = args.type ? ids.normalizeRelType(args.type) : null;
+  const rtype = args.type == null ? null : ids.normalizeRelType(args.type);
   const types = new Set(rtype === null ? [] : [rtype, ...[...(args.aliases ?? [])].map(ids.normalizeRelType)]);
   const filter = {
     from_label: L_ENTITY,

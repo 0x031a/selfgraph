@@ -421,6 +421,8 @@ def test_call_tool_arguments_results_and_errors(server):
         "retryable": False,
         "tool": "list_entities",
     }
+    empty_type = tool_failure(server, "list_relations", {"type": ""})
+    assert (empty_type["error"], empty_type["code"]) == ("relation type cannot be empty", "invalid_argument")
     assert tool_failure(server, "update_relation", {"id": "relation:x", "properties": {"a": 1}}) == {
         "error": "unknown option 'properties' for update_relation; did you mean 'set_properties'? "
         "(valid options: id, set_properties, remove_properties, event_time, evidence)",

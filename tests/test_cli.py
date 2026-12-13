@@ -515,6 +515,14 @@ def test_a_subcommand_parse_error_names_the_full_command(capsys):
     assert "--limit expects an integer, got 'x'" in err
 
 
+def test_an_empty_relation_type_filter_is_rejected_instead_of_listing_every_relation(capsys):
+    g = new_graph()
+    run(g.insert.facts(AB_FACTS))
+    assert len(cli(g, ["relation", "list"], capsys)["items"]) == 1
+    with pytest.raises(ValidationError, match="^relation type cannot be empty$"):
+        cli(g, ["relation", "list", "--type", ""], capsys)
+
+
 def test_time_flags_share_one_parser(capsys):
     for text in ("2024-01-02T00:00:00Z", "2024-01-02", "2024-01-02T00:00:00", "2024-01-02T01:00:00+01:00"):
         assert parse_time(text, "event_time") == utc(2024, 1, 2)
