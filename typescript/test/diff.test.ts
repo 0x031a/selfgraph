@@ -385,7 +385,7 @@ function suite(spec: StoreSpec): void {
       const before = new Date();
       await g.entities.create("Ann", "Person");
       expect((await g.diff(before)).entities_created.map((e) => e.id)).toEqual(["person:ann"]);
-      expect((await g.search("Ann", { known_at: before })).hits).toEqual([]);
+      expect((await g.search("Ann", { known_at: before })).hits.map((h) => h.id)).toEqual(["person:ann"]);
     } finally {
       vi.useRealTimers();
     }

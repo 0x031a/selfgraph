@@ -681,13 +681,11 @@ def _type_ok(value: object, expected: PropertyType) -> bool:
 
 
 def _is_iso_time(text: str) -> bool:
-    """Report whether text is an ISO 8601 date or time with a full date, in the grammar the time arguments read.
+    """Report whether text is an ISO 8601 date or time in the grammar the time arguments read.
 
     @param text (str): the text.
-    @return (bool): True when it parses and is not a bare year or month.
+    @return (bool): True when it parses.
     """
-    if len(text) < 10:
-        return False
     try:
         _ops.parse_time(text, "value", relative=False)
     except ValidationError:
@@ -1047,7 +1045,7 @@ def _value_type(value: object) -> str | None:
         whole = isinstance(value, int) or value.is_integer()
         return "integer" if whole and abs(value) <= MAX_SAFE_INTEGER else "float"
     if isinstance(value, str):
-        return "datetime" if _is_iso_time(value) else "string"
+        return "datetime" if len(value) >= 10 and _is_iso_time(value) else "string"
     return "json"
 
 

@@ -714,6 +714,15 @@ function suite(spec: StoreSpec): void {
     await expect(g.retrieve("Ann", { known_at: "soon" })).rejects.toThrow(/invalid known_at/);
   });
 
+  it("known_at reads a returned timestamp the same as its ISO text or a Date copy", async () => {
+    const g = await graph();
+    const rel = await g.relations.create("person:ann", "WORKS_AT", "company:acme");
+    const stamp = rel.created_at;
+    for (const known_at of [stamp, stamp.toISOString(), new Date(stamp.getTime()), jsonIso(stamp)]) {
+      expect((await g.neighbors("person:ann", { known_at })).relations.map((r) => r.id)).toEqual([rel.id]);
+    }
+  });
+
   it("known_at leaves out entities, decisions, certifications, revisions, and passages written later", async () => {
     const g = open();
     await g.insert.facts({ entities: PEOPLE });
