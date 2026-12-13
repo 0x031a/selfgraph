@@ -703,13 +703,17 @@ def test_853_client_side_timeout_is_not_retried(provider):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
-            hits.append(1)
             time.sleep(1)
 
         def log_message(self, *args: object) -> None:
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    class CountingServer(ThreadingHTTPServer):
+        def verify_request(self, request, client_address) -> bool:
+            hits.append(1)
+            return True
+
+    server = CountingServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     config = LLMConfig(provider=provider, model="m", api_key="fake", base_url=base, max_retries=3, timeout=0.2)
