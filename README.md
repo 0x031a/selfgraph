@@ -24,6 +24,8 @@ Install into an isolated environment, not the system Python. On Ubuntu and Debia
 
 ## Use as memory for your coding agent
 
+<!-- mcp-name: io.github.hydra-db/selfgraph-memory -->
+
 Install the command with [uv](https://docs.astral.sh/uv/) or [pipx](https://pipx.pypa.io/), which give it its own environment and put `selfgraph` on your `PATH`, so the agent can start the server:
 
 ```bash
