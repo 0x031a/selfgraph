@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 import { beforeAll, expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
@@ -357,6 +357,9 @@ const cli = (ns: string, args: string[]) =>
     env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: undefined },
   });
 
+const migrate = (args: string[]) =>
+  runCli(["migrate", ...args], { env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: undefined } });
+
 beforeAll(buildCli);
 
 it("drop-namespace deletes the active namespace", () => {
@@ -572,6 +575,76 @@ it.skipIf(sqlite === undefined)("refuses a node namespace holding only deletion 
   );
 });
 
+it.skipIf(sqlite === undefined)("copies into the store the settings name and only the given namespace", async () => {
+  const real = SelfGraph.prototype.importSnapshot;
+  const { out, err } = await inSqliteNode(async ({ source, node, marker }) => {
+    for (const ns of ["a", "b", "c"]) await seed(source, ns);
+    const server = join(dir, "server.sqlite");
+    await seed(server, "keep");
+    const store = ["--store", "sqlite", "--uri", server];
+    const stopped = vi.spyOn(SelfGraph.prototype, "importSnapshot").mockImplementation(async function (
+      this: SelfGraph,
+      rows,
+    ) {
+      const written = await real.call(this, rows);
+      if (this.namespace === "b") throw new Error("stopped");
+      return written;
+    });
+    try {
+      expect(await main([...store, "migrate", "--from", source])).toBe(1);
+    } finally {
+      stopped.mockRestore();
+    }
+    expect(await held(server, ["a", "b", "c", "keep"])).toEqual(["keep"]);
+    expect(await main([...store, "--namespace", "b", "migrate", "--from", source])).toBe(0);
+    expect(await main([...store, "--namespace", "b", "migrate", "--from", source])).toBe(2);
+    Object.assign(process.env, { SELFGRAPH_STORE: "sqlite", SELFGRAPH_NAMESPACE: "zz" });
+    expect(await main(["--uri", server, "migrate", "--from", source])).toBe(2);
+    expect(await main(["--uri", server, "--namespace", "a", "migrate", "--from", source])).toBe(0);
+    expect(await held(server, ["a", "b", "c", "keep"])).toEqual(["a", "b", "keep"]);
+    expect([existsSync(node), existsSync(marker)]).toEqual([false, false]);
+    expect(await main(["migrate", "--from", source, "--to", join(dir, "x.sqlite")])).toBe(2);
+  });
+  const copied = out
+    .trim()
+    .split(/\n(?=\{)/)
+    .map((text) => JSON.parse(text) as { to: string; namespaces: { namespace: string }[] });
+  expect(copied.map((c) => [c.to, c.namespaces.map((n) => n.namespace)])).toEqual([
+    [join(dir, "server.sqlite"), ["b"]],
+    [join(dir, "server.sqlite"), ["a"]],
+  ]);
+  expect(err).toContain(
+    `cannot migrate into '${join(dir, "server.sqlite")}': it already holds data in 'b'; drop each there`,
+  );
+  expect(err).toContain("the graph to migrate has no namespace 'zz'; it holds 'a', 'b', 'c'");
+  expect(err).toMatch(
+    /^error\[invalid_argument\]: cannot pass both --store and --to to migrate; --store copies into the store it names and --to into a file, so drop one$/m,
+  );
+});
+
+it.skipIf(sqlite === undefined)("refuses to copy the store file into itself", async () => {
+  let path = "";
+  const { err } = await inSqliteNode(async ({ source, node, marker }) => {
+    path = source;
+    await seed(source, "default");
+    const before = [readdirSync(dirname(source)).sort(), readFileSync(source)];
+    symlinkSync(source, "link.sqlite");
+    process.env.SELFGRAPH_STORE = "sqlite";
+    const home = `~${source.slice((process.env.HOME ?? "").length)}`;
+    expect(await main(["migrate"])).toBe(2);
+    expect(await main(["--uri", "link.sqlite", "migrate", "--from", home])).toBe(2);
+    expect([readdirSync(dirname(source)).sort(), readFileSync(source)]).toEqual(before);
+    expect([await held(source, ["default"]), existsSync(node), existsSync(marker)]).toEqual([
+      ["default"],
+      false,
+      false,
+    ]);
+  });
+  const message = `error[invalid_argument]: cannot migrate '${path}' into itself; pass --uri with another store, or --from with the file to copy`;
+  expect(err.split("\n").filter((line) => line === message)).toHaveLength(2);
+  expect(err.match(/field: uri/g)).toHaveLength(2);
+});
+
 it.skipIf(sqlite === undefined)("migrates a Kuzu graph with its history into a new SQLite file", async () => {
   const kuzu = join(dir, "migrate.kuzu");
   const target = join(dir, "migrate.sqlite");
@@ -583,7 +656,7 @@ it.skipIf(sqlite === undefined)("migrates a Kuzu graph with its history into a n
   await other.insert.facts({ entities: [ANN, ACME] });
   await other.close();
   await g.close();
-  const copied = cli("default", ["migrate", "--from", kuzu, "--to", target]);
+  const copied = migrate(["--from", kuzu, "--to", target]);
   expect(copied.code).toBe(0);
   const out = copied.out as { from: string; to: string; namespaces: { namespace: string; edges: number }[] };
   expect([out.from, out.to]).toEqual([kuzu, target]);
@@ -594,20 +667,20 @@ it.skipIf(sqlite === undefined)("migrates a Kuzu graph with its history into a n
   const back = new SelfGraph(new SQLiteStore(target), { namespace: "team", ...options });
   expect(await view(back, held)).toEqual(before);
   await back.close();
-  const again = cli("default", ["migrate", "--from", kuzu, "--to", target]);
+  const again = migrate(["--from", kuzu, "--to", target]);
   expect([again.code, again.err.includes(`cannot migrate into '${target}': it already holds data`)]).toEqual([2, true]);
   expect(again.err).toContain("field: to");
   const unset = runCli(["--uri", kuzu, "migrate", "--from", kuzu, "--to", join(dir, "again.sqlite")], {
     env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: kuzu },
   });
   expect([unset.code, (unset.out as { to: string }).to]).toEqual([0, join(dir, "again.sqlite")]);
-  const copy = cli("default", ["migrate", "--from", target, "--to", join(dir, "copy.sqlite")]);
+  const copy = migrate(["--from", target, "--to", join(dir, "copy.sqlite")]);
   expect((copy.out as { namespaces: { namespace: string; edges: number }[] }).namespaces).toMatchObject([
     { namespace: "other", edges: 0 },
     { namespace: "team", edges: 4 },
   ]);
   const missing = join(dir, "none.kuzu");
-  const gone = cli("default", ["migrate", "--from", missing, "--to", join(dir, "fresh.sqlite")]);
+  const gone = migrate(["--from", missing, "--to", join(dir, "fresh.sqlite")]);
   expect([gone.code, gone.err.includes(`there is no Kuzu or SQLite graph at '${missing}'`)]).toEqual([2, true]);
   expect(existsSync(join(dir, "fresh.sqlite"))).toBe(false);
 });

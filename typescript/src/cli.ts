@@ -31,7 +31,15 @@ import { inside, remoteName } from "./code/remote.js";
 import { CONTEXT_FORMATS, type ContextFormat } from "./context.js";
 import { DIAGRAM_FORMATS, type DiagramFormat, neighborsDot, neighborsMermaid } from "./diagram.js";
 import { diffTimeline, diffTimelineView } from "./diff.js";
-import { internalError, NotFoundError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
+import {
+  internalError,
+  maskUri,
+  NotFoundError,
+  SelfGraphError,
+  surfaceHint,
+  ValidationError,
+  WARNING_HINTS,
+} from "./errors.js";
 import { toOssie } from "./export.js";
 import {
   AGENTS,
@@ -93,11 +101,13 @@ import {
 } from "./retrieval.js";
 import {
   bindParams,
+  buildStore,
   checkedCypher,
   checkSettings,
   currentRelation,
   DEFAULT_SETTINGS,
   defaultStorePath,
+  FILE_STORES,
   type FolderScan,
   type GraphSettings,
   globPattern,
@@ -757,6 +767,8 @@ async function inNamespace<T>(store: GraphStore, namespace: string, call: (g: Se
  * @param target (GraphStore): the store to write; the namespaces this call wrote are dropped when it fails or SIGINT stops it.
  * @param to (string): the target's path or URI, for the error when it already holds data.
  * @param hint (string): how to proceed when the target already holds data.
+ * @param only (string | undefined): the one namespace to copy, else every one.
+ * @param shared (boolean): refuse only the copied namespaces the target holds, not every one it holds.
  * @return (Promise<Record<string, unknown>[]>): the nodes and edges written per namespace.
  */
 async function copyGraph(
@@ -764,6 +776,8 @@ async function copyGraph(
   target: GraphStore,
   to: string,
   hint: string,
+  only?: string,
+  shared = false,
 ): Promise<Record<string, unknown>[]> {
   const reader = new SelfGraph(source);
   const writer = new SelfGraph(target);
@@ -775,12 +789,24 @@ async function copyGraph(
   const written: string[] = [];
   try {
     await reader.initialize();
-    const names = (await reader.namespaces()).map((info) => info.namespace);
-    const deleted = [...(await source.countNodesByNs(L_TOMBSTONE)).keys()].filter((ns) => !names.includes(ns));
+    let names = (await reader.namespaces()).map((info) => info.namespace);
+    let deleted = [...(await source.countNodesByNs(L_TOMBSTONE)).keys()].filter((ns) => !names.includes(ns));
+    if (only !== undefined) {
+      if (!names.includes(only) && !deleted.includes(only)) {
+        const listed = names.map((ns) => pyRepr(ns)).join(", ") || "none";
+        throw new ValidationError(`the graph to migrate has no namespace ${pyRepr(only)}; it holds ${listed}`, {
+          field: "namespace",
+        });
+      }
+      names = names.filter((ns) => ns === only);
+      deleted = deleted.filter((ns) => ns === only);
+    }
     for (const ns of deleted.sort(comparePy)) {
       process.stderr.write(`note: namespace ${pyRepr(ns)} holds only deletion records, so migrate skips it\n`);
     }
-    const held = new Set((await writer.namespaces()).map((info) => info.namespace));
+    const held = new Set(
+      (await writer.namespaces()).map((info) => info.namespace).filter((ns) => !shared || names.includes(ns)),
+    );
     for (const ns of names) if (await holdsRows(target, ns)) held.add(ns);
     if (held.size) {
       const listed = [...held]
@@ -828,6 +854,8 @@ async function copyGraph(
  * @param to (string | undefined): a new or empty SQLite file to copy into instead of this project's HydraDB node, or the LadybugDB file with toStore ladybug (default this project's).
  * @param start (boolean): start the project's node with graph-node or Docker when none runs.
  * @param toStore (string | undefined): ladybug to copy into a LadybugDB file, else undefined.
+ * @param into (GraphSettings | undefined): the store settings to copy into instead, its namespaces kept apart from the target's others; no migrated marker is written.
+ * @param only (string | undefined): with into, the one namespace to copy, else every one.
  * @return (Promise<Record<string, unknown>>): the source path, the target path or URI, and the nodes and edges written per namespace.
  */
 async function migrateGraph(
@@ -835,7 +863,16 @@ async function migrateGraph(
   to: string | undefined,
   start: boolean,
   toStore?: string,
+  into?: GraphSettings,
+  only?: string,
 ): Promise<Record<string, unknown>> {
+  if (into && (to !== undefined || toStore !== undefined)) {
+    const flag = to !== undefined ? "--to" : "--to-store";
+    throw new ValidationError(
+      `cannot pass both --store and ${flag} to migrate; --store copies into the store it names and ${flag} into a file, so drop one`,
+      { field: "store" },
+    );
+  }
   const sqlite = defaultStorePath("sqlite");
   const source = databasePath(from || (existsSync(sqlite) ? sqlite : kuzuFile()));
   if (!existsSync(source)) {
@@ -843,7 +880,27 @@ async function migrateGraph(
       field: "from",
     });
   }
+  const settings = into && checkSettings({ ...into, namespace: only || into.namespace });
+  const kind = settings ? storeKind(settings) : "";
+  const file =
+    settings && FILE_STORES.includes(kind)
+      ? databasePath(settings.uri || (kind === "kuzu" ? kuzuFile() : defaultStorePath(kind)))
+      : "";
+  if (file && existsSync(file) && realpathSync(file) === realpathSync(source)) {
+    throw new ValidationError(
+      `cannot migrate ${pyRepr(source)} into itself; pass --uri with another store, or --from with the file to copy`,
+      { field: "uri" },
+    );
+  }
   const reader = isSqlite(source) ? new SQLiteStore(source) : new KuzuStore(source);
+  if (settings) {
+    const store = buildStore(settings);
+    const uri =
+      file || (settings.uri ? maskUri(settings.uri) : `bolt://127.0.0.1:${(store as LocalHydraDBStore).port}`);
+    const hint =
+      "drop each there with selfgraph drop-namespace --yes and the same --store and --namespace, or copy into another store";
+    return { from: source, to: uri, namespaces: await copyGraph(reader, store, uri, hint, only, true) };
+  }
   const ladybug = toStore === "ladybug";
   const open = (path: string): GraphStore => (ladybug ? new LadybugStore(path) : new SQLiteStore(path));
   const sidecars = ladybug ? ["", ".wal"] : ["", "-wal", "-shm"];
@@ -2087,7 +2144,7 @@ export function buildParser(): Command<[], GlobalOptions> {
   program
     .command("migrate")
     .description(
-      "copy every namespace of a Kuzu or SQLite graph file, history included, into this project's HydraDB node; ignores the store settings",
+      "copy every namespace of a Kuzu or SQLite graph file, history included, into the store --store names (only --namespace when given), else this project's HydraDB node",
     )
     .option(
       "--from <path>",
@@ -2106,8 +2163,11 @@ export function buildParser(): Command<[], GlobalOptions> {
         .argParser(choiceArg("--to-store", MIGRATE_STORES)),
     )
     .action(async (o, cmd) => {
-      const start = switchSetting(settingsOf(cmd).start_local, "start_local");
-      await writeOut(`${dumps(await migrateGraph(o.from, o.to, start, o.toStore))}\n`);
+      const settings = settingsOf(cmd);
+      const start = switchSetting(settings.start_local, "start_local");
+      const only = cmd.optsWithGlobals().namespace || process.env.SELFGRAPH_NAMESPACE;
+      const into = settings.store ? settings : undefined;
+      await writeOut(`${dumps(await migrateGraph(o.from, o.to, start, o.toStore, into, only))}\n`);
     });
   program
     .command("check-answerable <question...>")
