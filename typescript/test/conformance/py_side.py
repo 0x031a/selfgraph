@@ -3188,6 +3188,11 @@ async def choice_errors(graph):
         "range_starts_alone": await error_of(graph.relations.list(valid_mode="starts")),
         "range_bad_mode": await error_of(graph.retrieve("x", valid_from="2024-07-01", valid_mode="during")),
         "entity_missing_near": await error_of(graph.entities.delete("person:jane-do")),
+        "read_missing_near": [
+            await error_of(graph.neighbors("person:jane-do")),
+            await error_of(graph.find_path("company:acme", "person:jane-do")),
+            await error_of(graph.retrieve(entity_ids=["person:jane-do"])),
+        ],
         "unknown_options": [
             await error_of(graph.search("x", kind=["entity"])),
             await error_of(graph.neighbors("person:jane-doe", dept=2)),

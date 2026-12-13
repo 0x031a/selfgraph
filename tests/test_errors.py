@@ -606,6 +606,24 @@ def test_a_missing_entity_names_the_namespace_and_the_closest_id_of_its_type():
             run(g.entities.delete(typo))
 
 
+def test_reads_name_the_namespace_and_the_closest_id_of_a_missing_entity():
+    ns = unique_ns("missing-read")
+    g = new_graph(namespace=ns)
+    run(g.insert.facts({"entities": [{"name": "Ada Lovelace", "type": "Person"}, {"name": "Acme", "type": "Company"}]}))
+    reads = (
+        lambda: g.neighbors("person:ada-lovelac"),
+        lambda: g.find_path("person:ada-lovelac", "company:acme"),
+        lambda: g.find_path("company:acme", "person:ada-lovelac"),
+        lambda: g.retrieve(entity_ids=["company:acme", "person:ada-lovelac"]),
+    )
+    for read in reads:
+        with pytest.raises(NotFoundError) as exc:
+            run(read())
+        assert str(exc.value) == (
+            f"Entity 'person:ada-lovelac' does not exist in namespace '{ns}'; did you mean 'person:ada-lovelace'?"
+        )
+
+
 @pytest.mark.parametrize(
     ("facts", "code", "field"),
     [
