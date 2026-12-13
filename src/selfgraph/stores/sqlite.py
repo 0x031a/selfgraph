@@ -45,28 +45,35 @@ _KEY_SCHEMA = (
     "BEGIN DELETE FROM entity_keys WHERE ns = old.ns AND id = old.id; END",
 )
 _DIRTY = (
-    "INSERT INTO entity_terms_dirty(ns, id) SELECT {0}.ns, {0}.id WHERE NOT EXISTS "
-    "(SELECT 1 FROM entity_terms_dirty WHERE ns = {0}.ns AND id = {0}.id);"
+    "INSERT INTO entity_terms_v2_dirty(ns, id) SELECT {0}.ns, {0}.id WHERE NOT EXISTS "
+    "(SELECT 1 FROM entity_terms_v2_dirty WHERE ns = {0}.ns AND id = {0}.id);"
 )
 _TERMS = (
-    "DROP TABLE IF EXISTS entity_terms",
-    "DROP TABLE IF EXISTS entity_terms_dirty",
-    "DROP TRIGGER IF EXISTS entity_terms_insert",
-    "DROP TRIGGER IF EXISTS entity_terms_update",
-    "DROP TRIGGER IF EXISTS entity_terms_delete",
-    "CREATE TABLE entity_terms(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, key, id)) "
+    *(f"DROP TABLE IF EXISTS {name}{part}" for name in ("entity_terms", "entity_terms_v2") for part in ("", "_dirty")),
+    *(
+        f"DROP TRIGGER IF EXISTS {name}_{event}"
+        for name in ("entity_terms", "entity_terms_v2")
+        for event in ("insert", "update", "delete")
+    ),
+    "CREATE TABLE entity_terms_v2(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, key, id)) "
     "WITHOUT ROWID",
-    "CREATE INDEX entity_terms_id ON entity_terms(ns, id)",
-    "CREATE TABLE entity_terms_dirty(ns TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, id)) WITHOUT ROWID",
-    f"CREATE TRIGGER entity_terms_insert AFTER INSERT ON nodes WHEN NEW.label = '{L_ENTITY}' "
+    "CREATE INDEX entity_terms_v2_id ON entity_terms_v2(ns, id)",
+    "CREATE TABLE entity_terms_v2_dirty(ns TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, id)) WITHOUT ROWID",
+    f"CREATE TRIGGER entity_terms_v2_insert AFTER INSERT ON nodes WHEN NEW.label = '{L_ENTITY}' "
     f"BEGIN {_DIRTY.format('NEW')} END",
-    f"CREATE TRIGGER entity_terms_update AFTER UPDATE ON nodes WHEN OLD.label = '{L_ENTITY}' OR NEW.label = "
+    f"CREATE TRIGGER entity_terms_v2_update AFTER UPDATE ON nodes WHEN OLD.label = '{L_ENTITY}' OR NEW.label = "
     f"'{L_ENTITY}' BEGIN {_DIRTY.format('OLD')} {_DIRTY.format('NEW')} END",
-    f"CREATE TRIGGER entity_terms_delete AFTER DELETE ON nodes WHEN OLD.label = '{L_ENTITY}' "
+    f"CREATE TRIGGER entity_terms_v2_delete AFTER DELETE ON nodes WHEN OLD.label = '{L_ENTITY}' "
     f"BEGIN {_DIRTY.format('OLD')} END",
 )
 _TERM_NAMES = frozenset(
-    {"entity_terms", "entity_terms_dirty", "entity_terms_insert", "entity_terms_update", "entity_terms_delete"}
+    {
+        "entity_terms_v2",
+        "entity_terms_v2_dirty",
+        "entity_terms_v2_insert",
+        "entity_terms_v2_update",
+        "entity_terms_v2_delete",
+    }
 )
 _KEYS_OF = (
     "SELECT DISTINCT {} j.key AS key FROM ({}) s LEFT JOIN json_each(CASE WHEN s.p <> '{{}}' AND json_valid(s.p) "
@@ -444,7 +451,7 @@ class SQLiteStore(AutoCommitStore):
         self._drop_terms(ns, [id])
         names = [props.get("name"), *(props.get("aliases") or [])]
         for key in sorted(answer_keys(n for n in names if isinstance(n, str))):
-            self._execute("INSERT INTO entity_terms(ns, key, id) VALUES (?, ?, ?)", (ns, key, id))
+            self._execute("INSERT INTO entity_terms_v2(ns, key, id) VALUES (?, ?, ?)", (ns, key, id))
 
     def _drop_terms(self, ns: str, ids: list[str]) -> None:
         """Delete some entities' rows from the answer-key table and its table of changed entities.
@@ -453,7 +460,7 @@ class SQLiteStore(AutoCommitStore):
         @param ids (list[str]): entity ids, at most one batch.
         @return (None): nothing.
         """
-        for table in ("entity_terms", "entity_terms_dirty"):
+        for table in ("entity_terms_v2", "entity_terms_v2_dirty"):
             self._execute(f"DELETE FROM {table} WHERE ns = ? AND id IN ({_marks(ids)})", [ns, *ids])
 
     def _refresh_terms(self, ns: str) -> bool:
@@ -462,12 +469,12 @@ class SQLiteStore(AutoCommitStore):
         @param ns (str): namespace.
         @return (bool): False when changed entities remain because the file is read-only or locked.
         """
-        if not self._fetch("SELECT 1 AS x FROM entity_terms_dirty WHERE ns = ? LIMIT 1", (ns,)):
+        if not self._fetch("SELECT 1 AS x FROM entity_terms_v2_dirty WHERE ns = ? LIMIT 1", (ns,)):
             return True
         try:
             with self._atomic():
                 for row in self._fetch(
-                    "SELECT d.id AS id, n.doc AS doc FROM entity_terms_dirty d LEFT JOIN nodes n "
+                    "SELECT d.id AS id, n.doc AS doc FROM entity_terms_v2_dirty d LEFT JOIN nodes n "
                     "ON n.ns = d.ns AND n.id = d.id AND n.label = ? WHERE d.ns = ?",
                     (L_ENTITY, ns),
                 ):
@@ -682,7 +689,7 @@ class SQLiteStore(AutoCommitStore):
             held = f" GROUP BY t.id HAVING count(DISTINCT t.key) = {len(set(batch))}" if every else ""
             sql = (
                 f"{_NODES} FROM nodes n WHERE n.ns = ? AND n.label = ? AND n.id IN "
-                f"(SELECT t.id FROM entity_terms t WHERE t.ns = ? AND t.key IN ({_marks(batch)}){held})"
+                f"(SELECT t.id FROM entity_terms_v2 t WHERE t.ns = ? AND t.key IN ({_marks(batch)}){held})"
             )
             found += docs(await self._rows(sql, [ns, L_ENTITY, ns, *batch]))
         return found

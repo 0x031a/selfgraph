@@ -9,6 +9,7 @@ import { ValidationError } from "./errors.js";
 import { canonicalEntityId, contentHash, embeddingKey, normalizeText, profileId, wordRuns } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { loads } from "./internal/json.js";
+import { MARK_CLASS } from "./internal/marks.js";
 import { comparePy, cpLen, NON_ASCII, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, fromIso } from "./internal/time.js";
 import { WORD_CLASS } from "./internal/unicode.js";
@@ -111,7 +112,33 @@ const ACCENT = /([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+/gu;
 const CJK =
   "\\u{1100}-\\u{11ff}\\u{3005}\\u{3007}\\u{3021}-\\u{3029}\\u{3038}-\\u{303b}\\u{3041}-\\u{30ff}\\u{3131}-\\u{318e}\\u{31f0}-\\u{31ff}" +
   "\\u{3400}-\\u{4dbf}\\u{4e00}-\\u{9fff}\\u{ac00}-\\u{d7a3}\\u{f900}-\\u{faff}\\u{ff66}-\\u{ff9f}\\u{20000}-\\u{323af}";
-const CJK_PART = new RegExp(`([${CJK}]+)|[^${CJK}]+`, "gu");
+const SEA =
+  "\\u{0e01}-\\u{0e4e}\\u{0e81}-\\u{0ece}\\u{0edc}-\\u{0edf}\\u{1000}-\\u{103f}\\u{1050}-\\u{108f}\\u{109a}-\\u{109d}\\u{1780}-\\u{17d3}\\u{17d7}" +
+  "\\u{17dc}-\\u{17dd}\\u{a9e0}-\\u{a9ef}\\u{a9fa}-\\u{a9fe}\\u{aa60}-\\u{aa7f}";
+const PAIRED_PART = new RegExp(`([${CJK}${SEA}]+)|[^${CJK}${SEA}]+`, "gu");
+const SEA_CHAR = new RegExp(`^[${SEA}]$`, "u");
+const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
+const UNSPACED = new RegExp(
+  "[\\u{3005}\\u{3007}\\u{3021}-\\u{3029}\\u{3038}-\\u{303b}\\u{3041}-\\u{30ff}\\u{31f0}-\\u{31ff}\\u{3400}-\\u{4dbf}\\u{4e00}-\\u{9fff}\\u{f900}-\\u{faff}" +
+    `\\u{ff66}-\\u{ff9f}\\u{20000}-\\u{323af}${SEA}]`,
+  "u",
+);
+const HIRAGANA = /[\u{3041}-\u{309f}]+/u;
+const ALL_HIRAGANA = /^[\u{3041}-\u{309f}]+$/u;
+const HAN = "\\u{3005}\\u{3400}-\\u{4dbf}\\u{4e00}-\\u{9fff}\\u{f900}-\\u{faff}\\u{20000}-\\u{323af}";
+const HAN_RUN = new RegExp(`[${HAN}]+`, "gu");
+const LONE_HAN = new RegExp(`^[${HAN}]$`, "u");
+const UNSPACED_FILLER = new Set([
+  ...["哪里", "哪儿", "什么", "什么时候", "为什么", "怎么", "怎样", "怎么样", "多少"],
+  ...["どこ", "だれ", "なに", "いつ"],
+  ...["ที่ไหน", "ไหน", "อะไร", "ใคร", "เมื่อไร", "เมื่อไหร่", "อย่างไร", "ยังไง", "ทำไม", "เท่าไร", "เท่าไหร่", "ไหม"],
+  ...["ครับ", "ค่ะ", "ຢູ່ໃສ", "ໃສ", "ຫຍັງ", "ໃຜ", "ເມື່ອໃດ", "ແນວໃດ", "ເປັນຫຍັງ", "ບໍ"],
+  ...["នៅណា", "ណា", "អ្វី", "នរណា", "ពេលណា", "យ៉ាងម៉េច", "ហេតុអ្វី", "ប៉ុន្មាន", "ទេ"],
+  ...["ဘယ်မှာ", "ဘယ်သူ", "ဘယ်တော့", "ဘယ်လို", "ဘာကြောင့်", "ဘယ်လောက်", "ဘယ်", "ဘာ", "သလဲ", "လဲ"],
+]);
+const EDGE_FILLER = /^[在是的了吗呢哪谁誰]+|[在是的了吗呢哪谁誰]+$/gu;
+const LONE_FILLER = new Set(["几", "何"]);
+const FILLER_LONGEST = Math.max(...[...UNSPACED_FILLER].map(cpLen));
 const YEAR = /^[12][0-9]{3}$/u;
 const ORDINAL = /^[0-9]{1,2}(?:st|nd|rd|th)$/u;
 const SHORT = /^[0-9]{1,2}$/u;
@@ -205,14 +232,14 @@ function plainRuns(folded: string): string[] {
 }
 
 /**
- * Split a run so each stretch of CJK characters becomes its overlapping character pairs, a lone one kept whole.
+ * Split a run so each stretch of CJK, Thai, Lao, Khmer, or Burmese becomes its overlapping character pairs.
  *
  * @param run (string): one content run.
- * @return (string[]): the run's tokens, in order.
+ * @return (string[]): the run's tokens, in order, a lone character of those scripts kept whole.
  */
 function grams(run: string): string[] {
   const out: string[] = [];
-  for (const m of run.matchAll(CJK_PART)) {
+  for (const m of run.matchAll(PAIRED_PART)) {
     const chars = Array.from(m[0]);
     if (m[1] === undefined || chars.length === 1) out.push(m[0]);
     else for (let i = 0; i < chars.length - 1; i++) out.push(chars[i] + chars[i + 1]);
@@ -221,7 +248,7 @@ function grams(run: string): string[] {
 }
 
 /**
- * Split text into accent-free casefolded letter and digit tokens in order, CJK as character pairs, no stopwords.
+ * Split text into accent-free casefolded letter and digit tokens in order, unspaced scripts as pairs, no stopwords.
  *
  * @param text (string): the text to tokenize.
  * @return (string[]): the content tokens, repeats kept.
@@ -1639,12 +1666,12 @@ async function collectPassages(
  * Stem the content runs of a quoted passage once per process, kept by its text, so a later check reuses them.
  *
  * @param passage (string): the passage as quoted renders it.
- * @return (Set<string>): the stems of its accent-free content runs.
+ * @return (Set<string>): the stems of its search tokens.
  */
 function quotedStems(passage: string): Set<string> {
   let stems = passageStems.get(passage);
   if (stems === undefined) {
-    stems = stemSet(plainRuns(fold(passage)));
+    stems = stemSet(tokenList(passage));
     if (passageStems.size >= PASSAGE_CACHE) passageStems.clear();
     passageStems.set(passage, stems);
   }
@@ -2338,6 +2365,7 @@ function matched(found: Set<string>, folded: string, stems: Set<string> | Map<st
  * @param queryTokens (Set<string>): the query tokens.
  * @param k (number): the most passages to keep.
  * @param asOf (AsOf | null): read only the source versions quotable at this time, as retrieve does.
+ * @param lone (boolean): also keep a chunk when it holds a lone unspaced-script query character.
  * @return (SearchHit[]): the best k passage hits, ties by chunk id.
  */
 async function passageHits(
@@ -2346,6 +2374,7 @@ async function passageHits(
   queryTokens: Set<string>,
   k: number,
   asOf: ops.AsOf | null,
+  lone = false,
 ): Promise<SearchHit[]> {
   const terms = stemSet(queryTokens);
   let stats: CorpusStats | null = null;
@@ -2363,7 +2392,10 @@ async function passageHits(
           seenTexts.add(identity);
         }
         const kept = found.get(text);
-        if ((!kept || comparePy(cid, kept[0]) < 0) && [...terms].some((t) => doc[1].has(t))) {
+        if (
+          (!kept || comparePy(cid, kept[0]) < 0) &&
+          [...terms].some((t) => doc[1].has(t) || (lone && holds([t], doc[1], text)))
+        ) {
           const source = versions.get(sv)!.source_id as string;
           found.set(text, [cid, { source_id: source, source_version: sv, section, text }, doc]);
         }
@@ -3085,6 +3117,136 @@ function termWords(text: string): string[] {
 }
 
 /**
+ * Split an unspaced CJK, Thai, Lao, Khmer, or Burmese word at the names it holds and at its question words.
+ *
+ * @param word (string): one accent-free content word.
+ * @param inside (Set<string>): the names to find in it, each written without spaces.
+ * @param longest (number): the length of the longest name or question word.
+ * @return (string[]): the names and the stretches between them, without question words, edge particles, or kana.
+ */
+function segments(word: string, inside: Set<string>, longest: number): string[] {
+  if (!NON_ASCII.test(word) || !UNSPACED.test(word)) return [word];
+  const chars = Array.from(word);
+  const tail = trailing(chars);
+  const cuts = (i: number, n: number): boolean => {
+    const part = chars.slice(i, i + n).join("");
+    if (!inside.has(part) && !UNSPACED_FILLER.has(part)) return false;
+    if (MARK.test(chars[i]!) || MARK.test(chars[i + n] ?? "")) return false;
+    return inside.has(part) || tail[i + n]! || !SEA_CHAR.test(chars[i]!);
+  };
+  const out: string[] = [];
+  let start = 0;
+  let i = 0;
+  while (i < chars.length) {
+    let size = Math.min(longest, chars.length - i);
+    while (size > 1 && !cuts(i, size)) size--;
+    if (size < 2) {
+      i++;
+      continue;
+    }
+    out.push(...leftover(chars.slice(start, i).join(""), word));
+    const found = chars.slice(i, i + size).join("");
+    if (inside.has(found)) out.push(found);
+    i += size;
+    start = i;
+  }
+  return [...out, ...leftover(chars.slice(start).join(""), word)];
+}
+
+/**
+ * Split a stretch between names at its kana, unless the whole word is kana, and trim particles from its ends.
+ *
+ * @param piece (string): the stretch.
+ * @param word (string): the word holding it.
+ * @return (string[]): its content parts.
+ */
+function leftover(piece: string, word: string): string[] {
+  const parts = ALL_HIRAGANA.test(word) ? [piece] : piece.split(HIRAGANA);
+  const out: string[] = [];
+  for (const part of parts) {
+    const cut = part.replace(EDGE_FILLER, "");
+    if (cut && !LONE_FILLER.has(part) && !(cpLen(part) === 1 && ALL_HIRAGANA.test(part)))
+      out.push(cpLen(cut) > 1 ? cut : part);
+  }
+  return out;
+}
+
+/**
+ * Mark each position of a word that only question words follow, none of them cut before a combining mark.
+ *
+ * @param chars (string[]): the word's code points.
+ * @return (boolean[]): for each position up to the word's length, whether the rest is question words.
+ */
+function trailing(chars: string[]): boolean[] {
+  const ends = new Array<boolean>(chars.length + 1).fill(false);
+  ends[chars.length] = true;
+  for (let j = chars.length - 1; j >= 0; j--) {
+    for (let n = 2; n <= Math.min(FILLER_LONGEST, chars.length - j); n++) {
+      if (ends[j + n] && UNSPACED_FILLER.has(chars.slice(j, j + n).join("")) && !MARK.test(chars[j + n] ?? "")) {
+        ends[j] = true;
+        break;
+      }
+    }
+  }
+  return ends;
+}
+
+/**
+ * Tell whether a passage's stems hold every needed stem, a lone unspaced-script character in any pair, but a lone
+ * kanji in a passage with kana only where it stands alone between non-kanji characters.
+ *
+ * @param need (Iterable<string>): the stems to find.
+ * @param said (ReadonlySet<string> | ReadonlyMap<string, number>): the passage's stems.
+ * @param text (string): the passage.
+ * @return (boolean): whether each one is there.
+ */
+function holds(need: Iterable<string>, said: ReadonlySet<string> | ReadonlyMap<string, number>, text: string): boolean {
+  const kana = HIRAGANA.test(text);
+  for (const s of need) {
+    if (said.has(s)) continue;
+    if (cpLen(s) !== 1 || !UNSPACED.test(s)) return false;
+    let found = false;
+    for (const p of said.keys()) {
+      if (p.includes(s)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+    if (kana && LONE_HAN.test(s) && !text.match(HAN_RUN)?.includes(s)) return false;
+  }
+  return true;
+}
+
+/**
+ * Split a question into its content words, each unspaced-script word split at the names it holds, filler left out.
+ *
+ * @param question (string): the question.
+ * @param names (Iterable<string>): the entity names, aliases, and schema term forms to split unspaced words at.
+ * @return (string[]): the words, in question order.
+ */
+function questionWords(question: string, names: Iterable<string>): string[] {
+  const inside = new Set([...names].map((n) => termWords(n).join("")).filter((joined) => UNSPACED.test(joined)));
+  let reach = FILLER_LONGEST;
+  for (const n of inside) reach = Math.max(reach, cpLen(n));
+  return termWords(question)
+    .flatMap((w) => segments(w, inside, reach))
+    .filter((w) => !FILLER.has(w));
+}
+
+/**
+ * List the character pairs an unspaced-script name inside a word can start with, the start of every name of two or more characters that segments can find there.
+ *
+ * @param word (string): one accent-free word, or a name's words joined.
+ * @return (string[]): the word's character pairs, none when it has no unspaced-script character.
+ */
+function heads(word: string): string[] {
+  if (!UNSPACED.test(word)) return [];
+  const chars = Array.from(word);
+  return chars.slice(0, -1).map((c, i) => c + chars[i + 1]);
+}
+
+/**
  * Split a question into terms: each longest run of its content tokens that spells a multi-word name or alias, and every other content token on its own, except filler words such as "where", "tell", and "me".
  *
  * @param question (string): the question.
@@ -3092,11 +3254,12 @@ function termWords(text: string): string[] {
  * @return (string[]): the distinct terms, in question order.
  */
 function questionTerms(question: string, names: Iterable<string>): string[] {
-  const words = termWords(question).filter((w) => !FILLER.has(w));
+  const listed = [...names];
+  const words = questionWords(question, listed);
   const stems = words.map(stem);
   const spelled = new Set<string>();
   let longest = 1;
-  for (const name of names) {
+  for (const name of listed) {
     const phrase = termWords(name).map(stem);
     if (phrase.length > 1) {
       spelled.add(JSON.stringify(phrase));
@@ -3126,8 +3289,19 @@ function graphTerms(
   entities: Iterable<Entity>,
   forms: Record<string, Map<string, unknown>>,
 ): string[] {
+  return questionTerms(question, graphNames(entities, forms));
+}
+
+/**
+ * List the names and aliases of some entities, placeholders left out, and the schema term forms.
+ *
+ * @param entities (Iterable<Entity>): the entities.
+ * @param forms (Record<string, Map<string, unknown>>): the schema term forms by kind.
+ * @return (string[]): the names, then the forms.
+ */
+function graphNames(entities: Iterable<Entity>, forms: Record<string, Map<string, unknown>>): string[] {
   const names = [...entities].filter((e) => !e.placeholder).flatMap((e) => [e.name, ...e.aliases]);
-  return questionTerms(question, [...names, ...Object.values(forms).flatMap((named) => [...named.keys()])]);
+  return [...names, ...Object.values(forms).flatMap((named) => [...named.keys()])];
 }
 
 /**
@@ -3176,14 +3350,16 @@ function termKeys(words: string[], exact: boolean, folded: string): string[] {
  * The index keys of an entity's names, which find every entity a checkAnswerable term or phrase can match.
  *
  * @param names (Iterable<string>): the entity's name and aliases.
- * @return (Set<string>): its folded names, the stems of their words, and their multi-word phrases.
+ * @return (Set<string>): its folded names, the stems of their words, their multi-word phrases, and the first character pair of each name in an unspaced script.
  */
 export function answerKeys(names: Iterable<string>): Set<string> {
   const keys = new Set<string>();
   for (const n of names) {
-    const phrase = termWords(n).map(stem);
+    const words = termWords(n);
+    const phrase = words.map(stem);
     keys.add(`name:${pyStrip(plain(n))}`);
     for (const t of plainRuns(fold(n))) keys.add(`word:${stem(t)}`);
+    for (const pair of heads(words.join("")).slice(0, 1)) keys.add(`head:${pair}`);
     if (phrase.length > 1) keys.add(`phrase:${phrase.join(" ")}`);
   }
   return keys;
@@ -3372,11 +3548,11 @@ export function answerability(
     matches.set(term, [words, exact, matched]);
     if (matched.length) linked.set(term, new Set(matched));
   }
-  const anchors = [...linked.keys()].map((t) => stemSet(matches.get(t)![0]));
+  const anchors = [...linked.keys()].map((t) => stemSet(matches.get(t)![0].flatMap(grams)));
   const said = new Map(
     [...passages.keys()]
       .map((text) => [text, quotedStems(text)] as const)
-      .filter(([, stems]) => !anchors.length || anchors.some((a) => [...a].every((s) => stems.has(s)))),
+      .filter(([text, stems]) => !anchors.length || anchors.some((a) => holds(a, stems, text))),
   );
   kinds.push(["passage", new Map([...said.keys()].map((text) => [text, [[passages.get(text)!, false] as const]]))]);
   const adjacency = new Map<string, Set<string>>();
@@ -3404,11 +3580,11 @@ export function answerability(
     if (!matched.length && !exact) {
       let declared: Array<readonly [string, boolean]> = [];
       const stems = stemSet([...tokens(question), ...tokens(term)]);
-      const need = stemSet(words);
+      const need = stemSet(words.flatMap(grams));
       const heard = [spoken, phrase(term)];
       const names = (kind: TermCoverage["status"], form: string): boolean =>
         kind === "passage"
-          ? [...need].every((s) => said.get(form)!.has(s))
+          ? holds(need, said.get(form)!, form)
           : kind !== "type" || typeNames.has(form)
             ? covers(words, form) && (kind !== "relation" || says(form, phrases, heard))
             : covers(words, form, false) && spells(form, stems, tokens);
@@ -3486,15 +3662,16 @@ async function answerReads(
   const explicit = terms !== null;
   let asked = terms;
   if (asked === null) {
-    const stems = termWords(question)
-      .filter((w) => !FILLER.has(w))
-      .map(stem);
+    const forms = schemaForms(graph.schema);
+    const pairs = new Set(termWords(question).flatMap((w) => heads(w).map((pair) => `head:${pair}`)));
+    if (pairs.size) await fetch([...pairs].sort(comparePy), false);
+    const stems = questionWords(question, graphNames(found.values(), forms)).map(stem);
     const runs = new Set<string>();
     for (let i = 0; i < stems.length; i++) {
       for (let j = i + 2; j <= stems.length; j++) runs.add(`phrase:${stems.slice(i, j).join(" ")}`);
     }
     await fetch([...runs].sort(comparePy), false);
-    asked = graphTerms(question, found.values(), schemaForms(graph.schema));
+    asked = graphTerms(question, found.values(), forms);
   }
   const parts = asked.map((t) => termParts(t, explicit));
   for (const keys of new Set(parts.map((part) => termKeys(...part).join("\n")))) {
@@ -3575,7 +3752,7 @@ export async function checkAnswerable(
   keys = [...keys, ...preferences.map((p) => p.key)];
   let report = answerability(question, terms, entities, relations, keys, graph.schema, depth, new Map(), types);
   if (report.missing.length) {
-    const hits = await passageHits(store, ns, tokens(report.missing.join(" ")), Number.MAX_SAFE_INTEGER, asOf);
+    const hits = await passageHits(store, ns, tokens(report.missing.join(" ")), Number.MAX_SAFE_INTEGER, asOf, true);
     const passages = new Map(hits.map((h) => [quoted(h.passage!.section, h.passage!.text), h.id]));
     report = answerability(question, terms, entities, relations, keys, graph.schema, depth, passages, types);
   }

@@ -2351,6 +2351,69 @@ export async function termFolding(): Promise<{
   }
 }
 
+const UNSPACED_TEXTS = [
+  "สมชายทำงานที่ธนาคารกรุงเทพ",
+  "ສົມພອນເຮັດວຽກຢູ່ທະນາຄານ",
+  "សុខដារាធ្វើការនៅធនាគារ",
+  "အောင်ကျော်သည်ဘဏ်တွင်အလုပ်လုပ်သည်",
+  "张伟在阿里巴巴工作",
+  "ผ้าฝ้ายราคาสองร้อยบาท",
+  "田中太郎は東京の会社で働いています",
+  "张伟住在北京",
+  "민수는 회사에서 일해요",
+  "田中太郎は銀行で働いています",
+  "田中太郎の祖父は医者です",
+  "田中太郎は住所を変えた",
+  "민수는 집중을 좋아해요",
+  "ひろしは学生です",
+];
+const UNSPACED_QUERIES = ["ธนาคาร", "ທະນາຄານ", "ធនាគារ", "ဘဏ်", "阿里巴巴"];
+const UNSPACED_QUESTIONS = [
+  "张伟在哪里工作？",
+  "田中太郎はどこで働いていますか？",
+  "สมชายทำงานที่ไหน",
+  "ສົມພອນເຮັດວຽກຢູ່ໃສ",
+  "Where does Ann Lee work?",
+  "ผ้าไหมราคาเท่าไหร่",
+  "อาคารไหม้เมื่อไหร่",
+  "အောင်ကျော်ဘာသာဘာသင်သလဲ",
+  "张伟教几何吗",
+  "张伟喜欢几何",
+  "张伟住哪里？",
+  "田中太郎は東京で働いていますか？",
+  "สมชายทำงานที่ไหนครับ",
+  "민수는 어느 회사에 다녀요?",
+  "田中太郎はどこへ行きましたか？",
+  "田中太郎の父は誰ですか？",
+  "田中太郎はどこに住んでいますか？",
+  "민수 집 좋아해요?",
+  "ひろしはどこ？",
+];
+
+/**
+ * Tokenize, search, and check questions in Thai, Lao, Khmer, Burmese, Chinese, and Japanese.
+ *
+ * @return (Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown }>): the tokens of each text, the hits of each query, and the answerability of each question.
+ */
+export async function unspacedScripts(): Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown }> {
+  const g = new SelfGraph(new KuzuStore(":memory:"));
+  try {
+    const none = { entities: [], relations: [] };
+    for (const [i, text] of UNSPACED_TEXTS.entries()) await g.insert.text(text, { source_id: `u${i}`, facts: none });
+    const names = ["张伟", "田中太郎", "สมชาย", "ສົມພອນ", "Ann Lee", "အောင်ကျော်", "ひろし"];
+    await g.insert.facts({ entities: names.map((name) => ({ type: "Person", name })) });
+    const hits = [];
+    for (const q of UNSPACED_QUERIES) {
+      hits.push((await g.search(q)).hits.map((h) => [h.kind, h.id, h.score, h.matched]));
+    }
+    const answerable = [];
+    for (const q of UNSPACED_QUESTIONS) answerable.push(await g.checkAnswerable(q));
+    return { tokens: UNSPACED_TEXTS.map(tokenList), hits, answerable: toJsonable(answerable) };
+  } finally {
+    await g.close();
+  }
+}
+
 const ANSWERABLE_PASSAGE_QUESTIONS = [
   "When do backups run?",
   "When do backups fail?",
