@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { ids } from "../src/index.js";
 import { bySource, live, mask, py, roundFloats, specs, ts } from "./conformance/helpers.js";
 import { dump, write } from "./conformance/ts_side.js";
-import { uniqueNs } from "./helpers.js";
+import { storeTimeout, uniqueNs } from "./helpers.js";
 
 describe.skipIf(!specs.length)("cross-language conformance with the Python SDK", () => {
   for (const { name: store } of specs) {
@@ -153,6 +153,7 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
         }
         rmSync(evidence, { recursive: true, force: true });
       },
+      storeTimeout(store),
     );
   }
 });

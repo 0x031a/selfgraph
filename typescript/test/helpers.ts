@@ -301,6 +301,16 @@ export async function rowsCypher(
   return [`MATCH (n:Entity) WHERE n.ns = $ns RETURN n.name AS ${column}`, { ns }];
 }
 
+/**
+ * The timeout for a test that writes a lot: HydraDB runs these several times slower than the other stores, so it
+ * gets 20 minutes, and every other store keeps the default.
+ *
+ * @param store (string): the store's name.
+ * @param ms (number): the timeout on every other store.
+ * @return (number): the timeout in milliseconds.
+ */
+export const storeTimeout = (store: string, ms = 120_000): number => (store === "hydradb" ? 1_200_000 : ms);
+
 export function uniqueNs(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }

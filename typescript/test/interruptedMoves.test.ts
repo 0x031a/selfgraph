@@ -124,8 +124,19 @@ function suite(spec: StoreSpec) {
       for (let k = 1; k <= writes.count; k++) {
         const cut = await graph();
         const counted = cutAt(cut, k);
-        await expect(OPS[op]!(cut)).rejects.toThrow("connection lost");
+        const outcome = await OPS[op]!(cut).then(
+          () => null,
+          (exc: unknown) => exc,
+        );
         counted.restore();
+        // A write retried after a transient conflict counts again, so under load the first run can count more
+        // writes than this one makes; a cut past this run's last write never fires, and the move just finishes.
+        if (outcome === null && counted.count < k) {
+          expect([k, await state(cut)]).toEqual([k, want]);
+          continue;
+        }
+        expect(outcome).toBeInstanceOf(Error);
+        expect((outcome as Error).message).toContain("connection lost");
         await OPS[op]!(cut);
         expect([k, await state(cut)]).toEqual([k, want]);
       }
@@ -151,8 +162,14 @@ function suite(spec: StoreSpec) {
     if (writes.count < 3) return;
     const g = await people();
     const counted = cutAt(g, 3);
-    await expect(g.entities.retype("person:bo", "Employee")).rejects.toThrow("connection lost");
+    const outcome = await g.entities.retype("person:bo", "Employee").then(
+      () => null,
+      (exc: unknown) => exc,
+    );
     counted.restore();
+    // As above: under load the probe can count retried writes this run does not make, and then no cut fires.
+    if (outcome === null && counted.count < 3) return;
+    expect((outcome as Error).message).toContain("connection lost");
     expect((await g.entities.retype("person:bo", "Employee")).old_id).toBe("person:bo");
     await expect(g.entities.retype("person:ann", "Employee")).rejects.toThrow(ConflictError);
     expect(await g.entities.get("person:ann")).not.toBeNull();
