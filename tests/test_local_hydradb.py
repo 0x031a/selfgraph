@@ -111,6 +111,22 @@ def test_readiness_reports_a_missing_local_node_with_the_command_that_starts_it(
     run(starting.close())
 
 
+def test_a_node_that_does_not_open_leaves_the_project_unmarked_so_its_sqlite_file_still_opens(project):
+    from selfgraph import SQLiteStore
+
+    graph = build_graph(GraphSettings())
+    assert not run(graph.readiness()).reachable
+    with pytest.raises(StoreError) as raised:
+        run(graph.initialize())
+    run(graph.close())
+    assert raised.value.code == "store_not_started"
+    assert not os.path.exists(os.path.join(runtime._default_store_path("hydradb"), "migrated"))
+    sqlite = SQLiteStore(runtime._default_store_path("sqlite"))
+    run(sqlite.initialize())
+    run(sqlite.close())
+    assert runtime.resolved_kind(GraphSettings()) == "sqlite"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="the fake graph-node is a shebang script")
 def test_a_missing_local_node_starts_with_graph_node_from_path_only_when_asked(project):
     fake = project / "graph-node"

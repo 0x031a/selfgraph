@@ -1175,7 +1175,14 @@ function localStore(settings: GraphSettings, readOnly: boolean): GraphStore {
   const folder = defaultStorePath("hydradb");
   requireStoreFile(folder, readOnly);
   const local = new LocalHydraDBStore(folder, settings.database, switchSetting(settings.start_local, "start_local"));
-  if (!settings.store && !readOnly) closeSync(openSync(join(folder, "migrated"), "a"));
+  if (!settings.store && !readOnly) {
+    const opened = local.initialize.bind(local);
+    /** Open the node, then mark the project migrated so the default stays on it. @return (Promise<void>): nothing. */
+    local.initialize = async (): Promise<void> => {
+      await opened();
+      closeSync(openSync(join(folder, "migrated"), "a"));
+    };
+  }
   return local;
 }
 

@@ -221,10 +221,12 @@ project has not been migrated:
   node folder, from one `--store hydradb` run, the shared file no longer counts
   for it and the default opens its node.
 
-With none of these files, the default opens the node and, unless it opens read-only,
-writes `migrated` in the node's folder, so a project that starts on HydraDB
-stays there even if a project `.sqlite` file appears later, for example from a
-one-off `--store sqlite` run. While a project still opens its `.sqlite` file,
+With none of these files, the default opens the node and, once it connects and
+unless it opens read-only, writes `migrated` in the node's folder. A start that
+fails, for example with [`store_not_started`](errors.md#store_not_started),
+writes nothing, so a later `--store sqlite` file still opens by default. A
+project that starts on HydraDB stays there even if a project `.sqlite` file
+appears later, for example from a one-off `--store sqlite` run. While a project still opens its `.sqlite` file,
 `init` reports `sqlite` and warns that `--auth` and `--database` are ignored.
 Both SDKs do the same. Then either:
 
