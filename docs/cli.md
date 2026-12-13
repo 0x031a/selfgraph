@@ -288,7 +288,7 @@ An entity that does not exist exits 1 with `error[not_found]: Entity 'ID' does n
 
 ```bash
 selfgraph --store kuzu --uri graph.kuzu sync notes
-selfgraph --store kuzu --uri graph.kuzu sync notes --remove-missing --watch 5
+selfgraph --store kuzu --uri graph.kuzu sync notes --remove-missing --watch --watch-interval 5
 ```
 
 Syncs the files under `DIR` with
@@ -302,7 +302,8 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
 | `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. Matching takes time linear in the path length, whatever the glob. |
 | `--remove-missing` | | Retire the sources an earlier sync of `DIR` wrote for files now gone, such as a deleted file. A file still on disk keeps its source, even when `--glob` no longer matches it. |
 | `--force` | | Extract every file again, even when its text and extraction settings are unchanged. |
-| `--watch [SECONDS]` | 2 seconds | Keep polling and sync what changed. Put `DIR` before `--watch`, which would otherwise read it as `SECONDS`. |
+| `--watch` | | Keep polling and sync what changed, until interrupted. |
+| `--watch-interval SECONDS` | 2 seconds | Seconds between `--watch` polls; requires `--watch`. |
 | `--full-result` | | Print each insert result in full, every entity and relation record, instead of ids and counts. |
 | `--chunking MODE` | `tokens` | `markdown` splits each changed file on [headings](inserting.md#markdown). |
 | `--resolver`, `--contradiction` | the global flag | Override the global flag for this sync. |
@@ -349,7 +350,7 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
 - Before it extracts a file, it prints `selfgraph: syncing notes/a.md (3/12)` on
   stderr: the file's place among the files it read.
 - With `--watch`, it syncs once, then checks each file's modification time and
-  size every `SECONDS` and syncs only the files that changed or appeared. With
+  size every `--watch-interval` seconds and syncs only the files that changed or appeared. With
   `--remove-missing`, a deleted file's source is retired. It prints one line per
   source that changed, such as `updated notes/a.md (1 added, 2 kept, 1 retired)`,
   and runs until interrupted. A source that fails prints `failed notes/a.md` and
@@ -357,8 +358,8 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
   deleted in that poll is retired at the next one. A sync that fails as a whole
   logs `selfgraph: sync failed: ...` on stderr and is tried again at the next
   poll.
-- A `DIR` that is not a directory, or a `SECONDS` that is not a positive number,
-  fails with exit code 2.
+- A `DIR` that is not a directory, or a `--watch-interval` that is not a
+  positive number or comes without `--watch`, fails with exit code 2.
 
 `--remove-missing` retires only the sources an earlier sync of a folder with the
 same name wrote, so it still retires a note deleted after `DIR` was moved.
@@ -403,15 +404,16 @@ local repository URL sources for containment before any fetch.
 | `--ignore PATTERN` | | Extra ignore pattern in `.gitignore` syntax, repeatable. |
 | `--keep-missing` | | Keep every file indexed before that this run did not index, not only the ones skipped for their language or grammar. |
 | `--limit-files`, `--limit-file-bytes`, `--limit-total-bytes`, `--limit-entries`, `--limit-entities`, `--limit-relations N` | see [limits](code.md#limits-and-exclusions) | Change one bound of the run. |
-| `--watch [SECONDS]` | 2 seconds | Keep polling and index again when a file changes. Put the directories before `--watch`. |
+| `--watch` | | Keep polling and index again when a file changes, until interrupted. |
+| `--watch-interval SECONDS` | 2 seconds | Seconds between `--watch` polls; requires `--watch`. |
 
 With `--watch`, it indexes once, then checks the modification time and size of
 each file under the roots, outside hidden and dependency folders, every
-`SECONDS`. When one changed, appeared, or went away, it indexes again, which
+`--watch-interval` seconds. When one changed, appeared, or went away, it indexes again, which
 writes only the changed files. It prints one line per file that changed, such
 as `updated src/app.py (1 added, 22 kept, 0 retired)`, and runs until
-interrupted. A `SECONDS` that is not a positive number, or a limit that is not
-an integer, fails with exit code 2.
+interrupted. A `--watch-interval` that is not a positive number or comes
+without `--watch`, or a limit that is not an integer, fails with exit code 2.
 
 ### `code impact`
 

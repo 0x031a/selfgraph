@@ -884,7 +884,8 @@ type SyncFlags = {
   glob: string[];
   removeMissing?: true;
   force?: true;
-  watch?: number | true;
+  watch?: true;
+  watchInterval?: number;
   fullResult?: true;
   resolver?: string;
   contradiction?: string;
@@ -900,10 +901,23 @@ type SyncFlags = {
 const secondsArg = (value: string) => {
   const n = Number(value);
   if (value.trim() === "" || !(n > 0) || !Number.isFinite(n)) {
-    throw new ValidationError(`--watch expects a positive number of seconds, got ${pyRepr(value)}`, { field: "watch" });
+    throw new ValidationError(`--watch-interval expects a positive number of seconds, got ${pyRepr(value)}`, {
+      field: "watch_interval",
+    });
   }
   return n;
 };
+
+/**
+ * Refuse --watch-interval without --watch.
+ *
+ * @param o (SyncFlags | CodeFlags): the sync or code index command's flags.
+ */
+function checkWatch(o: { watch?: true; watchInterval?: number }): void {
+  if (o.watchInterval !== undefined && o.watch === undefined) {
+    throw new ValidationError("--watch-interval needs --watch", { field: "watch_interval" });
+  }
+}
 
 /**
  * Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
@@ -951,12 +965,12 @@ function changedLine(status: string, name: string, diff: SourceDiff | null): str
  *
  * @param graph (SelfGraph): the open graph.
  * @param folder (string): the synced folder.
- * @param o (SyncFlags): the sync command's flags; watch holds the seconds between polls, or true for 2.
+ * @param o (SyncFlags): the sync command's flags; watchInterval holds the seconds between polls, or undefined for 2.
  * @return (AsyncGenerator<string>): one line per source each sync added, updated, removed, or failed.
  */
 export async function* watchFolder(graph: SelfGraph, folder: string, o: SyncFlags): AsyncGenerator<string> {
   const globs = (o.glob.length ? o.glob : SYNC_GLOBS).map(globPattern);
-  const seconds = o.watch === true || o.watch === undefined ? 2 : o.watch;
+  const seconds = o.watchInterval ?? 2;
   let seen: Map<string, string> | null = null;
   for (;;) {
     const scan = scanFolder(folder, globs);
@@ -997,6 +1011,7 @@ async function syncCommand(cmd: { optsWithGlobals(): GlobalOptions }, directory:
     isDirectory = statSync(directory).isDirectory();
   } catch {}
   if (!isDirectory) throw new ValidationError(`${pyRepr(directory)} is not a directory`, { field: "directory" });
+  checkWatch(o);
   if (o.watch === undefined) {
     const globs = (o.glob.length ? o.glob : SYNC_GLOBS).map(globPattern);
     return emit(cmd, async (g) => {
@@ -1019,7 +1034,8 @@ type CodeFlags = {
   language: string[];
   ignore: string[];
   keepMissing?: true;
-  watch?: number | true;
+  watch?: true;
+  watchInterval?: number;
 } & Record<string, unknown>;
 
 /**
@@ -1082,11 +1098,11 @@ export function codeStamps(roots: string[], patterns: string[]): Map<string, str
  *
  * @param graph (SelfGraph): the open graph.
  * @param directories (string[]): the roots.
- * @param o (CodeFlags): the command's flags; watch holds the seconds between polls, or true for 2.
+ * @param o (CodeFlags): the command's flags; watchInterval holds the seconds between polls, or undefined for 2.
  * @return (AsyncGenerator<string>): one line per file each run added, updated, or removed.
  */
 export async function* watchCode(graph: SelfGraph, directories: string[], o: CodeFlags): AsyncGenerator<string> {
-  const seconds = o.watch === true || o.watch === undefined ? 2 : o.watch;
+  const seconds = o.watchInterval ?? 2;
   let seen: Map<string, string> | null = null;
   for (;;) {
     const found = codeStamps(directories, o.ignore);
@@ -1108,6 +1124,7 @@ export async function* watchCode(graph: SelfGraph, directories: string[], o: Cod
  * @param o (CodeFlags): the command's flags.
  */
 async function codeCommand(cmd: { optsWithGlobals(): GlobalOptions }, directories: string[], o: CodeFlags) {
+  checkWatch(o);
   if (o.watch !== undefined && directories.some((root) => remoteName(root) !== null)) {
     throw new ValidationError("watch requires local code roots", { field: "watch" });
   }
@@ -2473,11 +2490,8 @@ export function buildParser(): Command<[], GlobalOptions> {
       "retire the sources of files gone since an earlier sync of DIRECTORY, whatever --glob matches: relations only they stated are invalidated",
     )
     .option("--force", "extract every file again, even when its text and extraction settings are unchanged")
-    .option(
-      "--watch [SECONDS]",
-      "keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
-      secondsArg,
-    )
+    .option("--watch", "keep polling DIRECTORY and sync what changed, until interrupted")
+    .option("--watch-interval <SECONDS>", "seconds between --watch polls (default 2)", secondsArg)
     .option(
       "--full-result",
       "print each insert result in full instead of the first 50 ids of each list and their counts",
@@ -2505,11 +2519,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     code.option(`${flag} <N>`, `${key} limit (default ${value})`, intArg(flag));
   }
   code
-    .option(
-      "--watch [SECONDS]",
-      "keep polling the directories every SECONDS (default 2) and index again when a file changes",
-      secondsArg,
-    )
+    .option("--watch", "keep polling the directories and index again when a file changes, until interrupted")
+    .option("--watch-interval <SECONDS>", "seconds between --watch polls (default 2)", secondsArg)
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
   codeGroup
     .command("impact [id]")
