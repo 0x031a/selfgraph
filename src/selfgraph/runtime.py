@@ -949,27 +949,50 @@ async def _read_apart(path: str) -> AsyncIterator[_Reading]:
 
     try:
         head = await line()
-        yield head["namespaces"], head["skipped"], lambda _ns: line()
+        order = iter(head["namespaces"])
+
+        async def export(ns: str) -> Any:
+            """Read one namespace's snapshot rows, skipping the lines of the namespaces before it.
+
+            @param ns (str): the namespace, in the order the reader listed them.
+            @return (Any): the namespace's snapshot rows.
+            """
+            while next(order) != ns:
+                await line()
+            return await line()
+
+        yield head["namespaces"], head["skipped"], export
     finally:
         if child.returncode is None:
             child.kill()
         await child.wait()
 
 
-async def _copy_graph(source: GraphStore | str, target: GraphStore, to: str, hint: str) -> list[dict[str, Any]]:
+async def _copy_graph(
+    source: GraphStore | str, target: GraphStore, to: str, hint: str, only: str | None = None, shared: bool = False
+) -> list[dict[str, Any]]:
     """Copy every namespace of one store, history included, into another that holds none, through snapshots.
 
     @param source (GraphStore | str): the store to read, or a Kuzu file to read in a child process.
     @param target (GraphStore): the store to write; the namespaces this call wrote are dropped when it fails.
     @param to (str): the target's path or URI, for the error when it already holds data.
     @param hint (str): how to proceed when the target already holds data.
+    @param only (str | None): the one namespace to copy, else every one.
+    @param shared (bool): refuse only the copied namespaces the target holds, not every one it holds.
     @return (list[dict[str, Any]]): the nodes and edges written per namespace.
     """
     reading = _read_apart(source) if isinstance(source, str) else _read_store(source)
     async with reading as (names, skipped, export), SelfGraph(store=target) as writer:
+        if only is not None:
+            if only not in names and only not in skipped:
+                raise ValidationError(
+                    f"the graph to migrate has no namespace {only!r}; it holds {', '.join(map(repr, names)) or 'none'}",
+                    field="namespace",
+                )
+            names, skipped = [ns for ns in names if ns == only], [ns for ns in skipped if ns == only]
         for ns in skipped:
             print(f"note: namespace {ns!r} holds only deletion records, so migrate skips it", file=sys.stderr)
-        held = {info.namespace for info in await writer.namespaces()}
+        held = {info.namespace for info in await writer.namespaces() if not shared or info.namespace in names}
         held.update([ns for ns in names if await holds_rows(target, ns)])
         if held:
             raise ValidationError(
@@ -995,6 +1018,8 @@ async def migrate_graph(
     target: str | None = None,
     start: bool | str | None = None,
     to_store: str | None = None,
+    into: GraphSettings | None = None,
+    only: str | None = None,
 ) -> dict[str, Any]:
     """Copy every namespace of a Kuzu or SQLite file, history included, into this project's HydraDB node or a new file.
 
@@ -1004,6 +1029,9 @@ async def migrate_graph(
         the LadybugDB file with to_store ladybug (default this project's).
     @param start (bool | str | None): the start_local setting: start the project's node when none runs.
     @param to_store (str | None): ladybug to copy into a LadybugDB file, else None.
+    @param into (GraphSettings | None): the store settings to copy into instead, its namespaces kept apart from the
+        target's others; no migrated marker is written.
+    @param only (str | None): with into, the one namespace to copy, else every one.
     @return (dict[str, Any]): the source path, the target path or URI, and the nodes and edges written per namespace.
     """
     from .stores._local import LocalHydraDBStore
@@ -1011,6 +1039,13 @@ async def migrate_graph(
     from .stores.ladybug import LadybugStore
     from .stores.sqlite import SQLiteStore
 
+    if into is not None and (target is not None or to_store is not None):
+        flag = "--to" if target is not None else "--to-store"
+        raise ValidationError(
+            f"cannot pass both --store and {flag} to migrate; --store copies into the store it names and {flag} "
+            "into a file, so drop one",
+            field="store",
+        )
     if source is None:
         source = _default_store_path("sqlite")
         source = source if os.path.exists(source) else _kuzu_file()
@@ -1020,8 +1055,27 @@ async def migrate_graph(
             f"there is no Kuzu or SQLite graph at {source!r}; pass --from with its path", field="from"
         )
     sqlite = _is_sqlite(source)
+    if into is not None:
+        into = check_settings(replace(into, namespace=only or into.namespace))
+        kind = store_kind(into)
+        path = into.uri or (_kuzu_file() if kind == "kuzu" else _default_store_path(kind))
+        to = os.path.abspath(os.path.expanduser(path)) if kind in _FILE_STORES else ""
+        if to and os.path.realpath(to) == os.path.realpath(source):
+            raise ValidationError(
+                f"cannot migrate {source!r} into itself; pass --uri with another store, or --from with the file "
+                "to copy",
+                field="uri",
+            )
+        reader: GraphStore | str = SQLiteStore(source) if sqlite else source if kind == "ladybug" else KuzuStore(source)
+        store = _build_store(into)
+        to = to or (mask_uri(into.uri) if into.uri else f"bolt://127.0.0.1:{getattr(store, 'port', '')}")
+        hint = (
+            "drop each there with selfgraph drop-namespace --yes and the same --store and --namespace, or copy into "
+            "another store"
+        )
+        return {"from": source, "to": to, "namespaces": await _copy_graph(reader, store, to, hint, only, shared=True)}
     if to_store == "ladybug":
-        reader: GraphStore | str = SQLiteStore(source) if sqlite else source
+        reader = SQLiteStore(source) if sqlite else source
         open_target, sidecars = LadybugStore, ("", ".wal")
         target = target or _default_store_path("ladybug")
     else:

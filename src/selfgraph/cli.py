@@ -1412,8 +1412,8 @@ def build_parser() -> argparse.ArgumentParser:
     dn.set_defaults(func=_drop_namespace)
     mg = sub.add_parser(
         "migrate",
-        help="copy every namespace of a Kuzu or SQLite graph file, history included, into this project's HydraDB "
-        "node; ignores the store settings",
+        help="copy every namespace of a Kuzu or SQLite graph file, history included, into the store --store names "
+        "(only --namespace when given), else this project's HydraDB node",
     )
     mg.add_argument(
         "--from",
@@ -1436,7 +1436,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mg.set_defaults(
         func=lambda g, a: migrate_graph(
-            a.source, a.target, settings_from_env(start_local=a.start_local).start_local, a.to_store
+            a.source,
+            a.target,
+            a.settings.start_local,
+            a.to_store,
+            a.settings if a.settings.store else None,
+            a.only_namespace,
         )
     )
     ca = sub.add_parser(
@@ -2546,6 +2551,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     flags = {key: getattr(args, key, None) for key in SETTING_KEYS}
     settings = settings_from_env(**flags)
+    args.settings, args.only_namespace = settings, flags["namespace"] or os.environ.get("SELFGRAPH_NAMESPACE")
     args.store, args.namespace = resolved_kind(settings), settings.namespace
     ignored = ignored_settings(settings) if args.command not in ("version", "migrate") else []
     for key in ignored:

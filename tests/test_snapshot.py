@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 
 import pytest
 from helpers import WORKS_AT_SPEC, cli, fresh_graph, instant, run, utc, works_at
@@ -421,6 +422,81 @@ def test_migrate_refuses_a_node_namespace_holding_only_deletion_records(capsys, 
         "each with selfgraph --store hydradb --namespace NAME drop-namespace --yes, or pass --to with a new SQLite file"
     )
     assert _held(node, ["a"]) == ["a"] and not os.path.exists(marker)
+
+
+def test_migrate_copies_into_the_store_the_settings_name_and_only_the_given_namespace(capsys, monkeypatch, tmp_path):
+    source, node, marker = _sqlite_node(monkeypatch, tmp_path)
+    for ns in ("a", "b", "c"):
+        _fill(source, ns)
+    server = str(tmp_path / "server.sqlite")
+    _fill(server, "keep")
+    store = ["--store", "sqlite", "--uri", server]
+    real = SelfGraph.import_snapshot
+
+    async def interrupted(self, rows):
+        written = await real(self, rows)
+        if self.namespace == "b":
+            raise KeyboardInterrupt
+        return written
+
+    monkeypatch.setattr(SelfGraph, "import_snapshot", interrupted)
+    assert main([*store, "migrate", "--from", source]) == 130
+    assert _held(server, ["a", "b", "c", "keep"]) == ["keep"]
+    monkeypatch.setattr(SelfGraph, "import_snapshot", real)
+    capsys.readouterr()
+    assert main([*store, "--namespace", "b", "migrate", "--from", source]) == 0
+    copied = json.loads(capsys.readouterr().out)
+    assert (copied["to"], [n["namespace"] for n in copied["namespaces"]]) == (server, ["b"])
+    assert main([*store, "--namespace", "b", "migrate", "--from", source]) == 2
+    assert f"cannot migrate into {server!r}: it already holds data in 'b'; drop each there" in capsys.readouterr().err
+    monkeypatch.setenv("SELFGRAPH_STORE", "sqlite")
+    monkeypatch.setenv("SELFGRAPH_NAMESPACE", "zz")
+    assert main(["--uri", server, "migrate", "--from", source]) == 2
+    assert "the graph to migrate has no namespace 'zz'; it holds 'a', 'b', 'c'" in capsys.readouterr().err
+    assert main(["--uri", server, "--namespace", "a", "migrate", "--from", source]) == 0
+    assert _held(server, ["a", "b", "c", "keep"]) == ["a", "b", "keep"]
+    assert not os.path.exists(node) and not os.path.exists(marker)
+    capsys.readouterr()
+    assert main(["migrate", "--from", source, "--to", str(tmp_path / "x.sqlite")]) == 2
+    assert capsys.readouterr().err.startswith(
+        "error[invalid_argument]: cannot pass both --store and --to to migrate; --store copies into the store it "
+        "names and --to into a file, so drop one"
+    )
+
+
+def test_migrate_refuses_to_copy_the_store_file_into_itself(capsys, monkeypatch, tmp_path):
+    source, node, marker = _sqlite_node(monkeypatch, tmp_path)
+    _fill(source, "default")
+    before = (sorted(os.listdir(os.path.dirname(source))), Path(source).read_bytes())
+    os.symlink(source, tmp_path / "app" / "link.sqlite")
+    monkeypatch.setenv("SELFGRAPH_STORE", "sqlite")
+    home = "~" + source.removeprefix(str(tmp_path))
+    for args in (["migrate"], ["--uri", "link.sqlite", "migrate", "--from", home]):
+        capsys.readouterr()
+        assert main(args) == 2
+        err = capsys.readouterr().err
+        assert err.startswith(
+            f"error[invalid_argument]: cannot migrate {source!r} into itself; pass --uri with another store, or "
+            "--from with the file to copy"
+        )
+        assert "field: uri" in err
+    assert (sorted(os.listdir(os.path.dirname(source))), Path(source).read_bytes()) == before
+    assert _held(source, ["default"]) == ["default"] and not os.path.exists(node) and not os.path.exists(marker)
+
+
+def test_migrate_reads_one_later_namespace_of_a_kuzu_file_read_in_a_child_process(capsys, tmp_path):
+    from selfgraph import KuzuStore
+    from selfgraph.runtime import _copy_graph
+
+    pytest.importorskip("kuzu")
+    kuzu, target = str(tmp_path / "graph.kuzu"), str(tmp_path / "graph.sqlite")
+    for ns, entities in (("one", ENTITIES[:1]), ("two", ENTITIES)):
+        g = SelfGraph(store=KuzuStore(kuzu), namespace=ns)
+        run(g.insert.facts({"entities": entities}))
+        run(g.close())
+    copied = run(_copy_graph(kuzu, SQLiteStore(target), target, "", "two", shared=True))
+    assert [(n["namespace"], n["nodes"]) for n in copied] == [("two", 2)]
+    assert _held(target, ["one", "two"]) == ["two"]
 
 
 def test_migrate_copies_a_kuzu_graph_with_its_history_into_a_new_sqlite_file(capsys, monkeypatch, tmp_path):

@@ -259,6 +259,35 @@ Both SDKs do the same. Then either:
   With no URI and no project `.kuzu` file, `--store kuzu` opens
   `~/.selfgraph/default.kuzu` when it exists, with a warning that names it.
 
+## Moving to a server store
+
+To move a Kuzu or SQLite graph into a server store such as Neo4j, history
+included, name the store in the settings when you run `migrate`:
+
+```bash
+selfgraph --store neo4j --uri bolt://localhost:7687 --auth neo4j:secret migrate --from old.sqlite
+```
+
+It copies every namespace of the file into that store, or with `--namespace`
+(or `SELFGRAPH_NAMESPACE`) only that one, under the same name. It refuses when
+the store already holds data in a namespace it would copy, naming those
+namespaces, and leaves the store's other namespaces alone. A copy that fails or
+is stopped with Ctrl-C drops the namespaces it wrote. It writes no `migrated`
+mark, since the default store is unchanged; keep passing the store settings to
+use the copy. `--to` and `--to-store` cannot be combined with a store setting.
+A store file that is the source file itself, such as `SELFGRAPH_STORE=sqlite`
+with no `--uri`, is refused with `invalid_argument` on `field: uri` before it
+is opened. Both SDKs' CLIs do the same.
+
+The [snapshot](retrieval.md#snapshot-backup-and-restore) route copies one
+namespace at a time and also works between any two stores, but an import that
+fails leaves what it wrote:
+
+```bash
+selfgraph --store sqlite --uri old.sqlite --namespace team export snapshot team.jsonl
+selfgraph --store neo4j --uri bolt://localhost:7687 --auth neo4j:secret --namespace team import snapshot team.jsonl
+```
+
 ## Store options
 
 **Bolt stores** take `auth` as any of:
