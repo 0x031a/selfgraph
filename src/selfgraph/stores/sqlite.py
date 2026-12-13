@@ -645,19 +645,19 @@ class SQLiteStore(AutoCommitStore):
                     inserts.append((ns, sid, type, from_id, to_id, isc, rev, doc))
                     if sid is not None and rev is not None:
                         seen.add(key)
-            if updates:
-                self._sqlite(
-                    self._conn.executemany,
-                    "UPDATE edges SET etype = ?, is_current = ?, doc = ? "
-                    "WHERE ns = ? AND sid = ? AND revision = ? AND from_id = ? AND to_id = ?",
-                    updates,
-                )
             if inserts:
                 self._sqlite(
                     self._conn.executemany,
                     "INSERT INTO edges(ns, sid, etype, from_id, to_id, is_current, revision, doc) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     inserts,
+                )
+            if updates:
+                self._sqlite(
+                    self._conn.executemany,
+                    "UPDATE edges SET etype = ?, is_current = ?, doc = ? "
+                    "WHERE ns = ? AND sid = ? AND revision = ? AND from_id = ? AND to_id = ?",
+                    updates,
                 )
 
     async def remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None:
