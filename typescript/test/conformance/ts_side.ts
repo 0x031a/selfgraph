@@ -128,7 +128,7 @@ import {
   RelationInput,
 } from "../../src/models.js";
 import { storedSchema, storeSchema } from "../../src/ops.js";
-import { dumps } from "../../src/output.js";
+import { dumps, summary } from "../../src/output.js";
 import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "../../src/protocols.js";
 import { tokenList, tokens } from "../../src/retrieval.js";
 import {
@@ -4857,6 +4857,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.diagrams = await diagrams(graph);
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.citations = await citations(graph);
+  out.text_summaries = await textSummaries(graph);
   out.entity_lookup = await entityLookup(graph);
   const migrated = new SelfGraph(graph.store, { namespace: `${graph.namespace}_attr` });
   await migrated.entities.create("A", "Person", { properties: { old: [null, false, 0] } });
@@ -5614,6 +5615,28 @@ async function citations(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.checkCitations("x", { evidence: [] })),
     ],
   });
+}
+
+/** Render real insert, search, list, and preference results as the CLI's text summaries, verbose and quiet. */
+async function textSummaries(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_text` });
+  const facts = {
+    entities: [
+      { type: "Person", name: "Zoë" },
+      { type: "City", name: "Århus" },
+    ],
+    relations: [{ from_entity: "person:zoë", type: "LIVES_IN", to_entity: "city:århus" }],
+  };
+  const results: unknown[] = [
+    await g.insert.facts(facts, { source_id: "s" }),
+    await g.insert.facts(facts, { source_id: "s" }),
+  ];
+  results.push(
+    await g.search("Zoë"),
+    await g.entities.list(),
+    await g.preferences.create("person:zoë", "home", "city:århus"),
+  );
+  return results.map((r) => [summary(toJsonable(r), { verbose: 1 }), summary(toJsonable(r), { quiet: true })]);
 }
 
 /**

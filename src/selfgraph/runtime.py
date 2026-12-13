@@ -200,7 +200,7 @@ class GraphSettings:
 
 
 SETTING_KEYS = tuple(f.name for f in fields(GraphSettings))
-_ENV_KEYS = (*SETTING_KEYS, "mcp_token", "mcp_allowed_hosts", "maintenance_every", "maintenance_prune")
+_ENV_KEYS = (*SETTING_KEYS, "mcp_token", "mcp_allowed_hosts", "maintenance_every", "maintenance_prune", "output")
 _KEY_SETTINGS = ("llm_api_key", "llm_api_key_env")
 
 

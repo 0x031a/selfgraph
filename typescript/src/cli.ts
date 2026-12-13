@@ -83,7 +83,7 @@ import {
 } from "./models.js";
 import { fromNeo4jOntology, toNeo4jOntology } from "./neo4jSchema.js";
 import { DECISION_CLEARABLE, missingEntity, PREFERENCE_CLEARABLE, requireChanges, VALID_MODES } from "./ops.js";
-import { dumps, toJsonable } from "./output.js";
+import { COLORS, colorOn, dumps, OUTPUTS, outputMode, paint, summary, toJsonable } from "./output.js";
 import type { GraphStore } from "./protocols.js";
 import { RESOLVER_MODES, type ResolverMode } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT, type GetOptions } from "./resources/common.js";
@@ -244,6 +244,10 @@ type GlobalOptions = {
   maxTier?: string;
   redact?: string;
   startLocal?: boolean;
+  output?: string;
+  color?: string;
+  quiet?: true;
+  verbose?: number | true;
 };
 
 const collect = (value: string, prev: string[] = []): string[] => [...prev, value];
@@ -482,7 +486,7 @@ function checked<T>(result: T, passed: boolean): T {
 const flag = (key: string) => key.replace(/_(\w)/g, (_, c: string) => c.toUpperCase());
 
 function settingsOf(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettings {
-  const o: Record<string, string | boolean | undefined> = cmd.optsWithGlobals();
+  const o: Record<string, string | number | boolean | undefined> = cmd.optsWithGlobals();
   const settings = settingsFromEnv(Object.fromEntries(SETTING_KEYS.map((key) => [key, o[flag(key)]])));
   lastSettings = settings;
   return settings;
@@ -667,6 +671,21 @@ async function exportObsidian(g: SelfGraph, directory: string, force: boolean) {
   };
 }
 
+/** Print a command's result: its JSON, or in text mode its summary, falling back to JSON when it has none. */
+function printResult(cmd: { optsWithGlobals(): GlobalOptions }, result: unknown, started: number): Promise<void> {
+  const o = cmd.optsWithGlobals();
+  if (result instanceof Text) return writeOut(`${result.text}\n`);
+  if (outputMode(o.output, process.env.SELFGRAPH_OUTPUT, process.stdout.isTTY === true) !== "text") {
+    return writeOut(`${dumps(result)}\n`);
+  }
+  const verbose = Number(o.verbose ?? 0);
+  const quiet = o.quiet === true;
+  const color = colorOn(o.color, process.env, process.stdout.isTTY === true);
+  let text = summary(toJsonable(result), { verbose, quiet, color }) ?? dumps(result);
+  if (verbose && !quiet) text += `\ntook ${((performance.now() - started) / 1000).toFixed(2)}s`;
+  return text ? writeOut(`${text}\n`) : Promise.resolve();
+}
+
 /**
  * Open the graph from the command's settings, run one call, print its JSON, and close the graph.
  *
@@ -676,8 +695,8 @@ async function exportObsidian(g: SelfGraph, directory: string, force: boolean) {
 async function emit(cmd: { optsWithGlobals(): GlobalOptions }, call: (graph: SelfGraph) => Promise<unknown>) {
   const graph = SelfGraph.connect(connectSettings(cmd));
   try {
-    const result = await call(graph);
-    await writeOut(`${result instanceof Text ? result.text : dumps(result)}\n`);
+    const started = performance.now();
+    await printResult(cmd, await call(graph), started);
   } finally {
     await graph.close();
   }
@@ -1864,6 +1883,23 @@ export function buildParser(): Command<[], GlobalOptions> {
       "mask private blocks and secrets in inserted text before it is stored or sent to the LLM: true (default), false, or a JSON list of extra regular expressions",
     )
     .option("--start-local", "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL)")
+    .addOption(
+      new Option("--output <mode>", "auto: text on a terminal, else JSON (default $SELFGRAPH_OUTPUT, else auto)")
+        .choices(OUTPUTS)
+        .argParser(choiceArg("--output", OUTPUTS)),
+    )
+    .addOption(
+      new Option("--color <when>", "color text and errors (default auto, honouring NO_COLOR, FORCE_COLOR)")
+        .choices(COLORS)
+        .argParser(choiceArg("--color", COLORS)),
+    )
+    .option("-q, --quiet", "print only ids, or nothing, on success; keep errors")
+    .option(
+      "-v, --verbose",
+      "add warnings, tiers, and timings to text; -vv adds debug logs",
+      (_v: string, n: number) => n + 1,
+      0,
+    )
     .hook("preAction", (_program, action) => {
       const misspelt = misspeltEnv(settingsOf(action).llm_api_key_env);
       if (action.name() === "drop-namespace" && misspelt.length > 0) {
@@ -1875,6 +1911,9 @@ export function buildParser(): Command<[], GlobalOptions> {
       }
       for (const [name, meant] of misspelt) process.stderr.write(`warning: ${misspeltEnvText(name, meant)}\n`);
       if (action.name() !== "migrate") checkedSettings.set(action, checkSettings(settingsOf(action)));
+      const o: GlobalOptions = action.optsWithGlobals();
+      outputMode(o.output, process.env.SELFGRAPH_OUTPUT, process.stdout.isTTY === true);
+      if (o.quiet) setLogger(null);
     });
 
   program
@@ -1890,7 +1929,7 @@ export function buildParser(): Command<[], GlobalOptions> {
   program
     .command("version")
     .description("print the installed version")
-    .action(() => writeOut(`${dumps({ selfgraph: version })}\n`));
+    .action((_o, cmd) => printResult(cmd, { selfgraph: version }, performance.now()));
   program
     .command("mcp")
     .description("run the MCP server over stdio or streamable HTTP; it honours the global options listed below")
@@ -2073,7 +2112,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description("draft a schema from table metadata JSON, or '-' for stdin")
     .action((path, _o, cmd) => {
       connectSettings(cmd);
-      return writeOut(`${dumps(fromTables(readJson(path) as object[]))}\n`);
+      return printResult(cmd, fromTables(readJson(path) as object[]), performance.now());
     });
   schema
     .command("import <path>")
@@ -2177,11 +2216,12 @@ export function buildParser(): Command<[], GlobalOptions> {
         .argParser(choiceArg("--to-store", MIGRATE_STORES)),
     )
     .action(async (o, cmd) => {
+      const started = performance.now();
       const settings = settingsOf(cmd);
       const start = switchSetting(settings.start_local, "start_local");
       const only = cmd.optsWithGlobals().namespace || process.env.SELFGRAPH_NAMESPACE;
       const into = settings.store ? settings : undefined;
-      await writeOut(`${dumps(await migrateGraph(o.from, o.to, start, o.toStore, into, only))}\n`);
+      await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only), started);
     });
   program
     .command("check-answerable <question...>")
@@ -2411,9 +2451,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description("check an answer's [n] citations against retrieve --numbered evidence; exits 1 when not ok")
     .argument("<ANSWER_FILE>", "the answer text file, or - for stdin")
     .requiredOption("--evidence <file>", "the JSON that retrieve --numbered printed")
-    .action((file, o) => {
+    .action((file, o, cmd) => {
+      const started = performance.now();
       const report = checkCitations(readText(file), readJson(o.evidence));
-      return writeOut(`${dumps(checked(report, report.ok))}\n`);
+      return printResult(cmd, checked(report, report.ok), started);
     });
   program
     .command("search <query...>")
@@ -2725,11 +2766,12 @@ export function buildParser(): Command<[], GlobalOptions> {
  *
  * @param exc (SelfGraphError): the error.
  * @param command (string): the command that failed, such as "selfgraph relation certify".
+ * @param color (boolean): color the first line.
  * @return (string): the lines.
  */
-function errorText(exc: SelfGraphError, command: string): string {
+function errorText(exc: SelfGraphError, command: string, color = false): string {
   return [
-    `error[${exc.code}]: ${surfaceHint(exc.message).trimEnd()}`,
+    `${paint(`error[${exc.code}]`, "error", color)}: ${surfaceHint(exc.message).trimEnd()}`,
     `command: ${command}`,
     ...(exc.field === undefined ? [] : [`field: ${exc.field}`]),
     `hint: ${exc.hint}`,
@@ -3016,14 +3058,15 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     if (exc instanceof CommanderError) {
       return exc.code === "commander.helpDisplayed" || exc.code === "commander.version" || exc.exitCode === 0 ? 0 : 2;
     }
+    const color = colorOn(program.opts().color, process.env, process.stderr.isTTY === true);
     if (exc instanceof SelfGraphError) {
-      process.stderr.write(`${errorText(exc, words.join(" "))}\n`);
+      process.stderr.write(`${errorText(exc, words.join(" "), color)}\n`);
       return exitCodeFor(exc);
     }
     if ((exc as NodeJS.ErrnoException).code === "EPIPE") return 141;
     const settings = lastSettings ?? settingsFromEnv();
     const coded = internalError(exc, settings.uri, settings.llm_base_url);
-    process.stderr.write(`${errorText(coded, words.join(" "))}\n`);
+    process.stderr.write(`${errorText(coded, words.join(" "), color)}\n`);
     return 1;
   } finally {
     setLogger(previous);

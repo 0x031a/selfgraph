@@ -38,6 +38,7 @@ from selfgraph import (
     neighbors_dot,
     neighbors_mermaid,
 )
+from selfgraph._human import summary
 from selfgraph._install import _merge_toml, apply_changes, hook_block, merge_hook, plan_install
 from selfgraph._ops import parse_interval, parse_time, store_schema, stored_schema
 from selfgraph._serde import json_iso
@@ -4130,6 +4131,7 @@ async def write(graph):
     out["diagrams"] = await diagrams(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["citations"] = await citations(graph)
+    out["text_summaries"] = await text_summaries(graph)
     out["entity_lookup"] = await entity_lookup(graph)
     migrated = SelfGraph(graph.store, namespace=graph.namespace + "_attr")
     await migrated.entities.create("A", "Person", properties={"old": [None, False, 0]})
@@ -5800,6 +5802,22 @@ async def citations(graph):
             ],
         }
     )
+
+
+async def text_summaries(graph):
+    """Render real insert, search, list, and preference results as the CLI's text summaries, verbose and quiet."""
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_text")
+    facts = {
+        "entities": [{"type": "Person", "name": "Zoë"}, {"type": "City", "name": "Århus"}],
+        "relations": [{"from_entity": "person:zoë", "type": "LIVES_IN", "to_entity": "city:århus"}],
+    }
+    results = [await g.insert.facts(facts, source_id="s"), await g.insert.facts(facts, source_id="s")]
+    results += [
+        await g.search("Zoë"),
+        await g.entities.list(),
+        await g.preferences.create("person:zoë", "home", "city:århus"),
+    ]
+    return [[summary(to_jsonable(r), verbose=1), summary(to_jsonable(r), quiet=True)] for r in results]
 
 
 async def retrieval_entity_ids(graph):
