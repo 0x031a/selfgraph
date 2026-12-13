@@ -15,6 +15,7 @@ QUICKSTART_BLOCKS = [
     for b in re.findall(r"```python\n(.*?)```", (ROOT / "docs" / "quickstart.md").read_text(encoding="utf-8"), re.S)
     if "SQLiteStore(" in b
 ]
+TUTORIAL = (ROOT / "docs" / "tutorial" / "index.md").read_text(encoding="utf-8")
 
 
 def run_example(path, cwd, *args):
@@ -63,3 +64,21 @@ def test_skill_retrieval_example_runs_without_kuzu(tmp_path):
     done = run_example(ROOT / "skill" / "examples" / "retrieval.py", tmp_path, str(tmp_path / "notes.sqlite"))
     assert done.returncode == 0, done.stderr
     assert "Acme" in done.stdout
+
+
+def test_tutorial_python_steps_print_the_output_the_page_shows(tmp_path):
+    steps = "".join(re.findall(r"```python\n(.*?)```", TUTORIAL, re.S))
+    assert "SelfGraph(" in steps
+    script = tmp_path / "tutorial.py"
+    script.write_text(
+        "import ast, asyncio, sys\n"
+        "code = compile(sys.stdin.read(), 'tutorial', 'exec', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)\n"
+        "asyncio.run(eval(code, {}))\n",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(ROOT / "src"), os.environ.get("PYTHONPATH")]))}
+    done = subprocess.run(
+        [sys.executable, str(script)], input=steps, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == "".join(re.findall(r"```text\n(.*?)```", TUTORIAL, re.S))
