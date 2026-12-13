@@ -72,6 +72,18 @@ def latest(timestamps: Iterable[datetime | None]) -> datetime:
     return max((aware(t) for t in timestamps if t is not None), key=epoch_ms)
 
 
+def fresh_relevance(item: Entity | Relation) -> float | None:
+    """The stored relevance of an entity or relation version, or None when it was written after decay scored it.
+
+    @param item (Entity | Relation): the entity or relation version.
+    @return (float | None): the relevance, or None when unscored or stale.
+    """
+    written = item.updated_at if isinstance(item, Entity) else item.created_at
+    if item.relevance_at is None or epoch_ms(written) > epoch_ms(item.relevance_at):
+        return None
+    return item.relevance
+
+
 def relevance_score(timestamps: Iterable[datetime | None], now: datetime, half_life_days: float, signal: int) -> float:
     """Score how relevant a memory is from its recency and how often it was seen.
 

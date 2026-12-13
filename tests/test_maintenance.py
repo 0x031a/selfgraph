@@ -496,6 +496,27 @@ def test_prune_older_than_keeps_the_endpoints_of_a_newer_relation():
     assert sorted(e.id for e in run(g.entities.list()).items) == ["t:a", "t:b"]
 
 
+def test_prune_min_relevance_keeps_what_was_written_since_decay():
+    g = fresh_graph("mt")
+    t_entities(g, "a", "b", "c", "d")
+    time.sleep(0.01)
+    run(g.maintenance.decay(now=_later(0), half_life_days=1e-9, dry_run=False))
+    time.sleep(0.01)
+    run(g.insert.facts({"entities": [{"name": "A", "type": "T"}]}, source_id="again"))
+    fresh = run(g.relations.create("t:b", "KNOWS", "t:c"))
+    assert run(g.entities.get("t:a")).relevance is not None
+    plan = run(g.maintenance.prune(min_relevance=0.5))
+    assert (plan.entity_ids, plan.relation_ids) == (["t:d"], [])
+    done = run(g.maintenance.prune(min_relevance=0.5, dry_run=False))
+    assert (done.entity_ids, done.relation_ids) == (["t:d"], [])
+    assert run(g.relations.get(fresh.id)) is not None
+    assert sorted(e.id for e in run(g.entities.list()).items) == ["t:a", "t:b", "t:c"]
+    time.sleep(0.01)
+    run(g.maintenance.decay(now=_later(0), half_life_days=1e-9, dry_run=False))
+    again = run(g.maintenance.prune(min_relevance=0.5))
+    assert (again.entity_ids, again.relation_ids) == (["t:a", "t:b", "t:c"], [fresh.id])
+
+
 def _unseen_by_the_scan(monkeypatch):
     real, calls = _m.versions_touching, []
 
