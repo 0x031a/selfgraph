@@ -3381,6 +3381,28 @@ async def preference_delete_counts(graph):
     return out
 
 
+async def deleted_relation_history(graph):
+    """Create, revise, and delete a relation, then read the versions its tombstone keeps and what a diff lists.
+
+    @param graph (SelfGraph): the graph whose store hosts the isolated case.
+    @return (dict): the kept versions, and the diff's added, revised, and deleted relations.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_deleted_history")
+    await g.entities.create("Ann", "Person")
+    await g.entities.create("Bo", "Person")
+    rel = await g.relations.create("person:ann", "KNOWS", "person:bo", properties={"how": "work"})
+    await g.relations.update(rel.id, set_properties={"since": "2019"}, remove_properties=["how"])
+    await g.relations.delete(rel.id)
+    [tombstone] = await g.store.match_nodes(g.namespace, "Tombstone")
+    d = await g.diff("1900-01-01", "2100-01-01")
+    return {
+        "versions": json.loads(tombstone["versions_json"]),
+        "added": [[r.id, r.revision, r.properties] for r in d.relations_added],
+        "revised": [[r.id, r.revision, r.properties] for r in d.relations_revised],
+        "deleted": [[t.id, t.from_entity, t.type, t.to_entity] for t in d.relations_deleted],
+    }
+
+
 async def repeated_id_replays(graph):
     """Replay one insert whose inputs repeat a relation id and a preference id, and read every version after each run.
 
@@ -4419,6 +4441,7 @@ async def write(graph):
         "relation": len((await graph.relations.get(large_rel.id)).properties["blob"]),
     }
     out["preference_delete_counts"] = await preference_delete_counts(graph)
+    out["deleted_relation_history"] = await deleted_relation_history(graph)
     out["repeated_id_replays"] = await repeated_id_replays(graph)
     out["rows_folded"] = await rows_folded(graph)
     out["placeholders"] = await placeholders(graph)

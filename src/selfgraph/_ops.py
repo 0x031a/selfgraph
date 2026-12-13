@@ -2333,8 +2333,9 @@ async def bury(
     entities: Iterable[dict],
     relations: Iterable[dict],
     deleted_at: datetime | None = None,
+    history: Iterable[dict] = (),
 ) -> None:
-    """Write a tombstone for each deleted entity and relation, so a diff reports the delete.
+    """Write a tombstone for each deleted entity and relation, a relation's carrying its versions so a diff keeps them.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -2342,20 +2343,26 @@ async def bury(
     @param entities (Iterable[dict]): the deleted entity nodes.
     @param relations (Iterable[dict]): one edge row of each deleted relation.
     @param deleted_at (datetime | None): the delete time, shared with the restores it causes, or None for now.
+    @param history (Iterable[dict]): every deleted version of those relations, in any order and possibly repeated.
     @return (None): nothing.
     """
     at = to_iso(deleted_at or now())
+    versions: dict[str, dict[int, dict]] = {}
+    for edge in history:
+        props = {k: v for k, v in edge["props"].items() if k != "ns"}
+        versions.setdefault(props["id"], {})[_revision(edge)] = props
     rows = [{"kind": "entity", "target_id": e["id"], "type": e["type"]} for e in entities]
-    rows += [
-        {
+    for e in relations:
+        row = {
             "kind": "relation",
             "target_id": e["props"]["id"],
             "type": e["type"],
             "from_entity": e["from_id"],
             "to_entity": e["to_id"],
         }
-        for e in relations
-    ]
+        if row["target_id"] in versions:
+            row["versions_json"] = _dumps([v for _, v in sorted(versions[row["target_id"]].items())])
+        rows.append(row)
     nodes = []
     for row in rows:
         tid = _ids.tombstone_id(row["kind"], row["target_id"], at)
@@ -2466,7 +2473,7 @@ async def delete_entities(
         _keep_newest(newest, edge)
     counts["warnings"] = _certified_deleted(newest.values())
     at = now()
-    await bury(runner, ns, cause, stored.values(), newest.values(), at)
+    await bury(runner, ns, cause, stored.values(), newest.values(), at, versions)
     counts["restored_relations"] = await resettle_endpoints(runner, ns, newest.values(), caps, at)
     return counts
 
@@ -2505,7 +2512,7 @@ async def delete_relations(
     newest = [max(versions[rid], key=_revision) for rid in found]
     counts["warnings"] = _certified_deleted(newest)
     at = now()
-    await bury(runner, ns, cause, [], newest, at)
+    await bury(runner, ns, cause, [], newest, at, (e for edges in versions.values() for e in edges))
     counts["restored_relations"] = await resettle_endpoints(runner, ns, newest, caps, at)
     return counts
 

@@ -916,6 +916,14 @@ deleted entity and relation, including the relations an entity delete takes with
 it. A deleted relation is listed once, not once per version. Tombstones are kept,
 so an id deleted, recreated, and deleted again has one per delete.
 
+A relation's tombstone keeps every version the delete removed, so a diff still
+lists the deleted relation's earlier adds, revisions, retirements, and
+certifications in the windows that hold them, followed by the delete. This holds
+for `relations.delete`, entity deletes, and prunes. `dedupe_relations` keeps no
+versions of a duplicate, whose facts live on in the relation it was folded into.
+So deleting a relation does not erase its text or properties: they stay on the
+tombstone until [`drop_namespace`](#dropping-a-namespace) deletes the namespace.
+
 ### One entity
 
 `entity="service:auth"` keeps only the changes that involve that entity, for
@@ -994,9 +1002,9 @@ the others by id.
 
 This scans the namespace's stored records, not an isolated snapshot or an audit
 log. Entity edits and event time corrections are not visible. The result includes
-`limitations: ["Entity edits are not visible.", "Event time corrections are not visible."]`. A delete is listed as a
-tombstone, but the deleted record and overwritten retirement history cannot be
-recovered. A delete-triggered restoration is visible as a new relation revision.
+`limitations: ["Entity edits are not visible.", "Event time corrections are not visible."]`. A deleted entity is listed only as a
+tombstone, so its record cannot be recovered, and overwritten retirement history
+is not kept. A delete-triggered restoration is visible as a new relation revision.
 Deleted preferences and decisions are not listed.
 Returned records reflect their stored values, not their historical values.
 TypeScript uses `await graph.diff(since, until, { entity })`. Both SDKs return the same fields.
