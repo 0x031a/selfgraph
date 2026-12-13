@@ -584,25 +584,31 @@ class SQLiteStore(AutoCommitStore):
             require_keys(props)
         await self._off(self._write_edges, ns, from_label, to_label, rows)
 
+    def _existing_nodes(self, ns: str, label: str, ids: list[str]) -> set[str]:
+        """Return which of the given ids exist as nodes with this label, in batches of one query each.
+
+        @param ns (str): namespace.
+        @param label (str): node label.
+        @param ids (list[str]): candidate node ids.
+        @return (set[str]): the ids that exist.
+        """
+        found: set[str] = set()
+        unique = list(dict.fromkeys(ids))
+        for i in range(0, len(unique), _BATCH):
+            batch = unique[i : i + _BATCH]
+            found.update(
+                r["id"]
+                for r in self._fetch(
+                    f"SELECT id FROM nodes WHERE ns = ? AND label = ? AND id IN ({_marks(batch)})",
+                    [ns, label, *batch],
+                )
+            )
+        return found
+
     def _write_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None:
         with self._atomic():
-
-            def existing(label: str, ids: list[str]) -> set[str]:
-                found: set[str] = set()
-                unique = list(dict.fromkeys(ids))
-                for i in range(0, len(unique), _BATCH):
-                    batch = unique[i : i + _BATCH]
-                    found.update(
-                        r["id"]
-                        for r in self._fetch(
-                            f"SELECT id FROM nodes WHERE ns = ? AND label = ? AND id IN ({_marks(batch)})",
-                            [ns, label, *batch],
-                        )
-                    )
-                return found
-
-            from_ok = existing(from_label, [from_id for _, from_id, _, _ in rows])
-            to_ok = existing(to_label, [to_id for _, _, to_id, _ in rows])
+            from_ok = self._existing_nodes(ns, from_label, [from_id for _, from_id, _, _ in rows])
+            to_ok = self._existing_nodes(ns, to_label, [to_id for _, _, to_id, _ in rows])
             versioned = {
                 (props.get("id"), props.get("revision"), from_id, to_id)
                 for _, from_id, to_id, props in rows
