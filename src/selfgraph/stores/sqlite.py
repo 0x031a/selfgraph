@@ -8,6 +8,7 @@ import random
 import re
 import sqlite3
 import time
+import weakref
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
@@ -21,6 +22,8 @@ from ._cypher import AutoCommitStore, require_keys
 from ._docrows import docs, edge_row, first_doc, merged_current_edge
 
 __all__ = ["SQLiteStore"]
+
+_LIVE: weakref.WeakSet[SQLiteStore] = weakref.WeakSet()
 
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS nodes(ns TEXT NOT NULL, id TEXT NOT NULL, label TEXT NOT NULL, doc TEXT NOT NULL, "
@@ -152,6 +155,8 @@ class SQLiteStore(AutoCommitStore):
     query_labels = ()
     isolates_processes = True
     waits_for_writers = True
+    _worker: ThreadPoolExecutor | None = None
+    _conn: Any = None
 
     def __init__(self, path: str = "selfgraph.sqlite", *, read_only: bool = False) -> None:
         """Open a SQLite store on a file path, or ":memory:" for a database that lives only in this store.
@@ -167,19 +172,39 @@ class SQLiteStore(AutoCommitStore):
                 field="uri",
             )
         path = os.path.expanduser(path) or ":memory:"
-        read_only = read_only and path != ":memory:"
-        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="selfgraph-sqlite")
-        try:
-            if path != ":memory:":
-                path = os.path.abspath(path)
-                if not read_only:
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-            self._conn = self._worker.submit(_connect, path, read_only).result()
-        except (OSError, sqlite3.Error) as exc:
-            self._worker.shutdown(wait=False)
-            raise StoreError(f"could not open SQLite database {path!r}", code="store_unreachable") from exc
-        self.path = path
+        self._read_only = read_only and path != ":memory:"
+        self.path = path if path == ":memory:" else os.path.abspath(path)
         self._indexed: frozenset[str] = frozenset()
+        self._pool()
+        _LIVE.add(self)
+
+    def _pool(self) -> ThreadPoolExecutor:
+        """Return the store's one worker thread, starting it and opening the connection on it when there is none.
+
+        @return (ThreadPoolExecutor): the worker.
+        """
+        if self._worker is None:
+            worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="selfgraph-sqlite")
+            try:
+                if self._conn is None:
+                    if self.path != ":memory:" and not self._read_only:
+                        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                    self._conn = worker.submit(_connect, self.path, self._read_only).result()
+            except (OSError, sqlite3.Error) as exc:
+                worker.shutdown(wait=False)
+                raise StoreError(f"could not open SQLite database {self.path!r}", code="store_unreachable") from exc
+            self._worker = worker
+        return self._worker
+
+    def _after_fork(self) -> None:
+        """Drop the worker thread and write queue a fork left behind, and a file's connection, which the child reopens.
+
+        @return (None): nothing.
+        """
+        self._worker = None
+        self.__dict__.pop("_write_lock", None)
+        if self.path != ":memory:":
+            self._conn = None
 
     async def _off(self, fn: Callable[..., Any], *args: Any) -> Any:
         """Run SQLite work on this store's one worker thread, so a long write never blocks the event loop.
@@ -189,7 +214,7 @@ class SQLiteStore(AutoCommitStore):
         @return (Any): its result.
         """
         self._require_open()
-        return await asyncio.get_running_loop().run_in_executor(self._worker, partial(fn, *args))
+        return await asyncio.get_running_loop().run_in_executor(self._pool(), partial(fn, *args))
 
     async def _settle(self, fn: Callable[..., Any], *args: Any, undo: Callable[[], Any] | None = None) -> Any:
         """Run SQLite work on the worker so a cancel cannot drop it, undoing it if a cancel came after it returned True.
@@ -200,7 +225,7 @@ class SQLiteStore(AutoCommitStore):
         @return (Any): its result.
         """
         self._require_open()
-        work = asyncio.get_running_loop().run_in_executor(self._worker, partial(fn, *args))
+        work = asyncio.get_running_loop().run_in_executor(self._pool(), partial(fn, *args))
         try:
             return await asyncio.shield(work)
         except asyncio.CancelledError:
@@ -340,9 +365,19 @@ class SQLiteStore(AutoCommitStore):
         await self._off(self._create_schema)
 
     async def close(self) -> None:
-        if not self._closed:
-            await self._off(self._conn.close)
-            self._closed = True
+        """Close the connection on the worker, or directly once interpreter shutdown has stopped the worker.
+
+        @return (None): nothing.
+        """
+        if self._closed:
+            return
+        if self._conn is not None:
+            try:
+                await self._off(self._conn.close)
+            except RuntimeError:
+                self._conn.close()
+        self._closed = True
+        if self._worker is not None:
             self._worker.shutdown(wait=False)
 
     async def get_node(self, ns: str, label: str, id: str) -> dict | None:
@@ -736,3 +771,16 @@ class SQLiteStore(AutoCommitStore):
         await self._write(
             "DELETE FROM edges WHERE ns = ? AND etype = ? AND (from_id = ? OR to_id = ?)", (ns, type, id, id)
         )
+
+
+def _reset_after_fork() -> None:
+    """Give every open store in a forked child its own worker thread and connection.
+
+    @return (None): nothing.
+    """
+    for store in list(_LIVE):
+        store._after_fork()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)

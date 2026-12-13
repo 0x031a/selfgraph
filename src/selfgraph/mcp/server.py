@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import secrets
+import signal
 import sys
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
@@ -109,6 +110,7 @@ _WORD_OR_NUMBER = re.compile(
 _READ_OPENERS = re.compile(r"(MATCH|OPTIONAL|WITH|UNWIND|RETURN|EXPLAIN|PROFILE)\b", re.IGNORECASE)
 _LEADING_BLANK = re.compile(r"^[\s\x00]+")
 _MIN_TOKEN = 16
+_CLOSE_GRACE = 5.0
 
 
 def _mask_cypher_names(query: str) -> str:
@@ -2012,6 +2014,31 @@ async def _maintained(serve: Callable[[], Awaitable[Any]], schedule: tuple[float
             await asyncio.wait([task])
 
 
+async def _until_interrupted(serve: Callable[[], Awaitable[Any]]) -> None:
+    """Serve until the transport stops, or until SIGINT closes the graph and exits with status 130.
+
+    @param serve (Callable[[], Awaitable[Any]]): starts the transport and returns when it stops.
+    @return (None): nothing.
+    """
+    loop = asyncio.get_running_loop()
+    interrupted = loop.create_future()
+    try:
+        loop.add_signal_handler(signal.SIGINT, lambda: interrupted.done() or interrupted.set_result(None))
+    except (NotImplementedError, RuntimeError, ValueError):
+        await serve()
+        return
+    serving = asyncio.ensure_future(serve())
+    await asyncio.wait([serving, interrupted], return_when=asyncio.FIRST_COMPLETED)
+    loop.remove_signal_handler(signal.SIGINT)
+    if serving.done():
+        serving.result()
+        return
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(close(), _CLOSE_GRACE)
+    sys.stderr.flush()
+    os._exit(130)
+
+
 def run_stdio(
     settings: GraphSettings | None = None,
     *,
@@ -2029,7 +2056,7 @@ def run_stdio(
     checked = check_settings(settings or settings_from_env())
     schedule = _schedule(checked, maintenance_every, maintenance_prune)
     asyncio.run(configure(checked))
-    asyncio.run(_maintained(build_server().run_stdio_async, schedule))
+    asyncio.run(_until_interrupted(functools.partial(_maintained, build_server().run_stdio_async, schedule)))
 
 
 def _is_loopback(name: str | None) -> bool:
