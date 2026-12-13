@@ -2,11 +2,12 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { errorMessage, maskUri, STORE_KUZU_HINT, StoreError, splitScheme, TransientError } from "../errors.js";
-import { pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
+import { comparePy, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
 import { L_ENTITY } from "../labels.js";
 import type { CypherResult, CypherRow } from "../models.js";
 import {
+  type AnswerVocabulary,
   type CountEdgesOptions,
   DEFAULT_MATCH_LIMIT,
   type EdgeRow,
@@ -19,6 +20,7 @@ import {
   type Props,
   type UpsertNodeOptions,
 } from "../protocols.js";
+import { answerKeys } from "../retrieval.js";
 import {
   AutoCommitStore,
   entityKeys,
@@ -47,6 +49,36 @@ const KEY_SCHEMA = [
   "CREATE TRIGGER IF NOT EXISTS nodes_drop_keys AFTER DELETE ON nodes " +
     "BEGIN DELETE FROM entity_keys WHERE ns = old.ns AND id = old.id; END",
 ];
+const dirty = (row: string): string =>
+  `INSERT INTO entity_terms_dirty(ns, id) SELECT ${row}.ns, ${row}.id WHERE NOT EXISTS ` +
+  `(SELECT 1 FROM entity_terms_dirty WHERE ns = ${row}.ns AND id = ${row}.id);`;
+const TERMS = [
+  "DROP TABLE IF EXISTS entity_terms",
+  "DROP TABLE IF EXISTS entity_terms_dirty",
+  "DROP TRIGGER IF EXISTS entity_terms_insert",
+  "DROP TRIGGER IF EXISTS entity_terms_update",
+  "DROP TRIGGER IF EXISTS entity_terms_delete",
+  "CREATE TABLE entity_terms(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, key, id)) " +
+    "WITHOUT ROWID",
+  "CREATE INDEX entity_terms_id ON entity_terms(ns, id)",
+  "CREATE TABLE entity_terms_dirty(ns TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, id)) WITHOUT ROWID",
+  `CREATE TRIGGER entity_terms_insert AFTER INSERT ON nodes WHEN NEW.label = '${L_ENTITY}' ` +
+    `BEGIN ${dirty("NEW")} END`,
+  `CREATE TRIGGER entity_terms_update AFTER UPDATE ON nodes WHEN OLD.label = '${L_ENTITY}' OR NEW.label = ` +
+    `'${L_ENTITY}' BEGIN ${dirty("OLD")} ${dirty("NEW")} END`,
+  `CREATE TRIGGER entity_terms_delete AFTER DELETE ON nodes WHEN OLD.label = '${L_ENTITY}' ` +
+    `BEGIN ${dirty("OLD")} END`,
+];
+const TERM_NAMES = [
+  "entity_terms",
+  "entity_terms_dirty",
+  "entity_terms_insert",
+  "entity_terms_update",
+  "entity_terms_delete",
+];
+const keysOf = (columns: string, from: string): string =>
+  `SELECT DISTINCT ${columns} j.key AS key FROM (${from}) s LEFT JOIN json_each(CASE WHEN s.p <> '{}' AND json_valid(s.p) ` +
+  "AND json_type(s.p) = 'object' THEN s.p ELSE '{}' END) j ON 1";
 const EDGES =
   "SELECT r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, r.from_id AS fa, r.to_id AS tb, r.etype AS et";
 const NODES = "SELECT n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns";
@@ -172,6 +204,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   private inTransaction = false;
   private indexed: ReadonlySet<string> = new Set();
   private keyed = false;
+  private termed = false;
 
   /**
    * Open a SQLite store on a file path, or ":memory:" for a database that lives only in this store.
@@ -351,7 +384,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
    */
   private ensureSchema(): Set<unknown> {
     const names = this.schemaNames();
-    if (SCHEMA_NAMES.every((name) => names.has(name))) return names;
+    if ([...SCHEMA_NAMES, ...TERM_NAMES].every((name) => names.has(name))) return names;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const stmt of SCHEMA) this.write(stmt);
@@ -371,6 +404,13 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
             continue;
           }
           this.writeKeys(row.ns as string, row.id as string, props);
+        }
+      }
+      if (!TERM_NAMES.every((name) => this.schemaNames().has(name))) {
+        try {
+          this.createTerms();
+        } catch (exc) {
+          if (!(exc instanceof StoreError && exc.code === "read_only_store")) throw exc;
         }
       }
       this.db.exec("COMMIT");
@@ -402,6 +442,71 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     const names = await this.retry(() => this.ensureSchema());
     this.indexed = new Set(INDEXED.filter((key) => names.has(`nodes_${key}`)));
     this.keyed = names.has("nodes_drop_keys");
+    this.termed = TERM_NAMES.every((name) => names.has(name));
+  }
+
+  /**
+   * Create the answer-key table, filled from the stored entities, and the triggers that mark changed entities.
+   */
+  private createTerms(): void {
+    for (const stmt of TERMS) this.write(stmt);
+    for (const row of this.rows("SELECT ns, id, doc FROM nodes WHERE label = ?", [L_ENTITY])) {
+      this.writeTerms(row.ns as string, row.id as string, JSON.parse(row.doc as string) as Props);
+    }
+  }
+
+  /**
+   * Replace an entity's rows in the answer-key table with the keys of its names.
+   *
+   * @param ns (string): namespace.
+   * @param id (string): entity id.
+   * @param props (Props): the entity's encoded properties.
+   */
+  private writeTerms(ns: string, id: string, props: Props): void {
+    this.dropTerms(ns, [id]);
+    const names = [props.name, ...((props.aliases as unknown[] | undefined) ?? [])];
+    for (const key of [...answerKeys(names.filter((n) => typeof n === "string"))].sort(comparePy)) {
+      this.write("INSERT INTO entity_terms(ns, key, id) VALUES (?, ?, ?)", [ns, key, id]);
+    }
+  }
+
+  /**
+   * Delete some entities' rows from the answer-key table and its table of changed entities.
+   *
+   * @param ns (string): namespace.
+   * @param ids (string[]): entity ids, at most one batch.
+   */
+  private dropTerms(ns: string, ids: string[]): void {
+    for (const table of ["entity_terms", "entity_terms_dirty"]) {
+      this.write(`DELETE FROM ${table} WHERE ns = ? AND id IN (${marks(ids)})`, [ns, ...ids]);
+    }
+  }
+
+  /**
+   * Re-key the entities of a namespace that a writer changed without updating the answer-key table.
+   *
+   * @param ns (string): namespace.
+   * @return (Promise<boolean>): false when changed entities remain because the file is read-only or locked.
+   */
+  private async refreshTerms(ns: string): Promise<boolean> {
+    if (!(await this.read("SELECT 1 AS x FROM entity_terms_dirty WHERE ns = ? LIMIT 1", [ns])).length) return true;
+    try {
+      await this.atomic(() => {
+        for (const row of this.rows(
+          "SELECT d.id AS id, n.doc AS doc FROM entity_terms_dirty d LEFT JOIN nodes n " +
+            "ON n.ns = d.ns AND n.id = d.id AND n.label = ? WHERE d.ns = ?",
+          [L_ENTITY, ns],
+        )) {
+          const id = row.id as string;
+          if (row.doc == null) this.dropTerms(ns, [id]);
+          else this.writeTerms(ns, id, JSON.parse(row.doc as string) as Props);
+        }
+      });
+    } catch (exc) {
+      if (exc instanceof TransientError || (exc instanceof StoreError && exc.code === "read_only_store")) return false;
+      throw exc;
+    }
+    return true;
   }
 
   async close(): Promise<void> {
@@ -455,6 +560,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
           [ns, id, label, jv(props)],
         );
         if (this.keyed && label === L_ENTITY) this.writeKeys(ns, id, props);
+        if (label === L_ENTITY && this.termed) this.writeTerms(ns, id, props);
       }
     });
   }
@@ -546,6 +652,58 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     return [...found.values()];
   }
 
+  /**
+   * Read the entities holding any, or every, of some answerKeys keys, through the answer-key table.
+   *
+   * @param ns (string): namespace.
+   * @param keys (string[]): the keys.
+   * @param every (boolean): keep only the entities holding every key, which then fit in one batch.
+   * @return (Promise<Props[]>): the entities' properties, every entity when the answer-key table is missing or stale.
+   */
+  async answerCandidates(ns: string, keys: string[], every: boolean): Promise<Props[]> {
+    if (!this.termed || !(await this.refreshTerms(ns))) return this.matchNodes(ns, L_ENTITY, { limit: -1 });
+    const found: Props[] = [];
+    for (let i = 0; i < keys.length; i += BATCH) {
+      const batch = keys.slice(i, i + BATCH);
+      const held = every ? ` GROUP BY t.id HAVING count(DISTINCT t.key) = ${new Set(batch).size}` : "";
+      const sql =
+        `${NODES} FROM nodes n WHERE n.ns = ? AND n.label = ? AND n.id IN ` +
+        `(SELECT t.id FROM entity_terms t WHERE t.ns = ? AND t.key IN (${marks(batch)})${held})`;
+      found.push(...docs(await this.read(sql, [ns, L_ENTITY, ns, ...batch])));
+    }
+    return found;
+  }
+
+  /**
+   * Read the distinct entity types, current relation types, and property keys of a namespace in SQL.
+   *
+   * @param ns (string): namespace.
+   * @return (Promise<AnswerVocabulary>): types as [type, placeholder] pairs, relation_types between entities, and the property keys of every entity and current relation between entities.
+   */
+  async answerVocabulary(ns: string): Promise<AnswerVocabulary> {
+    const nodes = await this.read(
+      keysOf(
+        "s.type AS type, s.placeholder AS placeholder,",
+        "SELECT json_extract(doc, '$.type') AS type, json_extract(doc, '$.placeholder') AS placeholder, " +
+          "json_extract(doc, '$.properties_json') AS p FROM nodes WHERE ns = ? AND label = ?",
+      ),
+      [ns, L_ENTITY],
+    );
+    const edges = await this.read(
+      keysOf(
+        "s.type AS type,",
+        `SELECT r.etype AS type, json_extract(r.doc, '$.properties_json') AS p FROM ${JOIN} ` +
+          "WHERE r.ns = ? AND a.label = ? AND b.label = ? AND r.is_current = 1",
+      ),
+      [ns, L_ENTITY, L_ENTITY],
+    );
+    return {
+      types: nodes.map((r) => [r.type as string, r.placeholder]),
+      relation_types: [...new Set(edges.map((r) => r.type as string))],
+      keys: [...new Set([...nodes, ...edges].flatMap((r) => (r.key == null ? [] : [r.key as string])))],
+    };
+  }
+
   async countNodesByNs(label: string): Promise<Map<string, number>> {
     const rows = await this.read("SELECT ns, count(*) AS n FROM nodes WHERE label = ? GROUP BY ns", [label]);
     return new Map(rows.map((r) => [r.ns as string, Number(r.n)]));
@@ -579,6 +737,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
           ...batch,
         ]);
         this.write(`DELETE FROM nodes WHERE ns = ? AND id IN (${m})`, [ns, ...batch]);
+        if (this.termed) this.dropTerms(ns, batch);
       }
     });
   }
