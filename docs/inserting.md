@@ -591,6 +591,17 @@ extracted. For example, pass the following dictionary to `await graph.insert.fac
 }
 ```
 
+An endpoint is an entity id or `{"type": ..., "name": ...}`: a relation's
+`from_entity` and `to_entity`, a preference's `subject_entity`, `value_entity`,
+and `about_entity`, and a decision's `actor_entity`, `outcome_entity`, and each
+of its `alternative_entities`. A `{type, name}` endpoint becomes the id an entity
+of that type and name gets, `entity_id(type, name)`, so the caller never builds
+an id. When that entity is in the same facts, schema aliases and the resolver
+apply as they do to it; a stored entity is matched by its id, so give its schema
+type.
+For example, `{"from_entity": {"type": "Person", "name": "Jane Doe"}, "type":
+"WORKS_AT", "to_entity": "company:acme"}` links `person:jane-doe`.
+
 A relation can list `certifications`, each `{by, at, until}`, as an
 [export](retrieval.md#export-as-facts) writes them. They are stored only on a
 relation the insert creates, and the last one is the [mark](trust.md#certification)

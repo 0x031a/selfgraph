@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import { ValidationError } from "./errors.js";
-import { canonicalEntityId, normalizeRelType } from "./ids.js";
+import { canonicalEntityId, entityId, normalizeRelType } from "./ids.js";
 import { comparePy, cpLen, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { parseIso, toIso } from "./internal/time.js";
 import { STANCES } from "./labels.js";
@@ -591,11 +591,19 @@ export const CertificationInput = z
 export type CertificationInput = DeepReadonly<z.input<typeof CertificationInput>>;
 export type ParsedCertificationInput = z.output<typeof CertificationInput>;
 
+const EntityRefInput = z.strictObject({ type: z.string(), name: z.string() });
+export type EntityRef = string | DeepReadonly<z.input<typeof EntityRefInput>>;
+const entityRef = z.preprocess((value: EntityRef) => {
+  if (!isPlainObject(value)) return value;
+  const ref = parseOrThrow(EntityRefInput, value, "entity reference");
+  return entityId(ref.type, ref.name);
+}, z.string());
+
 export const RelationInput = z.strictObject({
   id: optString,
-  from_entity: z.string(),
+  from_entity: entityRef,
   type: z.string().transform(normalizeRelType),
-  to_entity: z.string(),
+  to_entity: entityRef,
   properties: props("relation property"),
   event_time: optDate,
   evidence: z.array(EvidenceInput).default([]),
@@ -609,11 +617,11 @@ export type ParsedRelationInput = z.output<typeof RelationInput>;
 
 export const PreferenceInput = z.strictObject({
   id: optString,
-  subject_entity: z.string(),
+  subject_entity: entityRef,
   stance: Stance.default(DEFAULT_STANCE),
   key: noControl("preference key"),
-  value_entity: z.string(),
-  about_entity: optString,
+  value_entity: entityRef,
+  about_entity: nullable(entityRef),
   strength: optNumber,
   properties: props("preference property"),
   event_time: optDate,
@@ -625,11 +633,11 @@ export const DecisionTraceInput = z.strictObject({
   id: optString,
   title: z.string(),
   steps: z.array(z.string()).default([]),
-  actor_entity: optString,
+  actor_entity: nullable(entityRef),
   summary: optString,
   rationale: optString,
-  outcome_entity: optString,
-  alternative_entities: z.array(z.string()).default([]),
+  outcome_entity: nullable(entityRef),
+  alternative_entities: z.array(entityRef).default([]),
   status: nullable(Status),
   event_time: optDate,
 });

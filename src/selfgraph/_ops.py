@@ -1331,8 +1331,8 @@ async def validate_facts(
             ns,
             rel.from_entity,
             rel.to_entity,
-            "endpoints must be entity ids ('type:name') listed in these facts' entities or already in the graph. "
-            "Ids are canonicalized; compute one with selfgraph.entity_id(type, name)",
+            "endpoints must be entity ids ('type:name') or {type, name} objects naming an entity in these facts or "
+            "already in the graph",
             entities,
             placeholders,
         )

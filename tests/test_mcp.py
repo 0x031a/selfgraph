@@ -27,7 +27,7 @@ from helpers import (
 import selfgraph
 import selfgraph.mcp.server as srv
 from selfgraph.errors import HINTS, WARNING_HINTS, SelfGraphError, ValidationError
-from selfgraph.models import CypherResult
+from selfgraph.models import CypherResult, DecisionTraceInput, EntityInput, PreferenceInput, RelationInput
 from selfgraph.runtime import check_settings
 
 _HAS_MCP = importlib.util.find_spec("mcp") is not None
@@ -612,6 +612,36 @@ def test_937_tool_schemas_carry_the_runtime_bounds_and_enums(server):
     assert tools["neighbors"]["direction"]["enum"] == ["out", "in", "both"]
     assert tools["retrieve"]["strategy"]["anyOf"][0]["enum"] == ["bfs", "dfs", "ppr"]
     assert tools["retrieve"]["context_format"]["enum"] == ["prompt", "compact", "markdown", "json"]
+
+
+@needs_mcp
+def test_1317_insert_facts_schema_is_typed_and_takes_endpoints_by_type_and_name(server):
+    facts = {t.name: t.input_schema["properties"] for t in run(server.list_tools())}["insert_facts"]["facts"]
+    assert facts["additionalProperties"] is False
+    for key, model in (
+        ("entities", EntityInput),
+        ("relations", RelationInput),
+        ("preferences", PreferenceInput),
+        ("decisions", DecisionTraceInput),
+    ):
+        item = facts["properties"][key]["items"]
+        assert (list(item["properties"]), item["additionalProperties"]) == (list(model.model_fields), False)
+        assert all(prop.get("description") for prop in item["properties"].values())
+    assert facts["properties"]["relations"]["items"]["properties"]["from_entity"]["anyOf"][1]["required"] == [
+        "type",
+        "name",
+    ]
+    entities = [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}]
+    by_name = {"from_entity": {"type": "Person", "name": "Ann"}, "type": "WORKS_AT", "to_entity": entities[1]}
+    done = run(server.call_tool("insert_facts", {"facts": {"entities": entities, "relations": [by_name]}}))
+    assert not done.is_error, done.content[0].text
+    assert run(srv.list_relations())["items"][0]["from_entity"] == "person:ann"
+    bare = {"from_entity": "Ann", "type": "WORKS_AT", "to_entity": "Acme"}
+    failure = tool_failure(server, "insert_facts", {"facts": {"relations": [bare]}})
+    assert failure["error"] == (
+        "relation endpoints not found (from='Ann', to='Acme'); endpoints must be entity ids ('type:name') or "
+        "{type, name} objects naming an entity in these facts or already in the graph"
+    )
 
 
 @needs_mcp

@@ -20,6 +20,7 @@ import {
   runStdio,
   TOOLS,
 } from "../src/mcp.js";
+import { DecisionTraceInput, EntityInput, PreferenceInput, RelationInput } from "../src/models.js";
 import { DEFAULT_PAGE_LIMIT } from "../src/resources/common.js";
 import { checkSettings } from "../src/runtime.js";
 import { A_KNOWS_B, ANN_AT_ACME, errorLinks, SINGLE_EMPLOYER, stubStore, tempKuzu, uniqueNs } from "./helpers.js";
@@ -462,6 +463,53 @@ describe("MCP hints per session", () => {
 });
 
 describe("MCP tools over Kuzu", () => {
+  it("1317 types insert_facts and takes endpoints by type and name", async () => {
+    await configure({ namespace: "mcp_1317" });
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const [server, client] = [await buildServer(), new Client({ name: "test", version: "0" })];
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverSide);
+    await client.connect(clientSide);
+    type Item = { properties: Record<string, { description?: string; anyOf?: Item[] }>; required?: string[] };
+    type Facts = { additionalProperties: boolean; properties: Record<string, { items: Item }> };
+    try {
+      const tools = Object.fromEntries(
+        (await client.listTools()).tools.map((t) => [t.name, t.inputSchema.properties as { facts: Facts }]),
+      );
+      const facts = tools.insert_facts!.facts;
+      expect(tools.upsert_facts!.facts).toEqual(facts);
+      expect(facts.additionalProperties).toBe(false);
+      const models = {
+        entities: EntityInput.out.shape,
+        relations: RelationInput.shape,
+        preferences: PreferenceInput.shape,
+        decisions: DecisionTraceInput.shape,
+      };
+      for (const [key, shape] of Object.entries(models)) {
+        const item = facts.properties[key]!.items;
+        expect(Object.keys(item.properties)).toEqual(Object.keys(shape));
+        expect(Object.values(item.properties).every((prop) => prop.description)).toBe(true);
+      }
+      expect(facts.properties.relations!.items.properties.from_entity!.anyOf![1]!.required).toEqual(["type", "name"]);
+    } finally {
+      await client.close();
+    }
+    const entities = [
+      { type: "Person", name: "Ann" },
+      { type: "Company", name: "Acme" },
+    ];
+    const byName = { from_entity: { type: "Person", name: "Ann" }, type: "WORKS_AT", to_entity: entities[1] };
+    await mcpOk("insert_facts", { facts: { entities, relations: [byName] } });
+    const listed = await mcpOk<{ items: Array<{ from_entity: string }> }>("list_relations", {});
+    expect(listed.items[0]!.from_entity).toBe("person:ann");
+    const bare = { from_entity: "Ann", type: "WORKS_AT", to_entity: "Acme" };
+    expect((await mcpError("insert_facts", { facts: { relations: [bare] } })).error).toBe(
+      "relation endpoints not found (from='Ann', to='Acme'); endpoints must be entity ids ('type:name') or " +
+        "{type, name} objects naming an entity in these facts or already in the graph",
+    );
+  });
+
   it("ranks entities with search", async () => {
     await configure({ namespace: "mcp_search" });
     const entities = [
