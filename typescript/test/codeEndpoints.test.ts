@@ -9,12 +9,69 @@ import { resolve } from "../src/code/resolve.js";
 import { freshGraphs, KUZU_SPEC } from "./helpers.js";
 
 const ENDPOINTS = fileURLToPath(new URL("../../tests/fixtures/code-endpoints", import.meta.url));
+const ROUTERS = `from fastapi import APIRouter
+import flask
+
+plain = APIRouter()
+router = APIRouter(prefix="/users", tags=["users"])
+
+
+@router.get("/{id}")
+def one(id): ...
+
+
+@router.get("")
+def many(): ...
+
+
+@plain.get("/health")
+def health(): ...
+
+
+admin = flask.Blueprint("admin", __name__, url_prefix="/admin/")
+
+
+@admin.route("/stats", methods=["GET", "POST"])
+def stats(): ...
+
+
+dynamic = APIRouter(prefix=BASE)
+
+
+@dynamic.get("/dropped")
+def dropped(): ...
+
+
+def build():
+    router = APIRouter(prefix=None)
+
+    @router.put("/inner")
+    def inner(): ...
+
+
+@router.delete("/{id}")
+def remove(id): ...
+
+
+def register(router):
+    @router.patch("/given")
+    def given(): ...
+
+
+router = make_router()
+
+
+@router.post("/later")
+def later(): ...
+`;
 const EXPOSED = [
   "function:py/users.py:user endpoint:get-/users/{user_id} ",
   "function:py/users.py:user endpoint:put-/users/{user_id} ",
   "function:py/users.py:health endpoint:get-/health ",
   "function:py/items.py:read_item endpoint:get-/items/{item_id} ",
   "method:py/items.py:admin.remove endpoint:delete-/items/{item_id} ",
+  "function:py/teams.py:read_team endpoint:get-/teams/{team_id} ",
+  "function:py/teams.py:stats endpoint:get-/staff/stats ",
   "function:ts/server.ts:getuser endpoint:get-/users/{id} scope",
   "function:ts/orders.ts:listorders endpoint:post-/orders import",
   "file:ts/server.ts endpoint:patch-/users/{id} ",
@@ -39,6 +96,21 @@ const REQUESTED = [
 
 describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l)))("code endpoints", () => {
   const open = freshGraphs(KUZU_SPEC, "code_endpoints");
+
+  it("starts the paths of a router's routes with its literal prefix", async () => {
+    const model = await parseFile({ root: 0, path: "r.py", source_id: "r.py", language: "python", text: ROUTERS });
+    expect(model.routes.map((r) => `${r.method} ${r.path}`)).toEqual([
+      "GET /users/{id}",
+      "GET /users",
+      "GET /health",
+      "GET /admin/stats",
+      "POST /admin/stats",
+      "PUT /inner",
+      "DELETE /users/{id}",
+      "PATCH /given",
+      "POST /later",
+    ]);
+  });
 
   it("registers Express routes on any receiver the file binds to an app or router", async () => {
     const text =
@@ -83,7 +155,7 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
     expect(exposed.sort()).toEqual([...EXPOSED].sort());
     const endpoints = new Map<string, unknown[]>();
     for await (const e of g.entities.iterate({ type: "Endpoint" })) endpoints.set(e.id, [e.name, e.properties]);
-    expect(endpoints.size).toBe(16);
+    expect(endpoints.size).toBe(18);
     expect(endpoints.get("endpoint:get-/users/{user_id}")).toEqual([
       "GET /users/{user_id}",
       { method: "GET", path: "/users/{user_id}" },

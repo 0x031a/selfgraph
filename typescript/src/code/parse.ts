@@ -918,6 +918,41 @@ function lineOf(text: Text, node: Node): [Span, string] {
 }
 
 /**
+ * Read the prefix of the router a route is registered on, from the call the nearest assignment before it makes.
+ *
+ * @param router (Node): the node of the route's receiver.
+ * @param mounts (Map<number, [string, Node]>): the prefix keyword and arguments of each router call, by the start of the name it is assigned to.
+ * @param bindings (Binding[]): the names the file binds.
+ * @param scopes ([number, number][]): the file's scopes.
+ * @param text (Text): the file text.
+ * @return (string | null): the prefix, "" when the router has none or is not created in the file, or null when it is not a literal.
+ */
+function mountedPrefix(
+  router: Node,
+  mounts: Map<number, [string, Node]>,
+  bindings: Binding[],
+  scopes: [number, number][],
+  text: Text,
+): string | null {
+  const name = text.node(router);
+  const at = text.span(router).start;
+  const closed = scopes.filter(([start, end]) => !(start <= at && at < end));
+  const starts = bindings
+    .filter((b) => b.kind === "var" && b.name === name && b.span.start < at)
+    .map((b) => b.span.start)
+    .filter((begin) => !closed.some(([start, end]) => start <= begin && begin < end));
+  const mount = mounts.get(starts.reduce((a, b) => Math.max(a, b), -1));
+  if (mount === undefined) return "";
+  for (const argument of namedChildren(mount[1])) {
+    if (argument.type !== "keyword_argument") continue;
+    if (text.node(argument.childForFieldName("name")!) !== mount[0]) continue;
+    const value = text.node(argument.childForFieldName("value")!);
+    return value === "None" ? "" : literal(value);
+  }
+  return "";
+}
+
+/**
  * Turn the route captures of a file into routes, one per method, skipping any whose path or methods are not literal
  * or whose receiver is not a known app or router.
  *
@@ -927,6 +962,7 @@ function lineOf(text: Text, node: Node): [Span, string] {
  * @param text (Text): the file text.
  * @param decls (Map<string, number>): the declarations, by span.
  * @param receivers (Set<string>): the names the file binds to an app or router.
+ * @param mounted ((router: Node) => string | null): reads the prefix of the router a route is registered on.
  * @return (Route[]): the routes, in document order.
  */
 function routesOf(
@@ -936,6 +972,7 @@ function routesOf(
   text: Text,
   decls: Map<string, number>,
   receivers: Set<string>,
+  mounted: (router: Node) => string | null,
 ): Route[] {
   const out: Route[] = [];
   for (const [, caps] of [...found.entries()].sort(([a], [b]) => a - b)) {
@@ -953,9 +990,13 @@ function routesOf(
       (o) =>
         o.get("route.owner")!.startIndex <= handler.startIndex && handler.startIndex < o.get("route.owner")!.endIndex,
     );
+    const router = caps.get("route.router");
+    let prefix = router !== undefined ? mounted(router) : "";
     if (held.length) {
       const owner = held[held.length - 1]!;
-      const prefix = owner.has("route.prefix") ? literal(text.node(owner.get("route.prefix")!)) : null;
+      prefix = owner.has("route.prefix") ? literal(text.node(owner.get("route.prefix")!)) : null;
+    }
+    if (held.length || prefix !== "") {
       if (prefix === null || path === null) continue;
       path = path ? `${prefix.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}` : prefix;
     }
@@ -1021,6 +1062,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
   const owners = new Map<number, Map<string, Node>>();
   const requests = new Map<number, Map<string, Node>>();
   const apps: [string, string][] = [];
+  const mounts = new Map<number, [string, Node]>();
   const bind = (kind: string, name: string, value: string, span: Span, owner: number | null = null) =>
     out.push({ kind, name, value, span, owner });
   for (const match of query.matches(root)) {
@@ -1034,6 +1076,12 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     const app = one("route.app");
     if (app !== null) {
       apps.push([text.node(app), text.node(one("route.factory")!)]);
+      continue;
+    }
+    const mount = one("route.mount");
+    if (mount !== null) {
+      const keyword = HTTP.prefixes[text.node(one("route.factory")!)]!;
+      mounts.set(text.span(mount).start, [keyword, one("route.arguments")!]);
       continue;
     }
     const anchor = one("route.owner") ?? one("route.verb");
@@ -1171,6 +1219,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     text,
     decls,
     new Set(apps.filter(([, factory]) => express.has(factory)).map(([name]) => name)),
+    (router) => mountedPrefix(router, mounts, out, model.scopes, text),
   );
   model.requests = requestsOf(requests, text);
   model.bindings = [...model.bindings, ...out].sort(

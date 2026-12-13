@@ -480,10 +480,17 @@ annotation. Parameters written `:name`, `<name>`, or `<int:name>` become `{name}
 so `/users/:id` and `/users/<int:id>` both give `/users/{id}`. A route that takes
 every method, such as `http.HandleFunc` without a method or `@RequestMapping`
 without `method`, has the method `ANY`. Nothing is guessed: a route whose path,
-methods, or class prefix is not a plain literal, such as an f-string, a template
+methods, or prefix is not a plain literal, such as an f-string, a template
 with `${...}`, or `methods=METHODS`, gives no endpoint. A Java path without a
 leading `/` gets one, as the mapping annotations add it; in other languages such
 a path is not a route.
+
+A literal `prefix` on the FastAPI `APIRouter` or `url_prefix` on the Flask
+`Blueprint` a route is registered on starts its path, when the file that
+registers the route creates the router: `@router.get("/{id}")` after
+`router = APIRouter(prefix="/users")` is `GET /users/{id}`. A prefix given where
+a router is mounted, such as `include_router(router, prefix="/api")` or
+`app.use("/api", router)`, is not read.
 
 The handler is the decorated or annotated function. A handler passed by name,
 such as `getUser` or `s.getItem`, resolves the way a call to that name would, and
