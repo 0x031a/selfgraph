@@ -286,6 +286,52 @@ def test_check_answerable_and_retrieve_agree_on_a_multi_word_synonym():
         assert report.verdict == "answerable" and report.terms[0].matches == [etype]
 
 
+def test_check_answerable_needs_every_word_of_a_multi_word_relation_synonym_in_order():
+    schema = {
+        "entities": [{"name": "Drug"}, {"name": "Disease"}, {"name": "Company"}, {"name": "Person"}],
+        "relations": [
+            {"type": "TREATS", "synonyms": ["used for"]},
+            {"type": "BOUGHT_BY", "synonyms": ["used by"]},
+            {"type": "LEADS", "synonyms": ["chief executive"]},
+        ],
+    }
+    g = fresh_graph("phrase", schema=schema)
+    run(
+        g.insert.facts(
+            {
+                "entities": [
+                    {"name": "Aspirin", "type": "Drug"},
+                    {"name": "Pain", "type": "Disease"},
+                    {"name": "Bayer", "type": "Company"},
+                    {"name": "Bill", "type": "Person"},
+                ],
+                "relations": [
+                    {"type": "TREATS", "from_entity": "drug:aspirin", "to_entity": "disease:pain"},
+                    {"type": "BOUGHT_BY", "from_entity": "drug:aspirin", "to_entity": "company:bayer"},
+                    {"type": "LEADS", "from_entity": "person:bill", "to_entity": "company:bayer"},
+                ],
+            }
+        )
+    )
+    cases = [
+        ("what is aspirin used for", None, ["TREATS"]),
+        ("who is aspirin used by", None, ["BOUGHT_BY"]),
+        ("who is the chief executive of Bayer", None, ["LEADS"]),
+        ("who are the chief executives of Bayer", None, ["LEADS"]),
+        ("who is the executive of Bayer", None, []),
+        ("who is the executive chief of Bayer", None, []),
+        ("what is aspirin used for", ["used"], ["TREATS"]),
+        ("aspirin", ["used for"], ["TREATS"]),
+        ("aspirin", ["used"], []),
+    ]
+    for question, terms, relations in cases:
+        report = run(g.check_answerable(question, terms=terms))
+        assert [t.matches for t in report.terms if t.status == "relation"] == ([relations] if relations else []), (
+            question,
+            terms,
+        )
+
+
 def test_certified_relations_survive_supersede_and_lead_retrieval():
     for action in ("uncertify", "update"):
         g = employment_graph("cert", contradiction="supersede")

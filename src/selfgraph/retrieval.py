@@ -61,7 +61,7 @@ from .models import (
     TermCoverage,
 )
 from .schema import canonical_entity_type, contradiction_caps, relation_type_forms
-from .terms import definition_index, expand_tokens, grounded_terms, schema_forms, spells, stem
+from .terms import definition_index, expand_tokens, grounded_terms, relation_phrases, schema_forms, spells, stem
 
 _log = logging.getLogger("selfgraph")
 
@@ -2477,6 +2477,19 @@ def _covers(words: list[str], text: str, substring: bool = True) -> bool:
     return all(stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words)
 
 
+def _phrase(text: str) -> list[str]:
+    """Split text into its accent-free words in order, each without a plain plural ending, stopwords kept."""
+    return [stem(_plain(w)) for w in _word_runs(_CLITIC.sub("", _fold(text)))]
+
+
+def _says(form: str, phrases: Mapping[str, list[str]], said: Iterable[list[str]]) -> bool:
+    """Report whether a form is no multi-word synonym, or one of the word lists holds all its words side by side."""
+    phrase = phrases.get(form)
+    return phrase is None or any(
+        words[i : i + len(phrase)] == phrase for words in said for i in range(len(words) - len(phrase) + 1)
+    )
+
+
 def _near(start: set[str], adjacency: dict[str, set[str]], hops: int) -> set[str]:
     """Collect the entities at most hops away from a set of entities.
 
@@ -2552,6 +2565,8 @@ def answerability(
     entities = [e for e in entities if not e.placeholder]
     definitions = definition_index(schema)
     forms = schema_forms(schema, definitions)
+    phrases = relation_phrases(schema, _phrase)
+    spoken = _phrase(question)
     explicit = terms is not None
     if terms is None:
         names = [n for e in entities for n in (e.name, *e.aliases)]
@@ -2606,6 +2621,7 @@ def answerability(
             declared: list[tuple[str, bool]] = []
             stems = _stems(_tokens(question) | _tokens(term))
             need = _stems(words)
+            heard = (spoken, _phrase(term))
             for kind, named in kinds:
                 covered = [
                     form
@@ -2614,7 +2630,7 @@ def answerability(
                     and (
                         need <= said[form]
                         if kind == "passage"
-                        else _covers(words, form)
+                        else _covers(words, form) and (kind != "relation" or _says(form, phrases, heard))
                         if kind != "type" or form in type_names
                         else _covers(words, form, False) and spells(form, stems, _tokens)
                     )
