@@ -711,6 +711,21 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await g.close();
   });
 
+  it("resolves an alias another writer added without key rows", async () => {
+    const path = join(dir, "older-writer.sqlite");
+    let g = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+    await g.insert.facts({ entities: [{ name: "Robert Smith", type: "Person" }] });
+    await g.close();
+    const raw = new sqlite!.DatabaseSync(path);
+    raw.exec(`UPDATE nodes SET doc = json_set(doc, '$.aliases', json('["Bobby"]')) WHERE label = 'Entity'`);
+    raw.close();
+    g = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+    const res = await g.insert.facts({ entities: [{ name: "Bobby", type: "Person" }] });
+    expect(res.entities.map((e) => e.id)).toEqual(["person:robert-smith"]);
+    expect((await g.entities.find("Bobby")).map((m) => m.entity.id)).toEqual(["person:robert-smith"]);
+    await g.close();
+  });
+
   it("refuses writes and keeps reads under the read_only setting", async () => {
     const path = join(dir, "read-only-setting.sqlite");
     let g = SelfGraph.connect({ store: "sqlite", uri: path, namespace: "sq" });

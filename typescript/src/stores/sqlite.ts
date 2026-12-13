@@ -483,7 +483,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Re-key the entities of a namespace that a writer changed without updating the answer-key table.
+   * Re-key the entities of a namespace that a writer changed without updating the answer-key and key tables.
    *
    * @param ns (string): namespace.
    * @return (Promise<boolean>): false when changed entities remain because the file is read-only or locked.
@@ -498,8 +498,10 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
           [L_ENTITY, ns],
         )) {
           const id = row.id as string;
+          const props = row.doc == null ? {} : (JSON.parse(row.doc as string) as Props);
+          if (this.keyed) this.writeKeys(ns, id, props);
           if (row.doc == null) this.dropTerms(ns, [id]);
-          else this.writeTerms(ns, id, JSON.parse(row.doc as string) as Props);
+          else this.writeTerms(ns, id, props);
         }
       });
     } catch (exc) {
@@ -634,10 +636,10 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
    *
    * @param ns (string): namespace.
    * @param keys (Iterable<string>): the keys, as lookupKeys derives them.
-   * @return (Promise<Props[]>): the matching entities' properties, or every entity on a read-only file without the table.
+   * @return (Promise<Props[]>): the matching entities' properties, or every entity when the key table is missing or stale.
    */
   async entitiesMatching(ns: string, keys: Iterable<string>): Promise<Props[]> {
-    if (!this.keyed)
+    if (!this.keyed || (this.termed && !(await this.refreshTerms(ns))))
       return docs(await this.read(`${NODES} FROM nodes n WHERE n.ns = ? AND n.label = ?`, [ns, L_ENTITY]));
     const unique = [...new Set(keys)].sort();
     const found = new Map<string, Props>();

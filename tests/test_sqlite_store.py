@@ -466,6 +466,20 @@ def test_sqlite_find_reads_the_entity_key_table_instead_of_every_entity(tmp_path
     run(g.close())
 
 
+def test_sqlite_insert_resolves_an_alias_another_writer_added_without_key_rows(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    run(g.insert.facts({"entities": [{"name": "Robert Smith", "type": "Person"}]}))
+    run(g.close())
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE nodes SET doc = json_set(doc, '$.aliases', json('[\"Bobby\"]')) WHERE label = 'Entity'")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    res = run(g.insert.facts({"entities": [{"name": "Bobby", "type": "Person"}]}))
+    assert [e.id for e in res.entities] == ["person:robert-smith"]
+    assert [m.entity.id for m in run(g.entities.find("Bobby"))] == ["person:robert-smith"]
+    run(g.close())
+
+
 def test_sqlite_read_only_setting_refuses_writes_and_keeps_reads(tmp_path):
     path = str(tmp_path / "graph.sqlite")
 

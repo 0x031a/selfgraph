@@ -457,7 +457,7 @@ class SQLiteStore(AutoCommitStore):
             self._execute(f"DELETE FROM {table} WHERE ns = ? AND id IN ({_marks(ids)})", [ns, *ids])
 
     def _refresh_terms(self, ns: str) -> bool:
-        """Re-key the entities of a namespace that a writer changed without updating the answer-key table.
+        """Re-key the entities of a namespace that a writer changed without updating the answer-key and key tables.
 
         @param ns (str): namespace.
         @return (bool): False when changed entities remain because the file is read-only or locked.
@@ -471,10 +471,13 @@ class SQLiteStore(AutoCommitStore):
                     "ON n.ns = d.ns AND n.id = d.id AND n.label = ? WHERE d.ns = ?",
                     (L_ENTITY, ns),
                 ):
+                    props = {} if row["doc"] is None else json.loads(row["doc"])
+                    if self._keyed:
+                        self._write_keys(ns, row["id"], props)
                     if row["doc"] is None:
                         self._drop_terms(ns, [row["id"]])
                     else:
-                        self._write_terms(ns, row["id"], json.loads(row["doc"]))
+                        self._write_terms(ns, row["id"], props)
         except StoreError as exc:
             if isinstance(exc, TransientError) or exc.code == "read_only_store":
                 return False
@@ -648,9 +651,9 @@ class SQLiteStore(AutoCommitStore):
 
         @param ns (str): namespace.
         @param keys (Iterable[str]): the keys, as resolution.lookup_keys derives them.
-        @return (list[dict]): the matching entities' properties, or every entity on a read-only file without the table.
+        @return (list[dict]): the matching entities' properties, or every entity when the key table is missing or stale.
         """
-        if not self._keyed:
+        if not self._keyed or (self._termed and not await self._off(self._refresh_terms, ns)):
             return docs(await self._rows(f"{_NODES} FROM nodes n WHERE n.ns = ? AND n.label = ?", (ns, L_ENTITY)))
         keys = sorted(set(keys))
         found: dict[str, dict] = {}
