@@ -58,6 +58,7 @@ import {
   type ParsedRelationInput,
   type Preference,
   type Relation,
+  type SourceInfo,
   Stance,
   Status,
   type Tombstone,
@@ -78,6 +79,7 @@ import {
   decodeEvidence,
   decodePreference,
   decodeRelation,
+  decodeSourceVersion,
   decodeTrace,
   encodeEntityProps,
   encodeEvidenceProps,
@@ -5850,7 +5852,8 @@ export async function replaceSource(
   if (stored !== null && (stored.replaced_by ?? null) === null) {
     at = fromIso((stored.event_time ?? stored.created_at) as string)!;
   }
-  return supersedeSource(runner, ns, sourceId, version, version, stale, at, known, restated);
+  const [retired, warnings] = await supersedeSource(runner, ns, sourceId, version, version, stale, at, known, restated);
+  return [retired, warnings];
 }
 
 /**
@@ -5905,6 +5908,8 @@ export async function heldTargets(
 /**
  * Retire a source that is gone, as replaceSource retires what a new version no longer states: every current version,
  * linked or not, is marked replaced by the newest of them, which each retired relation stores as invalidated_by.
+ * The versions are marked last, so on an auto-commit store a retry after a failed attempt still finds the source
+ * current and finishes the counts.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -5926,9 +5931,111 @@ export async function removeSource(
   const current = unreplaced(await versionNodes(runner, ns, sourceId));
   if (!current.length) return null;
   const stale = await sourceTargets(runner, ns, sourceId);
-  const [retired, warnings] = await supersedeSource(runner, ns, sourceId, null, current.at(-1)!, stale, at, known);
+  const [retired, warnings, marks] = await supersedeSource(
+    runner,
+    ns,
+    sourceId,
+    null,
+    current.at(-1)!,
+    stale,
+    at,
+    known,
+  );
   await resettleRetired(runner, ns, retired, caps, known, (ids) => statedElsewhere(runner, ns, sourceId, ids));
+  if (marks.length) await runner.upsertNodes(ns, L_SOURCE_VERSION, marks);
   return [retired, warnings];
+}
+
+/**
+ * Retire a stored source as removeSource does, failing when the namespace never stored it.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param at (Date): when the source stopped stating its facts.
+ * @param known (Date): the timestamp of the write.
+ * @param caps (ReadonlyMap<string, RelationCap> | null): the schema's max_count limits, or null without a schema.
+ * @return ([string[], InsertWarning[]] | null): what removeSource returns.
+ */
+export async function retireSource(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  at: Date,
+  known: Date,
+  caps: ReadonlyMap<string, RelationCap> | null = null,
+): Promise<[string[], InsertWarning[]] | null> {
+  if ((await runner.getNode(ns, L_SOURCE, ids.sourceNodeId(sourceId))) === null) {
+    throw new NotFoundError("Source", sourceId, undefined, { namespace: ns });
+  }
+  return removeSource(runner, ns, sourceId, at, known, caps);
+}
+
+/**
+ * Describe a stored source: its versions, the current one, when it was retired, and what it backs.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param row (Props): the source node.
+ * @return (SourceInfo): the source.
+ */
+async function sourceInfo(runner: Runner, ns: string, row: Props): Promise<SourceInfo> {
+  const sourceId = row.source_id as string;
+  const rows = (await versionNodes(runner, ns, sourceId)).sort(
+    (a, b) => comparePy(a.created_at as string, b.created_at as string) || comparePy(a.id as string, b.id as string),
+  );
+  const current = unreplaced(rows);
+  const ended = rows.filter((v) => v.replaced_at).map((v) => fromIso(v.replaced_at as string)!.getTime());
+  const kinds: Record<string, number> = { relation: 0, preference: 0, decision: 0, entity: 0 };
+  for (const target of await sourceTargets(runner, ns, sourceId)) {
+    const kind = target.split(":", 1)[0]!;
+    kinds[kind in kinds ? kind : "entity"]! += 1;
+  }
+  const versions = rows.map(decodeSourceVersion);
+  return {
+    id: row.id as string,
+    source_id: sourceId,
+    source_version: current.at(-1) ?? null,
+    versions,
+    created_at: versions[0]?.created_at ?? null,
+    retired_at: ended.length && !current.length ? new Date(Math.max(...ended)) : null,
+    entities: kinds.entity!,
+    relations: kinds.relation!,
+    preferences: kinds.preference!,
+    decisions: kinds.decision!,
+  };
+}
+
+/**
+ * Look up a stored source by its id.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @return (SourceInfo | null): the source, or null when the namespace never stored it.
+ */
+export async function getSource(runner: Runner, ns: string, sourceId: string): Promise<SourceInfo | null> {
+  const row = await runner.getNode(ns, L_SOURCE, ids.sourceNodeId(sourceId));
+  return row === null ? null : sourceInfo(runner, ns, row);
+}
+
+/**
+ * List stored sources in id order.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param args ({ skip: number; limit: number; after?: string | null }): the page window and the node id to list after.
+ * @return (SourceInfo[]): the sources.
+ */
+export async function listSources(
+  runner: Runner,
+  ns: string,
+  args: { skip: number; limit: number; after?: string | null },
+): Promise<SourceInfo[]> {
+  const rows = await runner.matchNodes(ns, L_SOURCE, { skip: args.skip, limit: args.limit, id_gt: args.after });
+  const out: SourceInfo[] = [];
+  for (const row of rows) out.push(await sourceInfo(runner, ns, row));
+  return out;
 }
 
 /**
@@ -6135,7 +6242,8 @@ async function restoreStances(
 /**
  * Retire the candidates no current evidence supports, mark every version of the source but one replaced, and
  * recount the sources of each candidate, counting the kept version's evidence even when restated, and, when the kept
- * version was replaced before, of each of its targets.
+ * version was replaced before, of each of its targets. A removed source's version marks are returned unwritten, for
+ * the caller to write last.
  *
  * A relation or preference is retired at the effective time, and a decision is marked reversed. A preference or
  * decision written by hand stays, and a preference a retired opposite stance superseded comes back when still stated.
@@ -6149,7 +6257,7 @@ async function restoreStances(
  * @param at (Date): the effective time of the retirements and replacements.
  * @param known (Date): the timestamp of the write.
  * @param restated (boolean): evidence from this source no longer supports a candidate, whatever its version.
- * @return ([string[], InsertWarning[]]): the retired relation ids, and one warning per decision.
+ * @return ([string[], InsertWarning[], NodeRow[]]): the retired relation ids, one warning per decision, and the version marks still to write, empty unless keep is null.
  */
 async function supersedeSource(
   runner: Runner,
@@ -6161,7 +6269,7 @@ async function supersedeSource(
   at: Date,
   known: Date,
   restated = false,
-): Promise<[string[], InsertWarning[]]> {
+): Promise<[string[], InsertWarning[], NodeRow[]]> {
   const candidates = [...new Set(stale)].sort(comparePy);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
@@ -6234,7 +6342,7 @@ async function supersedeSource(
       marks.push([row.id as string, { ...row, ...mark }]);
     }
   }
-  if (marks.length) await runner.upsertNodes(ns, L_SOURCE_VERSION, marks);
+  if (marks.length && keep !== null) await runner.upsertNodes(ns, L_SOURCE_VERSION, marks);
   const held = restated ? (await sourceSupport(runner, ns, sourceId, keep, candidates))[1] : active;
   const counts = new Map(
     candidates.map((rid) => [rid, new Set((support.get(rid) ?? []).filter(held).map((r) => r.source_id)).size]),
@@ -6249,7 +6357,7 @@ async function supersedeSource(
     for (const target of restored) counts.set(target, live.get(target)?.size ?? 0);
   }
   await writeSourceCounts(runner, ns, counts);
-  return [retired, warnings];
+  return [retired, warnings, keep === null ? marks : []];
 }
 
 /**

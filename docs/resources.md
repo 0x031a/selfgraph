@@ -445,6 +445,39 @@ await graph.decisions.create(
   because its [source stopped stating it](inserting.md#replacing-a-source).
   `DecisionTraceInput.status` is therefore `None` until the insert fills it. To clear a field, use `decisions.update(clear=[...])`.
 
+## Sources
+
+Every `source_id` an insert or a sync wrote is a source. `graph.sources` lists
+them, reads one, and retires one, whether it came in as text, as facts, or as a
+synced file.
+
+```python
+page = await graph.sources.list(limit=50)
+crm = await graph.sources.get("crm-export-2024")
+print(crm.source_version, crm.entities, crm.relations)
+
+result = await graph.sources.retire("crm-export-2024")
+print(result.source_diff.retired, result.warnings)
+```
+
+- A `SourceInfo` holds the source node `id`, the `source_id`, its
+  `source_version` (the newest current version, `None` once retired), every
+  version oldest first in `versions`, `created_at` of its first version,
+  `retired_at`, and how many `entities`, `relations`, `preferences`, and
+  `decisions` its current versions back.
+- `get` returns `None` for a source the namespace never stored.
+- `retire` does what `insert.sync` does for a removed file (see
+  [Replacing a source](inserting.md#replacing-a-source)): a relation or
+  preference only this source states is retired, a decision is marked reversed,
+  and shared facts drop it from `source_count`. Nothing is deleted, so `as_of`
+  before `at` still reads them. `at` defaults to now and may not be in the
+  future. The result's `source_diff.retired` lists the retired relations and
+  `warnings` carries one `fact_retired_by_source` per retired fact. Retiring a
+  retired source changes nothing and returns an empty result. An unknown
+  `source_id` raises `NotFoundError`.
+- TypeScript takes the same calls: `graph.sources.list({ limit })`,
+  `graph.sources.get(id)`, and `graph.sources.retire(id, { at })`.
+
 ## Listing and iterating
 
 ```python
@@ -460,7 +493,7 @@ follows the cursor for you. Pass `None` as the cursor to start.
 
 Cursors are opaque:
 
-- For entities, relations, preferences, and decisions, a cursor marks the last id
+- For entities, relations, preferences, decisions, and sources, a cursor marks the last id
   returned (keyset paging in id order) and carries the listing's filters.
   Deleting or adding items while you iterate never skips or repeats one. Offset
   cursors from earlier releases are no longer accepted.

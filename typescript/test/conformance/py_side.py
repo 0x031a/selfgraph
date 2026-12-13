@@ -2523,6 +2523,37 @@ async def failed_sync(graph):
     }
 
 
+async def sources_retire(graph):
+    """List two sources written as facts, retire one, and read it again, as the TypeScript side does.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each listed source's id, versions, and counts, the retire result, the retired source, and the error.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_sources")
+    people = [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}]
+    works = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
+    knows = {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "company:acme"}
+    await g.insert.facts({"entities": people, "relations": [works, knows]}, source_id="crm")
+    await g.insert.facts({"entities": people, "relations": [works]}, source_id="wiki")
+
+    def info(s):
+        return [s.id, s.source_id, s.source_version, len(s.versions), s.entities, s.relations, s.retired_at is None]
+
+    listed = [info(s) for s in (await g.sources.list()).items]
+    result = await g.sources.retire("crm")
+    try:
+        await g.sources.retire("nope")
+    except NotFoundError as exc:
+        error = [exc.code, str(exc).replace(g.namespace, "NS")]
+    return {
+        "listed": listed,
+        "retired": result.source_diff.retired,
+        "warnings": [[w.code, w.source_id, w.message] for w in result.warnings],
+        "after": info(await g.sources.get("crm")),
+        "error": error,
+    }
+
+
 async def line_ending_sync(graph):
     """Insert and sync one text with LF, CRLF, CR, and a BOM, as the TypeScript side does.
 
@@ -3542,6 +3573,7 @@ async def write(graph):
     out["synced_folder"] = await synced_folder(graph)
     out["failed_sync"] = await failed_sync(graph)
     out["line_ending_sync"] = await line_ending_sync(graph)
+    out["sources_retire"] = await sources_retire(graph)
     out["merge_key_order"] = await merge_key_order(graph)
     out["external_id_errors"] = []
     for bad in ({"crm": ""}, {"crm": " \t"}):

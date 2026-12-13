@@ -105,6 +105,8 @@ __all__ = [
     "CodeNotice",
     "CodeIndexResult",
     "SourceVersion",
+    "SourceInfo",
+    "SourceRetireResult",
     "Tombstone",
     "TermCoverage",
     "AnswerabilityReport",
@@ -597,6 +599,19 @@ class SourceVersion(BaseModel):
     created_at: datetime
 
 
+class SourceInfo(BaseModel):
+    id: str
+    source_id: str
+    source_version: str | None = None
+    versions: list[SourceVersion] = Field(default_factory=list)
+    created_at: datetime | None = None
+    retired_at: datetime | None = None
+    entities: int = 0
+    relations: int = 0
+    preferences: int = 0
+    decisions: int = 0
+
+
 class Tombstone(BaseModel):
     id: str
     kind: Literal["entity", "relation"]
@@ -689,6 +704,12 @@ class SyncedSource(BaseModel):
     source_version: str | None = None
     source_diff: SourceDiff | None = None
     result: InsertResult | None = None
+
+
+class SourceRetireResult(BaseModel):
+    source_id: str
+    source_diff: SourceDiff = Field(default_factory=SourceDiff)
+    warnings: list[InsertWarning] = Field(default_factory=list)
 
 
 class SyncResult(BaseModel):

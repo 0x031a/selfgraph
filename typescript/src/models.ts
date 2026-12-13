@@ -273,6 +273,25 @@ export interface SourceVersion {
   created_at: Date;
 }
 
+export interface SourceInfo {
+  id: string;
+  source_id: string;
+  source_version: string | null;
+  versions: SourceVersion[];
+  created_at: Date | null;
+  retired_at: Date | null;
+  entities: number;
+  relations: number;
+  preferences: number;
+  decisions: number;
+}
+
+export interface SourceRetireResult {
+  source_id: string;
+  source_diff: SourceDiff;
+  warnings: InsertWarning[];
+}
+
 export interface Tombstone {
   id: string;
   kind: "entity" | "relation";

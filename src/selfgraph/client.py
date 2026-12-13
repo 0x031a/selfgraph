@@ -98,7 +98,7 @@ from .resolution import (
     save_merges,
     trim_resolution,
 )
-from .resources import Decisions, Entities, Maintenance, Preferences, Relations
+from .resources import Decisions, Entities, Maintenance, Preferences, Relations, Sources
 from .resources._common import page_limit
 from .retrieval import KINDS, first_number, followed, require_hops
 from .retrieval import check_answerable as _check_answerable
@@ -437,6 +437,7 @@ class SelfGraph:
         self.relations = Relations(self)
         self.preferences = Preferences(self)
         self.decisions = Decisions(self)
+        self.sources = Sources(self)
         self.maintenance = Maintenance(self)
         self.insert = Insert(self)
         self.content = self.insert

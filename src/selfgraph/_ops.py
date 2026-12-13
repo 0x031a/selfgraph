@@ -48,6 +48,7 @@ from ._serde import (
     decode_evidence,
     decode_preference,
     decode_relation,
+    decode_source_version,
     decode_trace,
     encode_entity_props,
     encode_evidence_props,
@@ -78,6 +79,7 @@ from .models import (
     PreferenceInput,
     Relation,
     RelationInput,
+    SourceInfo,
     Stance,
     Status,
     as_input,
@@ -5487,7 +5489,8 @@ async def replace_source(
     stored = None if restated else await runner.get_node(ns, L_SOURCE_VERSION, version)
     if stored is not None and stored.get("replaced_by") is None:
         at = aware(from_iso(stored.get("event_time") or stored["created_at"]))
-    return await _supersede_source(runner, ns, source_id, version, version, stale, at, known, restated)
+    retired, warnings, _ = await _supersede_source(runner, ns, source_id, version, version, stale, at, known, restated)
+    return retired, warnings
 
 
 async def held_targets(runner: Any, ns: str, ids: Iterable[str], names: frozenset[str]) -> set[str]:
@@ -5528,7 +5531,8 @@ async def remove_source(
     """Retire a source that is gone, as replace_source retires what a new version no longer states: every current
     version, linked or not, is marked replaced by the newest of them, which each retired relation stores as
     invalidated_by. The retired relations' max_count endpoints are then settled again, bringing back a relation they
-    had displaced that another source still states.
+    had displaced that another source still states. The versions are marked last, so on an auto-commit store a retry
+    after a failed attempt still finds the source current and finishes the counts.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -5544,9 +5548,91 @@ async def remove_source(
     if not current:
         return None
     stale = await source_targets(runner, ns, source_id)
-    retired, warnings = await _supersede_source(runner, ns, source_id, None, current[-1], stale, at, known)
+    retired, warnings, marks = await _supersede_source(runner, ns, source_id, None, current[-1], stale, at, known)
     await _resettle_retired(runner, ns, retired, caps, known, partial(_stated_elsewhere, runner, ns, source_id))
+    if marks:
+        await runner.upsert_nodes(ns, L_SOURCE_VERSION, marks)
     return retired, warnings
+
+
+async def retire_source(
+    runner: Any,
+    ns: str,
+    source_id: str,
+    at: datetime,
+    known: datetime,
+    caps: Mapping[str, RelationCap] | None = None,
+) -> tuple[list[str], list[InsertWarning]] | None:
+    """Retire a stored source as remove_source does, failing when the namespace never stored it.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @param at (datetime): when the source stopped stating its facts.
+    @param known (datetime): the timestamp of the write.
+    @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
+    @return (tuple[list[str], list[InsertWarning]] | None): what remove_source returns.
+    """
+    if await runner.get_node(ns, L_SOURCE, _ids.source_node_id(source_id)) is None:
+        raise NotFoundError("Source", source_id, namespace=ns)
+    return await remove_source(runner, ns, source_id, at, known, caps)
+
+
+async def _source_info(runner: Any, ns: str, row: dict) -> SourceInfo:
+    """Describe a stored source: its versions, the current one, when it was retired, and what it backs.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param row (dict): the source node.
+    @return (SourceInfo): the source.
+    """
+    source_id = row["source_id"]
+    rows = sorted(await _version_nodes(runner, ns, source_id), key=lambda v: (v["created_at"], v["id"]))
+    current = _unreplaced(rows)
+    ended = [aware(_parse_iso(v["replaced_at"])) for v in rows if v.get("replaced_at")]
+    kinds = {"relation": 0, "preference": 0, "decision": 0, "entity": 0}
+    for target in await source_targets(runner, ns, source_id):
+        kind = target.partition(":")[0]
+        kinds[kind if kind in kinds else "entity"] += 1
+    versions = [decode_source_version(v) for v in rows]
+    return SourceInfo(
+        id=row["id"],
+        source_id=source_id,
+        source_version=current[-1] if current else None,
+        versions=versions,
+        created_at=versions[0].created_at if versions else None,
+        retired_at=max(ended) if ended and not current else None,
+        entities=kinds["entity"],
+        relations=kinds["relation"],
+        preferences=kinds["preference"],
+        decisions=kinds["decision"],
+    )
+
+
+async def get_source(runner: Any, ns: str, source_id: str) -> SourceInfo | None:
+    """Look up a stored source by its id.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @return (SourceInfo | None): the source, or None when the namespace never stored it.
+    """
+    row = await runner.get_node(ns, L_SOURCE, _ids.source_node_id(source_id))
+    return None if row is None else await _source_info(runner, ns, row)
+
+
+async def list_sources(runner: Any, ns: str, *, skip: int, limit: int, after: str | None = None) -> list[SourceInfo]:
+    """List stored sources in id order.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param skip (int): rows to skip.
+    @param limit (int): maximum rows.
+    @param after (str | None): list only sources whose node id sorts after this one, for keyset paging.
+    @return (list[SourceInfo]): the sources.
+    """
+    rows = await runner.match_nodes(ns, L_SOURCE, order_by="id", skip=skip, limit=limit, id_gt=after)
+    return [await _source_info(runner, ns, row) for row in rows]
 
 
 async def _source_support(
@@ -5726,10 +5812,11 @@ async def _supersede_source(
     at: datetime,
     known: datetime,
     restated: bool = False,
-) -> tuple[list[str], list[InsertWarning]]:
+) -> tuple[list[str], list[InsertWarning], list[tuple[str, dict]]]:
     """Retire the candidates no current evidence supports, mark every version of the source but one replaced, and
     recount the sources of each candidate, counting the kept version's evidence even when restated, and, when the kept
-    version was replaced before, of each of its targets.
+    version was replaced before, of each of its targets. A removed source's version marks are returned unwritten, for
+    the caller to write last.
 
     A relation or preference is retired at the effective time, and a decision is marked reversed. A preference or
     decision written by hand stays, and a preference a retired opposite stance superseded comes back when still stated.
@@ -5743,7 +5830,8 @@ async def _supersede_source(
     @param at (datetime): the effective time of the retirements and replacements.
     @param known (datetime): the timestamp of the write.
     @param restated (bool): evidence from this source no longer supports a candidate, whatever its version.
-    @return (tuple[list[str], list[InsertWarning]]): the retired relation ids, and one warning per decision.
+    @return (tuple[list[str], list[InsertWarning], list[tuple[str, dict]]]): the retired relation ids, one warning per
+        decision, and the version marks still to write, empty unless keep is None.
     """
     candidates = sorted(set(stale))
     support, active = await _source_support(runner, ns, source_id, keep, candidates, restated)
@@ -5807,7 +5895,7 @@ async def _supersede_source(
             history.append({"at": to_iso(at), "by": by, "known_at": known_at, "until": None})
             mark = {"replaced_at": to_iso(at), "replaced_by": by, "replacements_json": _dumps(history)}
             marks.append((row["id"], {**row, **mark}))
-    if marks:
+    if marks and keep is not None:
         await runner.upsert_nodes(ns, L_SOURCE_VERSION, marks)
     held = (await _source_support(runner, ns, source_id, keep, candidates))[1] if restated else active
     counts = {rid: len({r["source_id"] for r in support.get(rid, []) if held(r)}) for rid in candidates}
@@ -5818,7 +5906,7 @@ async def _supersede_source(
         live = await _live_sources(runner, ns, await _nodes_where(runner, ns, L_EVIDENCE, "target_id", restored))
         counts.update((target, len(live.get(target, ()))) for target in restored)
     await _write_source_counts(runner, ns, counts)
-    return retired, warnings
+    return retired, warnings, marks if keep is None else []
 
 
 async def _ensure_profile(runner: Any, ns: str, subject_id: str, created_at: datetime) -> str:
