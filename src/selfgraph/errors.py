@@ -33,6 +33,7 @@ ErrorCode = Literal[
     "embedder_required",
     "schema_required",
     "schema_violation",
+    "schema_outdated",
     "immutable_identity",
     "external_id_conflict",
     "unknown_reference",
@@ -117,6 +118,11 @@ HINTS: dict[ErrorCode, str] = {
         "The write contains facts that do not match the strict schema. Correct the types, properties, "
         "endpoints, or relation counts identified in the message and retry the write. Ask the user before "
         "changing the schema or its mode."
+    ),
+    "schema_outdated": (
+        "A newer schema version is stored in the namespace, and this graph's older schema would replace it, "
+        "so the write was refused. Open the graph with the stored schema or a newer version of it, or without "
+        "a schema to use the stored one. Ask the user before lowering the stored schema's version."
     ),
     "immutable_identity": (
         "The change touches a field that is part of the object's id: an entity's type, a relation's endpoints "

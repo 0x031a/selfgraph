@@ -205,6 +205,69 @@ export function requireSchemaForMode(mode: unknown, schema: unknown): void {
 }
 
 /**
+ * Split a dotted numeric schema version into its parts without leading zeros.
+ *
+ * @param version (unknown): the version.
+ * @return (string[] | null): the parts, or null when the version is not dotted digits.
+ */
+function versionParts(version: unknown): string[] | null {
+  if (typeof version !== "string") return null;
+  const parts = version.split(".");
+  if (!parts.every((p) => /^[0-9]+$/.test(p))) return null;
+  return parts.map((p) => p.replace(/^0+/, "") || "0");
+}
+
+/**
+ * Tell whether a dotted numeric version is lower than another, missing parts counting as zero.
+ *
+ * @param version (unknown): the version to test.
+ * @param than (unknown): the version to compare against.
+ * @return (boolean): true when both are dotted digits and the first is lower.
+ */
+function olderVersion(version: unknown, than: unknown): boolean {
+  const a = versionParts(version);
+  const b = versionParts(than);
+  if (a === null || b === null) return false;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] ?? "0";
+    const y = b[i] ?? "0";
+    if (x !== y) return x.length !== y.length ? x.length < y.length : x < y;
+  }
+  return false;
+}
+
+/**
+ * Describe a stored schema whose version is higher than the graph's, or return null when it is not.
+ *
+ * @param ns (string): the namespace.
+ * @param schema (ParsedSchema): the graph's schema.
+ * @param stored (JsonObject | null): the stored schema document, or null.
+ * @return (string | null): the description, or null when the graph's version is not lower.
+ */
+export function outdatedSchema(ns: string, schema: ParsedSchema, stored: JsonObject | null): string | null {
+  const newer = stored?.version;
+  if (!olderVersion(schema.version, newer)) return null;
+  return `namespace ${pyRepr(ns)} stores schema version ${pyRepr(newer)}, newer than this graph's schema version ${pyRepr(schema.version)}`;
+}
+
+/**
+ * Refuse to replace a namespace's stored schema with one of a lower version.
+ *
+ * @param ns (string): the namespace.
+ * @param schema (ParsedSchema): the graph's schema.
+ * @param stored (JsonObject | null): the stored schema document, or null.
+ */
+export function requireSchemaNotOlder(ns: string, schema: ParsedSchema, stored: JsonObject | null): void {
+  const outdated = outdatedSchema(ns, schema, stored);
+  if (outdated !== null) {
+    throw new ValidationError(`${outdated}; the stored schema was not replaced`, {
+      code: "schema_outdated",
+      field: "schema",
+    });
+  }
+}
+
+/**
  * Reject a contradiction mode other than off, warn, supersede, or llm.
  *
  * @param mode (unknown): the contradiction mode.

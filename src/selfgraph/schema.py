@@ -31,6 +31,8 @@ __all__ = [
     "require_schema_mode",
     "require_contradiction_mode",
     "require_schema_for_mode",
+    "require_schema_not_older",
+    "outdated_schema",
     "contradiction_caps",
     "validate_against_schema",
     "enforce_schema",
@@ -422,6 +424,66 @@ def require_schema_for_mode(mode: object, schema: object) -> None:
     """
     if mode == "strict" and schema is None:
         raise ValidationError("schema_mode 'strict' needs a schema", code="schema_required")
+
+
+def _version_parts(version: object) -> list[str] | None:
+    """Split a dotted numeric schema version into its parts without leading zeros.
+
+    @param version (object): the version.
+    @return (list[str] | None): the parts, or None when the version is not dotted digits.
+    """
+    if not isinstance(version, str):
+        return None
+    parts = version.split(".")
+    if not all(p.isascii() and p.isdigit() for p in parts):
+        return None
+    return [p.lstrip("0") or "0" for p in parts]
+
+
+def _older_version(version: object, than: object) -> bool:
+    """Tell whether a dotted numeric version is lower than another, missing parts counting as zero.
+
+    @param version (object): the version to test.
+    @param than (object): the version to compare against.
+    @return (bool): True when both are dotted digits and the first is lower.
+    """
+    a, b = _version_parts(version), _version_parts(than)
+    if a is None or b is None:
+        return False
+    for i in range(max(len(a), len(b))):
+        x = a[i] if i < len(a) else "0"
+        y = b[i] if i < len(b) else "0"
+        if x != y:
+            return (len(x), x) < (len(y), y)
+    return False
+
+
+def outdated_schema(ns: str, schema: Schema, stored: Mapping | None) -> str | None:
+    """Describe a stored schema whose version is higher than the graph's, or return None when it is not.
+
+    @param ns (str): the namespace.
+    @param schema (Schema): the graph's schema.
+    @param stored (Mapping | None): the stored schema document, or None.
+    @return (str | None): the description, or None when the graph's version is not lower.
+    """
+    newer = None if stored is None else stored.get("version")
+    if not _older_version(schema.version, newer):
+        return None
+    return (
+        f"namespace {ns!r} stores schema version {newer!r}, newer than this graph's schema version {schema.version!r}"
+    )
+
+
+def require_schema_not_older(ns: str, schema: Schema, stored: Mapping | None) -> None:
+    """Refuse to replace a namespace's stored schema with one of a lower version.
+
+    @param ns (str): the namespace.
+    @param schema (Schema): the graph's schema.
+    @param stored (Mapping | None): the stored schema document, or None.
+    """
+    outdated = outdated_schema(ns, schema, stored)
+    if outdated is not None:
+        raise ValidationError(f"{outdated}; the stored schema was not replaced", code="schema_outdated", field="schema")
 
 
 def require_contradiction_mode(mode: object) -> None:

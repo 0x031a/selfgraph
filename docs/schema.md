@@ -16,13 +16,26 @@ schema when it first touches the store, so every client on the namespace, such
 as the MCP server next to an SDK app, applies the same aliases and `max_count`
 rules. A graph opened with a schema that differs from the stored one logs a
 warning, uses the schema it was given, and replaces the stored one on its next
-write. Reads store nothing. `graph.schema` reports the stored schema once the
+write, unless the stored one has a higher `version` (see
+[Schema versions](#schema-versions)). Reads store nothing. `graph.schema` reports the stored schema once the
 graph has touched the store, which `initialize()` and `async with` do.
 
 The schema defines types; stored items only name them. `EntityType` and
 `RelationType` are schema definitions, while `Entity.type` and `Relation.type`
 are the plain type names on stored items, such as `"Person"` or `"WORKS_AT"`.
 Without a schema, any name is accepted.
+
+### Schema versions
+
+`version` is optional. When the schema passed and the stored one both have a
+`version` made of dot-separated digits, such as `"2"` or `"1.4.0"`, they are
+compared part by part as numbers, with a missing part counting as zero. A write
+from a graph whose schema has a lower version than the stored one raises
+`ValidationError` with code [`schema_outdated`](errors.md#schema_outdated) and
+writes nothing, so a process still running an older schema cannot roll the
+namespace back. Opening such a graph logs a warning that names both versions
+and says its writes fail with `schema_outdated`. Any other `version`, or none, is not compared, and the schema
+passed replaces the stored one as above.
 
 ## Generating typed models
 

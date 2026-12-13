@@ -261,6 +261,9 @@ describe("error codes", () => {
     });
     const strict = { schema: { entities: [{ name: "Person" }] }, schema_mode: "strict" as const };
     const bare = new SelfGraph(g.store, { namespace: uniqueNs("bare"), schema_mode: "strict" });
+    const versioned = uniqueNs("versioned");
+    await new SelfGraph(g.store, { namespace: versioned, schema: { version: "2" } }).entities.create("Ann", "Person");
+    const outdated = new SelfGraph(g.store, { namespace: versioned, schema: { version: "1" } });
     const failing = { generate: () => Promise.reject(new Error("boom")) };
     const resolver = { resolve: async () => ({ target_id: "person:nobody", confidence: 1, reason: "test" }) };
     const triggers: Record<string, () => unknown> = {
@@ -281,6 +284,7 @@ describe("error codes", () => {
       embedder_required: () => new SelfGraph(g.store, { seeds: "embeddings" }),
       schema_required: () => bare.entities.list(),
       schema_violation: () => g.insert.facts({ entities: [{ name: "Bo", type: "Robot" }] }, strict),
+      schema_outdated: () => outdated.entities.create("Bo", "Person"),
       immutable_identity: () => g.entities.update("person:ada", { type: "Robot" }),
       unknown_reference: () => g.relations.create("person:ada", "KNOWS", "person:nobody"),
       external_id_conflict: () =>

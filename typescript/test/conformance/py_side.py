@@ -119,7 +119,7 @@ from selfgraph.runtime import (
     sync_glob,
     to_jsonable,
 )
-from selfgraph.schema import PropertySpec, validate_against_schema
+from selfgraph.schema import PropertySpec, require_schema_not_older, validate_against_schema
 from selfgraph.schema_codegen import check_generated_properties
 from selfgraph.stores.kuzu import _check_kuzu_version, _kuzu_error
 from selfgraph.stores.pg_hydradb import PgHydraDBStore
@@ -533,6 +533,35 @@ def llm_prefix_errors():
 
 
 DEEP_PROPERTY_DEPTHS = [63, 64, 1000]
+
+
+SCHEMA_VERSION_PAIRS = [
+    ["1.9", "1.10"],
+    ["1.10", "1.9"],
+    ["10", "9"],
+    ["2.0", "2"],
+    ["1.0.1", "1"],
+    ["007", "7"],
+    ["2", "beta"],
+    ["v2", "1"],
+    [None, "1"],
+    ["99999999999999999999", "99999999999999999998"],
+]
+
+
+def schema_version_errors():
+    """Check a passed schema version against a stored one for each pair.
+
+    @return (list): "accepted", or the error code, field, and message, per stored and passed version pair.
+    """
+    out = []
+    for stored, passed in SCHEMA_VERSION_PAIRS:
+        try:
+            require_schema_not_older("ns", Schema(version=passed), {"version": stored})
+            out.append("accepted")
+        except ValidationError as exc:
+            out.append([exc.code, exc.field, str(exc)])
+    return out
 
 
 def deep_property_errors():
@@ -1178,6 +1207,7 @@ def schema_warnings():
         "llm_config_errors": llm_config_errors(),
         "llm_endpoint_aliases": llm_endpoint_aliases(),
         "deep_property_errors": deep_property_errors(),
+        "schema_version_errors": schema_version_errors(),
         "llm_setting_errors": llm_setting_errors(),
         "llm_task_settings": llm_task_settings(),
         "mcp_read_only": mcp_read_only(),
