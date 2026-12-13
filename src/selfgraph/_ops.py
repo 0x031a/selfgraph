@@ -5222,14 +5222,22 @@ async def entities_as_of(runner: Any, ns: str, entities: list[Entity], as_of: As
     """
     if not entities:
         return entities
-    cutoff = as_of.valid if as_of.known is None else min(as_of.valid, as_of.known)
     stored = await _nodes_by_id(runner, ns, L_ENTITY, [e.id for e in entities])
-    out = []
-    for e in entities:
-        history = _loads((stored.get(e.id) or {}).get("history_json"), [])
-        held = next((h["properties"] for h in history if from_iso(h["until"]) > cutoff), None)
-        out.append(e if held is None else e.model_copy(update={"properties": held}))
+    out = [entity_at(e, _loads((stored.get(e.id) or {}).get("history_json"), []), as_of) for e in entities]
     return await with_known_sources(runner, ns, out, as_of.known)
+
+
+def entity_at(entity: Entity, history: list[dict[str, Any]], as_of: AsOf) -> Entity:
+    """Give an entity the properties it held at as_of, from its stored property history.
+
+    @param entity (Entity): the entity as stored now.
+    @param history (list[dict[str, Any]]): its decoded history_json.
+    @param as_of (AsOf): the valid time, and the time the graph knew it by.
+    @return (Entity): the entity with the properties stored at the earlier of as_of.valid and as_of.known.
+    """
+    cutoff = as_of.valid if as_of.known is None else min(as_of.valid, as_of.known)
+    held = next((h["properties"] for h in history if from_iso(h["until"]) > cutoff), None)
+    return entity if held is None else entity.model_copy(update={"properties": held})
 
 
 async def preferences_as_of(runner: Any, ns: str, as_of: AsOf | None) -> list[Preference]:

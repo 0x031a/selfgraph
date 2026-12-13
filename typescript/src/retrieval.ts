@@ -175,7 +175,14 @@ const PPR_TOLERANCE = 1e-6;
 const EMBED_BATCH = 64;
 const PASSAGE_CACHE = 20_000;
 type CountedDoc = [length: number, counts: Map<string, number>];
-export type SeedDoc = [entity: Entity, folded: string, length: number, counts: Map<string, number>, name: string];
+export type SeedDoc = [
+  entity: Entity,
+  folded: string,
+  length: number,
+  counts: Map<string, number>,
+  name: string,
+  history: ops.PropertyVersion[],
+];
 export const passageDocs = new Map<string, CountedDoc>();
 const passageStems = new Map<string, Set<string>>();
 const RRF_K = 60;
@@ -688,9 +695,13 @@ async function scanSeeds(
   index: Map<string, readonly [string | null, SeedDoc[] | null]> | null = null,
   accented: Set<string> = new Set(),
 ): Promise<Array<[Entity, number]>> {
-  const entries = asOf !== null || index === null ? null : await seedIndex(store, ns, index);
+  let entries = index === null ? null : await seedIndex(store, ns, index);
   if (entries !== null) {
-    const found = await live(store, ns, indexScores(entries, queryTokens, exact, keep), null, k);
+    if (asOf !== null) {
+      entries = await indexAt(store, ns, entries, asOf, valid, keep, queryTokens, exact);
+      keep = null;
+    }
+    const found = await live(store, ns, indexScores(entries, queryTokens, exact, keep), asOf, k);
     return found.map(([e, s]) => [
       Object.fromEntries(
         Object.entries(e).map(([key, v]) => [key, v instanceof Date ? v : structuredClone(v)]),
@@ -742,7 +753,7 @@ async function scanSeeds(
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
  * @param index (Map): the graph's seed index cache by namespace.
- * @return (SeedDoc[] | null): each entity with its folded text, token count, stem counts in first-occurrence order, and folded name, in id order, or null for a store that reads seed candidates, a namespace no write token covers, or one over SEED_INDEX_MAX.
+ * @return (SeedDoc[] | null): each entity with its folded text, token count, stem counts in first-occurrence order, folded name, and property history, in id order, or null for a store that reads seed candidates, a namespace no write token covers, or one over SEED_INDEX_MAX.
  */
 async function seedIndex(
   store: GraphPrimitives,
@@ -755,16 +766,9 @@ async function seedIndex(
   const held = index.get(ns);
   if (held !== undefined && held[0] === token) return held[1];
   let entries: SeedDoc[] | null = [];
-  for await (const page of decodedPages(ops.scanNodes(store, ns, L_ENTITY, SEED_PAGE))) {
-    for (const entity of page) {
-      const [folded, words] = entityDoc(entity);
-      const counts = new Map<string, number>();
-      for (const word of words) {
-        const token = stem(word);
-        counts.set(token, (counts.get(token) ?? 0) + 1);
-      }
-      entries.push([entity, folded, words.length, counts, plain(entity.name)]);
-    }
+  for await (const rows of ops.scanNodes(store, ns, L_ENTITY, SEED_PAGE)) {
+    for (const row of rows)
+      entries.push(seedDoc(decodeEntity(row), loads<ops.PropertyVersion[]>(row.history_json, [])));
     if (entries.length > SEED_INDEX_MAX) {
       entries = null;
       break;
@@ -772,6 +776,81 @@ async function seedIndex(
   }
   index.set(ns, [token, entries]);
   return entries;
+}
+
+/**
+ * Build an entity's seeding document for the seed index.
+ *
+ * @param entity (Entity): the entity.
+ * @param history (PropertyVersion[]): its decoded property history, for reads at an earlier time.
+ * @return (SeedDoc): the entity, its folded text, token count, stem counts, folded name, and history.
+ */
+function seedDoc(entity: Entity, history: ops.PropertyVersion[]): SeedDoc {
+  const [folded, words] = entityDoc(entity);
+  const counts = new Map<string, number>();
+  for (const word of words) {
+    const token = stem(word);
+    counts.set(token, (counts.get(token) ?? 0) + 1);
+  }
+  return [entity, folded, words.length, counts, plain(entity.name), history];
+}
+
+/**
+ * Give the seeding documents of the entities visible at asOf as they stood then, as entityPages reads them.
+ *
+ * Only an entity that can score gets the source count known at asOf.known, since the corpus statistics do not use it.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace.
+ * @param entries (SeedDoc[]): the namespace's seeding documents, from seedIndex.
+ * @param asOf (AsOf): the valid time, and the time the graph knew it by.
+ * @param valid (Preference[] | null): the preference versions valid at asOf.
+ * @param keep (((e: Entity) => boolean) | null): keep only the entities it accepts, or null for all.
+ * @param queryTokens (Set<string>): the content tokens from the query.
+ * @param exact (Set<string>): short query tokens that seed an entity whose whole name equals one.
+ * @return (SeedDoc[]): the documents of the visible entities as they stood at asOf, in id order.
+ */
+async function indexAt(
+  store: GraphPrimitives,
+  ns: string,
+  entries: SeedDoc[],
+  asOf: ops.AsOf,
+  valid: Preference[] | null,
+  keep: ((e: Entity) => boolean) | null,
+  queryTokens: Set<string>,
+  exact: Set<string>,
+): Promise<SeedDoc[]> {
+  const kept = keep === null ? entries : entries.filter(([entity]) => keep(entity));
+  if (valid === null) return kept;
+  const visible = await visibleAt(
+    store,
+    ns,
+    kept.map(([entity]) => entity),
+    asOf,
+    valid,
+  );
+  const out: SeedDoc[] = [];
+  for (const entry of kept) {
+    const [entity, , , , , history] = entry;
+    if (!visible.has(entity.id)) continue;
+    const then = ops.entityAt(entity, history, asOf);
+    out.push(then === entity ? entry : seedDoc(then, history));
+  }
+  if (asOf.known === null) return out;
+  const terms = stemSet(queryTokens);
+  const hits = out.flatMap(([, folded, , counts, name], i) =>
+    [...terms].some((t) => counts.has(t)) || exact.has(name) || grepScore(queryTokens, folded) > 0 ? [i] : [],
+  );
+  const counted = await ops.withKnownSources(
+    store,
+    ns,
+    hits.map((i) => out[i]![0]),
+    asOf.known,
+  );
+  hits.forEach((i, j) => {
+    out[i] = [counted[j]!, ...out[i]!.slice(1)] as SeedDoc;
+  });
+  return out;
 }
 
 /**
