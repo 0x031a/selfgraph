@@ -142,6 +142,8 @@ export {
   type SearchResult,
   SecretStr,
   type SourceDiff,
+  type SourceInfo,
+  type SourceRetireResult,
   type SourceVersion,
   Stance,
   Status,
@@ -206,6 +208,8 @@ export type {
   RelationCreateOptions,
   RelationListOptions,
   RelationUpdateOptions,
+  SourceListOptions,
+  SourceRetireOptions,
 } from "./resources/index.js";
 export type {
   CodeImpactOptions,

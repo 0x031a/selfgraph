@@ -72,7 +72,7 @@ import {
 import { type Redact, redactor } from "./redact.js";
 import { type EntityResolver, type ResolverMode, resolverFor } from "./resolution.js";
 import { pageLimit } from "./resources/common.js";
-import { Decisions, Entities, Maintenance, Preferences, Relations } from "./resources/index.js";
+import { Decisions, Entities, Maintenance, Preferences, Relations, Sources } from "./resources/index.js";
 import {
   checkAnswerable,
   type FindPathOptions,
@@ -229,6 +229,7 @@ export class SelfGraph {
   readonly relations: Relations;
   readonly preferences: Preferences;
   readonly decisions: Decisions;
+  readonly sources: Sources;
   readonly maintenance: Maintenance;
   readonly insert: Insert;
   readonly content: Insert;
@@ -358,6 +359,7 @@ export class SelfGraph {
     this.relations = new Relations(this.graph, redact);
     this.preferences = new Preferences(this.graph);
     this.decisions = new Decisions(this.graph);
+    this.sources = new Sources(this.graph);
     this.maintenance = new Maintenance(this.graph);
     this.insert = new Insert(this.graph, {
       llm,

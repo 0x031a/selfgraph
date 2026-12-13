@@ -110,7 +110,7 @@ const SURVIVOR_RULE =
  * @param at (Date): the reference time.
  * @param action (string): what the operation does relative to the time, for the error message.
  */
-function requireNotFuture(name: string, at: Date, action: string): void {
+export function requireNotFuture(name: string, at: Date, action: string): void {
   if (at.getTime() > Date.now() + SKEW_MS) {
     throw new ValidationError(`${name} ${jsonIso(at)} is in the future; ${action} a past or present time`);
   }

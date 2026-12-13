@@ -65,6 +65,7 @@ import type {
   Relation,
   RetrievalResult,
   SearchOptions,
+  SourceInfo,
 } from "../../src/index.js";
 import {
   checkCitations,
@@ -3436,6 +3437,46 @@ async function failedSync(graph: SelfGraph): Promise<object> {
 }
 
 /**
+ * List two sources written as facts, retire one, and read it again, as the Python side does.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<object>): each listed source's id, versions, and counts, the retire result, the retired source, and the error.
+ */
+async function sourcesRetire(graph: SelfGraph): Promise<object> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_sources` });
+  const people = [
+    { type: "Person", name: "Ann" },
+    { type: "Company", name: "Acme" },
+  ];
+  const works = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" };
+  const knows = { from_entity: "person:ann", type: "KNOWS", to_entity: "company:acme" };
+  await g.insert.facts({ entities: people, relations: [works, knows] }, { source_id: "crm" });
+  await g.insert.facts({ entities: people, relations: [works] }, { source_id: "wiki" });
+  const info = (s: SourceInfo) => [
+    s.id,
+    s.source_id,
+    s.source_version,
+    s.versions.length,
+    s.entities,
+    s.relations,
+    s.retired_at === null,
+  ];
+  const listed = (await g.sources.list()).items.map(info);
+  const result = await g.sources.retire("crm");
+  const error = await g.sources.retire("nope").then(
+    () => null,
+    (exc: NotFoundError) => [exc.code, exc.message.replace(g.namespace, "NS")],
+  );
+  return {
+    listed,
+    retired: result.source_diff.retired,
+    warnings: result.warnings.map((w) => [w.code, w.source_id, w.message]),
+    after: info((await g.sources.get("crm"))!),
+    error,
+  };
+}
+
+/**
  * Insert and sync one text with LF, CRLF, CR, and a BOM, as the Python side does.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
@@ -4274,6 +4315,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.synced_folder = await syncedFolder(graph);
   out.failed_sync = await failedSync(graph);
   out.line_ending_sync = await lineEndingSync(graph);
+  out.sources_retire = await sourcesRetire(graph);
   out.merge_key_order = await mergeKeyOrder(graph);
   const externalIdErrors: unknown[] = [];
   for (const bad of [{ crm: "" }, { crm: " \t" }]) {

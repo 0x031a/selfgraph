@@ -30,3 +30,4 @@ export {
   Relations,
   type RelationUpdateOptions,
 } from "./relations.js";
+export { type SourceListOptions, type SourceRetireOptions, Sources } from "./sources.js";
