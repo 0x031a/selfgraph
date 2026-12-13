@@ -775,19 +775,33 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
   const ns = graph.namespace;
   const entities = await scanEntities(graph.store, ns);
   const relations = await scanRelations(graph.store, ns, await readAt(graph.store, ns));
-  const store = graph.store as { queryLabels?: readonly string[]; relationEdge?: string };
+  const store = graph.store as {
+    queryLabels?: readonly string[];
+    relationEdge?: string;
+    typeMatch?: string;
+    typeLabel?: RegExp;
+  };
   const edge = store.relationEdge;
   const advice = `match [r:${edge}] and filter on r.etype`;
   const physical = new Set([...LABELS, ...EDGE_TYPES, ...PREFERENCE_EDGE_TYPES, ...(store.queryLabels ?? [])]);
+  const typeMatch = store.typeMatch ?? "";
+  const entityTypes = [...new Set(entities.map((e) => e.type))].sort(comparePy);
+  const unlabeled = new Set(entityTypes.filter((t) => typeMatch && !physical.has(t) && !store.typeLabel?.test(t)));
   const notes: string[] = [];
   const kinds: Array<[string, string[], string[]]> = [
-    ["label", labels, [...new Set(entities.map((e) => e.type))].sort(comparePy)],
+    ["label", labels, entityTypes],
     ["relationship type", types, [...new Set(relations.map((r) => r.type))].sort(comparePy)],
   ];
   for (const [kind, used, stored] of kinds) {
     const listed = stored.slice(0, LISTED_NAMES).join(", ") || "none";
     for (const name of used) {
       const onEdge = kind !== "label" && !!edge && name !== edge;
+      if (kind === "label" && unlabeled.has(name)) {
+        notes.push(
+          `label ${pyRepr(name)} is an entity type, not a label in this store; ${typeMatch.replace("{}", () => name)}`,
+        );
+        continue;
+      }
       if (physical.has(name) || stored.includes(name)) {
         if (onEdge)
           notes.push(`${kind} ${pyRepr(name)} is not an edge type in this store; ${advice} = ${pyRepr(name)}`);
@@ -812,7 +826,7 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
 /**
  * Run a Cypher query and, when it returns no rows or fails, explain likely mistakes.
  *
- * A note names each label or relationship type the namespace never stored (internal ones and the store's own physical names count as stored) and each name literal no entity has exactly while one differs only by letter case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to match that type and filter on r.etype. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read every entity and relation, so they run only then.
+ * A note names each label or relationship type the namespace never stored (internal ones and the store's own physical names count as stored) and each name literal no entity has exactly while one differs only by letter case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to match that type and filter on r.etype, and on a store that keeps an entity type out of labels, such as Kuzu, a note says how to match that type. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read every entity and relation, so they run only then.
  *
  * @param graph (SelfGraph): the open graph.
  * @param query (string): the Cypher query.

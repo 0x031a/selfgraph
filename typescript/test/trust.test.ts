@@ -1062,6 +1062,37 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("shows how to match an entity type the store keeps out of labels", async () => {
+    const g = open();
+    await g.insert.facts({
+      entities: [
+        { type: "Person", name: "Ann" },
+        { type: "Big Co", name: "Acme" },
+      ],
+    });
+    const keptOut = spec.name === "kuzu" ? ["Person", "Big Co"] : spec.name === "hydradb" ? ["Big Co"] : [];
+    for (const etype of ["Person", "Big Co"]) {
+      let text: string;
+      try {
+        text = (
+          await checkedCypher(g, `MATCH (n:\`${etype}\`) WHERE n.ns = 'none' RETURN count(*) AS c`)
+        ).warnings.join(" ");
+      } catch (exc) {
+        if (!(exc instanceof StoreError)) throw exc;
+        text = exc.message;
+      }
+      const prefix = `label '${etype}' is an entity type, not a label in this store; match (n:`;
+      if (!keptOut.includes(etype)) {
+        expect(text).not.toContain("is an entity type");
+        continue;
+      }
+      expect(text).toContain(prefix);
+      const [label, where] = (text.split(prefix)[1] ?? "").split(") and filter on ");
+      const query = `MATCH (n:${label}) WHERE ${where?.split("; ")[0]} AND n.ns = $ns RETURN count(*) AS c`;
+      expect((await g.runCypher(query, { ns: g.namespace })).rows).toEqual([{ c: 1 }]);
+    }
+  });
+
   it("explains an empty or failed Cypher query", async () => {
     const g = await employment();
     await g.insert.facts({ relations: [worksAt("person:ann", "company:acme")] });
