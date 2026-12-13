@@ -84,6 +84,7 @@ from .models import (
     LLMConfig,
     PruneResult,
     Relation,
+    SnapshotRow,
     SyncResult,
     as_input,
     check_options,
@@ -871,7 +872,7 @@ def _is_sqlite(path: str) -> bool:
         raise
 
 
-_Reading = tuple[list[str], list[str], Callable[[str], Awaitable[list[dict[str, Any]]]]]
+_Reading = tuple[list[str], list[str], Callable[[str], Awaitable[list[SnapshotRow] | list[dict[str, Any]]]]]
 _DUMP = (
     "import sys; sys.path = [p for p in sys.path if p]; from selfgraph.runtime import dump_graph; "
     "dump_graph(sys.argv[1])"
@@ -917,7 +918,7 @@ def dump_graph(path: str) -> None:
         async with _read_store(KuzuStore(path)) as (names, skipped, export):
             put({"namespaces": names, "skipped": skipped})
             for ns in names:
-                put(await export(ns))
+                put([row.model_dump() if isinstance(row, BaseModel) else row for row in await export(ns)])
 
     try:
         asyncio.run(dump())
@@ -1004,7 +1005,8 @@ async def _copy_graph(
             for ns in names:
                 rows = await export(ns)
                 written.append(ns)
-                copied.append({"namespace": ns, **await _in_namespace(target, ns, SelfGraph.import_snapshot, rows)})
+                counts = await _in_namespace(target, ns, SelfGraph.import_snapshot, rows)
+                copied.append({"namespace": ns, **counts.model_dump()})
         except BaseException:
             for ns in written:
                 with suppress(Exception):

@@ -67,6 +67,7 @@ from .models import (
     DecisionTrace,
     DecisionTraceInput,
     DropNamespaceResult,
+    ExportFacts,
     Extraction,
     ExtractionInstructions,
     ExtractionPrompts,
@@ -81,6 +82,8 @@ from .models import (
     Readiness,
     RetrievalResult,
     SearchResult,
+    SnapshotImport,
+    SnapshotRow,
     SourceDiff,
     _NoOptions,
     as_input,
@@ -1289,7 +1292,7 @@ class SelfGraph:
         return obsidian_vault(entities, relations, preferences, decisions)
 
     @_store_call
-    async def export_facts(self) -> dict[str, Any]:
+    async def export_facts(self) -> ExportFacts:
         """Export the namespace's current state as facts that insert.facts reads back, each list ordered by id.
 
         Entities come with aliases, external ids, and properties; current relations with properties, evidence, and
@@ -1297,7 +1300,7 @@ class SelfGraph:
         and source history are left out, so inserting the export into an empty namespace and exporting again gives
         the same JSON.
 
-        @return (dict[str, Any]): the facts, as JSON-ready data.
+        @return (ExportFacts): the facts, whose model_dump keeps only the fields each record sets.
         """
         reader = await self._reader()
         ns = self.namespace
@@ -1313,19 +1316,21 @@ class SelfGraph:
         )
 
     @_store_call
-    async def export_snapshot(self) -> list[dict[str, Any]]:
+    async def export_snapshot(self) -> list[SnapshotRow]:
         """Export every stored row of the namespace, for a backup that import_snapshot restores in full.
 
         Unlike export_facts, the snapshot keeps retired relation versions, sources with their versions and passages,
         evidence, merge records, profiles, and decisions, each with its stored timestamps, so a restored graph
         answers as_of, known_at, and passage search as the original did.
 
-        @return (list[dict[str, Any]]): the header row, node and edge rows, then the end row with their counts.
+        @return (list[SnapshotRow]): the header row, node and edge rows, then the end row with their counts.
         """
         return await snapshot_rows(await self._reader(), self.namespace)
 
     @_store_call
-    async def import_snapshot(self, rows: list[dict[str, Any]], **options: Unpack[_NoOptions]) -> dict[str, int]:
+    async def import_snapshot(
+        self, rows: Sequence[SnapshotRow | dict[str, Any]], **options: Unpack[_NoOptions]
+    ) -> SnapshotImport:
         """Restore an export_snapshot into this graph's namespace, which must hold no data.
 
         Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or
@@ -1334,8 +1339,8 @@ class SelfGraph:
         row, whose end row counts differ, or that a read would reject as malformed raise ValidationError before
         anything is written.
 
-        @param rows (list[dict[str, Any]]): the rows export_snapshot returned.
-        @return (dict[str, int]): the nodes and edges written.
+        @param rows (Sequence[SnapshotRow | dict[str, Any]]): the rows export_snapshot returned, or their JSON objects.
+        @return (SnapshotImport): the nodes and edges written.
         """
         check_options("import_snapshot", options, [])
         checked = check_snapshot(rows)

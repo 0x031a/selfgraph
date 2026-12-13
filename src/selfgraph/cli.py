@@ -684,7 +684,7 @@ async def _export_facts(graph, args):
     except OSError as exc:
         kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
         raise ValidationError(f"cannot write the facts to {args.file!r}: {kind}", field="file") from exc
-    return {"file": args.file, **{key: len(items) for key, items in facts.items()}}
+    return {"file": args.file, **{key: len(items) for key, items in facts}}
 
 
 async def _export_snapshot(graph, args):
@@ -695,7 +695,7 @@ async def _export_snapshot(graph, args):
     @return (Any): the JSONL without a file, else the file and the node and edge counts.
     """
     rows = await graph.export_snapshot()
-    text = "\n".join(json.dumps(row, sort_keys=True, ensure_ascii=False) for row in rows)
+    text = "\n".join(json.dumps(row.model_dump(), sort_keys=True, ensure_ascii=False) for row in rows)
     if args.file in (None, "-"):
         return _Text(text)
     try:
@@ -703,7 +703,7 @@ async def _export_snapshot(graph, args):
     except OSError as exc:
         kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
         raise ValidationError(f"cannot write the snapshot to {args.file!r}: {kind}", field="file") from exc
-    kinds = [row["kind"] for row in rows]
+    kinds = [row.kind for row in rows]
     return {"file": args.file, "nodes": kinds.count("node"), "edges": kinds.count("edge")}
 
 
@@ -716,7 +716,7 @@ async def _import_snapshot(graph, args):
     """
     lines = read_text(args.file).split("\n")
     rows = [parse_json(line, f" in {args.file!r} line {i}", "file") for i, line in enumerate(lines, 1) if line.strip()]
-    return {"file": args.file, **await graph.import_snapshot(rows)}
+    return {"file": args.file, **(await graph.import_snapshot(rows)).model_dump()}
 
 
 async def _drop_namespace(graph, args):

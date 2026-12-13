@@ -65,6 +65,7 @@ import type {
   Relation,
   RetrievalResult,
   SearchOptions,
+  SnapshotNode,
   SourceInfo,
 } from "../../src/index.js";
 import {
@@ -6318,7 +6319,7 @@ async function snapshotCase(graph: SelfGraph): Promise<Record<string, unknown>> 
   const exported = new SelfGraph(graph.store, { namespace: `${graph.namespace}_export` });
   const rows = await exported.exportSnapshot();
   const empty = new SelfGraph(graph.store, { namespace: `${graph.namespace}_snapshot` });
-  const entity = rows.find((r) => r.label === "Entity")!;
+  const entity = rows.find((r) => r.kind === "node" && r.label === "Entity") as SnapshotNode;
   const bad = [
     {},
     [],
@@ -6342,7 +6343,14 @@ async function snapshotCase(graph: SelfGraph): Promise<Record<string, unknown>> 
     dropErrors.push(await errorOf(() => empty.dropNamespace(options as never)));
   }
   return {
-    rows: rows.slice(1).map((r) => [r.kind, r.label ?? r.type ?? null, r.from_label ?? null, r.to_label ?? null]),
+    rows: rows
+      .slice(1)
+      .map((r) => [
+        r.kind,
+        "label" in r ? r.label : "type" in r ? r.type : null,
+        r.kind === "edge" ? r.from_label : null,
+        r.kind === "edge" ? r.to_label : null,
+      ]),
     errors,
     drop,
     drop_errors: dropErrors,
