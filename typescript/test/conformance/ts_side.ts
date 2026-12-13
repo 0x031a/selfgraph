@@ -3942,6 +3942,9 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     schema_max_count_zero: await errorOf(() =>
       graph.insert.facts({}, { schema: { relations: [{ type: "R", from: { max_count: 0 } }] } }),
     ),
+    schema_relation_alias_empty: await errorOf(() =>
+      graph.insert.facts({}, { schema: { relations: [{ type: "WORKS_AT", aliases: ["!!!"] }] } }),
+    ),
     retrieve_as_of_text: await errorOf(() => graph.retrieve("x", { as_of: "soon" })),
     range_with_as_of: await errorOf(() => graph.retrieve("x", { as_of: "2024-08-01", valid_from: "2024-07-01" })),
     range_reversed: await errorOf(() => graph.search("x", { valid_from: "2024-10-01", valid_to: "2024-07-01" })),
