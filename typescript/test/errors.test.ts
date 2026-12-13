@@ -474,6 +474,19 @@ describe("error codes", () => {
     expect(readFileSync(guide!, "utf8")).toContain("#### `not_found`");
   });
 
+  it("reports a value JSON cannot hold with a documented message", async () => {
+    const g = open();
+    class Foo {}
+    const part = DOCS.slice(DOCS.indexOf("\n## Messages\n"));
+    const documented = new Set([...part.matchAll(/^\|.*\| `([^`]+)` \|$/gm)].map((m) => m[1]));
+    for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, new Foo()]) {
+      const error = await g.entities
+        .create("Ada", "Person", { properties: { score: value as never } })
+        .catch((e: Error) => e);
+      expect(documented).toContain((error as Error).message.replace("properties", "<field>"));
+    }
+  });
+
   it("names the namespace and the closest id of the type for a missing entity", async () => {
     const g = open();
     await g.insert.facts({

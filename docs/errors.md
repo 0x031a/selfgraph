@@ -462,7 +462,8 @@ name a value's type as JSON does (`string`, `number`, `boolean`, `null`, `array`
 | Malformed list cursor ([paging](resources.md#listing-and-iterating)) | `invalid cursor '...'` |
 | Evidence `confidence` outside 0 to 1 (a preference `strength` reports the same way) | `evidence confidence must be between 0 and 1, got 1.5` |
 | A property or external id key named `__proto__` | `property and external id keys cannot be '__proto__'` |
-| A value JSON cannot hold, such as an infinite float | `value is not JSON-serializable: Out of range float values are not JSON compliant` |
+| A NaN or infinite number | `<field> cannot hold NaN or Infinity; use a finite number or a string` |
+| Any other value JSON cannot hold, such as an instance of a class `Foo` | `<field> cannot hold Foo values; use plain JSON` |
 | A time outside years 1 to 9999 | `<field> is outside the representable datetime range` |
 
 ### LLM and prompts
