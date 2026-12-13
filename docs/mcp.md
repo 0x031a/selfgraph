@@ -149,8 +149,9 @@ that pin; a version already in the entry is kept. Restart or reload the agent af
 
 ## Client config
 
-The server runs over stdio by default, or [over HTTP](#over-http). The client
-launches it from its config:
+The server runs over stdio by default, or [over HTTP](#over-http). Over stdio
+it serves until the client closes stdin, or until SIGINT, which closes the graph
+and exits at once with status 130. The client launches it from its config:
 
 ```json
 {

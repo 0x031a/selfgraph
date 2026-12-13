@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { STORE_CLOSED_MESSAGE, StoreError, ValidationError } from "../errors.js";
-import type { CypherLimits } from "../internal/cypherGuard.js";
-import { comparePy, pyRepr, pyStrip } from "../internal/py.js";
+import { type CypherLimits, checkRunLimits } from "../internal/cypherGuard.js";
+import { comparePy, pyFloatRepr, pyRepr, pyStrip } from "../internal/py.js";
 import { L_EDGE_KEY, L_ENTITY, LABELS } from "../labels.js";
 import type { CypherResult, CypherRow, JsonValue } from "../models.js";
 import { batches } from "../ops.js";
@@ -38,6 +38,56 @@ export const WRITE_COUNTER_NAMES: ReadonlyArray<readonly [CounterName, string]> 
 ];
 
 export const CONNECT_TIMEOUT = 10;
+export const READ_TIMEOUT = 30;
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/**
+ * Check a store's read_timeout: seconds a call may wait for the server past its own query timeout, or null.
+ *
+ * @param value (unknown): the option value.
+ * @return (number | null): the seconds, or null for no bound.
+ */
+export function checkReadTimeout(value: unknown): number | null {
+  if (value === null) return null;
+  checkRunLimits(value, 1, "read_");
+  return value as number;
+}
+
+/**
+ * Await one exchange with a server, failing with store_unreachable when no reply comes in time.
+ *
+ * @param work (Promise<T>): the exchange.
+ * @param seconds (number | null): how long to wait, or null to wait for ever, as a wait past the longest timer does.
+ * @param server (string): the server for the message, with any credentials masked.
+ * @param onStall (() => void): called when the wait runs out, before the error is thrown.
+ * @return (Promise<T>): the exchange's result.
+ */
+export async function within<T>(
+  work: Promise<T>,
+  seconds: number | null,
+  server: string,
+  onStall: () => void = () => undefined,
+): Promise<T> {
+  if (seconds === null || seconds * 1000 > MAX_TIMER_MS) return work;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stalled = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      onStall();
+      reject(
+        new StoreError(
+          `the server at ${server} sent no reply within ${pyFloatRepr(seconds)} seconds; check that it is running and not stalled, or raise read_timeout for slow queries`,
+          { code: "store_unreachable" },
+        ),
+      );
+    }, seconds * 1000);
+  });
+  work.catch(() => undefined);
+  try {
+    return await Promise.race([work, stalled]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const WRITE_BATCH = 500;
 const INTERNAL_PROPERTIES: ReadonlySet<string> = new Set(["_lock", "_keys"]);
 
@@ -217,6 +267,17 @@ export function whereAfter(column: string, idGt: string | null | undefined, wher
 
 abstract class CypherRunner {
   protected closed = false;
+  protected readTimeout: number | null = null;
+
+  /**
+   * Seconds a call may wait for the server: the read timeout plus any query timeout, or null with no bound.
+   *
+   * @param timeout (number | null): the query's own timeout in seconds, or null.
+   * @return (number | null): the seconds.
+   */
+  protected deadline(timeout: number | null = null): number | null {
+    return this.readTimeout === null ? null : this.readTimeout + (timeout ?? 0);
+  }
 
   /** Fail with a plain StoreError once the store is closed, instead of a driver error. */
   protected requireOpen(): void {

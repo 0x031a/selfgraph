@@ -158,6 +158,9 @@ same ids and records as every other store.
   unit. Write groups in one process run one at a time.
 - In Python, a store runs its SQLite calls on one worker thread, so a long write
   does not block the event loop. TypeScript's `node:sqlite` is synchronous.
+  One store serves several threads that each run their own event loop. A store
+  opened before `os.fork()` reopens its file in the child, and `close()` also
+  works from an `atexit` handler.
 - An insert reads the stored versions of its relations up to 256 ids per query,
   like the other writable stores, not one query per relation.
 - It has no Cypher engine. `run_cypher` raises
@@ -268,6 +271,14 @@ Any other shape raises `ValidationError` when the store is built.
 (`connectionTimeout` and `connectionAcquisitionTimeout` in TypeScript, also in
 seconds). Pass your own driver settings to change them.
 
+**Read timeout.** `CypherStore`, `Neo4jStore`, and `FalkorDBStore` take
+`read_timeout` (same name in both SDKs), the seconds a call waits for the
+server's reply, 30 by default. A `run_cypher` timeout adds to it. A server that
+accepts the connection and then stops answering, such as a paused container,
+fails the call with [`store_unreachable`](errors.md#store_unreachable) once
+the time is up, instead of hanging. Raise it for statements that run longer, or
+pass `None` (`null` in TypeScript) to wait for ever.
+
 **`HydraDBStore`** takes its token bare or in the second slot of a pair.
 See [Run HydraDB locally](quickstart.md#run-hydradb-locally) for the address
 and token setup. On initialization, a server that reports a HydraDB version
@@ -327,6 +338,9 @@ the whole connect, including the client's own retries.
   while every holder reads: a process holding the file read-write blocks every
   other open with `store_locked`. Route writes through one long-lived process,
   or use a server backend.
+- A Kuzu store opened before `os.fork()` cannot run in the child, since its
+  engine threads stay in the parent. In the child, its calls raise
+  `store_locked` at once instead of hanging. Open the store after the fork.
 
 ## From settings
 
