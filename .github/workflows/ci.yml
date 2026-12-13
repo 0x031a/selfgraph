@@ -327,25 +327,9 @@ jobs:
         run: |
           for i in $(seq 1 30); do (echo > /dev/tcp/127.0.0.1/7688) 2>/dev/null && break; sleep 2; done
       - if: matrix.store == 'hydradb'
-        # One local HydraDB node, the version docs/backends.md names; tests/helpers.py reaches it on port 17687
-        # with its default development token.
-        env:
-          HYDRADB_IMAGE: ghcr.io/hydra-db/hydradb:0.5.0
-          HYDRADB_TOKEN: local-dev-auth-token-32-characters-long
-        run: |
-          mkdir -p "$RUNNER_TEMP/hydradb/data"
-          printf '%s\n' "$HYDRADB_TOKEN" > "$RUNNER_TEMP/hydradb/auth-token"
-          chmod 600 "$RUNNER_TEMP/hydradb/auth-token"
-          sudo chown -R 10001:10001 "$RUNNER_TEMP/hydradb"
-          docker run -d --name hydradb -p 127.0.0.1:17687:7687 -p 127.0.0.1:19090:9090 \
-            -v "$RUNNER_TEMP/hydradb/data:/data" -v "$RUNNER_TEMP/hydradb/auth-token:/run/secrets/auth-token:ro" \
-            -e CLOUD_PROVIDER=local -e LOCAL_PATH=/data -e GRAPH_NAMESPACE=default -e GRAPH_ID=default \
-            -e GRAPH_CELL_ID=cell-0 -e GRAPH_CELLS=cell-0 -e GRAPH_NODE_ID=node-0 \
-            -e GRAPH_ADVERTISED_BOLT_ADDR=127.0.0.1:17687 -e GRAPH_BOLT_NODE_ADDRESSES=node-0=127.0.0.1:17687 \
-            -e GRAPH_AUTH_TOKEN_FILE=/run/secrets/auth-token -e GRAPH_ALLOW_PLAINTEXT=true "$HYDRADB_IMAGE"
-          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:19090/readyz >/dev/null 2>&1 && exit 0; sleep 1; done
-          docker logs --tail 50 hydradb
-          exit 1
+        uses: ./.github/actions/hydradb
+        with:
+          port: "17687"
       - run: pytest --test-shard ${{ matrix.shard }}/4
 
   backends-typescript:
@@ -354,7 +338,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        store: [neo4j, memgraph, falkordb, sqlite, ladybug]
+        store: [neo4j, memgraph, falkordb, sqlite, ladybug, hydradb]
         shard: [1, 2]
     services:
       neo4j:
@@ -404,6 +388,10 @@ jobs:
         with:
           name: typescript-dist
           path: typescript/dist
+      - if: matrix.store == 'hydradb'
+        uses: ./.github/actions/hydradb
+        with:
+          port: "17688"
       - run: npm test -- --shard ${{ matrix.shard }}/2
         working-directory: typescript
         env:
