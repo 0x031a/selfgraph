@@ -921,3 +921,19 @@ def test_the_postgres_store_needs_a_postgresql_uri_and_a_graph_name():
     assert "pw" not in str(bad_uri.value)
     g = build_graph(GraphSettings(store="postgres", uri="postgresql://reader:pw@h/db", database="work"))
     assert isinstance(g.store, PgHydraDBStore) and g.store._graph == "work"
+
+
+def test_a_json_file_with_a_leading_byte_order_mark_reads_like_one_without(tmp_path):
+    path = tmp_path / "facts.json"
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"entities": []}).encode())
+
+    assert runtime.read_text(str(path)) == '{"entities": []}'
+    assert runtime.read_json(str(path)) == {"entities": []}
+
+
+def test_a_json_stdin_with_a_leading_byte_order_mark_reads_like_one_without(monkeypatch):
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"\xef\xbb\xbf[1]")))
+
+    assert runtime.read_json("-") == [1]
