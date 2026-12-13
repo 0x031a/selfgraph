@@ -1390,16 +1390,20 @@ async def namespace_listing(graph: SelfGraph, pinned: bool = False) -> dict[str,
     return {"active": graph.namespace, "namespaces": to_jsonable(held)}
 
 
-async def current_relation(graph: SelfGraph, rid: str, hint: str) -> Relation | None:
+async def current_relation(
+    graph: SelfGraph, rid: str, hint: str, as_of: str | None = None, known_at: str | None = None
+) -> Relation | None:
     """Fetch the current version of a relation, failing with who retired it when a contradiction did.
 
     @param graph (SelfGraph): the graph.
     @param rid (str): the relation id.
     @param hint (str): how to read a retired relation on this surface, appended to the error.
-    @return (Relation | None): the current version, or None when the id has no version.
+    @param as_of (str | None): fetch the version valid at this time instead, never failing for a retired one.
+    @param known_at (str | None): read only what the graph held at this time; alone, it also sets as_of.
+    @return (Relation | None): the version, or None when the id has no version.
     """
-    rel = await graph.relations.get(rid)
-    if rel is not None:
+    rel = await graph.relations.get(rid, as_of=as_of, known_at=known_at)
+    if rel is not None or as_of is not None or known_at is not None:
         return rel
     try:
         latest = (await graph.relations.versions(rid))[0]

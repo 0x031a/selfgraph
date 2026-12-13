@@ -76,7 +76,7 @@ import { DECISION_CLEARABLE, missingEntity, PREFERENCE_CLEARABLE, requireChanges
 import { dumps, toJsonable } from "./output.js";
 import type { GraphStore } from "./protocols.js";
 import { RESOLVER_MODES, type ResolverMode } from "./resolution.js";
-import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
+import { DEFAULT_PAGE_LIMIT, type GetOptions } from "./resources/common.js";
 import type { PruneOptions } from "./resources/maintenance.js";
 import {
   type CodeImpactOptions,
@@ -1148,6 +1148,26 @@ function paging<A extends unknown[], O extends OptionValues, G extends OptionVal
     );
 }
 
+/**
+ * Add the --as-of and --known-at flags of a point read.
+ *
+ * @param cmd (Command): the get command.
+ * @return (Command): the command with the flags.
+ */
+function pointInTime<A extends unknown[], O extends OptionValues, G extends OptionValues>(cmd: Command<A, O, G>) {
+  return cmd
+    .option("--as-of <iso>", `read it as of this time (${ISO})`, timeArg("as_of"))
+    .option("--known-at <iso>", `read only what the graph held at this time (${ISO})`, timeArg("known_at"));
+}
+
+/**
+ * The as_of and known_at options of a point read, from the flags pointInTime added.
+ *
+ * @param o ({ asOf?: string; knownAt?: string }): the parsed flags.
+ * @return (GetOptions): the read options.
+ */
+const at = (o: { asOf?: string; knownAt?: string }): GetOptions => ({ as_of: o.asOf, known_at: o.knownAt });
+
 const callResolver = () =>
   new Option("--resolver <mode>", "entity resolution for this insert (default: the global --resolver)")
     .choices(RESOLVER_MODES)
@@ -1176,10 +1196,9 @@ function entityCommands(program: Command<[], GlobalOptions>): void {
         }),
       ),
     );
-  ent
-    .command("get <id>")
-    .description("print one entity")
-    .action((id, _o, cmd) => emit(cmd, (g) => g.entities.get(id).then(found(g, "Entity", id))));
+  pointInTime(ent.command("get <id>").description("print one entity")).action((id, o, cmd) =>
+    emit(cmd, (g) => g.entities.get(id, at(o)).then(found(g, "Entity", id))),
+  );
   paging(
     ent
       .command("list")
@@ -1285,16 +1304,13 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
         }),
       ),
     );
-  rel
-    .command("get <id>")
-    .description("print the current version of a relation")
-    .action((id, _o, cmd) =>
-      emit(cmd, (g) =>
-        currentRelation(g, id, "use relation versions or relation list --include-invalidated").then(
-          found(g, "Relation", id),
-        ),
+  pointInTime(rel.command("get <id>").description("print the current version of a relation")).action((id, o, cmd) =>
+    emit(cmd, (g) =>
+      currentRelation(g, id, "use relation versions or relation list --include-invalidated", at(o)).then(
+        found(g, "Relation", id),
       ),
-    );
+    ),
+  );
   paging(
     rel
       .command("list")
@@ -1394,10 +1410,9 @@ function preferenceCommands(program: Command<[], GlobalOptions>): void {
         }),
       ),
     );
-  pref
-    .command("get <id>")
-    .description("print the current version of a preference")
-    .action((id, _o, cmd) => emit(cmd, (g) => g.preferences.get(id).then(found(g, "Preference", id))));
+  pointInTime(pref.command("get <id>").description("print the current version of a preference")).action((id, o, cmd) =>
+    emit(cmd, (g) => g.preferences.get(id, at(o)).then(found(g, "Preference", id))),
+  );
   paging(
     pref
       .command("list [subject]")
@@ -1474,10 +1489,9 @@ function decisionCommands(program: Command<[], GlobalOptions>): void {
         }),
       ),
     );
-  dec
-    .command("get <id>")
-    .description("print one decision trace")
-    .action((id, _o, cmd) => emit(cmd, (g) => g.decisions.get(id).then(found(g, "DecisionTrace", id))));
+  pointInTime(dec.command("get <id>").description("print one decision trace")).action((id, o, cmd) =>
+    emit(cmd, (g) => g.decisions.get(id, at(o)).then(found(g, "DecisionTrace", id))),
+  );
   paging(
     dec
       .command("list")

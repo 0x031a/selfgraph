@@ -1384,7 +1384,7 @@ async def missing_entity(runner: Any, ns: str, eid: str) -> NotFoundError:
     for stem in dict.fromkeys(f"{kind}:{part}" for part in (name[:-2], name[:1], "")):
         rows = await runner.match_nodes(ns, L_ENTITY, order_by="id", id_gt=stem, limit=_SUGGEST_SCAN)
         ids.update(dict.fromkeys(r["id"] for r in rows if r["id"].startswith(stem)))
-    suggestion = suggest_key(eid, list(ids))
+    suggestion = suggest_key(eid, [i for i in ids if i != eid])
     return NotFoundError("Entity", eid, namespace=ns, suggestion=suggestion)
 
 

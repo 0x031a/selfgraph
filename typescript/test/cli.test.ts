@@ -68,6 +68,16 @@ describe("built CLI against Kuzu", () => {
     for (const name of names) cli([...kuzu, ...ns, "entity", "create", "--name", name, "--type", "T"]);
   };
 
+  it("reads one entity as of a time with entity get --as-of", () => {
+    const ns = ["--namespace", "cli_point_as_of"];
+    seed(ns, "A");
+    const past = cli([...kuzu, ...ns, "entity", "get", "t:a", "--as-of", "2000-01-01"]);
+    expect(past.code).toBe(1);
+    expect(past.err).toContain("error[not_found]: Entity 't:a' does not exist");
+    const now = new Date().toISOString();
+    expect((cli([...kuzu, ...ns, "entity", "get", "t:a", "--known-at", now]).out as { id: string }).id).toBe("t:a");
+  });
+
   it("merges two stored entities with entity merge", () => {
     const ns = ["--namespace", "cli_merge"];
     const facts = JSON.stringify({

@@ -1136,6 +1136,7 @@ export async function missingEntity(runner: Runner, ns: string, eid: string): Pr
       if ((row.id as string).startsWith(stem)) ids.add(row.id as string);
     }
   }
+  ids.delete(eid);
   const suggestion = suggestKey(eid, [...ids]);
   return new NotFoundError("Entity", eid, undefined, { namespace: ns, suggestion });
 }

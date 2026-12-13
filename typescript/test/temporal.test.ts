@@ -12,6 +12,8 @@ import {
   ValidationError,
 } from "../src/index.js";
 import { jsonIso } from "../src/internal/time.js";
+import { L_SCHEDULE } from "../src/labels.js";
+import { missingEntity } from "../src/ops.js";
 import type { ContradictionMode, Schema, SchemaMode } from "../src/schema.js";
 import { captureWarnings, forEachStore, freshGraphs, type StoreSpec, worksAt } from "./helpers.js";
 
@@ -1797,6 +1799,75 @@ function suite(spec: StoreSpec): void {
     expect(await props({ as_of: third, known_at: first })).toEqual({ title: "Engineer" });
     expect((await g.neighbors("human:ann", { as_of: first })).start.properties).toEqual({ title: "Engineer" });
     expect((await g.search("Ann", { as_of: second })).hits[0]!.entity!.properties).toEqual({ title: "CTO" });
+  });
+
+  it("takes as_of and known_at on point reads like retrieve", async () => {
+    const g = open();
+    await g.insert.facts({ entities: [{ type: "Person", name: "Ann", properties: { title: "Engineer" } }] });
+    const first = await instant();
+    await g.entities.update("person:ann", { properties: { title: "CTO" } });
+    const second = await instant();
+    await g.entities.create("Zed", "Person");
+    await g.entities.create("Acme", "Company");
+    const rel = await g.relations.create("person:zed", "KNOWS", "company:acme", { event_time: at(2020) });
+    const pref = await g.preferences.create("person:ann", "likes", "company:acme", { event_time: at(2022) });
+    const zed = await g.decisions.create("Hire", {
+      actor_entity: "person:zed",
+      outcome_entity: "company:acme",
+      event_time: at(2020),
+    });
+    const ann = await g.decisions.create("Join", { actor_entity: "person:ann", event_time: at(2020) });
+
+    expect((await g.entities.get("person:ann", { as_of: first }))!.properties).toEqual({ title: "Engineer" });
+    expect((await g.entities.get("person:ann", { as_of: second }))!.properties).toEqual({ title: "CTO" });
+    expect((await g.entities.get("person:ann", { known_at: first }))!.properties).toEqual({ title: "Engineer" });
+    expect(await g.entities.get("person:ann", { as_of: at(2021) })).toBeNull();
+    expect((await g.entities.get("person:ann", { as_of: at(2023) }))!.properties).toEqual({ title: "Engineer" });
+    expect((await g.entities.get("person:zed", { as_of: at(2021) }))!.id).toBe("person:zed");
+    expect(await g.entities.get("person:zed", { as_of: at(2019) })).toBeNull();
+    expect(await g.relations.get(rel.id, { as_of: at(2019) })).toBeNull();
+    expect((await g.relations.get(rel.id, { as_of: at(2021) }))!.id).toBe(rel.id);
+    expect(await g.relations.get(rel.id, { known_at: first })).toBeNull();
+    expect(await g.preferences.get(pref.id, { as_of: at(2021) })).toBeNull();
+    expect((await g.preferences.get(pref.id, { as_of: at(2023) }))!.id).toBe(pref.id);
+    expect((await g.decisions.get(zed.id, { as_of: at(2021) }))!.id).toBe(zed.id);
+    expect(await g.decisions.get(zed.id, { as_of: at(2019) })).toBeNull();
+    expect(await g.decisions.get(ann.id, { as_of: at(2021) })).toBeNull();
+    expect((await g.decisions.get(ann.id, { as_of: at(2023) }))!.id).toBe(ann.id);
+    expect((await g.decisions.get(ann.id))!.id).toBe(ann.id);
+    await expect(g.entities.get("person:ann", { as_of: "yesterday" })).rejects.toThrow(/invalid as_of/);
+    await expect(g.entities.get("person:ann", { valid_from: "2020" } as never)).rejects.toThrow(
+      "unknown option 'valid_from' for entities.get (valid options: as_of, known_at)",
+    );
+  });
+
+  it("reads an entity or decision without times without the scheduled versions", async () => {
+    const g = open();
+    await g.entities.create("Ann", "Person");
+    await g.entities.create("Acme", "Company");
+    const rel = await g.relations.create("person:ann", "KNOWS", "company:acme", { event_time: at(2090) });
+    const trace = await g.decisions.create("Join", { actor_entity: "person:ann" });
+    const getNode = vi.spyOn(g.store, "getNode");
+    const scheduleReads = () => getNode.mock.calls.filter(([, label]) => label === L_SCHEDULE).length;
+    expect((await g.entities.get("person:ann"))!.id).toBe("person:ann");
+    expect((await g.decisions.get(trace.id))!.id).toBe(trace.id);
+    expect(scheduleReads()).toBe(0);
+    expect(await g.relations.get(rel.id)).toBeNull();
+    expect(scheduleReads()).toBe(1);
+    getNode.mockRestore();
+  });
+
+  it("does not suggest an entity's own id when it was not visible at a time", async () => {
+    const g = open();
+    await g.entities.create("Ann", "Person");
+    await g.entities.create("Anne", "Person");
+    expect(await g.entities.get("person:ann", { as_of: at(2000) })).toBeNull();
+    expect((await missingEntity(g.store, g.namespace, "person:ann")).message).toMatch(
+      /; did you mean 'person:anne'\?$/,
+    );
+    expect((await missingEntity(g.store, g.namespace, "person:anne")).message).toMatch(
+      /; did you mean 'person:ann'\?$/,
+    );
   });
 
   it("rejects an invalid as_of and a closed graph", async () => {

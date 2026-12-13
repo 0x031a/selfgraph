@@ -738,9 +738,12 @@ export const TOOLS: Tool[] = [
   }),
   tool({
     name: "get_entity",
-    description: "Fetch one entity by id, or null if it does not exist.",
-    input: { id: str },
-    run: (g, a) => g.entities.get(a.id),
+    description:
+      "Fetch one entity by id, or null if it does not exist. as_of (ISO 8601 or relative such as 7d) reads it as it " +
+      "stood then, with the properties stored then, or null when retrieve would not show it then; known_at reads only " +
+      "what the graph held at that time.",
+    input: { id: str, as_of: optStr, known_at: optStr },
+    run: (g, a) => g.entities.get(a.id, { as_of: a.as_of, known_at: a.known_at }),
   }),
   tool({
     name: "list_entities",
@@ -870,9 +873,14 @@ export const TOOLS: Tool[] = [
     name: "get_relation",
     description:
       "Fetch the current version of a relationship by id, or null for an unknown id. A relationship a " +
-      "contradiction retired fails with the relation that retired it; read it with relation_versions.",
-    input: { id: str },
-    run: (g, a) => currentRelation(g, a.id, "use relation_versions or list_relations with include_invalidated"),
+      "contradiction retired fails with the relation that retired it; read it with relation_versions. as_of and " +
+      "known_at fetch instead the version valid at that time, as in retrieve, or null.",
+    input: { id: str, as_of: optStr, known_at: optStr },
+    run: (g, a) =>
+      currentRelation(g, a.id, "use relation_versions or list_relations with include_invalidated", {
+        as_of: a.as_of,
+        known_at: a.known_at,
+      }),
   }),
   tool({
     name: "list_relations",
@@ -1027,9 +1035,11 @@ export const TOOLS: Tool[] = [
   }),
   tool({
     name: "get_preference",
-    description: "Fetch the current version of a preference by id, or null.",
-    input: { id: str },
-    run: (g, a) => g.preferences.get(a.id),
+    description:
+      "Fetch the current version of a preference by id, or null. as_of and known_at fetch instead the version valid " +
+      "at that time, as in retrieve.",
+    input: { id: str, as_of: optStr, known_at: optStr },
+    run: (g, a) => g.preferences.get(a.id, { as_of: a.as_of, known_at: a.known_at }),
   }),
   tool({
     name: "delete_preference",
@@ -1112,9 +1122,11 @@ export const TOOLS: Tool[] = [
   }),
   tool({
     name: "get_decision",
-    description: "Fetch one decision trace by id, or null.",
-    input: { id: str },
-    run: (g, a) => g.decisions.get(a.id),
+    description:
+      "Fetch one decision trace by id, or null. as_of and known_at return it only when retrieve would show it at " +
+      "that time.",
+    input: { id: str, as_of: optStr, known_at: optStr },
+    run: (g, a) => g.decisions.get(a.id, { as_of: a.as_of, known_at: a.known_at }),
   }),
   tool({
     name: "list_decisions",

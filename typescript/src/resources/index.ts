@@ -1,3 +1,4 @@
+export type { GetOptions } from "./common.js";
 export {
   type DecisionCreateOptions,
   type DecisionListOptions,

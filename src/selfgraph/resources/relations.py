@@ -77,17 +77,25 @@ class Relations(Resource):
             placeholders=placeholders,
         )
 
-    async def get(self, id: str, **options: Unpack[_NoOptions]) -> Relation | None:
-        """Fetch the current version of a relation.
+    async def get(
+        self,
+        id: str,
+        *,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
+        **options: Unpack[_NoOptions],
+    ) -> Relation | None:
+        """Fetch the current version of a relation, or the version valid at a point in time.
 
         @param id (str): the relation id.
-        @return (Relation | None): the current version, or None when the id is unknown, a contradiction retired
-            it, or it is scheduled for later; versions and list(include_invalidated=True) still return a retired
-            relation.
+        @param as_of (date | str | None): fetch the version valid at this time, as retrieve reads it, or None for now.
+        @param known_at (date | str | None): read only what the graph held at this time; alone, it also sets as_of.
+        @return (Relation | None): the version, or None when the id is unknown, a contradiction retired it, or it is
+            scheduled for later; versions and list(include_invalidated=True) still return a retired relation.
         """
-        check_options("relations.get", options, [])
+        check_options("relations.get", options, ["as_of", "known_at"])
         _ops._validate_own_id("relation", id)
-        at = await self._c._read_at()
+        at = await self._c._read_at(as_of, known_at)
         return await _ops.get_relation_current(await self._c._reader(), self._c.namespace, id, at)
 
     async def list(

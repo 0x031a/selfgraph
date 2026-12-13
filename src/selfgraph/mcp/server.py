@@ -846,10 +846,12 @@ async def create_entity(
     )
 
 
-async def get_entity(id: str) -> dict[str, Any] | None:
-    """Fetch one entity by id, or null if it does not exist."""
+async def get_entity(id: str, as_of: str | None = None, known_at: str | None = None) -> dict[str, Any] | None:
+    """Fetch one entity by id, or null if it does not exist. as_of (ISO 8601 or relative such as 7d) reads it as it
+    stood then, with the properties stored then, or null when retrieve would not show it then; known_at reads only
+    what the graph held at that time."""
     g = await _graph_handle()
-    return to_jsonable(await g.entities.get(id))
+    return to_jsonable(await g.entities.get(id, as_of=as_of, known_at=known_at))
 
 
 async def list_entities(
@@ -982,12 +984,13 @@ async def create_relation(
     )
 
 
-async def get_relation(id: str) -> dict[str, Any] | None:
+async def get_relation(id: str, as_of: str | None = None, known_at: str | None = None) -> dict[str, Any] | None:
     """Fetch the current version of a relationship by id, or null for an unknown id. A relationship a
-    contradiction retired fails with the relation that retired it; read it with relation_versions."""
+    contradiction retired fails with the relation that retired it; read it with relation_versions. as_of and
+    known_at fetch instead the version valid at that time, as in retrieve, or null."""
     g = await _graph_handle()
     hint = "use relation_versions or list_relations with include_invalidated"
-    return to_jsonable(await current_relation(g, id, hint))
+    return to_jsonable(await current_relation(g, id, hint, as_of, known_at))
 
 
 async def list_relations(
@@ -1151,10 +1154,11 @@ async def update_preference(
     return to_jsonable(await g.preferences.update(id, **changes))
 
 
-async def get_preference(id: str) -> dict[str, Any] | None:
-    """Fetch the current version of a preference by id, or null."""
+async def get_preference(id: str, as_of: str | None = None, known_at: str | None = None) -> dict[str, Any] | None:
+    """Fetch the current version of a preference by id, or null. as_of and known_at fetch instead the version valid
+    at that time, as in retrieve."""
     g = await _graph_handle()
-    return to_jsonable(await g.preferences.get(id))
+    return to_jsonable(await g.preferences.get(id, as_of=as_of, known_at=known_at))
 
 
 async def delete_preference(id: str) -> dict[str, Any]:
@@ -1234,10 +1238,11 @@ async def delete_decision(id: str) -> dict[str, Any]:
     return to_jsonable(await g.decisions.delete(id))
 
 
-async def get_decision(id: str) -> dict[str, Any] | None:
-    """Fetch one decision trace by id, or null."""
+async def get_decision(id: str, as_of: str | None = None, known_at: str | None = None) -> dict[str, Any] | None:
+    """Fetch one decision trace by id, or null. as_of and known_at return it only when retrieve would show it at
+    that time."""
     g = await _graph_handle()
-    return to_jsonable(await g.decisions.get(id))
+    return to_jsonable(await g.decisions.get(id, as_of=as_of, known_at=known_at))
 
 
 async def list_decisions(

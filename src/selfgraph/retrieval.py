@@ -1324,6 +1324,49 @@ async def _collect_decisions(
     return visible, set(stepped)
 
 
+async def _visible_ids(graph: SelfGraph, entities: list[Entity], as_of: AsOf) -> set[str]:
+    """List the entities visible at a point in time, reading the preferences only when one was stored later.
+
+    @param graph (SelfGraph): the open graph.
+    @param entities (list[Entity]): the entities to judge.
+    @param as_of (AsOf): the valid time, and the time the graph knew it by.
+    @return (set[str]): the ids of the visible entities.
+    """
+    late = any(e.created_at > as_of.valid or not _ops._known_by(e.created_at, as_of.known) for e in entities)
+    preferences = await _ops.preferences_as_of(graph.store, graph.namespace, as_of) if late else []
+    return await _visible_at(graph, graph.namespace, entities, as_of, preferences)
+
+
+async def entity_at(graph: SelfGraph, entity: Entity, as_of: AsOf) -> Entity | None:
+    """Return an entity as it stood at a point in time, by the rules retrieve reads entities with.
+
+    @param graph (SelfGraph): the open graph.
+    @param entity (Entity): the entity as stored now.
+    @param as_of (AsOf): the valid time, and the time the graph knew it by.
+    @return (Entity | None): the entity with the properties it held then, or None when it was not visible then.
+    """
+    if entity.id not in await _visible_ids(graph, [entity], as_of):
+        return None
+    [held] = await _ops.entities_as_of(graph.store, graph.namespace, [entity], as_of)
+    return held
+
+
+async def decision_at(graph: SelfGraph, trace: DecisionTrace, as_of: AsOf) -> DecisionTrace | None:
+    """Return a decision trace when retrieve would show it at a point in time.
+
+    @param graph (SelfGraph): the open graph.
+    @param trace (DecisionTrace): the trace.
+    @param as_of (AsOf): the valid time, and the time the graph knew it by.
+    @return (DecisionTrace | None): the trace, or None when it took effect later or names an entity not visible then.
+    """
+    if _ops.effective_time(trace) > as_of.valid or not _ops._known_by(trace.created_at, as_of.known):
+        return None
+    known: dict[str, Entity] = {}
+    await _load(graph, graph.namespace, known, _decision_refs(trace))
+    visible = await _visible_ids(graph, list(known.values()), as_of)
+    return trace if all(r in visible for r in _decision_refs(trace)) else None
+
+
 def _quotable(version: dict | None, as_of: AsOf | None) -> bool:
     """Report whether a source version can supply passages: it exists, took effect by as_of, and was not replaced
     by a newer version of its source by then. With as_of.known, a version or replacement written later does not
