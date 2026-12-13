@@ -4,10 +4,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1]
-KUZU_EXAMPLES = sorted(p for p in (ROOT / "examples").glob("*.py") if "KuzuStore(" in p.read_text(encoding="utf-8"))
+EMBEDDED_EXAMPLES = sorted(
+    p for p in (ROOT / "examples").glob("*.py") if "Neo4jStore(" not in p.read_text(encoding="utf-8")
+)
+WITHOUT_KUZU = "import runpy, sys; sys.modules['kuzu'] = None; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
 
 QUICKSTART_BLOCKS = [
     b
@@ -16,23 +17,29 @@ QUICKSTART_BLOCKS = [
 ]
 
 
-def run_example(path, cwd):
-    """Run one example script with this interpreter.
+def run_example(path, cwd, *args):
+    """Run one example script with this interpreter, as a plain install without the kuzu package.
 
     @param path (Path): the example script.
     @param cwd (Path): the working directory, where a persistent store writes its files.
+    @param args (str): command line arguments for the script.
     @return (subprocess.CompletedProcess): the finished process with its captured output.
     """
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(ROOT / "src"), os.environ.get("PYTHONPATH")]))}
     return subprocess.run(
-        [sys.executable, str(path)], cwd=cwd, env=env, capture_output=True, text=True, timeout=300, check=False
+        [sys.executable, "-c", WITHOUT_KUZU, str(path), *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
     )
 
 
-def test_kuzu_examples_run_twice_in_one_directory(tmp_path):
-    pytest.importorskip("kuzu")
-    assert "sync_quickstart.py" in [p.name for p in KUZU_EXAMPLES]
-    for path in KUZU_EXAMPLES:
+def test_examples_run_twice_in_one_directory_without_kuzu(tmp_path):
+    assert {"quickstart.py", "sync_quickstart.py", "read_at_time.py"} <= {p.name for p in EMBEDDED_EXAMPLES}
+    for path in EMBEDDED_EXAMPLES:
         cwd = tmp_path / path.stem
         cwd.mkdir()
         first = run_example(path, cwd)
@@ -50,3 +57,9 @@ def test_quickstart_doc_sqlite_snippets_run_in_order_twice(tmp_path):
         for i in range(len(QUICKSTART_BLOCKS)):
             done = run_example(tmp_path / f"snippet_{i}.py", tmp_path)
             assert done.returncode == 0, done.stderr
+
+
+def test_skill_retrieval_example_runs_without_kuzu(tmp_path):
+    done = run_example(ROOT / "skill" / "examples" / "retrieval.py", tmp_path, str(tmp_path / "notes.sqlite"))
+    assert done.returncode == 0, done.stderr
+    assert "Acme" in done.stdout
