@@ -96,7 +96,7 @@ from selfgraph.models import (
     validation_error,
 )
 from selfgraph.resources._common import encode_cursor
-from selfgraph.retrieval import _token_list, _tokens
+from selfgraph.retrieval import _token_list, _tokens, answer_keys
 from selfgraph.runtime import (
     SYNC_GLOBS,
     TOOL_PROFILES,
@@ -2021,7 +2021,8 @@ TERM_FOLDING_QUESTIONS = [
 async def term_folding():
     """Tokenize accented and CJK text, search it, and check dated questions, as search and term matching see them.
 
-    @return (dict): the tokens of each text, the hits of each query, and the answerability of each question.
+    @return (dict): the tokens of each text, the hits of each query, the answerability of each question, and the
+        answer keys of each text, query, and question.
     """
     async with SelfGraph(KuzuStore(":memory:")) as g:
         none = {"entities": [], "relations": []}
@@ -2046,6 +2047,9 @@ async def term_folding():
         "tokens": [_token_list(text) for text in TERM_FOLDING_TEXTS],
         "hits": [[[h.kind, h.id, h.score, h.matched] for h in found] for found in hits],
         "answerable": to_jsonable(answerable),
+        "keys": [
+            sorted(answer_keys([t])) for t in (*TERM_FOLDING_TEXTS, *TERM_FOLDING_QUERIES, *TERM_FOLDING_QUESTIONS)
+        ],
     }
 
 

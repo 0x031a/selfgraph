@@ -3114,6 +3114,82 @@ function questionTerms(question: string, names: Iterable<string>): string[] {
 }
 
 /**
+ * Split a question into terms by the names and aliases of some entities, placeholders left out, and term forms.
+ *
+ * @param question (string): the question.
+ * @param entities (Iterable<Entity>): the entities whose names a run may spell.
+ * @param forms (Record<string, Map<string, unknown>>): the schema term forms by kind.
+ * @return (string[]): the distinct terms, in question order.
+ */
+function graphTerms(
+  question: string,
+  entities: Iterable<Entity>,
+  forms: Record<string, Map<string, unknown>>,
+): string[] {
+  const names = [...entities].filter((e) => !e.placeholder).flatMap((e) => [e.name, ...e.aliases]);
+  return questionTerms(question, [...names, ...Object.values(forms).flatMap((named) => [...named.keys()])]);
+}
+
+/**
+ * Split a term into the words an entity name must cover, whether it must match a name exactly, and its folded text.
+ *
+ * @param term (string): the term.
+ * @param explicit (boolean): the caller gave the terms, so stopwords are dropped and a lone letter matches exactly.
+ * @return ([string[], boolean, string]): the words, the exact flag, and the folded term.
+ */
+function termParts(term: string, explicit: boolean): [string[], boolean, string] {
+  const folded = pyStrip(plain(term));
+  const runs = wordRuns(fold(term));
+  const words = runs.filter((t) => !explicit || !STOPWORDS.has(t)).map(plain);
+  return [words, explicit && (cpLen(folded) === 1 || (runs.length > 0 && !words.length)), folded];
+}
+
+/**
+ * Report whether an entity's name or an alias matches a term split by termParts.
+ *
+ * @param entity (Entity): the entity.
+ * @param words (string[]): the term's words.
+ * @param exact (boolean): match the folded name exactly instead of by its words.
+ * @param folded (string): the folded term.
+ * @return (boolean): true when a name matches.
+ */
+function namesMatch(entity: Entity, words: string[], exact: boolean, folded: string): boolean {
+  const names = [entity.name, ...entity.aliases];
+  if (exact) return names.some((n) => pyStrip(plain(n)) === folded);
+  return words.length > 0 && names.some((n) => covers(words, n, false));
+}
+
+/**
+ * The index keys an entity must all hold to match a term split by termParts; see answerKeys.
+ *
+ * @param words (string[]): the term's words.
+ * @param exact (boolean): the term matches a name exactly.
+ * @param folded (string): the folded term.
+ * @return (string[]): the keys, none when no entity can match.
+ */
+function termKeys(words: string[], exact: boolean, folded: string): string[] {
+  if (exact) return [`name:${folded}`];
+  return [...new Set(words.map((w) => `word:${stem(w)}`))].sort(comparePy);
+}
+
+/**
+ * The index keys of an entity's names, which find every entity a checkAnswerable term or phrase can match.
+ *
+ * @param names (Iterable<string>): the entity's name and aliases.
+ * @return (Set<string>): its folded names, the stems of their words, and their multi-word phrases.
+ */
+export function answerKeys(names: Iterable<string>): Set<string> {
+  const keys = new Set<string>();
+  for (const n of names) {
+    const phrase = termWords(n).map(stem);
+    keys.add(`name:${pyStrip(plain(n))}`);
+    for (const t of plainRuns(fold(n))) keys.add(`word:${stem(t)}`);
+    if (phrase.length > 1) keys.add(`phrase:${phrase.join(" ")}`);
+  }
+  return keys;
+}
+
+/**
  * Classify a folded word as a year, a month or weekday name, an ordinal, a short number, or none of them.
  *
  * @param word (string): the folded word.
@@ -3252,6 +3328,7 @@ function reaches(
  * @param schema (ParsedSchema | null): its entity types, definitions, and relation types match too.
  * @param depth (number): the most hops between matched entities.
  * @param passages (Map<string, string>): quotable passage texts and their chunk ids; a term no graph record covers is covered when one passage holds all its words, and the terms so covered connect when one passage covers them all.
+ * @param types ([Iterable<string>, Iterable<string>] | null): every stored entity type, placeholders left out, and every current relation type, or null to take them from given and relations; given them, given need only hold every entity a term can match, and relations every one within depth - 1 hops of those.
  * @return (AnswerabilityReport): the coverage of each term, the connectivity, and the verdict.
  */
 export function answerability(
@@ -3263,6 +3340,7 @@ export function answerability(
   schema: ParsedSchema | null,
   depth: number,
   passages: Map<string, string> = new Map(),
+  types: [Iterable<string>, Iterable<string>] | null = null,
 ): AnswerabilityReport {
   const entities = given.filter((e) => !e.placeholder);
   const definitions = definitionIndex(schema);
@@ -3270,46 +3348,27 @@ export function answerability(
   const phrases = relationPhrases(schema, phrase);
   const spoken = phrase(question);
   const explicit = terms !== null;
-  const asked =
-    terms ??
-    questionTerms(question, [
-      ...entities.flatMap((e) => [e.name, ...e.aliases]),
-      ...Object.values(found).flatMap((named) => [...named.keys()]),
-    ]);
+  const asked = terms ?? graphTerms(question, entities, found);
   const dates = explicit ? new Set<string>() : dateWords(question);
-  const held = groundedTerms(
-    schema,
-    entities.map((e) => e.type),
-    relations.map((r) => r.type),
-  );
-  const typeNames = new Set([...entities.map((e) => e.type), ...(schema?.entities ?? []).map((e) => e.name)]);
+  const entityTypes = new Set(types?.[0] ?? entities.map((e) => e.type));
+  const relationTypes = new Set(types?.[1] ?? relations.map((r) => r.type));
+  const held = groundedTerms(schema, entityTypes, relationTypes);
+  const typeNames = new Set([...entityTypes, ...(schema?.entities ?? []).map((e) => e.name)]);
   const isHeld = (kind: TermCoverage["status"], term: string): boolean =>
     !(kind in held) || held[kind as keyof typeof held].has(term);
   const own = (names: Iterable<string>) =>
     new Map<string, Array<readonly [string, boolean]>>([...names].map((n) => [n, [[n, false] as const]]));
   const kinds: Array<[TermCoverage["status"], Map<string, Array<readonly [string, boolean]>>]> = [
-    ["type", new Map([...own(entities.map((e) => e.type)), ...found.type])],
+    ["type", new Map([...own(entityTypes), ...found.type])],
     ["definition", found.definition],
-    ["relation", new Map([...own(relations.map((r) => r.type)), ...found.relation])],
+    ["relation", new Map([...own(relationTypes), ...found.relation])],
     ["property", own(keys)],
   ];
   const matches = new Map<string, readonly [string[], boolean, string[]]>();
   const linked = new Map<string, Set<string>>();
   for (const term of asked) {
-    const folded = pyStrip(plain(term));
-    const runs = wordRuns(fold(term));
-    const words = runs.filter((t) => !explicit || !STOPWORDS.has(t)).map(plain);
-    const exact = explicit && (cpLen(folded) === 1 || (runs.length > 0 && !words.length));
-    let matched: string[];
-    if (exact) {
-      matched = entities
-        .filter((e) => [e.name, ...e.aliases].some((n) => pyStrip(plain(n)) === folded))
-        .map((e) => e.id);
-    } else {
-      matched = words.length
-        ? entities.filter((e) => [e.name, ...e.aliases].some((n) => covers(words, n, false))).map((e) => e.id)
-        : [];
-    }
+    const [words, exact, folded] = termParts(term, explicit);
+    const matched = entities.filter((e) => namesMatch(e, words, exact, folded)).map((e) => e.id);
     matches.set(term, [words, exact, matched]);
     if (matched.length) linked.set(term, new Set(matched));
   }
@@ -3402,7 +3461,69 @@ export function answerability(
 }
 
 /**
- * Read the namespace and judge whether it holds what a question asks about; see answerability. A store with a seedCandidates read is judged, when asOf is null, over the entities the question names and those within depth hops of them, and the report has truncated set to true. A term no graph record covers is then looked for in the quotable source passages, as retrieve quotes them.
+ * Read only what answerability needs from a store with an answerKeys index, for the same report as a full scan.
+ *
+ * @param graph (GraphAccess): the graph, for its schema.
+ * @param store (GraphPrimitives): the graph reader, with answerCandidates and answerVocabulary.
+ * @param ns (string): the namespace.
+ * @param question (string): the question.
+ * @param terms (string[] | null): the terms to check, or null to take them from the question.
+ * @param depth (number): the most hops between matched entities.
+ * @return ([Entity[], Relation[], [Set<string>, Set<string>], string[]]): the entities a term can match, the current relations within depth - 1 hops of the matched ones, the stored entity and relation types, and the property keys.
+ */
+async function answerReads(
+  graph: GraphAccess,
+  store: GraphPrimitives,
+  ns: string,
+  question: string,
+  terms: string[] | null,
+  depth: number,
+): Promise<[Entity[], Relation[], [Set<string>, Set<string>], string[]]> {
+  const found = new Map<string, Entity>();
+  const fetch = async (keys: string[], every: boolean): Promise<void> => {
+    for (const e of (await store.answerCandidates!(ns, keys, every)).map(decodeEntity)) found.set(e.id, e);
+  };
+  const explicit = terms !== null;
+  let asked = terms;
+  if (asked === null) {
+    const stems = termWords(question)
+      .filter((w) => !FILLER.has(w))
+      .map(stem);
+    const runs = new Set<string>();
+    for (let i = 0; i < stems.length; i++) {
+      for (let j = i + 2; j <= stems.length; j++) runs.add(`phrase:${stems.slice(i, j).join(" ")}`);
+    }
+    await fetch([...runs].sort(comparePy), false);
+    asked = graphTerms(question, found.values(), schemaForms(graph.schema));
+  }
+  const parts = asked.map((t) => termParts(t, explicit));
+  for (const keys of new Set(parts.map((part) => termKeys(...part).join("\n")))) {
+    if (keys) await fetch(keys.split("\n"), true);
+  }
+  const entities = [...found.keys()].sort(comparePy).map((eid) => found.get(eid)!);
+  const matched = entities.filter((e) => !e.placeholder && parts.some((part) => namesMatch(e, ...part)));
+  let level = [...new Set(matched.map((e) => e.id))].sort(comparePy);
+  const seen = new Set(level);
+  const walked = new Map<string, Relation>();
+  for (let hop = 0; hop < depth; hop++) {
+    const next = new Set<string>();
+    for (const rels of (await neighbors(store, ns, level)).values()) {
+      for (const r of rels) {
+        walked.set(r.id, r);
+        for (const eid of [r.from_entity, r.to_entity]) if (!seen.has(eid)) next.add(eid);
+      }
+    }
+    level = [...next].sort(comparePy);
+    for (const eid of level) seen.add(eid);
+  }
+  const vocabulary = await store.answerVocabulary!(ns);
+  const types = new Set(vocabulary.types.filter(([, placeholder]) => !placeholder).map(([type]) => type));
+  const relations = [...walked.keys()].sort(comparePy).map((rid) => walked.get(rid)!);
+  return [entities, relations, [types, new Set(vocabulary.relation_types)], vocabulary.keys];
+}
+
+/**
+ * Read the namespace and judge whether it holds what a question asks about; see answerability. A store with a seedCandidates read is judged, when asOf is null, over the entities the question names and those within depth hops of them, and the report has truncated set to true. A store with an answerCandidates read is judged, when asOf is null, from what answerReads reads, for the same report as a full read. A term no graph record covers is then looked for in the quotable source passages, as retrieve quotes them.
  *
  * @param graph (GraphAccess): the graph, for its schema.
  * @param store (GraphPrimitives): the graph reader.
@@ -3424,8 +3545,11 @@ export async function checkAnswerable(
 ): Promise<AnswerabilityReport> {
   const asked = ops.explicit(asOf);
   const seeded = asked === null && store.seedCandidates !== undefined;
+  const indexed = asOf === null && !seeded && store.answerCandidates != null;
   let entities: Entity[];
   let relations: Relation[] = [];
+  let keys: string[] = [];
+  let types: [Set<string>, Set<string>] | null = null;
   if (seeded) {
     const [found] = await seed(graph, store, ns, [question, ...(terms ?? [])].join(" "), MAX_POOL, "bm25", null, null);
     const seedIds = found.map(([e]) => e.id);
@@ -3434,24 +3558,26 @@ export async function checkAnswerable(
     const known = new Map(found.map(([e]) => [e.id, e]));
     await load(store, ns, known, dist.keys());
     entities = [...dist.keys()].flatMap((eid) => known.get(eid) ?? []);
+  } else if (indexed) {
+    [entities, relations, types, keys] = await answerReads(graph, store, ns, question, terms, depth);
   } else {
     entities = await scanEntities(store, ns);
   }
   const preferences = await ops.preferencesAsOf(store, ns, asOf);
   if (asked === null) {
-    if (!seeded) relations = await scanRelations(store, ns, asOf);
+    if (!seeded && !indexed) relations = await scanRelations(store, ns, asOf);
   } else {
     relations = await ops.relationsAsOf(store, ns, asked, {});
     const visible = await visibleAt(store, ns, entities, asked, preferences);
     entities = entities.filter((e) => visible.has(e.id));
   }
-  const keys = [...entities, ...relations].flatMap((item) => Object.keys(item.properties));
-  keys.push(...preferences.map((p) => p.key));
-  let report = answerability(question, terms, entities, relations, keys, graph.schema, depth);
+  if (!indexed) keys = [...entities, ...relations].flatMap((item) => Object.keys(item.properties));
+  keys = [...keys, ...preferences.map((p) => p.key)];
+  let report = answerability(question, terms, entities, relations, keys, graph.schema, depth, new Map(), types);
   if (report.missing.length) {
     const hits = await passageHits(store, ns, tokens(report.missing.join(" ")), Number.MAX_SAFE_INTEGER, asOf);
     const passages = new Map(hits.map((h) => [quoted(h.passage!.section, h.passage!.text), h.id]));
-    report = answerability(question, terms, entities, relations, keys, graph.schema, depth, passages);
+    report = answerability(question, terms, entities, relations, keys, graph.schema, depth, passages, types);
   }
   if (seeded) report.truncated = true;
   return report;

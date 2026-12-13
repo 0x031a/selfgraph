@@ -130,7 +130,7 @@ import {
 import { storedSchema, storeSchema } from "../../src/ops.js";
 import { dumps } from "../../src/output.js";
 import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "../../src/protocols.js";
-import { tokenList, tokens } from "../../src/retrieval.js";
+import { answerKeys, tokenList, tokens } from "../../src/retrieval.js";
 import {
   buildLlm,
   checkSettings,
@@ -2305,9 +2305,14 @@ const TERM_FOLDING_QUESTIONS = [
 /**
  * Tokenize accented and CJK text, search it, and check dated questions, as search and term matching see them.
  *
- * @return (Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown }>): the tokens of each text, the hits of each query, and the answerability of each question.
+ * @return (Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown; keys: string[][] }>): the tokens of each text, the hits of each query, the answerability of each question, and the answer keys of each text, query, and question.
  */
-export async function termFolding(): Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown }> {
+export async function termFolding(): Promise<{
+  tokens: string[][];
+  hits: unknown[][][];
+  answerable: unknown;
+  keys: string[][];
+}> {
   const g = new SelfGraph(new KuzuStore(":memory:"));
   try {
     const none = { entities: [], relations: [] };
@@ -2334,6 +2339,9 @@ export async function termFolding(): Promise<{ tokens: string[][]; hits: unknown
       tokens: TERM_FOLDING_TEXTS.map(tokenList),
       hits,
       answerable: toJsonable(answerable),
+      keys: [...TERM_FOLDING_TEXTS, ...TERM_FOLDING_QUERIES, ...TERM_FOLDING_QUESTIONS].map((t) =>
+        [...answerKeys([t])].sort(comparePy),
+      ),
     };
   } finally {
     await g.close();
