@@ -191,6 +191,15 @@ resolves to does not open or cannot be read, install fails with the store's own 
 `store_unreachable` or `store_migration_required`, before any file is written. File locations, this
 store check, and the credential rule are in [MCP quick setup](mcp.md#quick-setup).
 
+`SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_DATABASE`, and `SELFGRAPH_NAMESPACE` set in
+the shell go into the entry too; a flag wins over its variable. A variable that holds a
+credential, such as a `SELFGRAPH_URI` with a password in it, is left out and stays in the
+environment. With `--global`, a relative SQLite, Kuzu, or Ladybug `--uri` is written as an absolute path, resolved against the folder
+install ran in, so every project opens the same file. The Claude Code skill's
+`scripts/readiness.sh` exports the entry's store, uri, database, and namespace, so it checks
+the store the server opens. A value that holds a credential is never written there; the
+script reads it from the environment it runs in.
+
 ### `retrieve`
 
 Unquoted words join into one query, so `retrieve who works at Acme` works.
@@ -463,9 +472,14 @@ Writes `post-commit`, `post-merge`, and `post-checkout` hooks in the git
 repository of the current folder, in the folder that `core.hooksPath` names when
 it is set, else `.git/hooks`. Each hook runs `code index` on the `DIR` roots, or
 on the current folder when none is given, from the folder you ran install in and
-with the connection flags you passed, so a relative `--uri` or `DIR` means the
-same thing. It runs in the background with no output, so a commit never waits
-for it and never fails because of it; run `code index` by hand to see a failure.
+with the connection flags you passed, and the store settings set as
+`SELFGRAPH_*` variables in the shell, so a relative `--uri` or `DIR` means the
+same thing. A variable that holds a credential is left out, so git must get it
+from its own environment. It calls this install by its absolute path, so it runs from a shell
+or git client that lacks your virtual environment on `PATH`. It runs in the
+background, so a commit never waits for it and never fails because of it; its
+output goes to `selfgraph-hook.log` in the git folder, such as
+`.git/selfgraph-hook.log`, replaced on each run.
 It prints one line per hook, such as `post-commit: wrote .git/hooks/post-commit`.
 
 - The SelfGraph lines sit between `# >>> selfgraph code hook >>>` and

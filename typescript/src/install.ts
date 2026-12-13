@@ -19,7 +19,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { peerDependencies } from "../package.json";
 import { maskUri, redactUris, ValidationError } from "./errors.js";
@@ -30,6 +30,7 @@ import { llmPackages } from "./llm/index.js";
 import {
   buildLlm,
   DEFAULT_SETTINGS,
+  FILE_STORES,
   type GraphSettings,
   parseJson,
   storeKind,
@@ -44,6 +45,8 @@ const MEMORY = "references/memory.md";
 const READ_ONLY_MEMORY = "references/memory-read-only.md";
 const WRITE_MEMORY = "references/memory-write.md";
 const RECORD = ".selfgraph-install.json";
+const READINESS = "scripts/readiness.sh";
+export const ENTRY_SETTINGS = ["store", "uri", "database", "namespace"];
 const PACKAGE = "@hydradb/selfgraph";
 const SECRETS = ["auth", "llm_api_key"];
 const CONNECTION_ENV = ["SELFGRAPH_URI", "SELFGRAPH_AUTH", "SELFGRAPH_DATABASE"];
@@ -52,6 +55,7 @@ const BARE_KEY = /[A-Za-z0-9_-]+/y;
 const HOOKS = ["post-commit", "post-merge", "post-checkout"];
 const HOOK_START = "# >>> selfgraph code hook >>>";
 const HOOK_END = "# <<< selfgraph code hook <<<";
+const HOOK_LOG = "selfgraph-hook.log";
 const SH_SHELLS = new Set(["sh", "bash", "dash", "ash", "ksh", "zsh"]);
 const HOOK_EXEC = /^[ \t]*exec[ \t]+(?![0-9]*[<>&])\S/m;
 const NOTES_START = "<!-- >>> selfgraph memory >>> -->";
@@ -162,7 +166,7 @@ export type Change = {
  * @param settings (Record<string, string>): the settings given as flags.
  * @return (string | undefined): its key, or undefined when none does.
  */
-function secretOf(settings: Record<string, string>): string | undefined {
+export function secretOf(settings: Record<string, string>): string | undefined {
   for (const [key, value] of Object.entries(settings)) {
     if (SECRETS.includes(key) || masked(value) !== value) return key;
     if (key !== "llm_tasks" || !value.trimStart().startsWith("{")) continue;
@@ -249,12 +253,14 @@ function skillFiles(): Record<string, string> {
 }
 
 /**
- * The TypeScript skill files install writes, with the memory reference that matches the server.
+ * The TypeScript skill files install writes, with the memory reference and store settings that match the server.
  *
  * @param memory (string): the reference whose tools and arguments the server serves, written as references/memory.md.
+ * @param server (Record<string, string>): the settings the server entry starts with; its store, uri, database, and
+ *   namespace are exported at the top of scripts/readiness.sh, so it checks the store the server opens.
  * @return (Record<string, string>): relative paths and text.
  */
-function installedSkill(memory: string = MEMORY): Record<string, string> {
+function installedSkill(memory: string = MEMORY, server: Record<string, string> = {}): Record<string, string> {
   const all = skillFiles();
   const files = Object.fromEntries(
     Object.entries(all).filter(
@@ -264,7 +270,71 @@ function installedSkill(memory: string = MEMORY): Record<string, string> {
         ![READ_ONLY_MEMORY, WRITE_MEMORY].includes(rel),
     ),
   );
-  return { ...files, "SKILL.md": all["typescript/SKILL.md"]!, [MEMORY]: all[memory]! };
+  return {
+    ...files,
+    "SKILL.md": all["typescript/SKILL.md"]!,
+    [MEMORY]: all[memory]!,
+    [READINESS]: readinessScript(all[READINESS]!, server),
+  };
+}
+
+/**
+ * Export the server entry's store settings right after the shebang of readiness.sh.
+ *
+ * @param text (string): the packaged script.
+ * @param server (Record<string, string>): the settings the server entry starts with.
+ * @return (string): the script; a value with a ${VAR} reference, which only the agent expands, or a credential is
+ *   left out.
+ */
+function readinessScript(text: string, server: Record<string, string>): string {
+  const exports = ENTRY_SETTINGS.filter(
+    (key) => server[key] && !server[key].includes("${") && secretOf({ [key]: server[key] }) === undefined,
+  )
+    .map((key) => `export SELFGRAPH_${key.toUpperCase()}=${shellQuote(server[key]!)}\n`)
+    .join("");
+  const end = text.indexOf("\n");
+  return end < 0 ? `${text}\n${exports}` : `${text.slice(0, end + 1)}${exports}${text.slice(end + 1)}`;
+}
+
+/**
+ * Resolve a relative embedded store path against the folder install ran in, for a config every project shares.
+ *
+ * @param settings (Record<string, string>): the settings written to the entry.
+ * @param cwd (string): the folder install ran in.
+ * @param user (boolean): the entry goes in a user-level config; a project's entry keeps a relative path.
+ * @return (Record<string, string>): the settings, with a relative SQLite, Kuzu, or Ladybug uri made absolute.
+ */
+function absoluteUri(settings: Record<string, string>, cwd: string, user: boolean): Record<string, string> {
+  const uri = settings.uri;
+  const relative =
+    user && uri && !isAbsolute(uri) && !uri.startsWith("~") && !uri.startsWith("$") && uri !== ":memory:";
+  if (!relative || !FILE_STORES.includes((settings.store ?? "").toLowerCase())) return settings;
+  return { ...settings, uri: resolve(cwd, uri) };
+}
+
+/**
+ * The settings an entry's server starts with: its SELFGRAPH_* env, then the connection flags in its args.
+ *
+ * @param text (string): the config text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (Record<string, string>): each store, uri, database, or namespace setting the entry sets.
+ */
+function entrySettings(text: string, key: string | null): Record<string, string> {
+  const env = entryEnv(text, key);
+  const found: Record<string, string> = {};
+  for (const name of ENTRY_SETTINGS) {
+    const value = env[`SELFGRAPH_${name.toUpperCase()}`];
+    if (value !== undefined) found[name] = value;
+  }
+  const args = entryArgs(text, key);
+  const after = args.slice(commandAt(args) + 1);
+  for (const [i, arg] of after.entries()) {
+    const at = arg.indexOf("=");
+    const name = at < 0 ? arg : arg.slice(0, at);
+    const setting = name.startsWith("--") ? name.slice(2).replaceAll("-", "_") : "";
+    if (ENTRY_SETTINGS.includes(setting)) found[setting] = at < 0 ? (after[i + 1] ?? "") : arg.slice(at + 1);
+  }
+  return found;
 }
 
 /** Hash a file. @param path (string): the file. @return (string): the sha256 of its bytes, line endings as LF. */
@@ -847,8 +917,9 @@ export function planInstall(
     force?: boolean;
   },
 ): Change[] {
-  const settings = Object.entries(options.settings);
-  const secret = secretOf(options.settings);
+  const given = absoluteUri(options.settings, options.cwd, options.user);
+  const settings = Object.entries(given);
+  const secret = secretOf(given);
   const roots: Record<Scope, string> = { project: options.cwd, user: options.home };
   const changes: Change[] = [];
   for (const name of pickAgents(names, options.user, roots)) {
@@ -889,6 +960,7 @@ export function planInstall(
         };
     const notes = agent.notes?.[scope];
     let memory = MEMORY;
+    let started: Record<string, string> = {};
     for (const rel of [agent.files[scope]!, ...(name === "claude" ? [SKILL] : []), ...(notes ? [notes] : [])]) {
       const path = join(roots[scope], rel);
       const shown = scope === "project" ? rel : `~/${rel}`;
@@ -920,12 +992,15 @@ export function planInstall(
             ? storePackage(entryEnv(text, agent.key), entryArgs(text, agent.key))
             : null;
         if (entry && pkg) text = write({ ...entry, args: withPackages(entry.args, [pkg]) });
-        if (entry && text !== null) memory = entryMemory(text, agent.key);
+        if (entry && text !== null) {
+          memory = entryMemory(text, agent.key);
+          started = entrySettings(text, agent.key);
+        }
       } else if (options.remove) {
         text = lstatSync(dirname(path), { throwIfNoEntry: false })?.isSymbolicLink() ? old : null;
         files = {};
       } else {
-        files = installedSkill(memory);
+        files = installedSkill(memory, started);
         text = files["SKILL.md"]!;
         kept = editedSkill(dirname(path), shown, files, options.force === true);
       }
@@ -1250,7 +1325,7 @@ export function hookBlock(
   const steps = [["code", "index", ...roots], ...(commits ? [["code", "commits", ...roots]] : [])];
   let run = steps.map((step) => [...command, ...flags, ...step].map(shellQuote).join(" ")).join(" && ");
   if (prefix) run = `cd ${shellQuote(prefix)} && ${run}`;
-  return `${HOOK_START}\n(${run}) </dev/null >/dev/null 2>&1 &\n${HOOK_END}\n`;
+  return `${HOOK_START}\n(${run}) </dev/null >"$(git rev-parse --git-dir)/${HOOK_LOG}" 2>&1 &\n${HOOK_END}\n`;
 }
 
 /**

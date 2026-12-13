@@ -36,6 +36,7 @@ import {
   AGENTS,
   applyChanges,
   applyHooks,
+  ENTRY_SETTINGS,
   HYDRADB_INSTALL_WARNING,
   hookCommand,
   installLlm,
@@ -44,6 +45,7 @@ import {
   planInstall,
   SERVER_ARGS,
   SERVER_COMMAND,
+  secretOf,
 } from "./install.js";
 import { log, setLogger } from "./internal/log.js";
 import { comparePy, isPlainObject, pyJsonDumps, pyRepr } from "./internal/py.js";
@@ -499,6 +501,29 @@ function givenSettings(
     (key) => typeof given[flag(key)] === "string" && settings[key as keyof GraphSettings] !== null,
   );
   return Object.fromEntries(keys.map((key) => [key, given[flag(key)] as string]));
+}
+
+/**
+ * The store settings set as SELFGRAPH_* variables and not as flags, which install writes as it writes flags.
+ *
+ * @param given (Record<string, string>): the settings given as flags that the store does not ignore.
+ * @param settings (GraphSettings): the effective settings, with the ignored ones unset.
+ * @return (Record<string, string>): each store, uri, database, or namespace setting the environment sets, as typed; one
+ *   that holds a credential is left for the environment to supply.
+ */
+function envStore(given: Record<string, string>, settings: GraphSettings): Record<string, string> {
+  const found: Record<string, string> = {};
+  for (const key of ENTRY_SETTINGS) {
+    const value = process.env[`SELFGRAPH_${key.toUpperCase()}`];
+    if (
+      !(key in given) &&
+      settings[key as keyof GraphSettings] !== null &&
+      value &&
+      secretOf({ [key]: value }) === undefined
+    )
+      found[key] = value;
+  }
+  return found;
 }
 
 /**
@@ -1807,7 +1832,7 @@ export function buildParser(): Command<[], GlobalOptions> {
         remove: o.remove === true,
         command: SERVER_COMMAND,
         args: SERVER_ARGS,
-        settings: given,
+        settings: { ...envStore(given, settings), ...given },
         cwd: process.cwd(),
         home: homedir(),
         tools: o.tools === undefined ? null : settings.tools,
@@ -2511,11 +2536,13 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--commits", "also record the roots' commits with code commits")
     .configureHelp({ showGlobalOptions: true })
     .action(async (directories: string[], o, cmd) => {
+      const settings = connectSettings(cmd);
+      const given = givenSettings(cmd, settings);
       const changes = planHooks(directories, {
         remove: o.remove === true,
         commits: o.commits === true,
         command: hookCommand(process.argv[1] ?? ""),
-        settings: givenSettings(cmd),
+        settings: { ...envStore(given, settings), ...given },
       });
       const lines = applyHooks(changes);
       if (lines.length) await writeOut(`${lines.join("\n")}\n`);

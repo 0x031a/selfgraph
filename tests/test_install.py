@@ -478,8 +478,8 @@ def test_warns_for_hydradb_without_a_token(capsys, dirs, monkeypatch):
             (),
             {"SELFGRAPH_STORE": "falkordb", "SELFGRAPH_URI": "127.0.0.1:6379"},
             {"mcp", "falkordb"},
-            "mcp package",
-            "mcp",
+            "mcp and falkordb packages",
+            "mcp,falkordb",
         ),
         (("--store", "neo4j", "--uri", "bolt://127.0.0.1:7687"), {}, {"mcp", "kuzu"}, "mcp package", "mcp"),
         (("--store", "falkordb", "--uri", "127.0.0.1:6379"), {}, {"falkordb"}, "falkordb package", "falkordb"),
@@ -1401,3 +1401,58 @@ def test_install_writes_nothing_when_a_skill_folder_without_a_record_is_read_onl
     record = ".claude/skills/selfgraph/.selfgraph-install.json"
     assert code == 2 and err[0] == f"error[invalid_argument]: cannot write '{record}': {DENIED}"
     assert snapshot(project) == before
+
+
+def test_global_install_writes_an_absolute_embedded_store_path(capsys, dirs):
+    project, home = dirs
+    assert install(capsys, "codex", "--global", "--store", "sqlite", "--uri", "./graph.sqlite")[0] == 0
+    uri = json.dumps(str(project / "graph.sqlite"))
+    assert f"SELFGRAPH_URI = {uri}\n" in (home / ".codex/config.toml").read_text()
+    assert install(capsys, "claude", "--global", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687")[0] == 0
+    entry = json.loads((home / ".claude.json").read_text())["mcpServers"]["selfgraph"]
+    assert entry["env"]["SELFGRAPH_URI"] == "bolt://127.0.0.1:7687"
+
+
+def test_install_writes_the_store_set_in_the_environment(capsys, dirs, monkeypatch):
+    project, _ = dirs
+    env = {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_URI": str(project / "work.sqlite"), "SELFGRAPH_NAMESPACE": "work"}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("SELFGRAPH_DATABASE", "ignored")
+    assert install(capsys, "claude", "--namespace", "team")[0] == 0
+    entry = json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]
+    assert entry["env"] == {**env, "SELFGRAPH_NAMESPACE": "team"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake CLI is a shell script")
+def test_readiness_script_checks_the_store_the_server_opens(capsys, dirs, tmp_path, monkeypatch):
+    project, _ = dirs
+    uri = str(project / "team db.sqlite")
+    assert install(capsys, "claude", "--store", "sqlite", "--uri", uri, "--namespace", "it's")[0] == 0
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "selfgraph").write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$SELFGRAPH_STORE" "$SELFGRAPH_URI" "$SELFGRAPH_NAMESPACE" "$@"\n'
+    )
+    (bin_dir / "selfgraph").chmod(0o755)
+    script = project / ".claude/skills/selfgraph/scripts/readiness.sh"
+    run = subprocess.run(
+        ["sh", str(script), "--json"], capture_output=True, text=True, env={"PATH": f"{bin_dir}:/usr/bin:/bin"}
+    )
+    assert run.stdout.splitlines() == ["sqlite", uri, "it's", "readiness", "--json"]
+    assert install(capsys, "claude", "--namespace", "other")[0] == 0
+    assert "export SELFGRAPH_NAMESPACE=other\n" in script.read_text()
+
+
+def test_install_never_writes_a_credential_into_the_skill_or_from_the_environment(capsys, dirs, monkeypatch):
+    project, home = dirs
+    uri = "bolt://neo4j:s3cret@127.0.0.1:7687"
+    monkeypatch.setenv("SELFGRAPH_STORE", "neo4j")
+    monkeypatch.setenv("SELFGRAPH_URI", uri)
+    assert install(capsys, "claude")[0] == 0
+    entry = json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]
+    assert entry["env"] == {"SELFGRAPH_STORE": "neo4j"}
+    assert install(capsys, "claude", "--global", "--uri", uri)[0] == 0
+    assert "s3cret" in (home / ".claude.json").read_text()
+    readiness = (home / ".claude/skills/selfgraph/scripts/readiness.sh").read_text()
+    assert "export SELFGRAPH_STORE=neo4j\n" in readiness and "s3cret" not in readiness
