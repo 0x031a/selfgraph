@@ -1,7 +1,14 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { HINTS, WARNING_HINTS } from "../src/errors.js";
-import { buildGraph, DEFAULT_SETTINGS, type GraphSettings, SelfGraph, toNeo4jOntology } from "../src/index.js";
+import {
+  buildGraph,
+  DEFAULT_SETTINGS,
+  type GraphSettings,
+  KuzuStore,
+  SelfGraph,
+  toNeo4jOntology,
+} from "../src/index.js";
 import {
   boundedInsert,
   buildServer,
@@ -133,7 +140,10 @@ it("list_namespaces and use_namespace switch every tool to another graph on the 
     { namespace: first, entities: 2, relations: 1 },
     { namespace: second, entities: 1, relations: 0 },
   ]);
+  const closeStore = vi.spyOn(KuzuStore.prototype, "close");
   await close();
+  expect(closeStore).toHaveBeenCalled();
+  closeStore.mockRestore();
   expect(await mcpOk<{ items: { id: string }[] }>("list_entities", {})).toMatchObject({
     items: [{ id: "person:solo" }],
   });

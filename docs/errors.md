@@ -384,7 +384,7 @@ This graph instance has been closed and cannot be reused. Create a new store and
 
 #### `store_closed`
 
-This store instance has been closed, possibly by closing its graph. Create a new store for the new graph; do not reuse the closed store.
+This store instance has been closed because the last SelfGraph using it closed or close() was called on the store. Open a new store for the next graph; do not reuse the closed store.
 
 #### `store_unreachable`
 
@@ -497,7 +497,7 @@ message names the variable its provider package reads, such as
 |-----------|---------|
 | Using a closed graph | `StoreError: this SelfGraph is closed; create a new SelfGraph to keep using the store` |
 | A write still running 30 seconds after `close()` started | `StoreError: this SelfGraph was closed while a write was running and the write did not finish; run it again on a new SelfGraph` |
-| Passing a closed store to a new graph (closing a graph closes its store) | `StoreError: this store is closed; create a new store for each SelfGraph` |
+| Passing a closed store to a new graph (closing the last open graph on a store closes it) | `StoreError: this store is closed because its last SelfGraph closed or close() was called on it; open a new store` |
 
 ### Wording by surface
 

@@ -414,7 +414,7 @@ export class SelfGraph {
   }
 
   /**
-   * Close the store connection; later calls fail with StoreError rather than reopening it.
+   * Wait for running writes, then close the store unless another open SelfGraph uses it; later calls fail with StoreError.
    */
   async close(): Promise<void> {
     await this.graph.close();

@@ -132,6 +132,29 @@ _LEXICAL_NOTE = "the check is lexical; embedding seeds may still find what the m
 
 _log = logging.getLogger("selfgraph")
 _UNISOLATED_WARNED: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+_STORE_HOLDS: dict[int, int] = {}
+
+
+def _hold_store(store: Any) -> None:
+    """Count one more open graph on a store, forgetting the count once the store is garbage collected."""
+    key = id(store)
+    if key not in _STORE_HOLDS:
+        try:
+            weakref.finalize(store, _STORE_HOLDS.pop, key, None)
+        except TypeError:
+            return
+    _STORE_HOLDS[key] = _STORE_HOLDS.get(key, 0) + 1
+
+
+async def release_store(store: Any, every: bool = False) -> None:
+    """Drop one graph's hold on a store, or every hold when its owner shuts down, and close it once none is left."""
+    held = _STORE_HOLDS.pop(id(store), 0)
+    if held > 1 and not every:
+        _STORE_HOLDS[id(store)] = held - 1
+        return
+    close = getattr(store, "close", None)
+    if close is not None and (held > 0 or not every):
+        await close()
 
 
 def _warn_unisolated(store: Any) -> None:
@@ -441,6 +464,7 @@ class SelfGraph:
         self.insert = Insert(self)
         self.content = self.insert
         self.code = Code(self)
+        _hold_store(store)
 
     def _task_model(self, name, resolve, fallback):
         """Resolve the configured model for an available task.
@@ -663,7 +687,7 @@ class SelfGraph:
         return await _ops.read_at(reader, self.namespace, at)
 
     async def close(self) -> None:
-        """Wait up to 30 seconds for running writes, then close the underlying store; later calls raise StoreError."""
+        """Wait for running writes, close the store if no other open SelfGraph holds it; later calls fail."""
         if self._closed:
             return
         self._closed = True
@@ -672,9 +696,7 @@ class SelfGraph:
                 await asyncio.wait(set(self._writes), timeout=_CLOSE_WAIT)
         finally:
             self._abandoned = bool(self._writes)
-            close = getattr(self.store, "close", None)
-            if close is not None:
-                await close()
+            await release_store(self.store)
 
     async def __aenter__(self) -> SelfGraph:
         """Initialize the store and return the graph for use in an async with block, closing it when that fails."""

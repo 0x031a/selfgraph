@@ -1428,7 +1428,9 @@ function suite(spec: StoreSpec) {
     await expect(g.initialize()).rejects.toBeInstanceOf(StoreError);
     const again = new SelfGraph(g.store, { namespace: uniqueNs("closed") });
     for (const call of [() => again.initialize(), () => again.entities.list()]) {
-      await expect(call()).rejects.toThrow(/^this store is closed; create a new store for each SelfGraph$/);
+      await expect(call()).rejects.toThrow(
+        /^this store is closed because its last SelfGraph closed or close\(\) was called on it; open a new store$/,
+      );
     }
   });
 

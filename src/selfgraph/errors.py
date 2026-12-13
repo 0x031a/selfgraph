@@ -231,8 +231,8 @@ HINTS: dict[ErrorCode, str] = {
         "before making another call."
     ),
     "store_closed": (
-        "This store instance has been closed, possibly by closing its graph. Create a new store for the new "
-        "graph; do not reuse the closed store."
+        "This store instance has been closed because the last SelfGraph using it closed or close() was called "
+        "on the store. Open a new store for the next graph; do not reuse the closed store."
     ),
     "store_unreachable": (
         "The connection to the backend failed. Check the host, port, and reason in the message, verify the "
@@ -610,7 +610,9 @@ CLOSED_WRITE_MESSAGE = (
 LLM_HINT = "pass llm= to SelfGraph (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL)"
 EMBEDDER_HINT = "pass embedder= to SelfGraph"
 RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings"
-STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph"
+STORE_CLOSED_MESSAGE = (
+    "this store is closed because its last SelfGraph closed or close() was called on it; open a new store"
+)
 TOKEN_HINT = "pass auth=TOKEN to HydraDBStore (or set SELFGRAPH_AUTH)"
 STORE_KUZU_HINT = 'pass store="kuzu" (or SELFGRAPH_STORE=kuzu)'
 STORE_HYDRADB_HINT = 'pass store="hydradb" (or SELFGRAPH_STORE=hydradb)'

@@ -60,6 +60,18 @@ const CLOSED_WRITE_MESSAGE =
   "this SelfGraph was closed while a write was running and the write did not finish; " +
   "run it again on a new SelfGraph";
 const CLOSE_WAIT_MS = 30_000;
+const storeHolds = new WeakMap<GraphStore, number>();
+
+/** Drop one open graph's hold on a store, or every hold when its owner shuts down, closing the store once none is left. */
+export async function releaseStore(store: GraphStore, every = false): Promise<void> {
+  const held = storeHolds.get(store) ?? 0;
+  storeHolds.delete(store);
+  if (held > 1 && !every) {
+    storeHolds.set(store, held - 1);
+    return;
+  }
+  if (held > 0 || !every) await store.close?.();
+}
 
 export interface TierSetup {
   llm: LLMClient | null;
@@ -168,6 +180,7 @@ export class GraphAccess {
   ) {
     this.schemaUnsaved = schema !== null;
     this.ready = new Lazy(() => this.prepare());
+    storeHolds.set(store, (storeHolds.get(store) ?? 0) + 1);
   }
 
   /**
@@ -235,7 +248,7 @@ export class GraphAccess {
   }
 
   /**
-   * Close the store once, after waiting up to 30 seconds for running writes; every later call fails with StoreError.
+   * Wait up to 30 seconds for running writes, then close the store unless another open SelfGraph uses it; every later call fails with StoreError.
    */
   async close(): Promise<void> {
     if (this.closed) return;
@@ -249,7 +262,7 @@ export class GraphAccess {
       clearTimeout(timer);
       this.abandoned = this.writes.size > 0;
     }
-    await this.store.close?.();
+    await releaseStore(this.store);
   }
 
   /**

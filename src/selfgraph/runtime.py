@@ -856,6 +856,15 @@ _DUMP = (
 )
 
 
+async def _in_namespace(store: GraphStore, ns: str, call: Callable[..., Awaitable[Any]], *args: Any) -> Any:
+    """Run one SelfGraph method on a namespace of a store through a graph closed after it, leaving the store open."""
+    graph = SelfGraph(store=store, namespace=ns)
+    try:
+        return await call(graph, *args)
+    finally:
+        await graph.close()
+
+
 @asynccontextmanager
 async def _read_store(source: GraphStore) -> AsyncIterator[_Reading]:
     """Read a store's namespaces, those holding only deletion records, and each namespace's snapshot.
@@ -867,7 +876,7 @@ async def _read_store(source: GraphStore) -> AsyncIterator[_Reading]:
         names = [info.namespace for info in await reader.namespaces()]
         runner: Any = source
         skipped = sorted(set(await runner.count_nodes_by_ns(L_TOMBSTONE)) - set(names))
-        yield names, skipped, lambda ns: SelfGraph(store=source, namespace=ns).export_snapshot()
+        yield names, skipped, lambda ns: _in_namespace(source, ns, SelfGraph.export_snapshot)
 
 
 def dump_graph(path: str) -> None:
@@ -950,11 +959,11 @@ async def _copy_graph(source: GraphStore | str, target: GraphStore, to: str, hin
             for ns in names:
                 rows = await export(ns)
                 written.append(ns)
-                copied.append({"namespace": ns, **await SelfGraph(store=target, namespace=ns).import_snapshot(rows)})
+                copied.append({"namespace": ns, **await _in_namespace(target, ns, SelfGraph.import_snapshot, rows)})
         except BaseException:
             for ns in written:
                 with suppress(Exception):
-                    await SelfGraph(store=target, namespace=ns).drop_namespace()
+                    await _in_namespace(target, ns, SelfGraph.drop_namespace)
             raise
     return copied
 

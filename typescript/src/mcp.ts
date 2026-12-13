@@ -4,6 +4,7 @@ import { statSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { isIPv4, isIPv6 } from "node:net";
 import { z } from "zod";
+import { releaseStore } from "./access.js";
 import { CHUNKINGS } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { buildGraph, SelfGraph } from "./client.js";
@@ -1529,9 +1530,12 @@ export async function configure(value: GraphSettings | null = null): Promise<voi
   await close();
 }
 
-/** Close the cached graph, if one is open, so an embedding process can exit; the next tool call reopens it. */
+/** Close the cached graph and its store, if one is open, so an embedding process can exit; the next tool call reopens it. */
 export async function close(): Promise<void> {
-  await graph.release((g) => g.close().catch(() => undefined));
+  await graph.release(async (g) => {
+    await g.close().catch(() => undefined);
+    await releaseStore(g.store, true).catch(() => undefined);
+  });
 }
 
 /**
