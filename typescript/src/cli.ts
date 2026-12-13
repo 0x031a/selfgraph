@@ -2342,6 +2342,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .option("--replace-source", "the text replaces --source-id's earlier versions: retire relations only they stated")
     .option("--facts <path>", "a facts JSON file to store with the text instead of extracting, or '-' for stdin")
+    .option(
+      "--force",
+      "extract the text again, even when --source-id already holds it with the same event time, metadata, and extraction settings",
+    )
     .addOption(chunkingOption())
     .addOption(callResolver())
     .addOption(contradictionOption())
@@ -2357,6 +2361,7 @@ export function buildParser(): Command<[], GlobalOptions> {
             replace_source: o.replaceSource === true,
             chunking: o.chunking,
             facts: o.facts === undefined ? undefined : (readJson(o.facts, "facts") as FactsInput),
+            force: o.force === true,
           })
           .then(inserted),
       ),

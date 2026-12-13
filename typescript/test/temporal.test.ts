@@ -927,7 +927,7 @@ function suite(spec: StoreSpec): void {
     await g.insert.text("Ann met Bob.", { source_id: "note" });
     const learned = await instant();
     names = ["Ann", "Bob"];
-    await g.insert.text("Ann met Bob.", { source_id: "note" });
+    await g.insert.text("Ann met Bob.", { source_id: "note", force: true });
     expect((await g.retrieve(null, { entity_ids: [bob] })).context).toContain("Ann met Bob.");
     expect((await g.retrieve(null, { entity_ids: [bob], known_at: learned })).context).not.toContain("Ann met Bob.");
     expect((await g.retrieve("Bob", { known_at: learned })).context).toContain("Ann met Bob.");

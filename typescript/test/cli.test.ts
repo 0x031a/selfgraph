@@ -166,6 +166,24 @@ describe("built CLI against Kuzu", () => {
     expect(kvForm.out).toMatchObject({ source_id: "s2" });
   });
 
+  it("1296 insert text skips a source that already holds the text unless forced", () => {
+    const args = [
+      ...kuzu,
+      "--namespace",
+      "cli_same_text",
+      "insert",
+      "text",
+      "Acme Corp hired Jane Doe.",
+      "--source-id",
+      "note",
+    ];
+    type Reply = { relations: unknown[]; warnings: { code: string }[] };
+    expect((cli(args).out as Reply).relations).not.toEqual([]);
+    const again = cli(args).out as Reply;
+    expect([again.relations, again.warnings.map((w) => w.code)]).toEqual([[], ["source_unchanged"]]);
+    expect((cli([...args, "--force"]).out as Reply).relations).not.toEqual([]);
+  });
+
   it("prints diff summaries and JSON", () => {
     const ns = ["--namespace", "cli_diff"];
     seed(ns, "Ann", "Anvil");

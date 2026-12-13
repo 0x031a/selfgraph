@@ -503,7 +503,8 @@ export const TOOLS: Tool[] = [
       "replace_source, and evidence without a source_id cites this one, and instructions and prompts must be left out. event_time (ISO 8601 or relative such as 7d) is the default " +
       "valid time for what is extracted; metadata is stored on the source. Idempotent: ids are derived " +
       "deterministically from content, so re-inserting the same text converges on the same graph instead of " +
-      "duplicating it. Safe to retry. resolver (exact, default, fuzzy, or llm) overrides the server's entity " +
+      "duplicating it. Safe to retry: text a source already holds, with the same event_time and metadata and " +
+      "extracted with the same settings, is not extracted or written again unless force is set. resolver (exact, default, fuzzy, or llm) overrides the server's entity " +
       "resolution for this call. contradiction (off, warn, supersede, llm) overrides how a relation that breaks " +
       "a schema max_count is handled." +
       SCHEMA_ARGS +
@@ -528,6 +529,7 @@ export const TOOLS: Tool[] = [
       replace_source: z.boolean().default(false),
       chunking: z.enum(CHUNKINGS).default("tokens"),
       facts: optObj,
+      force: z.boolean().default(false),
       full_result: z.boolean().default(false),
     },
     run: async (g, a) => {
@@ -548,6 +550,7 @@ export const TOOLS: Tool[] = [
               instructions: a.instructions as ExtractionInstructions | null | undefined,
               prompts: a.prompts as ExtractionPrompts | null | undefined,
               facts: a.facts as FactsInput | null | undefined,
+              force: a.force,
             }),
           ),
         ) as Record<string, unknown>,

@@ -1625,6 +1625,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="the text replaces --source-id's earlier versions: retire relations only they stated",
     )
     it.add_argument("--facts", help="a facts JSON file to store with the text instead of extracting, or '-' for stdin")
+    it.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "extract the text again, even when --source-id already holds it with the same event time, metadata, "
+            "and extraction settings"
+        ),
+    )
     _add_chunking(it)
     _add_call_overrides(it)
 
@@ -1640,6 +1648,7 @@ def build_parser() -> argparse.ArgumentParser:
                 replace_source=a.replace_source,
                 chunking=a.chunking,
                 facts=None if a.facts is None else read_json(a.facts, "facts"),
+                force=a.force,
             )
         )
 

@@ -613,6 +613,7 @@ async def insert_text(
     replace_source: StrictBool = False,
     chunking: Chunking = "tokens",
     facts: dict | None = None,
+    force: StrictBool = False,
     full_result: StrictBool = False,
 ) -> dict[str, Any]:
     """Extract and upsert facts from text. Uses the
@@ -623,7 +624,9 @@ async def insert_text(
     the default valid time for what is extracted; metadata is stored on the source.
 
     Idempotent: ids are derived deterministically from content, so re-inserting the
-    same text converges on the same graph instead of duplicating it. Safe to retry. resolver (exact, default,
+    same text converges on the same graph instead of duplicating it. Safe to retry: text a source already holds,
+    with the same event_time and metadata and extracted with the same settings, is not extracted or written again
+    unless force is set. resolver (exact, default,
     fuzzy, or llm) overrides the server's entity resolution for this call. contradiction (off, warn, supersede, llm)
     overrides how a relation that breaks a schema max_count is handled. schema (a SelfGraph schema object) and
     schema_mode (off, warn, strict) override the server's for this call. Below the admin tool profile, schema_mode
@@ -657,6 +660,7 @@ async def insert_text(
                 replace_source=replace_source,
                 chunking=chunking,
                 facts=facts,
+                force=force,
             )
         )
     )
