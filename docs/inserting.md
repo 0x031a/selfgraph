@@ -233,6 +233,9 @@ Each source gets one status:
   [`source_failed`](errors.md#source_failed) warning, and the sources after it
   still run. When any source failed, `remove_missing` retires nothing in that
   call, so a failure never retires a source by mistake.
+- An LLM error that every source would hit, `llm_auth_failed`,
+  `llm_model_not_found`, or `missing_package`, stops the sync at the first
+  source and is raised once, instead of failing each source the same way.
 - The mapping is checked before any write. Each key must be a non-empty source
   id, and each text a string without NUL characters, or `None`.
 - `sync` also takes `instructions`, `prompts`, `schema`, `schema_mode`,

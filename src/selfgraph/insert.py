@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 __all__ = ["Insert"]
 
 _log = logging.getLogger("selfgraph")
+_STOPS_SYNC = frozenset({"llm_auth_failed", "llm_model_not_found", "missing_package"})
 
 
 class Insert:
@@ -359,10 +360,11 @@ class Insert:
         longer yields is retired. An empty text, or one of only whitespace, retires its source as replace_source would
         retire it (invalidated_at set, nothing deleted). With remove_missing, every other source an earlier sync with
         the same folder wrote is retired the same way. A source that raises is reported as failed with a
-        source_failed warning, the rest still run, and remove_missing then retires nothing. With a path, remove_missing
-        also retires nothing, with a folder_conflict warning, while a source it would retire was synced from another
-        directory that still exists. Sources whose text is unchanged but whose extraction settings changed add one
-        extraction_settings_changed warning.
+        source_failed warning, the rest still run, and remove_missing then retires nothing. An LLM error every source
+        would hit (llm_auth_failed, llm_model_not_found, missing_package) stops the sync and is raised once. With a
+        path, remove_missing also retires nothing, with a folder_conflict warning, while a source it would retire was
+        synced from another directory that still exists. Sources whose text is unchanged but whose extraction settings
+        changed add one extraction_settings_changed warning.
 
         Args:
             sources: each source id with its full text, empty to retire it; None leaves that source as it is.
@@ -425,6 +427,7 @@ class Insert:
             synced: list[SyncedSource] = []
             warnings: list[InsertWarning] = []
             changed: list[str] = []
+            stop: SelfGraphError | None = None
             given = sorted(
                 (source_id, normalize_source_text(text)) for source_id, text in sources.items() if text is not None
             )
@@ -457,6 +460,9 @@ class Insert:
                         rules=rules,
                     )
                 except Exception as exc:  # noqa: BLE001
+                    if isinstance(exc, SelfGraphError) and exc.code in _STOPS_SYNC:
+                        stop = exc
+                        break
                     synced.append(SyncedSource(source_id=source_id, status="failed"))
                     message = f"{source_id} failed: {summarize_error(exc)}"
                     warnings.append(InsertWarning(code="source_failed", message=message, source_id=source_id))
@@ -481,6 +487,8 @@ class Insert:
                 await self._c._in_tx(
                     partial(_ops.mark_synced, ns=ns, source_id=source.source_id, folder=key, path=path)
                 )
+            if stop is not None:
+                raise stop
             if remove_missing and not any(s.status == "failed" for s in synced):
                 stored = await _ops.synced_sources(await self._c._reader(), ns, key)
                 missing = [source_id for source_id in stored if source_id not in sources]

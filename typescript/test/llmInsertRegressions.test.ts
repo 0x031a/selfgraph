@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { HINTS } from "../src/errors.js";
 import { ExtractionError, type Extractor, type LLMClient } from "../src/index.js";
+import { setLogger } from "../src/internal/log.js";
 import { freshGraphs, KUZU_SPEC } from "./helpers.js";
 
 const graph = freshGraphs(KUZU_SPEC, "llm_regression");
@@ -259,4 +260,28 @@ it("1296 same text with a new event_time or metadata is extracted again", async 
   expect((await works()).map(([, properties]) => properties)).toEqual([{ a: 3, b: [2] }]);
   expect((await g.insert.text(text, { source_id: "doc1" })).relations).not.toEqual([]);
   expect(seen.length).toBe(4);
+});
+
+it("1284 a failed extraction call is logged", async () => {
+  const base = client({});
+  const llm: LLMClient = {
+    async generate(args) {
+      if ("relations" in (args.output as unknown as { shape: object }).shape) {
+        throw new Error("relations call timed out");
+      }
+      return base.generate(args);
+    },
+  };
+  const logged: string[] = [];
+  const previous = setLogger((message, level) => {
+    if (level === "warning") logged.push(message);
+  });
+  try {
+    const result = await graph({ llm, extraction: "llm" }).insert.text("A knows C.", { source_id: "logged" });
+    const message = "relations extraction failed on chunk 0: Error: relations call timed out";
+    expect(result.warnings.map((w) => [w.code, w.message])).toEqual([["extraction_partial_failure", message]]);
+    expect(logged).toEqual([`extraction_partial_failure: ${message}`]);
+  } finally {
+    setLogger(previous);
+  }
 });
