@@ -93,7 +93,8 @@ insert. The [naming glossary](naming.md) lists the keys for each surface.
 flags but without the relative form.
 
 **Parents.** An entity type may name a `parent`. A child inherits its parent's
-properties, including required ones. Endpoint checks follow the parent chain, so
+properties, including required ones. A child may declare an inherited property
+again, for example to make it required, but only with the same `type`. Endpoint checks follow the parent chain, so
 a `Manager` satisfies an endpoint that wants a `Person`.
 
 **Type aliases.** A type alias is rewritten to the schema name before the ID
@@ -139,11 +140,14 @@ first problem by its path:
 | Problem | Message |
 |---------|---------|
 | Two entity types with the same name, ignoring case | `entities[1].name: duplicate entity type 'Person'` |
+| An entity or relation type alias that is blank | `entities[0].aliases[0]: must be a non-empty string, got ''` |
 | An entity type alias that is another type's name or alias, ignoring case | `entities[1].aliases[0]: 'Person' is already a name or alias of entity type 'Person'` |
 | An entity type synonym that is another type's name, alias, or synonym, ignoring case | `entities[1].synonyms[0]: 'Law' is already a name, alias, or synonym of entity type 'Statute'` |
 | A relation type alias that names another relation after normalization | `relations[1].aliases[0]: 'works at' is already a name or alias of relation type 'WORKS_AT'` |
 | A `parent` that is no entity type name or alias | `entities[1].parent: unknown type 'X'` |
 | A `parent` chain that loops back | `entities[0].parent: parent cycle 'A' -> 'B' -> 'A'` |
+| Two properties with the same name on one entity or relation type | `entities[0].properties[1].name: duplicate property 'age'` |
+| A property declared with another type than its parent type gives it | `entities[1].properties[0].type: property 'age' is 'string' in parent type 'Person', got 'integer'` |
 | An endpoint type that is no entity type name or alias, in a schema with entities | `relations[0].to.types[1]: unknown type 'B'` |
 | Two relation types equal after normalization | `relations[1].type: duplicate relation type 'works at'` |
 | `max_count` below 1 | `relations[0].from.max_count: must be >= 1` |

@@ -327,6 +327,54 @@ def test_inconsistent_schemas_are_rejected_with_a_path(spec, message):
     assert str(direct.value) == f"invalid schema: {message}"
 
 
+def test_schema_rejects_duplicate_and_retyped_properties_and_blank_aliases():
+    person = {"name": "Person", "properties": [{"name": "age", "type": "string"}]}
+    cases = [
+        (
+            {"entities": [{"name": "Person", "properties": [{"name": "age"}, {"name": "age", "type": "integer"}]}]},
+            "entities[0].properties[1].name: duplicate property 'age'",
+        ),
+        (
+            {"relations": [{"type": "R", "properties": [{"name": "since"}, {"name": "since"}]}]},
+            "relations[0].properties[1].name: duplicate property 'since'",
+        ),
+        (
+            {"entities": [{"name": "Person", "aliases": [""]}]},
+            "entities[0].aliases[0]: must be a non-empty string, got ''",
+        ),
+        (
+            {"relations": [{"type": "R", "aliases": [" "]}]},
+            "relations[0].aliases[0]: must be a non-empty string, got ' '",
+        ),
+        (
+            {
+                "entities": [
+                    person,
+                    {"name": "Employee", "parent": "Person", "properties": [{"name": "age", "type": "integer"}]},
+                ]
+            },
+            "entities[1].properties[0].type: property 'age' is 'string' in parent type 'Person', got 'integer'",
+        ),
+        (
+            {
+                "entities": [
+                    {"name": "Manager", "parent": "Employee", "properties": [{"name": "age", "type": "float"}]},
+                    {"name": "Employee", "parent": "Person"},
+                    person,
+                ]
+            },
+            "entities[0].properties[0].type: property 'age' is 'string' in parent type 'Employee', got 'float'",
+        ),
+    ]
+    for spec, message in cases:
+        with pytest.raises(ValidationError) as err:
+            as_schema(spec)
+        assert str(err.value) == f"invalid schema: {message}"
+        assert err.value.field == message.split(":")[0]
+    child = {"name": "Employee", "parent": "Person", "properties": [{"name": "age", "required": True}]}
+    assert as_schema({"entities": [person, child]}).entities[1].properties[0].required is True
+
+
 @pytest.mark.parametrize(
     ("spec", "field"),
     [
