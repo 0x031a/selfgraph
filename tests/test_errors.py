@@ -498,6 +498,27 @@ def test_the_identity_and_cursor_errors_name_their_argument():
     assert (raised.value.code, raised.value.field) == ("invalid_cursor", "cursor")
 
 
+class Foo:
+    """A class JSON cannot hold."""
+
+
+def _documented_messages():
+    """Every backticked message in the last column of a docs/errors.md Messages table.
+
+    @return (set[str]): the messages.
+    """
+    part = DOCS[DOCS.index("\n## Messages\n") :]
+    return set(re.findall(r"^\|.*\| `([^`]+)` \|$", part, re.M))
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), Foo()])
+def test_a_value_json_cannot_hold_reports_the_documented_message(value):
+    g = new_graph()
+    with pytest.raises(ValidationError) as raised:
+        run(g.entities.create("Ada", "Person", properties={"score": value}))
+    assert str(raised.value).replace("properties", "<field>", 1) in _documented_messages()
+
+
 def test_a_dropped_connection_is_retryable_and_a_failed_connect_is_not(monkeypatch):
     from neo4j.exceptions import ServiceUnavailable
 
