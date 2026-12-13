@@ -7,8 +7,8 @@ import { parseIso, toIso } from "./internal/time.js";
 import { STANCES } from "./labels.js";
 import {
   didYouMean,
-  hasSurrogate,
   isBlank,
+  isUnstorable,
   keyHint,
   rejectProtoKeys,
   requireCleanJson,
@@ -694,8 +694,8 @@ export const EvidenceInput = z.strictObject({
   source_id: noControl("evidence source_id"),
   chunk_id: nullable(noControl("evidence chunk_id")),
   quote: nullable(z.string()).transform((value) => {
-    if (value !== null && hasSurrogate(value)) {
-      throw new ValidationError("evidence quote cannot contain unpaired surrogate characters");
+    if (value !== null && isUnstorable(value)) {
+      throw new ValidationError("evidence quote cannot contain NUL or unpaired surrogate characters");
     }
     return value;
   }),

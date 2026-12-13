@@ -22,13 +22,13 @@ from pydantic import ValidationError as PydanticValidationError
 
 from .errors import ValidationError
 from .ids import (
-    _has_surrogate,
     _is_blank,
     _reject_proto_keys,
     _require_clean_json,
     _require_json_depth,
     _require_no_control,
     _require_unit,
+    _unstorable,
     canonical_entity_id,
     entity_id,
     normalize_rel_type,
@@ -1047,8 +1047,8 @@ class EvidenceInput(InputModel):
     @field_validator("quote")
     @classmethod
     def _clean_quote(cls, value: str | None) -> str | None:
-        if value is not None and _has_surrogate(value):
-            raise ValidationError("evidence quote cannot contain unpaired surrogate characters")
+        if value is not None and _unstorable(value):
+            raise ValidationError("evidence quote cannot contain NUL or unpaired surrogate characters")
         return value
 
     @field_validator("confidence")

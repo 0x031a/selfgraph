@@ -2524,6 +2524,9 @@ const FACTS_TYPE_CASES: unknown[] = [
       relations: [{ ...JOINED, evidence: [{ source_id: "s", [offset]: value }] }],
     })),
   ),
+  ...["a\x00b", "a\ud83db"].map((quote) => ({
+    relations: [{ ...JOINED, evidence: [{ source_id: "s", quote }] }],
+  })),
   { relations: [{ ...JOINED, event_time: "2021" }] },
   { relations: [{ ...JOINED, event_time: 2021 }] },
   { relations: [{ ...JOINED, event_time: true }] },
@@ -3869,6 +3872,11 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     ),
     rel_create_evidence_item: await errorOf(() =>
       graph.relations.create("person:jane-doe", "KNOWS", "company:acme", { evidence: [bad] }),
+    ),
+    rel_create_evidence_nul_quote: await errorOf(() =>
+      graph.relations.create("person:jane-doe", "KNOWS", "company:acme", {
+        evidence: [{ source_id: "s", quote: "a\x00b" }],
+      }),
     ),
     rel_update_evidence: await errorOf(() => graph.relations.update(worksAt, { evidence: bad })),
     rel_update_evidence_item: await errorOf(() => graph.relations.update(worksAt, { evidence: [bad] })),
