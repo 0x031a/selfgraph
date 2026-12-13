@@ -56,6 +56,13 @@ describe("built CLI against Kuzu", () => {
     expect(result.err).not.toContain("Usage:");
   });
 
+  it("prints a dropped basic extraction item once", () => {
+    const text = "The United States Department Of Health And Human Services Office sent Ann a letter.";
+    const result = cli(["--store", "kuzu", "--uri", join(dir, "dropped.kuzu"), "insert", "text", text]);
+    expect(result.code).toBe(0);
+    expect(result.err.split("extraction_partial_failure: dropped an extracted entity")).toHaveLength(2);
+  });
+
   const kuzu = ["--store", "kuzu", "--uri", join(dir, "cli.kuzu")];
   const seed = (ns: string[], ...names: string[]) => {
     for (const name of names) cli([...kuzu, ...ns, "entity", "create", "--name", name, "--type", "T"]);

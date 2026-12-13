@@ -276,6 +276,17 @@ export function lenientTime(value: string | null | undefined): Date | null {
 }
 
 /**
+ * Log each extraction_partial_failure warning, so the CLI need not print it again.
+ *
+ * @param warnings (InsertWarning[]): the extraction's warnings.
+ */
+export function logPartialFailures(warnings: InsertWarning[]): void {
+  for (const warning of warnings) {
+    if (warning.code === "extraction_partial_failure") log(`${warning.code}: ${warning.message}`);
+  }
+}
+
+/**
  * Resolve raw extracted names to deterministic ids and assemble deduplicated facts.
  *
  * @param rawEntities (RawEntity[]): the extracted entities.
@@ -878,6 +889,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
           `first: ${this.warnings[0]!.message}`,
       );
     }
+    logPartialFailures(this.warnings);
     return facts;
   }
 }

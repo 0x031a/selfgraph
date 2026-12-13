@@ -2,6 +2,7 @@ import logging
 import random
 import unicodedata
 from datetime import date
+from unittest.mock import MagicMock
 
 import pytest
 from helpers import FakeLLM, extracting_llm, fresh_graph, new_graph, run, utc
@@ -610,6 +611,17 @@ def test_partial_failure_warnings_are_summarized_and_carry_the_source():
     assert all(w.source_id == "m-sum" for w in res.warnings)
 
 
+def test_a_failed_extraction_call_is_logged(caplog):
+    responses = _full_responses()
+    responses["_RelationsOut"] = TimeoutError("relations call timed out")
+    g = fresh_graph("logged", llm=FakeLLM(responses))
+    with caplog.at_level(logging.WARNING, logger="selfgraph"):
+        res = run(g.insert.text("Soham prefers HydraDB.", source_id="logged"))
+    message = "relations extraction failed on chunk 0: TimeoutError: relations call timed out"
+    assert [(w.code, w.message) for w in res.warnings] == [("extraction_partial_failure", message)]
+    assert [r.getMessage() for r in caplog.records] == [f"extraction_partial_failure: {message}"]
+
+
 @pytest.mark.parametrize(
     ("responses", "match"),
     [
@@ -629,8 +641,12 @@ def test_partial_failure_warnings_are_summarized_and_carry_the_source():
             {"_RelationsOut": {"entities": [{"type": "Person", "name": "Ann"}]}},
             "^LLM client returned an invalid result for the relations pass: relations: field required$",
         ),
+        (
+            {"_RelationsOut": MagicMock()},
+            "^LLM client returned an invalid result for the relations pass: relations: expected array$",
+        ),
     ],
-    ids=["nothing-extracted", "fatal-llm-error", "malformed-output", "wrong-shape"],
+    ids=["nothing-extracted", "fatal-llm-error", "malformed-output", "wrong-shape", "mock-reply"],
 )
 def test_unrecoverable_extraction_raises(responses, match):
     g = fresh_graph("fail", llm=FakeLLM({"_EntitiesOut": _full_responses()["_EntitiesOut"], **responses}))

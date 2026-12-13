@@ -680,6 +680,8 @@ Some extraction calls or items failed, and the rest was inserted. The message
 names the failure, the source, and the chunk. Insert that chunk again once the
 cause is fixed.
 
+A failed extraction call is also logged at WARNING on the `selfgraph` logger.
+
 #### `dropped_reserved_relation`
 
 A relation or decision step used a reserved type, so it was dropped. Use another
@@ -737,7 +739,10 @@ server's working directory.
 `remove_missing` retired nothing in that call. The message names the source and
 the failure. Sync again once the cause is fixed.
 
-The source gets the status `failed`, and the sources after it still run.
+The source gets the status `failed`, and the sources after it still run. An
+LLM error that every source would hit (`llm_auth_failed`,
+`llm_model_not_found`, `missing_package`) is raised instead, once, and stops
+the sync.
 
 #### `folder_conflict`
 

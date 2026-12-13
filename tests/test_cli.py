@@ -1050,6 +1050,20 @@ def test_multi_chunk_llm_insert_prints_progress_on_stderr(capsys, tmp_path, monk
     assert "selfgraph: extracting chunk 1/" in err and "selfgraph: extracting chunk 2/" in err
 
 
+def test_a_failed_extraction_call_is_printed_once(capsys, tmp_path, monkeypatch):
+    llm = extracting_llm([("Person", "Ann")])
+    llm.responses["_RelationsOut"] = TimeoutError("relations call timed out")
+    monkeypatch.setattr(selfgraph.runtime, "_build_llm", lambda settings: llm)
+    assert kuzu_main(tmp_path, "insert", "text", "Ann prefers HydraDB.") == 0
+    assert capsys.readouterr().err.count("extraction_partial_failure: relations extraction failed") == 1
+
+
+def test_a_dropped_basic_extraction_item_is_printed_once(capsys, tmp_path):
+    text = "The United States Department Of Health And Human Services Office sent Ann a letter."
+    assert kuzu_main(tmp_path, "insert", "text", text) == 0
+    assert capsys.readouterr().err.count("extraction_partial_failure: dropped an extracted entity") == 1
+
+
 def test_evidence_commands_and_parity_flags(capsys, tmp_path):
     g = fresh_graph("cli-parity")
     path = json_file(tmp_path, "ab.json", AB_FACTS)
