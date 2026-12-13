@@ -2719,13 +2719,13 @@ function explained(
  * @param ns (string): the namespace.
  * @param rec (MergeRecord): the merge being reverted.
  * @param rw (MergeRewrite): one of its rewrites onto the existing relation.
- * @return (Promise<void>): nothing.
+ * @return (Promise<EdgeRow | null>): the newest edge row the undo removed, or null when it left the relation as it is.
  */
-async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: MergeRewrite): Promise<void> {
+async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: MergeRewrite): Promise<EdgeRow | null> {
   const edges = await ops.relationEdges(runner, ns, rw.id);
   const wrote = edges.map((e) => fromIso(e.props.created_at as string)!.getTime() === rec.created_at.getTime());
   const first = Math.max(0, wrote.indexOf(true));
-  if (first === 0 || !wrote.slice(first).every(Boolean)) return;
+  if (first === 0 || !wrote.slice(first).every(Boolean)) return null;
   const before = ops.relationOf(edges[first - 1]!);
   const newest = ops.relationOf(edges[edges.length - 1]!);
   const rows = await ops.scan(ops.nodeListing(runner, ns, L_MERGE, { equals: { created_at: toIso(rec.created_at) } }));
@@ -2735,7 +2735,7 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
     .filter((r) => r.kind === rw.kind && r.id === rw.id && r.existed && !r.dropped)
     .map((r) => parseOrThrow(RelationInput, r.rewritten, "relation"));
   if (before.certifications.length > 0 || newest.certifications.length > 0 || !explained(before, stated, newest)) {
-    return;
+    return null;
   }
   const kept: EdgeWrite[] = edges.slice(0, first - 1).map((e) => [e.type, e.from_id, e.to_id, e.props]);
   const last = edges[first - 1]!;
@@ -2745,6 +2745,7 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
   kept.push([last.type, last.from_id, last.to_id, { ...last.props, ...ending }]);
   await runner.deleteEdges(ns, rw.id);
   await runner.createEdges(ns, L_ENTITY, L_ENTITY, kept);
+  return edges[edges.length - 1]!;
 }
 
 /**
@@ -3003,6 +3004,7 @@ export async function unmerge(
   const moved: Moved = [];
   const handed = new Set<string>();
   const gone: EdgeRow[] = [];
+  const undone: EdgeRow[] = [];
   const superseded: Array<[Relation, Relation]> = [];
   let relations: Relation[] = [];
   for (const rw of rec.rewrites.filter((r) => r.kind === "relation")) {
@@ -3057,7 +3059,8 @@ export async function unmerge(
     });
     if (keep) {
       if (rw.existed && !rec.source_ids.some((id) => split.sources.has(id)) && !backedElsewhere(rw, rec, siblings)) {
-        await undoRevision(runner, ns, rec, rw);
+        const edge = await undoRevision(runner, ns, rec, rw);
+        if (edge) undone.push(edge);
       }
       await leaveEvidence(runner, ns, rw.id, split);
     } else if (latest !== undefined && !reused) {
@@ -3229,7 +3232,10 @@ export async function unmerge(
   const left = moved.filter(([rw]) => rw.kind !== "relation" && !rw.existed);
   const back = left.filter(([rw]) => !handed.has(JSON.stringify([rw.kind, rw.id])));
   await moveEvidence(runner, ns, new Map(back.map(([rw, to]) => [rw.id, to.id])));
-  await ops.resettleEndpoints(runner, ns, gone, caps, at, true);
+  const judged = await ops.retiredBy(runner, ns, gone, new Set(gone.map((edge) => edge.props.id as string)));
+  const undid = await ops.retiredBy(runner, ns, undone, new Set(undone.map((edge) => edge.props.id as string)));
+  judged.push(...undid.filter((edge) => edge.props.invalidated_known_at === toIso(rec.created_at)));
+  await ops.resettleEndpoints(runner, ns, gone, caps, at, true, null, new Set(), false, judged);
   if (moved.length) await forwardSiblings(runner, ns, rec.id, moved, deleted, handed, liveMerges, liveEntries);
   const survivor = (await exists(rec.survivor_id))
     ? await ops.updateEntity(

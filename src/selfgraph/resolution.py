@@ -2508,7 +2508,7 @@ def _explained(before: Relation, stated: list[RelationInput], newest: Relation) 
     return True
 
 
-async def _undo_revision(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrite) -> None:
+async def _undo_revision(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrite) -> dict | None:
     """Put a relation that existed before the merge back to the version it had, when only the merge wrote after it.
 
     The versions the merge insert wrote carry its created_at. They are removed, and the version before them takes the
@@ -2521,13 +2521,13 @@ async def _undo_revision(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrit
     @param ns (str): namespace.
     @param rec (MergeRecord): the merge being reverted.
     @param rw (MergeRewrite): one of its rewrites onto the existing relation.
-    @return (None): nothing.
+    @return (dict | None): the newest edge row the undo removed, or None when it left the relation as it is.
     """
     edges = sorted(await _ops._typed_edge_versions(runner, ns, rw.id, _ops._is_relation_type), key=_ops._revision)
     wrote = [from_iso(e["props"]["created_at"]) == rec.created_at for e in edges]
     first = wrote.index(True) if True in wrote else 0
     if first == 0 or not all(wrote[first:]):
-        return
+        return None
     before, newest = _ops._relation_of(edges[first - 1]), _ops._relation_of(edges[-1])
     rows = await _ops._paged(partial(runner.match_nodes, ns, L_MERGE, equals={"created_at": to_iso(rec.created_at)}))
     inserted = [rec, *(m for m in await decode_merges(runner, ns, rows) if m.id != rec.id)]
@@ -2538,7 +2538,7 @@ async def _undo_revision(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrit
         if (r.kind, r.id) == (rw.kind, rw.id) and r.existed and not r.dropped
     ]
     if before.certifications or newest.certifications or not _explained(before, stated, newest):
-        return
+        return None
     kept = [(e["type"], e["from_id"], e["to_id"], e["props"]) for e in edges[: first - 1]]
     last, ended = edges[first - 1], edges[-1]["props"]
     ends = () if before.invalidated_at else ("is_current", "invalidated_at", "invalidated_by", "invalidated_known_at")
@@ -2546,6 +2546,7 @@ async def _undo_revision(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrit
     kept.append((last["type"], last["from_id"], last["to_id"], {**last["props"], **ending}))
     await runner.delete_edges(ns, rw.id)
     await runner.create_edges(ns, L_ENTITY, L_ENTITY, kept)
+    return edges[-1]
 
 
 async def _withdrawal(runner: Any, ns: str, rows: list[dict[str, Any]]) -> tuple[str, datetime] | None:
@@ -2776,6 +2777,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
     moved: list[tuple[MergeRewrite, MergeRewrite]] = []
     handed: set[tuple[str, str]] = set()
     gone: list[dict[str, Any]] = []
+    undone: list[dict[str, Any]] = []
     superseded: list[tuple[Relation, Relation]] = []
     relations = []
     for rw in (r for r in rec.rewrites if r.kind == "relation"):
@@ -2840,8 +2842,9 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
                 rw.existed
                 and not split.sources.intersection(rec.source_ids)
                 and not _backed_elsewhere(rw, rec, siblings)
+                and (edge := await _undo_revision(runner, ns, rec, rw)) is not None
             ):
-                await _undo_revision(runner, ns, rec, rw)
+                undone.append(edge)
             await _leave_evidence(runner, ns, rw.id, split)
         elif versions and not reused:
             handed.discard((rw.kind, rw.id))
@@ -3020,7 +3023,14 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
 
     left = [(rw, to) for rw, to in moved if rw.kind != "relation" and not rw.existed]
     await _move_evidence(runner, ns, {rw.id: to.id for rw, to in left if (rw.kind, rw.id) not in handed})
-    await _ops.resettle_endpoints(runner, ns, [e for e in gone if e is not None], caps, at, in_place=True)
+    gone = [e for e in gone if e is not None]
+    judged = await _ops.retired_by(runner, ns, gone, {e["props"]["id"] for e in gone})
+    judged += [
+        e
+        for e in await _ops.retired_by(runner, ns, undone, {e["props"]["id"] for e in undone})
+        if e["props"].get("invalidated_known_at") == to_iso(rec.created_at)
+    ]
+    await _ops.resettle_endpoints(runner, ns, gone, caps, at, in_place=True, back=judged)
     if moved:
         await _forward_siblings(runner, ns, rec.id, moved, deleted, handed, live=live_merges, entries=live_entries)
     newest = [
