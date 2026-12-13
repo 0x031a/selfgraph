@@ -12,6 +12,7 @@ import {
   type Entity,
   FalkorDBStore,
   HydraDBStore,
+  type JsonObject,
   KuzuStore,
   LadybugStore,
   Neo4jStore,
@@ -271,6 +272,33 @@ export function overlapReads(
   Object.defineProperty(store, "parallelReads", { value: 4, configurable: true });
   Object.defineProperty(store, "lockRefreshesReads", { value: false, configurable: true });
   return seen;
+}
+
+/**
+ * A read Cypher statement and its params that give exactly `count` rows on the test store.
+ *
+ * HydraDB runs only MATCH ... RETURN, with no UNWIND over a literal list and no bare RETURN, so there the rows
+ * come from `count` entities seeded in a namespace of their own on the graph's store; elsewhere UNWIND makes them.
+ *
+ * @param spec (StoreSpec): the store spec the graph runs on.
+ * @param graph (SelfGraph): a graph whose store the statement runs on.
+ * @param count (number): the number of rows.
+ * @param column (string): the name of the one column each row has.
+ * @return (Promise<[string, JsonObject]>): the statement and its params.
+ */
+export async function rowsCypher(
+  spec: StoreSpec,
+  graph: SelfGraph,
+  count: number,
+  column = "i",
+): Promise<[string, JsonObject]> {
+  if (spec.name !== "hydradb") return [`UNWIND range(1, ${count}) AS ${column} RETURN ${column}`, {}];
+  const ns = uniqueNs("rows");
+  const rows = new SelfGraph(graph.store, { namespace: ns });
+  await rows.insert.facts({
+    entities: Array.from({ length: count }, (_, i) => ({ name: `Row ${i + 1}`, type: "Row" })),
+  });
+  return [`MATCH (n:Entity) WHERE n.ns = $ns RETURN n.name AS ${column}`, { ns }];
 }
 
 export function uniqueNs(prefix: string): string {
