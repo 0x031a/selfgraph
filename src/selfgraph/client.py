@@ -59,7 +59,7 @@ from .ids import (
 )
 from .insert import Insert
 from .llm.base import EmbedderArg, LLMArg, build_embedder, resolve_llm
-from .llm.tasks import PASSES, LLMTasks, check_llm_tasks, resolved_passes, task_tier
+from .llm.tasks import PASSES, LLMTasks, check_llm_tasks, resolved_passes, task_llm, task_tier
 from .models import (
     AnswerabilityReport,
     CitationReport,
@@ -416,15 +416,16 @@ class SelfGraph:
             extraction = "llm" if opted_in else preset["extraction"]
         self._extraction = None if extraction is None else tiers.clamp("extraction", extraction, max_tier)
         self._llm = default_llm
-        self._passes = resolved_passes(tasks, default_llm) if self._extraction == "llm" and extractor is None else {}
+        extracts = self._extraction == "llm" and extractor is None
+        self._passes = resolved_passes(tasks, default_llm, llm) if extracts else {}
         if self._extraction == "llm" and extractor is not None and default_llm is None and not tasks:
             raise needs_llm("extraction 'llm'")
 
         shared_embedder = build_embedder(embedder) if embedder is not None and max_tier == "max" else None
         self._embedder = self._task_model("seeds", build_embedder, shared_embedder)
         self._rerank_embedder = self._task_model("rerank", build_embedder, shared_embedder)
-        self._judge_llm = self._task_model("contradiction", resolve_llm, default_llm)
-        self._resolver_llm = self._task_model("resolution", resolve_llm, default_llm)
+        self._judge_llm = self._task_model("contradiction", lambda model: task_llm(model, llm), default_llm)
+        self._resolver_llm = self._task_model("resolution", lambda model: task_llm(model, llm), default_llm)
         if seeds is None:
             seeds = self._task_default("seeds", preset["seeds"])
             if seeds == "embeddings" and self._embedder is None and tasks.get("seeds", {}).get("enabled") is not True:
