@@ -1164,6 +1164,19 @@ def schema_warnings():
                 {"relations": [{"type": "R", "certified": value}]},
             )
         ],
+        "schema_property_errors": [
+            unknown_key_error("schema", spec)
+            for spec in (
+                {"entities": [{"name": "P", "properties": [{"name": "age"}, {"name": "age", "type": "integer"}]}]},
+                {"relations": [{"type": "R", "aliases": [" "]}]},
+                {
+                    "entities": [
+                        {"name": "P", "properties": [{"name": "age"}]},
+                        {"name": "E", "parent": "P", "properties": [{"name": "age", "type": "json"}]},
+                    ]
+                },
+            )
+        ],
         "tables": to_jsonable(Schema.from_tables(TABLES, name="sales")),
         "tables_errors": tables_reference_errors(),
         "entity_type_from_id": to_jsonable(

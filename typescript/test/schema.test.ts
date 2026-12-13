@@ -319,6 +319,47 @@ describe("Schema.parse and asSchema", () => {
     }
   });
 
+  it("rejects duplicate and retyped properties and blank aliases", () => {
+    const person = { name: "Person", properties: [{ name: "age", type: "string" as const }] };
+    const cases: Array<[Schema, string]> = [
+      [
+        { entities: [{ name: "Person", properties: [{ name: "age" }, { name: "age", type: "integer" }] }] },
+        "entities[0].properties[1].name: duplicate property 'age'",
+      ],
+      [
+        { relations: [{ type: "R", properties: [{ name: "since" }, { name: "since" }] }] },
+        "relations[0].properties[1].name: duplicate property 'since'",
+      ],
+      [{ entities: [{ name: "Person", aliases: [""] }] }, "entities[0].aliases[0]: must be a non-empty string, got ''"],
+      [{ relations: [{ type: "R", aliases: [" "] }] }, "relations[0].aliases[0]: must be a non-empty string, got ' '"],
+      [
+        { entities: [person, { name: "Employee", parent: "Person", properties: [{ name: "age", type: "integer" }] }] },
+        "entities[1].properties[0].type: property 'age' is 'string' in parent type 'Person', got 'integer'",
+      ],
+      [
+        {
+          entities: [
+            { name: "Manager", parent: "Employee", properties: [{ name: "age", type: "float" }] },
+            { name: "Employee", parent: "Person" },
+            person,
+          ],
+        },
+        "entities[0].properties[0].type: property 'age' is 'string' in parent type 'Employee', got 'float'",
+      ],
+    ];
+    for (const [spec, message] of cases) {
+      expect(() => asSchema(spec)).toThrow(
+        expect.objectContaining({
+          name: "ValidationError",
+          message: `invalid schema: ${message}`,
+          field: message.split(":")[0],
+        }),
+      );
+    }
+    const child = { name: "Employee", parent: "Person", properties: [{ name: "age", required: true }] };
+    expect(asSchema({ entities: [person, child] })?.entities[1]?.properties[0]?.required).toBe(true);
+  });
+
   it.each([
     [
       { relations: [{ type: "R", from: { max_count: -(2 ** 53) } }] },

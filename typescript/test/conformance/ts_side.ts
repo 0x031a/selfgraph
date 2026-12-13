@@ -1081,6 +1081,7 @@ export function schemaWarnings(): {
   schema_dump_roundtrip: unknown;
   generated_properties: unknown[];
   schema_types: string[];
+  schema_property_errors: string[];
   alias_errors: string[];
   consistency_errors: Array<{ code: string; field: string | null; message: string }>;
   neo4j_description_errors: Array<{ code: string; field: string | null; message: string }>;
@@ -1347,6 +1348,16 @@ export function schemaWarnings(): {
         { relations: [{ type: "R", certified: value }] },
       ].map((spec) => unknownKeyError("schema", spec)),
     ),
+    schema_property_errors: [
+      { entities: [{ name: "P", properties: [{ name: "age" }, { name: "age", type: "integer" }] }] },
+      { relations: [{ type: "R", aliases: [" "] }] },
+      {
+        entities: [
+          { name: "P", properties: [{ name: "age" }] },
+          { name: "E", parent: "P", properties: [{ name: "age", type: "json" }] },
+        ],
+      },
+    ].map((spec) => unknownKeyError("schema", spec)),
     tables: toJsonable(fromTables(TABLES, { name: "sales" })),
     tables_errors: tablesReferenceErrors(),
     entity_type_from_id: toJsonable(Extraction.parse({ entities: [{ id: "Person:Jane Doe", name: "Jane Doe" }] })),

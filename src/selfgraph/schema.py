@@ -194,6 +194,42 @@ def _consistency_error(path: tuple[str | int, ...], message: str) -> PydanticVal
     )
 
 
+def _check_property_specs(
+    path: tuple[str | int, ...], specs: list[PropertySpec], inherited: list[PropertySpec], parent: str | None
+) -> None:
+    """Reject a property declared twice on one type, or declared with another type than its parent type gives it.
+
+    @param path (tuple[str | int, ...]): the type's location.
+    @param specs (list[PropertySpec]): the type's own property specs.
+    @param inherited (list[PropertySpec]): the parent type's property specs, own and inherited.
+    @param parent (str | None): the parent type name, or None.
+    """
+    given = {spec.name: spec.type for spec in inherited}
+    seen: set[str] = set()
+    for j, spec in enumerate(specs):
+        if spec.name in seen:
+            raise _consistency_error((*path, "properties", j, "name"), f"duplicate property {spec.name!r}")
+        seen.add(spec.name)
+        expected = given.get(spec.name, spec.type)
+        if expected != spec.type:
+            raise _consistency_error(
+                (*path, "properties", j, "type"),
+                f"property {spec.name!r} is {expected!r} in parent type {parent!r}, got {spec.type!r}",
+            )
+
+
+def _check_aliases_not_blank(types: Sequence[EntityType | RelationType], kind: str) -> None:
+    """Reject a blank entity or relation type alias.
+
+    @param types (Sequence[EntityType | RelationType]): the entity or relation types.
+    @param kind (str): their key in the schema, entities or relations.
+    """
+    for i, item in enumerate(types):
+        for j, alias in enumerate(item.aliases):
+            if not alias.strip():
+                raise _consistency_error((kind, i, "aliases", j), f"must be a non-empty string, got {alias!r}")
+
+
 class Schema(TopInputModel):
     input_label: ClassVar[str] = "schema"
 
@@ -238,15 +274,17 @@ class Schema(TopInputModel):
     def _check_consistency(self) -> "Schema":
         """Reject a schema whose types contradict each other, naming the first problem by its path.
 
-        @return (Schema): the schema; raises ValueError on a duplicate name, an alias or synonym of another type, an
-            unknown or cyclic parent, an endpoint type that is no entity type name or alias, or an impossible endpoint
-            count.
+        @return (Schema): the schema; raises ValueError on a duplicate name or property, a blank alias, an alias or
+            synonym of another type, an unknown or cyclic parent, a property retyped from its parent type, an endpoint
+            type that is no entity type name or alias, or an impossible endpoint count.
         """
         names: set[str] = set()
         for i, entity in enumerate(self.entities):
             if casefold(entity.name) in names:
                 raise _consistency_error(("entities", i, "name"), f"duplicate entity type {entity.name!r}")
             names.add(casefold(entity.name))
+        _check_aliases_not_blank(self.entities, "entities")
+        _check_aliases_not_blank(self.relations, "relations")
         owners = {casefold(entity.name): i for i, entity in enumerate(self.entities)}
         for i, entity in enumerate(self.entities):
             for j, alias in enumerate(entity.aliases):
@@ -289,6 +327,11 @@ class Schema(TopInputModel):
                     break
                 seen.add(current.name)
                 current = index.get(current.parent) if current.parent is not None else None
+        for i, entity in enumerate(self.entities):
+            inherited = _property_specs(index[entity.parent], index) if entity.parent is not None else []
+            _check_property_specs(("entities", i), entity.properties, inherited, entity.parent)
+        for i, relation in enumerate(self.relations):
+            _check_property_specs(("relations", i), relation.properties, [], None)
         types: dict[str, int] = {}
         for i, relation in enumerate(self.relations):
             try:
