@@ -805,13 +805,22 @@ them into the active namespace; `-` reads stdin.
 ## Dropping a namespace
 
 ```python
-await graph.drop_namespace()  # TypeScript: await graph.dropNamespace()
+preview = await graph.drop_namespace(dry_run=True)  # TypeScript: await graph.dropNamespace({ dry_run: true })
+await graph.drop_namespace(confirm="tenant-a")  # TypeScript: await graph.dropNamespace({ confirm: "tenant-a" })
 ```
 
 `drop_namespace` deletes everything the graph's namespace stores: entities,
 relations with their retired versions, tombstones, sources, source versions,
 passages, evidence, merge records, profiles, preferences, decisions, embeddings,
-edge keys, and the stored schema. It returns `{"nodes": n}`, the nodes deleted.
+edge keys, and the stored schema. It returns a `DropNamespaceResult`:
+`namespace`, `dry_run`, `nodes` (every node deleted), and the counts by kind,
+`entities`, `relations` and `relation_history` (current and retired versions),
+`preferences` and `preference_history`, `decisions`, `sources`,
+`source_versions`, `passages`, `tombstones`, and `has_schema`, whether a stored
+schema was deleted. `dry_run=True` writes nothing and returns the same counts
+for what a drop would delete. `confirm`, when given, must equal the graph's
+namespace, or the call fails with `invalid_argument` and field `confirm` and
+nothing is deleted. Any other option fails with `unknown_key`.
 Afterwards no id or name of the namespace is left in the store, `diff` lists
 nothing, `namespaces` leaves it out, and `import_snapshot` accepts it as empty.
 Other namespaces are untouched. `SyncSelfGraph` has the same method.
@@ -828,7 +837,10 @@ a backup. The read-only Postgres store refuses it with `read_only_store`, as it
 refuses every write.
 
 `selfgraph drop-namespace --yes` drops the active `--namespace` and prints the
-namespace and the nodes deleted. Without `--yes` it fails and deletes nothing.
+result. Without `--yes` it fails and deletes nothing. `--dry-run` prints the
+counts without deleting and needs no `--yes`. `--confirm NAME` passes `confirm`;
+without it, when stdin is a terminal, the command asks for the namespace name
+and drops only when the answer matches.
 
 ## Changes between known times
 

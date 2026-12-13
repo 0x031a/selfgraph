@@ -7,11 +7,13 @@ from typing import Any
 from . import _ops
 from ._serde import (
     EDGE_TYPES,
+    L_CHUNK,
     L_EDGE_KEY,
     L_ENTITY,
     L_EVIDENCE,
     L_PROFILE,
     L_SCHEMA,
+    L_SOURCE,
     L_SOURCE_VERSION,
     L_TOMBSTONE,
     L_TRACE,
@@ -35,6 +37,14 @@ _NODE_DECODERS = {
     L_SOURCE_VERSION: decode_source_version,
     L_TOMBSTONE: decode_tombstone,
     L_TRACE: partial(decode_trace, steps=[]),
+}
+_DROP_COUNTS = {
+    "entities": L_ENTITY,
+    "decisions": L_TRACE,
+    "sources": L_SOURCE,
+    "source_versions": L_SOURCE_VERSION,
+    "passages": L_CHUNK,
+    "tombstones": L_TOMBSTONE,
 }
 
 
@@ -241,15 +251,27 @@ async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> dict
     return {"nodes": sum(map(len, nodes.values())), "edges": sum(map(len, edges.values()))}
 
 
-async def drop_rows(runner: Any, ns: str) -> dict[str, int]:
+async def drop_rows(runner: Any, ns: str, *, dry_run: bool = False) -> dict[str, Any]:
     """Delete every stored node of a namespace with its edges, history, tombstones, and stored schema included.
 
-    @param runner (Any): graph runner, inside a transaction.
+    @param runner (Any): graph runner, inside a transaction unless dry_run.
     @param ns (str): the namespace to drop.
-    @return (dict[str, int]): the nodes deleted.
+    @param dry_run (bool): count what a drop would delete and write nothing.
+    @return (dict[str, Any]): the nodes deleted, the counts by kind, and whether a stored schema was deleted.
     """
-    await runner.delete_nodes_by(ns, L_WRITE_GENERATION, equals={})
-    deleted = 0
+    counts: dict[str, Any] = {"dry_run": dry_run}
+    for name, from_label in (("relation", L_ENTITY), ("preference", L_PROFILE)):
+        current = (await runner.count_edges_by_ns(from_label, L_ENTITY, current_only=True)).get(ns, 0)
+        counts[f"{name}s"] = current
+        counts[f"{name}_history"] = (await runner.count_edges_by_ns(from_label, L_ENTITY)).get(ns, 0) - current
+    if not dry_run:
+        await runner.delete_nodes_by(ns, L_WRITE_GENERATION, equals={})
+    held = {}
     for label in _SNAPSHOT_LABELS:
-        deleted += await runner.delete_nodes_by(ns, label, equals={})
-    return {"nodes": deleted}
+        if dry_run:
+            held[label] = (await runner.count_nodes_by_ns(label)).get(ns, 0)
+        else:
+            held[label] = await runner.delete_nodes_by(ns, label, equals={})
+    counts["nodes"] = sum(held.values())
+    counts.update({name: held[label] for name, label in _DROP_COUNTS.items()})
+    return {**counts, "has_schema": held[L_SCHEMA] > 0}

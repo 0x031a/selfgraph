@@ -48,6 +48,7 @@ __all__ = [
     "InsertWarning",
     "Page",
     "DeleteResult",
+    "DropNamespaceResult",
     "DecayResult",
     "PruneResult",
     "DedupeGroup",
@@ -1437,3 +1438,20 @@ class NamespaceInfo(BaseModel):
     namespace: str
     entities: int
     relations: int
+
+
+class DropNamespaceResult(BaseModel):
+    namespace: str
+    dry_run: bool
+    nodes: int
+    entities: int
+    relations: int
+    relation_history: int
+    preferences: int
+    preference_history: int
+    decisions: int
+    sources: int
+    source_versions: int
+    passages: int
+    tombstones: int
+    has_schema: bool

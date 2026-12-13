@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, normalize, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import type { Command, OptionValues } from "@commander-js/extra-typings";
 import { Command as CommanderCommand, CommanderError, Option as CommanderOption } from "commander";
@@ -59,6 +60,7 @@ import {
   type CodeIndexResult,
   DEFAULT_STANCE,
   DEFAULT_STATUS,
+  type DropNamespaceResult,
   type EvidenceInput,
   type FactsInput,
   type InsertResult,
@@ -669,6 +671,37 @@ async function emit(cmd: { optsWithGlobals(): GlobalOptions }, call: (graph: Sel
   } finally {
     await graph.close();
   }
+}
+
+/**
+ * Drop the active namespace, or count what it holds with --dry-run, asking for its name on a terminal.
+ *
+ * @param graph (SelfGraph): the open graph.
+ * @param opts ({ yes?: true; dryRun?: true; confirm?: string }): the command's options.
+ * @return (Promise<DropNamespaceResult>): the namespace and what was deleted, or would be.
+ */
+async function dropNamespace(
+  graph: SelfGraph,
+  opts: { yes?: true; dryRun?: true; confirm?: string },
+): Promise<DropNamespaceResult> {
+  const dryRun = opts.dryRun ?? false;
+  let confirm = opts.confirm ?? null;
+  if (!dryRun && !opts.yes) {
+    throw new ValidationError("drop-namespace needs --yes to drop the namespace, or --dry-run to count what it holds", {
+      field: "yes",
+    });
+  }
+  if (!dryRun && confirm === null && process.stdin.isTTY) {
+    const prompt = createInterface({ input: process.stdin, output: process.stderr });
+    try {
+      confirm = (await prompt.question(`type the namespace name to drop ${pyRepr(graph.namespace)}: `)).trim();
+    } catch {
+      confirm = "";
+    } finally {
+      prompt.close();
+    }
+  }
+  return graph.dropNamespace({ dry_run: dryRun, confirm });
 }
 
 /**
@@ -2047,8 +2080,10 @@ export function buildParser(): Command<[], GlobalOptions> {
   program
     .command("drop-namespace")
     .description("delete everything the active namespace stores, history, tombstones, and schema included")
-    .requiredOption("--yes", "confirm the drop, which cannot be undone")
-    .action((_o, cmd) => emit(cmd, async (g) => ({ namespace: g.namespace, ...(await g.dropNamespace()) })));
+    .option("--yes", "confirm the drop, which cannot be undone")
+    .option("--dry-run", "count what the drop would delete and write nothing")
+    .option("--confirm <NAME>", "the namespace name, which must match the active one (asked on a terminal)")
+    .action((o, cmd) => emit(cmd, (g) => dropNamespace(g, o)));
   program
     .command("migrate")
     .description(

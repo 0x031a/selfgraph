@@ -66,6 +66,7 @@ from .models import (
     CypherResult,
     DecisionTrace,
     DecisionTraceInput,
+    DropNamespaceResult,
     Extraction,
     ExtractionInstructions,
     ExtractionPrompts,
@@ -1343,12 +1344,29 @@ class SelfGraph:
         return written
 
     @_store_call
-    async def drop_namespace(self) -> dict[str, int]:
+    async def drop_namespace(
+        self, *, dry_run: bool = False, confirm: str | None = None, **options: Unpack[_NoOptions]
+    ) -> DropNamespaceResult:
         """Delete all rows of the namespace, tombstones and schema included, in one transaction on transactional stores.
 
-        @return (dict[str, int]): the nodes deleted.
+        @param dry_run (bool): count what the drop would delete and write nothing.
+        @param confirm (str | None): the namespace name, which must equal this graph's namespace when given.
+        @return (DropNamespaceResult): the nodes deleted, or that would be, with the counts by kind.
         """
-        return await self._in_tx(lambda tx: drop_rows(tx, self.namespace), bump=False)
+        check_options("drop_namespace", options, ["dry_run", "confirm"])
+        _ops._require_bool("dry_run", dry_run)
+        if confirm is not None and not isinstance(confirm, str):
+            raise ValidationError(f"confirm must be a string, got {type_name(confirm)}", field="confirm")
+        if confirm is not None and confirm != self.namespace:
+            raise ValidationError(
+                f"confirm {confirm!r} does not match the active namespace {self.namespace!r}; nothing was dropped",
+                field="confirm",
+            )
+        if dry_run:
+            counts = await drop_rows(await self._reader(), self.namespace, dry_run=True)
+        else:
+            counts = await self._in_tx(lambda tx: drop_rows(tx, self.namespace), bump=False)
+        return DropNamespaceResult(namespace=self.namespace, **counts)
 
     async def _save_schema(self, tx: Any) -> None:
         """Store the graph's schema when it differs from the stored one, refusing to replace a higher version.

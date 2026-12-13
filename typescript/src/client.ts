@@ -15,7 +15,7 @@ import {
   checkRunLimits,
   cypherRowsError,
 } from "./internal/cypherGuard.js";
-import { pyStrip } from "./internal/py.js";
+import { isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, now } from "./internal/time.js";
 import {
   neighborsAttributes,
@@ -44,6 +44,7 @@ import {
   type CitationReport,
   type CypherResult,
   type DateTimeInput,
+  type DropNamespaceResult,
   type Evidence,
   type Extraction,
   ExtractionInstructions,
@@ -151,6 +152,13 @@ export interface SuggestSchemaOptions {
 }
 
 const SUGGEST_KEYS = keysOf<SuggestSchemaOptions>({ extend: true, min_count: true });
+
+export interface DropNamespaceOptions {
+  dry_run?: boolean;
+  confirm?: string | null;
+}
+
+const DROP_KEYS = keysOf<DropNamespaceOptions>({ dry_run: true, confirm: true });
 
 export interface SelfGraphOptions {
   llm?: LLMArg;
@@ -736,10 +744,32 @@ export class SelfGraph {
   /**
    * Delete all rows of the namespace, tombstones and schema included, in one transaction on transactional stores.
    *
-   * @return ({ nodes: number }): the nodes deleted.
+   * @param options (DropNamespaceOptions): dry_run counts what the drop would delete and writes nothing; confirm, when given, must equal this graph's namespace.
+   * @return (DropNamespaceResult): the nodes deleted, or that would be, with the counts by kind.
    */
-  async dropNamespace(): Promise<{ nodes: number }> {
-    return await this.graph.write((tx, ns) => dropRows(tx, ns), false);
+  async dropNamespace(options: DropNamespaceOptions = {}): Promise<DropNamespaceResult> {
+    if (!isPlainObject(options)) {
+      throw new ValidationError(`drop_namespace options must be an object, got ${typeName(options)}`, {
+        field: "options",
+      });
+    }
+    checkOptions("drop_namespace", options, DROP_KEYS);
+    const dryRun = options.dry_run === undefined ? false : options.dry_run;
+    const confirm = options.confirm ?? null;
+    requireBool("dry_run", dryRun);
+    if (confirm !== null && typeof confirm !== "string") {
+      throw new ValidationError(`confirm must be a string, got ${typeName(confirm)}`, { field: "confirm" });
+    }
+    if (confirm !== null && confirm !== this.namespace) {
+      throw new ValidationError(
+        `confirm ${pyRepr(confirm)} does not match the active namespace ${pyRepr(this.namespace)}; nothing was dropped`,
+        { field: "confirm" },
+      );
+    }
+    const counts = dryRun
+      ? await this.graph.read((store, ns) => dropRows(store, ns, true))
+      : await this.graph.write((tx, ns) => dropRows(tx, ns), false);
+    return { namespace: this.namespace, ...counts };
   }
 
   /**
