@@ -56,7 +56,9 @@ These entities derive the ids `person:jane-doe` and `company:acme` from their
   `await graph.namespaces()` lists the ones that hold data, with entity and
   relation counts.
 
-`SyncSelfGraph` has the same API without `await`:
+`SyncSelfGraph` has the same API without `await`. Each method, including those
+under `graph.entities` and the other resources, takes the same parameters and
+returns the same types, so editors and type checkers see them:
 
 ```python
 from selfgraph import SQLiteStore, SyncSelfGraph
