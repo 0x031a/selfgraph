@@ -1340,7 +1340,7 @@ async def retrieve(
 async def check_citations(answer: str) -> dict[str, Any]:
     """Check an answer's [n] citations against every numbered retrieve of this session, without an LLM. Returns ok,
     unknown (cited numbers no retrieve returned), uncited (sentences with no [n]), and unsupported (cited sentences
-    with numbers or capitalized names none of their cited records hold, with the missing terms)."""
+    with words none of their cited records hold, with the missing terms)."""
     held = _session_evidence.get(_evidence)
     if not held:
         raise ValidationError("no numbered retrieve in this session; call retrieve with numbered true first")

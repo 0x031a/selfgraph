@@ -288,11 +288,19 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
   `numbered`, raises a `ValidationError` on `evidence`.
 - Sentences end at a line break, or after `.`, `!`, or `?` and any markers
   that follow it and then a space. A line of only markers is no sentence.
-- The terms checked are words with a digit and capitalized words other than
-  common ones such as `The` or `She`. They match the cited texts as words,
-  ignoring case and a plain plural ending.
-- It checks names and numbers, not meaning: `Ann left Acme [1]` passes against
-  `Ann -[CEO_OF]-> Acme`. Abbreviations such as `Dr.` end a sentence.
+- The terms checked are every word other than common ones such as `the`,
+  `is`, or `she`, in any case. They match the cited texts as words, ignoring
+  case, a plain plural ending, and endings such as `'s` or `n't`, so
+  `stored in mysql [1]` fails against a record that says Postgres, and so
+  does a paraphrase: `Ann leads Acme [1]` fails against `Ann -[CEO_OF]-> Acme`,
+  while `Ann is the CEO of Acme [1]` and `Ann is Acme's CEO [1]` pass.
+- An entity record holds only a name and type. When every cited record is an
+  entity record, only the cited one holding the most checked words supports
+  the sentence, whatever the citation order, so `Ann is in Acme [1, 2]` citing
+  the `Ann` and `Acme` entity records reports `Acme` missing. Cite the relation
+  or passage that links them.
+- It checks words, not meaning: `Ann is not the CEO of Acme [1]` passes
+  against `Ann -[CEO_OF]-> Acme`. Abbreviations such as `Dr.` end a sentence.
 
 TypeScript uses `graph.checkCitations(answer, result)` and `checkCitations`.
 
