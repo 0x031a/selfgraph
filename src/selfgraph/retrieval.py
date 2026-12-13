@@ -32,7 +32,7 @@ from ._serde import (
     preference_edge_type,
 )
 from ._unicode import WORD_CLASS, LazyPattern, casefold
-from .errors import NotFoundError, ValidationError
+from .errors import ValidationError
 from .extraction.chunking import count_tokens
 from .ids import _word_runs, content_hash, embedding_key, normalize_text, profile_id
 from .models import (
@@ -1729,7 +1729,7 @@ async def _id_seeds(graph: SelfGraph, ns: str, entity_ids: list[str]) -> list[tu
     await _load(graph, ns, known, entity_ids)
     for eid in entity_ids:
         if eid not in known:
-            raise NotFoundError("Entity", eid)
+            raise await _ops.missing_entity(graph.store, ns, eid)
     return [(known[eid], 1.0) for eid in entity_ids]
 
 
@@ -2087,7 +2087,7 @@ async def _endpoint(graph: SelfGraph, ns: str, eid: str) -> Entity:
     """
     entity = await _ops.get_entity(graph.store, ns, eid)
     if entity is None:
-        raise NotFoundError("Entity", eid)
+        raise await _ops.missing_entity(graph.store, ns, eid)
     return entity
 
 

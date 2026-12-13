@@ -511,6 +511,25 @@ describe("error codes", () => {
     }
   });
 
+  it("names the namespace and the closest id of a missing entity on reads", async () => {
+    const g = open();
+    await g.insert.facts({
+      entities: [
+        { name: "Ada Lovelace", type: "Person" },
+        { name: "Acme", type: "Company" },
+      ],
+    });
+    const message = `Entity 'person:ada-lovelac' does not exist in namespace '${g.namespace}'; did you mean 'person:ada-lovelace'?`;
+    for (const read of [
+      () => g.neighbors("person:ada-lovelac"),
+      () => g.findPath("person:ada-lovelac", "company:acme"),
+      () => g.findPath("company:acme", "person:ada-lovelac"),
+      () => g.retrieve(null, { entity_ids: ["company:acme", "person:ada-lovelac"] }),
+    ]) {
+      await expect(read()).rejects.toMatchObject({ code: "not_found", message });
+    }
+  });
+
   it.each([
     [{ entities: [{ name: "Ada", type: "Person", bogus: 1 }] }, "unknown_key", "entities[0].bogus"],
     [{ entities: [{ type: "Person" }] }, "invalid_argument", "entities[0].name"],

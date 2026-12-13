@@ -245,8 +245,10 @@ nothing that time, logs the failure, and runs again on time. See
 
 The requested object id was not found in the active namespace. Check the id and namespace in the message; use the `did you mean` id when present, or list objects in that namespace to find the correct id. Do not create a placeholder to bypass the error.
 
-For an entity id, the message suggests a close existing id of the same type,
-such as `did you mean 'person:ada'?`. To stay cheap, the lookup reads at most
+For an entity id, the message names the namespace and suggests a close
+existing id of the same type, such as `did you mean 'person:ada'?`. Reads give
+the same message as `entity get`: `neighbors`, `find_path` (`path` in
+the CLI), and `retrieve` with `entity_ids`. To stay cheap, the lookup reads at most
 500 ids from each of three places: ids that share all but the last two
 characters of the missing id, ids that share the name's first character, and
 the type's first ids. It suggests the closest id among those, so in a large

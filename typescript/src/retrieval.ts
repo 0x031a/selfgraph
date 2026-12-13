@@ -5,7 +5,7 @@ import { locate, readChanges } from "./code/changes.js";
 import { readAtCommit } from "./code/git.js";
 import { constructs } from "./code/languages.js";
 import { type ContextFormat, type ContextRenderer, fitContext, promptLine, validateContextFormat } from "./context.js";
-import { NotFoundError, ValidationError } from "./errors.js";
+import { ValidationError } from "./errors.js";
 import { canonicalEntityId, contentHash, embeddingKey, normalizeText, profileId, wordRuns } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { loads } from "./internal/json.js";
@@ -2027,11 +2027,9 @@ function firstNumber(numbered: unknown): number {
 async function idSeeds(store: GraphPrimitives, ns: string, entityIds: readonly string[]): Promise<[Entity, number][]> {
   const known = new Map<string, Entity>();
   await load(store, ns, known, entityIds);
-  return entityIds.map((eid) => {
-    const entity = known.get(eid);
-    if (entity === undefined) throw new NotFoundError("Entity", eid);
-    return [entity, 1];
-  });
+  const missing = entityIds.find((eid) => !known.has(eid));
+  if (missing !== undefined) throw await ops.missingEntity(store, ns, missing);
+  return entityIds.map((eid) => [known.get(eid) as Entity, 1]);
 }
 
 /**
@@ -2461,7 +2459,7 @@ function* steps(
  */
 async function endpoint(store: GraphPrimitives, ns: string, eid: string): Promise<Entity> {
   const entity = await ops.getEntity(store, ns, eid);
-  if (entity === null) throw new NotFoundError("Entity", eid);
+  if (entity === null) throw await ops.missingEntity(store, ns, eid);
   return entity;
 }
 
