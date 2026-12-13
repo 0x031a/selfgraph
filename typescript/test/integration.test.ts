@@ -29,6 +29,7 @@ import { uniqueLabels } from "../src/stores/cypher.js";
 import { kuzuError } from "../src/stores/kuzu.js";
 import {
   ANN_AT_ACME,
+  asRead,
   forEachStore,
   freshGraphs,
   interruptWrite,
@@ -285,7 +286,7 @@ function suite(spec: StoreSpec) {
     };
     await g.insert.facts({ decisions: [full] }, { source_id: "design" });
     const [kept] = (await g.insert.facts({ decisions: [title] }, { source_id: "notes" })).decisions;
-    expect(await g.decisions.get(kept!.id)).toEqual(kept);
+    expect(await g.decisions.get(kept!.id)).toEqual(asRead(kept));
     expect(kept).toMatchObject({
       summary: "embedded wins",
       rationale: "needs temporal history",
@@ -1050,7 +1051,7 @@ function suite(spec: StoreSpec) {
       const updated = await g.relations.update(rel.id, { remove_properties: [], ...changes });
 
       expect([updated.revision, updated.is_current, updated.properties]).toEqual([2, true, expected]);
-      expect(await g.relations.get(rel.id)).toEqual(updated);
+      expect(await g.relations.get(rel.id)).toEqual(asRead(updated));
       expect((await g.relations.versions(rel.id)).map((v) => [v.revision, v.is_current, v.properties])).toEqual([
         [2, true, expected],
         [1, false, { role: "eng" }],
@@ -1076,7 +1077,7 @@ function suite(spec: StoreSpec) {
       const updated = await g.preferences.update(pref.id, { remove_properties: [], ...changes });
 
       expect([updated.revision, updated.is_current, updated.strength]).toEqual([2, true, expected]);
-      expect(await g.preferences.get(pref.id)).toEqual(updated);
+      expect(await g.preferences.get(pref.id)).toEqual(asRead(updated));
       expect((await g.preferences.versions(pref.id)).map((v) => [v.revision, v.is_current, v.strength])).toEqual([
         [2, true, expected],
         [1, false, 0.5],
@@ -1098,7 +1099,7 @@ function suite(spec: StoreSpec) {
     const [inserted] = (await g.insert.facts({ preferences: [{ ...facts, properties: { b: 2 } }] })).preferences;
 
     expect([inserted!.revision, inserted!.is_current, inserted!.strength]).toEqual([2, true, 0.5]);
-    expect(await g.preferences.get(pref.id)).toEqual(inserted);
+    expect(await g.preferences.get(pref.id)).toEqual(asRead(inserted));
     expect((await g.preferences.versions(pref.id)).map((v) => [v.revision, v.is_current, v.properties])).toEqual([
       [2, true, { a: 1, b: 2 }],
       [1, false, { a: 1 }],
@@ -2694,7 +2695,7 @@ describe("store setup errors", () => {
       process.chdir(other);
       await using second = new SelfGraph(new KuzuStore("graph.kuzu"));
       expect(await second.entities.get(entity.id)).toBeNull();
-      expect(await first.entities.get(entity.id)).toEqual(entity);
+      expect(await first.entities.get(entity.id)).toEqual(asRead(entity));
     } finally {
       process.chdir(cwd);
       rmSync(dir, { recursive: true, force: true });

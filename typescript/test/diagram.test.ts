@@ -60,6 +60,7 @@ const PATH_DOT = `digraph {
 
 const entity = (id: string, name: string): Entity => ({
   warnings: [],
+  outcome: null,
   id,
   type: "Thing",
   name,
@@ -76,6 +77,7 @@ const entity = (id: string, name: string): Entity => ({
 
 const relation = (id: string, from: string, type: string, to: string): Relation => ({
   warnings: [],
+  outcome: null,
   id,
   revision: 1,
   from_entity: from,

@@ -278,6 +278,17 @@ export function uniqueNs(prefix: string): string {
 }
 
 /**
+ * Clear the outcome a write gives each record, so it compares equal to the same record read back.
+ *
+ * @param value (T): a record or a list of records.
+ * @return (T): the same with outcome null.
+ */
+export function asRead<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(asRead) as T;
+  return { ...value, outcome: null };
+}
+
+/**
  * Build a stored entity with empty optional fields, for resolver tests that need no backend.
  *
  * @param fields (Pick<Entity, "id" | "type" | "name"> & Partial<Entity>): the fields to set.
@@ -287,6 +298,7 @@ export function storedEntity(fields: Pick<Entity, "id" | "type" | "name"> & Part
   const at = new Date("2024-01-01T00:00:00Z");
   return {
     warnings: [],
+    outcome: null,
     aliases: [],
     external_ids: {},
     properties: {},

@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from helpers import NEO4J_URI, DriverError, make_store, run, store_settings
+from helpers import NEO4J_URI, DriverError, as_read, make_store, run, store_settings
 
 from selfgraph import KuzuStore, Neo4jStore, Schema, SelfGraph, SyncSelfGraph, runtime
 from selfgraph._serde import LABELS, _cached_iso, _parse_iso, from_iso
@@ -669,7 +669,7 @@ def test_kuzu_relative_path_uses_each_stores_working_directory(tmp_path, monkeyp
         monkeypatch.chdir(other)
         with SyncSelfGraph(KuzuStore("graph.kuzu")) as second:
             assert second.entities.get(entity.id) is None
-        assert first.entities.get(entity.id) == entity
+        assert first.entities.get(entity.id) == as_read(entity)
 
 
 def test_kuzu_reopens_its_connection_without_changing_results(tmp_path):

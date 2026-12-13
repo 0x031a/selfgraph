@@ -161,6 +161,7 @@ export function decodeEntity(props: Props): Entity {
   try {
     return {
       warnings: [],
+      outcome: null,
       id: str(props.id),
       type: str(props.type),
       name: str(props.name),
@@ -211,6 +212,7 @@ export function decodeRelation(props: Props, edge: { from_entity: string; to_ent
   try {
     return {
       warnings: [],
+      outcome: null,
       id: str(props.id),
       revision: pyInt(props.revision),
       from_entity: edge.from_entity,
@@ -277,6 +279,7 @@ export function decodePreference(
   try {
     return {
       warnings: [],
+      outcome: null,
       id: str(props.id),
       revision: pyInt(props.revision),
       profile_id: edge.profile_id,
@@ -333,6 +336,7 @@ export function decodeTrace(props: Props, steps: DecisionStep[]): DecisionTrace 
   try {
     return {
       warnings: [],
+      outcome: null,
       id: str(props.id),
       actor_entity: optStr(props.actor_entity),
       title: str(props.title),

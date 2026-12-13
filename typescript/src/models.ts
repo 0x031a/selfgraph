@@ -44,6 +44,8 @@ export type Stance = z.infer<typeof Stance>;
 export const Status = z.enum(["active", "completed", "reversed"]);
 export type Status = z.infer<typeof Status>;
 
+export type Outcome = "created" | "updated" | "unchanged";
+
 export const DEFAULT_STANCE: Stance = "preference";
 export const DEFAULT_STATUS: Status = "completed";
 
@@ -134,6 +136,8 @@ export const EvidenceSchema = z.object({
 export interface Entity {
   /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** What this write did to the record; null when the record is read back. */
+  outcome: Outcome | null;
   /** The deterministic id, type:name in slug form. */
   id: string;
   /** The entity type, the schema's name when one matches. */
@@ -172,6 +176,8 @@ export interface Certification {
 export interface Relation {
   /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** What this write did to the record; null when the record is read back. */
+  outcome: Outcome | null;
   /** The deterministic id, the same for every version. */
   id: string;
   /** The version number, from 1. */
@@ -213,6 +219,8 @@ export interface Relation {
 export interface Preference {
   /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** What this write did to the record; null when the record is read back. */
+  outcome: Outcome | null;
   /** The deterministic id, the same for every version. */
   id: string;
   /** The version number, from 1. */
@@ -261,6 +269,8 @@ export interface DecisionStep {
 export interface DecisionTrace {
   /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** What this write did to the record; null when the record is read back. */
+  outcome: Outcome | null;
   /** The deterministic id, from the actor and title. */
   id: string;
   /** The id of the entity that made the decision. */
@@ -457,6 +467,20 @@ export interface GraphDiff {
   next_cursor: string | null;
 }
 
+/**
+ * Count no record of any kind as created, updated, or unchanged.
+ *
+ * @return (Record<string, Record<Outcome, number>>): zero of each outcome for entities, relations, preferences, and decisions.
+ */
+export function noOutcomes(): Record<string, Record<Outcome, number>> {
+  return Object.fromEntries(
+    ["entities", "relations", "preferences", "decisions"].map((kind) => [
+      kind,
+      { created: 0, updated: 0, unchanged: 0 },
+    ]),
+  );
+}
+
 export interface InsertResult {
   /** The source the facts were read from, if any. */
   source_id: string | null;
@@ -480,6 +504,10 @@ export interface InsertResult {
   tiers: Record<string, string>;
   /** With replace_source, the relations kept, added, and retired. */
   source_diff: SourceDiff | null;
+  /** Whether the insert created, updated, or left unchanged the source. */
+  status: Outcome;
+  /** Per record kind, how many records were created, updated, or unchanged. */
+  outcomes: Record<string, Record<Outcome, number>>;
 }
 
 export type SyncStatus = "unchanged" | "added" | "updated" | "removed" | "failed";

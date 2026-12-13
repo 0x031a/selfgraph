@@ -25,6 +25,7 @@ import { asSchema } from "../src/schema.js";
 import { expandTokens, schemaForms } from "../src/terms.js";
 import {
   ANN_AT_ACME,
+  asRead,
   buildCli,
   captureLog,
   forEachStore,
@@ -61,6 +62,7 @@ const flatEmbedder: Embedder = { embed: async (texts: string[]) => texts.map(() 
 
 const entity = (id: string, name: string, type = "Thing"): Entity => ({
   warnings: [],
+  outcome: null,
   id,
   type,
   name,
@@ -77,6 +79,7 @@ const entity = (id: string, name: string, type = "Thing"): Entity => ({
 
 const relation = (id: string, from: string, to: string): Relation => ({
   warnings: [],
+  outcome: null,
   id,
   revision: 1,
   from_entity: from,
@@ -550,7 +553,7 @@ function suite(spec: StoreSpec): void {
 
       expect([inserted.revision, inserted.is_current, inserted.properties]).toEqual([2, true, expected]);
       expect(inserted.event_time).toEqual(new Date("2024-01-01T00:00:00Z"));
-      expect(await g.relations.get(rel.id)).toEqual(inserted);
+      expect(await g.relations.get(rel.id)).toEqual(asRead(inserted));
       expect((await g.relations.versions(rel.id)).map((v) => [v.revision, v.is_current])).toEqual([
         [2, true],
         [1, false],

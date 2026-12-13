@@ -3072,6 +3072,37 @@ export async function cutDecisionDeletes(
 }
 
 /**
+ * Whether two anonymous Kuzu graphs stay apart, then the error a second open of a file with other options raises.
+ *
+ * @param path (string): the Kuzu file to reopen.
+ * @return (Promise<(boolean | string)[]>): the isolation checks, then one message per reopen.
+ */
+export async function kuzuIsolation(path: string): Promise<(boolean | string)[]> {
+  const result: (boolean | string)[] = [];
+  for (const anonymous of ["", ":memory:"]) {
+    await using first = new SelfGraph(new KuzuStore(anonymous));
+    await using second = new SelfGraph(new KuzuStore(anonymous));
+    const entity = await first.entities.create("Jane", "Person");
+    result.push((await second.entities.get(entity.id)) === null);
+    await second.insert.facts({ entities: [{ name: "Jane", type: "Person" }] });
+    await second.entities.delete(entity.id);
+    result.push((await first.entities.get(entity.id))?.id === entity.id);
+  }
+  const shared = new KuzuStore(path);
+  await shared.initialize();
+  for (const options of [{ read_only: true }, { read_only: true, max_db_size: 1024 }]) {
+    try {
+      await new KuzuStore(path, options).initialize();
+      result.push("no error");
+    } catch (exc) {
+      result.push(exc instanceof Error ? exc.message : String(exc));
+    }
+  }
+  await shared.close();
+  return result;
+}
+
+/**
  * The error each server URI raises from KuzuStore, as code, field, and message.
  *
  * @return (Array<[string | undefined, string | undefined, string] | "no error">): one entry per URI.

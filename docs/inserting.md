@@ -14,6 +14,27 @@ same input twice gives the same graph. If a later insert names a stored entity
 another way, such as `Acme, Inc.` after `Acme`, the stored name stays and the new
 form becomes an alias.
 
+Each entity, relation, preference, and decision in the result has an `outcome`:
+`"created"`, `"updated"` (a stored record changed, a relation or preference
+got a new revision, or the insert retired it), or `"unchanged"`. `outcomes`
+counts them per kind, with all four kinds present even when zero, and `status`
+sums up the insert the same way: `"created"` for a source with no current
+version before (or, with no `source_id`, an insert that only created records),
+`"unchanged"` when the source's version was already current and no record
+changed, else `"updated"`. An insert counts only what it wrote once it held the
+write lock, so of two writers inserting the same facts at once only the first
+reports them created. `entities.create`, `entities.update`, `entities.merge`
+(which also sets `status` and `outcomes`), `entities.unmerge`, `entities.retype`,
+`relations.create`, `relations.update`, `relations.certify`,
+`relations.uncertify`, and the other resource writes set `outcome` on the
+records they return. Deletes and `sources.retire` return counts and ids, not
+records, so they have no `outcome`.
+
+```python
+result = await graph.insert.facts(facts, source_id="crm")
+print(result.status, result.outcomes["entities"])  # created {'created': 1, 'updated': 0, 'unchanged': 0}
+```
+
 Property and external-id maps reject the key `__proto__` at any nesting depth,
 including inside arrays, with a `ValidationError` in both SDKs. This also applies
 to CLI, MCP, and custom extractor inputs.

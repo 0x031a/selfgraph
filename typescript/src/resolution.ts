@@ -37,6 +37,7 @@ import {
   type JsonObject,
   type MergeRecord,
   type MergeRewrite,
+  noOutcomes,
   type ParsedDecisionTraceInput,
   type ParsedEntityInput,
   type ParsedExtraction,
@@ -1131,6 +1132,7 @@ const dumpDecision = (d: ParsedDecisionTraceInput): JsonObject => ({
  */
 function viewOf(ent: ParsedEntityInput, eid: string, etype: string, ename: string, at: Date): Entity {
   return {
+    outcome: null,
     id: eid,
     type: etype,
     name: ename,
@@ -2430,6 +2432,8 @@ export async function mergeEntities(
     merges,
     tiers: {},
     source_diff: null,
+    status: "unchanged",
+    outcomes: noOutcomes(),
   };
 }
 
@@ -3297,5 +3301,7 @@ export async function unmerge(
     const [latest] = await ops.listRelationVersions(runner, ns, rid, true);
     if (latest !== undefined) restoredRelations.push(latest);
   }
+  if (held === null) entity!.outcome = "created";
+  ops.stampOutcomes([entity, survivor, ...restoredRelations, ...preferences, ...decisions], at);
   return { merge: reverted, entity: entity!, survivor, relations: restoredRelations, preferences, decisions };
 }

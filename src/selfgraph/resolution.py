@@ -1108,7 +1108,7 @@ _UNRECORDED = {"evidence", "certifications"}
 
 
 def _dump(model: BaseModel, **kwargs: Any) -> dict[str, Any]:
-    return model.model_dump(mode="json", exclude=set(kwargs.pop("exclude", ())) | {"warnings"}, **kwargs)
+    return model.model_dump(mode="json", exclude=set(kwargs.pop("exclude", ())) | {"warnings", "outcome"}, **kwargs)
 
 
 def _fold_absorbed(base: EntityInput, ent: EntityInput) -> EntityInput:
@@ -3082,6 +3082,9 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         )
     reverted = rec.model_copy(update={"reverted_at": at})
     await _write_merges(runner, ns, [reverted], {rec.id: entries})
+    if held is None:
+        entity.outcome = "created"
+    _ops.stamp_outcomes([entity, survivor, *relations, *preferences, *decisions], at)
     return UnmergeResult(
         merge=reverted,
         entity=entity,

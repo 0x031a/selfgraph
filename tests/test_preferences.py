@@ -1,5 +1,15 @@
 import pytest
-from helpers import AUTO_COMMIT, HYDRADB, RAW_CYPHER, create_entities, fresh_graph, interrupt_write, new_graph, run
+from helpers import (
+    AUTO_COMMIT,
+    HYDRADB,
+    RAW_CYPHER,
+    as_read,
+    create_entities,
+    fresh_graph,
+    interrupt_write,
+    new_graph,
+    run,
+)
 
 from selfgraph import ConflictError, NotFoundError, StoreError, TransientError, ValidationError, preference_id
 
@@ -190,7 +200,7 @@ def test_an_update_completes_a_preference_an_interrupted_update_left_without_a_c
     updated = run(g.preferences.update(pref.id, **changes))
 
     assert (updated.revision, updated.is_current, updated.strength) == (2, True, expected)
-    assert run(g.preferences.get(pref.id)) == updated
+    assert run(g.preferences.get(pref.id)) == as_read(updated)
     history = run(g.preferences.versions(pref.id))
     assert [(v.revision, v.is_current, v.strength) for v in history] == [(2, True, expected), (1, False, 0.5)]
     assert [p.id for p in run(g.preferences.list("person:soham")).items] == [pref.id]
@@ -207,7 +217,7 @@ def test_an_insert_completes_a_preference_an_interrupted_update_left_without_a_c
     [inserted] = run(g.insert.facts({"preferences": [{**facts, "properties": {"b": 2}}]})).preferences
 
     assert (inserted.revision, inserted.is_current, inserted.strength) == (2, True, 0.5)
-    assert run(g.preferences.get(pref.id)) == inserted
+    assert run(g.preferences.get(pref.id)) == as_read(inserted)
     history = run(g.preferences.versions(pref.id))
     assert [(v.revision, v.is_current, v.properties) for v in history] == [
         (2, True, {"a": 1, "b": 2}),
@@ -293,7 +303,7 @@ def test_an_insert_supersedes_an_opposite_stance_and_warns_once():
     flipped = {"preferences": [{**pref, "stance": "disinterest"}]}
     result = run(g.insert.facts(flipped))
     assert [w.code for w in result.warnings] == ["preference_superseded"]
-    assert run(g.preferences.list("person:soham")).items == [result.preferences[0]]
+    assert run(g.preferences.list("person:soham")).items == [as_read(result.preferences[0])]
     assert run(g.preferences.get(liked.id)) is None
     assert run(g.insert.facts(flipped)).warnings == []
 
@@ -322,7 +332,7 @@ def test_replays_write_no_preference_revisions_or_warnings_and_merges_keep_both_
         stale = run(g.insert.facts(liked))
         assert stale.warnings == [] and not stale.preferences[0].is_current
         assert run(g.insert.facts(avoided)).warnings == []
-    assert run(g.preferences.list("person:soham")).items == [newest]
+    assert run(g.preferences.list("person:soham")).items == [as_read(newest)]
     both = {"preferences": [{**pref, "key": "ide"}, {**pref, "key": "ide", "stance": "disinterest"}]}
     for _ in range(3):
         result = run(g.insert.facts(both))
@@ -351,7 +361,7 @@ def test_an_older_opposite_stance_arriving_late_is_written_as_history_and_keeps_
     assert late.warnings[0].message.startswith(f"preference {liked.id} was superseded by {newest.id}")
     assert not liked.is_current and liked.invalidated_by == newest.id
     assert liked.invalidated_at == newest.event_time
-    assert run(g.preferences.list("person:soham")).items == [newest]
+    assert run(g.preferences.list("person:soham")).items == [as_read(newest)]
     assert "avoids Neo4j" in run(g.retrieve("Soham", as_of="2026-09-01")).context
     early = run(g.retrieve("Soham", as_of="2025-06-01")).context
     assert "prefers Neo4j" in early and "avoids Neo4j" not in early

@@ -93,6 +93,7 @@ __all__ = [
     "PathResult",
     "Stance",
     "Status",
+    "Outcome",
     "MergeRewrite",
     "MergeRecord",
     "UnmergeResult",
@@ -451,6 +452,7 @@ T = TypeVar("T")
 
 Stance = Literal["preference", "disinterest"]
 Status = Literal["active", "completed", "reversed"]
+Outcome = Literal["created", "updated", "unchanged"]
 
 
 class Evidence(BaseModel):
@@ -479,6 +481,9 @@ class Entity(BaseModel):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
     )
+    outcome: Outcome | None = Field(
+        default=None, description="What this write did to the record; null when the record is read back."
+    )
     id: str = Field(description="The deterministic id, type:name in slug form.")
     type: str = Field(description="The entity type, the schema's name when one matches.")
     name: str = Field(description="The display name.")
@@ -504,6 +509,9 @@ class Certification(BaseModel):
 class Relation(BaseModel):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
+    )
+    outcome: Outcome | None = Field(
+        default=None, description="What this write did to the record; null when the record is read back."
     )
     id: str = Field(description="The deterministic id, the same for every version.")
     revision: int = Field(description="The version number, from 1.")
@@ -534,6 +542,9 @@ class Relation(BaseModel):
 class Preference(BaseModel):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
+    )
+    outcome: Outcome | None = Field(
+        default=None, description="What this write did to the record; null when the record is read back."
     )
     id: str = Field(description="The deterministic id, the same for every version.")
     revision: int = Field(description="The version number, from 1.")
@@ -569,6 +580,9 @@ class DecisionStep(BaseModel):
 class DecisionTrace(BaseModel):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
+    )
+    outcome: Outcome | None = Field(
+        default=None, description="What this write did to the record; null when the record is read back."
     )
     id: str = Field(description="The deterministic id, from the actor and title.")
     actor_entity: str | None = Field(default=None, description="The id of the entity that made the decision.")
@@ -728,6 +742,17 @@ class GraphDiff(BaseModel):
         return timeline(self)
 
 
+def no_outcomes() -> dict[str, dict[str, int]]:
+    """Count no record of any kind as created, updated, or unchanged.
+
+    @return (dict[str, dict[str, int]]): zero of each outcome for entities, relations, preferences, and decisions.
+    """
+    return {
+        kind: {"created": 0, "updated": 0, "unchanged": 0}
+        for kind in ("entities", "relations", "preferences", "decisions")
+    }
+
+
 class InsertResult(BaseModel):
     source_id: str | None = Field(default=None, description="The source the facts were read from, if any.")
     source_version: str | None = Field(default=None, description="The version of the source text this insert stored.")
@@ -745,6 +770,13 @@ class InsertResult(BaseModel):
     )
     source_diff: SourceDiff | None = Field(
         default=None, description="With replace_source, the relations kept, added, and retired."
+    )
+    status: Outcome = Field(
+        default="unchanged", description="Whether the insert created, updated, or left unchanged the source."
+    )
+    outcomes: dict[str, dict[str, int]] = Field(
+        default_factory=no_outcomes,
+        description="Per record kind, how many records were created, updated, or unchanged.",
     )
 
 

@@ -28,6 +28,7 @@ import {
   type InsertWarning,
   insertWarning,
   type JsonObject,
+  noOutcomes,
   type ParsedDecisionTraceInput,
   type ParsedDocument,
   type ParsedExtraction,
@@ -255,6 +256,8 @@ function unchanged(sourceId: string, version: string, diff: SourceDiff | null): 
     merges: [],
     tiers: {},
     source_diff: diff,
+    status: "unchanged",
+    outcomes: noOutcomes(),
   };
 }
 
@@ -416,7 +419,6 @@ export class Insert {
     extraction: string | null = null,
     placeholders = false,
   ): Promise<InsertResult> {
-    const createdAt = now();
     await this.graph.ensureReady();
     const activeSchema = schema ?? this.graph.schema;
     const mode = schemaMode ?? this.graph.schemaMode;
@@ -432,6 +434,7 @@ export class Insert {
       contradiction: judged ? "llm" : conflicts,
     };
     return this.graph.write(async (tx, ns) => {
+      const createdAt = now();
       if (source.replace_source && source.source_id !== null) {
         await ops.lockKeys(tx, ns, [ids.sourceNodeId(source.source_id)]);
       }
@@ -488,6 +491,7 @@ export class Insert {
         source.replace_source && source.source_id !== null
           ? await ops.sourceTargets(tx, ns, source.source_id)
           : new Set<string>();
+      const had = source.source_id === null ? [] : await ops.currentVersions(tx, ns, source.source_id);
 
       const restates =
         source.restated === true &&
@@ -636,8 +640,10 @@ export class Insert {
         merges,
         tiers: used,
         source_diff: diff,
+        status: "unchanged",
+        outcomes: noOutcomes(),
       };
-      return foldBridges(result, bridged);
+      return ops.insertOutcomes(foldBridges(result, bridged), had, createdAt);
     });
   }
 

@@ -10,13 +10,14 @@ import { activeStores, activeWrites, activeWriteWarnings, warnSchema } from "./i
 import { Lazy } from "./internal/lazy.js";
 import { log } from "./internal/log.js";
 import { deepEqual, pyRepr } from "./internal/py.js";
-import { sleep } from "./internal/time.js";
+import { sleep, upcoming } from "./internal/time.js";
 import { type LLMTasks, taskCap } from "./llm/tasks.js";
 import type { InsertWarning } from "./models.js";
 import {
   bumpWriteGeneration,
   type RelationCap,
   type SchemaCheck,
+  stampOutcomes,
   storedSchema,
   storeSchema,
   withClaims,
@@ -382,8 +383,11 @@ export class GraphAccess {
             return activeWriteWarnings.run(found, async () => {
               if (bumps && this.store.lockRefreshesReads === false) await bumpWriteGeneration(tx, this.namespace);
               await this.saveSchema(tx);
+              const since = upcoming();
               const result = await op(tx, this.namespace);
-              for (const record of Array.isArray(result) ? result : [result]) {
+              const records: unknown[] = Array.isArray(result) ? result : [result];
+              stampOutcomes(records, since);
+              for (const record of records) {
                 if (record && typeof record === "object" && "warnings" in record && Array.isArray(record.warnings)) {
                   const warnings: InsertWarning[] = [...record.warnings];
                   for (const w of found) {

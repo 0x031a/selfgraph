@@ -7010,7 +7010,7 @@ async def main():
                 result.append(await second.entities.get(entity.id) is None)
                 await second.insert.facts({"entities": [{"name": "Jane", "type": "Person"}]})
                 await second.entities.delete(entity.id)
-                result.append(await first.entities.get(entity.id) == entity)
+                result.append(getattr(await first.entities.get(entity.id), "id", None) == entity.id)
         path = sys.argv[4]
         first = KuzuStore(path)
         for db_kwargs in ({"read_only": True}, {"read_only": True, "max_db_size": 1024}):

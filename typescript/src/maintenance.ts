@@ -828,8 +828,10 @@ export async function retypeEntity(
   const subject = { id: nid, type, name: entity.name, properties: entity.properties };
   await schemaCheck?.(runner, { entities: [subject], relations: [] });
   const moved = await retype(runner, ns, [entity], entity.type, type, true);
+  const retyped = (await ops.getEntity(runner, ns, nid))!;
+  retyped.outcome = retyped.id !== id || retyped.type !== entity.type ? "updated" : "unchanged";
   return {
-    entity: (await ops.getEntity(runner, ns, nid))!,
+    entity: retyped,
     old_id: id,
     old_type: entity.type,
     relations: moved.relations,
