@@ -18,6 +18,7 @@ const COUNT_CLAIM = /\b\d+ (?:\[?MCP\]?(?:\([^)]*\))? )?tools\b|\btool count\b|\
 const FENCE = /^( *)```.*?^\1```/gms;
 const DOC_LINK = /\]\(([^)\s#]*)(?:#([^)\s]+))?\)/g;
 const REPO = "https://github.com/hydra-db/selfgraph/blob/main/";
+const SQLITE = process.getBuiltinModule?.("node:sqlite");
 const EMBEDDED_DEFAULT =
   /\bdefault:? (?:embedded )?`?(?:sqlite|kuzu)`? (?:store|at)\b|\b(?:sqlite|kuzu)`?,? \(?the default\b/gi;
 const STATED_COUNTS =
@@ -186,4 +187,17 @@ it("keeps the README examples plain JavaScript that every supported Node parses"
       run.status === 0 ? [] : [`block ${i}: ${run.stderr.split("\n").find((l) => l.startsWith("SyntaxError"))}`],
     );
   expect(failed).toEqual([]);
+});
+
+it.skipIf(SQLITE === undefined)("runs the tutorial's TypeScript steps and prints the output the page shows", () => {
+  const tutorial = read("docs/tutorial/index.md");
+  const steps = [...tutorial.matchAll(/^```ts\n(.*?)^```/gms)].map(([, code]) => code).join("");
+  expect(steps).toContain("new SelfGraph(");
+  const run = spawnSync(process.execPath, ["--input-type=module", "--no-warnings"], {
+    input: steps,
+    cwd: new URL("..", import.meta.url),
+    encoding: "utf8",
+  });
+  expect(run.stderr).toBe("");
+  expect(run.stdout).toBe([...tutorial.matchAll(/^```text\n(.*?)^```/gms)].map(([, out]) => out).join(""));
 });
