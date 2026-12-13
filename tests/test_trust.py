@@ -619,6 +619,26 @@ def test_checked_cypher_points_a_typed_edge_at_the_store_relation_edge():
         assert (note in text) if note else "relationship type" not in text, text
 
 
+def test_checked_cypher_shows_how_to_match_an_entity_type_the_store_keeps_out_of_labels():
+    g = fresh_graph("type-notes")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, {"type": "Big Co", "name": "Acme"}]}))
+    kept_out = ["Person", "Big Co"] if KUZU else ["Big Co"] if HYDRADB else []
+    for etype in ("Person", "Big Co"):
+        try:
+            notes = run(checked_cypher(g, f"MATCH (n:`{etype}`) WHERE n.ns = 'none' RETURN count(*) AS c", None))
+            text = " ".join(notes.warnings)
+        except StoreError as exc:
+            text = str(exc)
+        prefix = f"label {etype!r} is an entity type, not a label in this store; match (n:"
+        if etype not in kept_out:
+            assert "is an entity type" not in text, text
+            continue
+        assert prefix in text, text
+        label, _, where = text.split(prefix, 1)[1].partition(") and filter on ")
+        query = f"MATCH (n:{label}) WHERE {where.split('; ')[0]} AND n.ns = $ns RETURN count(*) AS c"
+        assert run(g.run_cypher(query, {"ns": g.namespace})).rows == [{"c": 1}]
+
+
 def test_cli_surfaces(tmp_path, capsys):
     g = employment_graph("cli-trust", extractor=LineExtractor())
     rel = run(g.insert.facts({"relations": [works_at("acme")]})).relations[0]

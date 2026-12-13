@@ -211,7 +211,13 @@ returns no rows. `warnings` names:
   case or spacing;
 - on Kuzu and HydraDB, which keep every relation under one edge type (`R` and
   `RELATES`), each relationship type used in a pattern, with a note to match that
-  edge type and filter on `r.etype`.
+  edge type and filter on `r.etype`;
+- each stored entity type used as a label on a store that keeps it out of
+  labels, with the pattern that matches it. Kuzu keeps every entity in table
+  `N`, so `MATCH (n:Person)` gets
+  `match (n:N) and filter on json_extract(n.doc, 'type') = '"Person"'`.
+  HydraDB does the same for a type that is not a valid HydraDB label, such as
+  `Big Co`: `match (n:Entity) and filter on n.type = 'Big Co'`.
 
 When the backend rejects the query instead (Kuzu does for an unknown label), the
 same notes are appended to the error. The notes read every entity and relation,

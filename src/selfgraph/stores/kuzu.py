@@ -496,6 +496,7 @@ _SCHEME_STORES = {
 class KuzuStore(AutoCommitStore):
     query_labels = ("N", "R")
     relation_edge = "R"
+    type_match = "match (n:N) and filter on json_extract(n.doc, 'type') = '\"{}\"'"
     isolates_processes = True
     engine = "Kuzu"
     package = "kuzu"

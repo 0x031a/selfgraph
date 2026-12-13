@@ -325,6 +325,8 @@ class HydraDBStore(AutoCommitStore):
     parallel_reads = 4
     query_labels = (_EDGE,)
     relation_edge = _EDGE
+    type_match = "match (n:Entity) and filter on n.type = '{}'"
+    type_label = _LABEL_KEY
 
     def __init__(
         self,

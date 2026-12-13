@@ -487,7 +487,7 @@ when it uses ASCII letters, digits, `_`, `.`, or `-`.
 | Namespace | `n.ns` | `n.ns` | `n.ns` |
 | Other fields | properties such as `n.type`, `n.name`, `n.properties_json` | JSON in `n.doc`, read with `json_extract(n.doc, 'name')` | scalar properties such as `n.type`, `n.name`; the full record as JSON in `n.doc` |
 | Relation | the relation type, e.g. `[r:WORKS_AT]` | table `R`; type in `r.etype` | `[r:RELATES]`; type in `r.etype` |
-| `MATCH (n:Person)` | matches | error, no such table | matches; a type that is not a valid HydraDB label, such as `Big Co`, is rejected as a label, so filter on `n.type` |
+| `MATCH (n:Person)` | matches | error, no such table; match `(n:N)` and filter on `json_extract(n.doc, 'type') = '"Person"'` | matches; a type that is not a valid HydraDB label, such as `Big Co`, is rejected as a label, so filter on `n.type` |
 
 - Relations keep every version. Add `r.is_current = true` to read only the
   current one.

@@ -395,14 +395,25 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
     edge = getattr(graph.store, "relation_edge", None)
     advice = f"match [r:{edge}] and filter on r.etype"
     physical = {*LABELS, *EDGE_TYPES, *PREFERENCE_EDGE_TYPES, *getattr(graph.store, "query_labels", ())}
+    type_match = getattr(graph.store, "type_match", None) or ""
+    type_label = getattr(graph.store, "type_label", None)
+    entity_types = sorted({e.type for e in entities})
+    unlabeled = {
+        t for t in entity_types if type_match and t not in physical and not (type_label and type_label.fullmatch(t))
+    }
     notes = []
     for kind, used, stored in (
-        ("label", labels, sorted({e.type for e in entities})),
+        ("label", labels, entity_types),
         ("relationship type", types, sorted({r.type for r in relations})),
     ):
         listed = ", ".join(stored[:_LISTED_NAMES]) or "none"
         for name in used:
             on_edge = kind != "label" and edge and name != edge
+            if kind == "label" and name in unlabeled:
+                notes.append(
+                    f"label {name!r} is an entity type, not a label in this store; {type_match.replace('{}', name)}"
+                )
+                continue
             if name in physical or name in stored:
                 if on_edge:
                     notes.append(f"{kind} {name!r} is not an edge type in this store; {advice} = {name!r}")
@@ -426,7 +437,8 @@ async def checked_cypher(graph: SelfGraph, query: str, params: Mapping[str, Any]
     A note names each label or relationship type the namespace never stored (internal ones and the store's own
     physical names count as stored) and each name literal no entity has exactly while one differs only by letter
     case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to
-    match that type and filter on r.etype. Notes go in the result's warnings, or are appended to the StoreError of a
+    match that type and filter on r.etype, and on a store that keeps an entity type out of labels, such as Kuzu, a
+    note says how to match that type. Notes go in the result's warnings, or are appended to the StoreError of a
     failed query. The checks read every entity and relation, so they run only then.
 
     @param graph (SelfGraph): the open graph.
