@@ -69,13 +69,20 @@ async def snapshot_rows(reader: Any, ns: str) -> list[SnapshotRow]:
     """
     rows: list[SnapshotRow] = [SnapshotHeader(version=SNAPSHOT_VERSION, namespace=ns)]
     held = []
+    label_of: dict[str, str] = {}
     for label in _SNAPSHOT_LABELS:
-        nodes = await _ops._paged(partial(reader.match_nodes, ns, label))
+        nodes = [props async for page in _ops.scan_nodes(reader, ns, label) for props in page]
         held += [label] if nodes else []
+        label_of.update((props["id"], label) for props in nodes)
         rows += (SnapshotNode(label=label, props=_local(props)) for props in nodes)
     for from_label in held:
+        edges = await _ops._paged(partial(reader.match_edges, ns, from_label=from_label))
+        by_to: dict[str, list[dict]] = {}
+        for edge in edges:
+            to_label = label_of.get(edge["to_id"])
+            if to_label is not None:
+                by_to.setdefault(to_label, []).append(edge)
         for to_label in held:
-            edges = await _ops._paged(partial(reader.match_edges, ns, from_label=from_label, to_label=to_label))
             rows += (
                 SnapshotEdge(
                     type=edge["type"],
@@ -85,7 +92,7 @@ async def snapshot_rows(reader: Any, ns: str) -> list[SnapshotRow]:
                     to_id=edge["to_id"],
                     props=_local(edge["props"]),
                 )
-                for edge in edges
+                for edge in by_to.get(to_label, [])
             )
     kinds = [row.kind for row in rows]
     return [*rows, SnapshotEnd(nodes=kinds.count("node"), edges=kinds.count("edge"))]
