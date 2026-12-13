@@ -485,6 +485,31 @@ def test_a_self_copy_preserves_a_variables_known_binding(tmp_path):
     assert resolved(g) == {"CALLS function:m.ts:use function:m.ts:helper scope"}
 
 
+def test_a_default_import_follows_a_re_exported_default(tmp_path):
+    files = {
+        "Button.ts": "export default function Button() {}\nexport class Panel {}\n",
+        "index.ts": 'export { default } from "./Button";\n',
+        "star.ts": 'export * from "./Button";\n',
+        "named.ts": 'export { Panel as default } from "./Button";\n',
+        "local.ts": "function make() {}\nexport { make as default };\n",
+        "use.ts": 'import Button from "./index";\nimport Panel from "./named";\nimport make from "./local";\n'
+        'import Missing from "./star";\n'
+        "export function use() {\n  Button();\n  make();\n  Missing();\n  return new Panel();\n}\n",
+        "enc.py": "def default(value):\n    return value\n",
+        "use.py": "from enc import default\n\n\ndef dump():\n    return default(1)\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("code-default-exports")
+    run(g.code.index(str(tmp_path)))
+    assert {edge for edge in resolved(g) if edge.startswith("C")} == {
+        "CALLS function:use.ts:use function:button.ts:button import",
+        "CALLS function:use.ts:use function:local.ts:make import",
+        "CONSTRUCTS function:use.ts:use class:button.ts:panel import",
+        "CALLS function:use.py:dump function:enc.py:default import",
+    }
+
+
 def test_super_calls_follow_class_bases_and_never_the_interfaces_a_class_implements(tmp_path):
     (tmp_path / "store.ts").write_text(HERITAGE, encoding="utf-8")
     g = fresh_graph("code-members-super")
