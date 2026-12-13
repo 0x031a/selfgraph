@@ -784,7 +784,10 @@ class SQLiteStore(AutoCommitStore):
         if current_only:
             where.append("r.is_current = 1")
         _where_equals("r", equals, where, params)
-        ob = {"id": "r.sid, r.revision", "revision": "r.revision"}.get(order_by) or _order("r", "sid", order_by)
+        # With an endpoint filter, `+r.sid` stops ORDER BY from steering SQLite onto edges_sid, which scans the
+        # whole namespace, and leaves it free to use edges_from or edges_to. The row order is the same.
+        sid = "+r.sid" if any(v is not None for v in (from_id, to_id, from_in, to_in)) else "r.sid"
+        ob = {"id": f"{sid}, r.revision", "revision": "r.revision"}.get(order_by) or _order("r", "sid", order_by)
         sql = f"{_EDGES} FROM {_JOIN} WHERE {' AND '.join(where)} ORDER BY {ob}, r.from_id, r.to_id, r.etype, r.seq"
         rows = await self._rows(f"{sql} LIMIT ? OFFSET ?", [*params, int(limit), int(skip)])
         return [edge_row(r) for r in rows]

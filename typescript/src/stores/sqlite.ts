@@ -716,9 +716,12 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     }
     if (options.current_only) where.push("r.is_current = 1");
     whereEquals("r", options.equals, where, params);
+    // With an endpoint filter, `+r.sid` stops ORDER BY from steering SQLite onto edges_sid, which scans the
+    // whole namespace, and leaves it free to use edges_from or edges_to. The row order is the same.
+    const anchored = [options.from_id, options.to_id, options.from_in, options.to_in].some((v) => v != null);
     const sql =
       `${EDGES} FROM ${JOIN} WHERE ${where.join(" AND ")} ` +
-      "ORDER BY r.sid, r.revision, r.from_id, r.to_id, r.etype, r.seq LIMIT ? OFFSET ?";
+      `ORDER BY ${anchored ? "+r.sid" : "r.sid"}, r.revision, r.from_id, r.to_id, r.etype, r.seq LIMIT ? OFFSET ?`;
     return (await this.read(sql, [...params, options.limit ?? DEFAULT_MATCH_LIMIT, options.skip ?? 0])).map(edgeRow);
   }
 
