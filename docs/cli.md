@@ -2,7 +2,8 @@
 
 Installing the package puts a `selfgraph` command on your path. For TypeScript,
 `npx @hydradb/selfgraph` takes the same flags and commands and prints the same
-JSON. The CLI wraps the same API as the library.
+JSON. The CLI wraps the same API as the library. On a terminal it prints a short
+text summary instead; piped or redirected, it prints JSON ([output](#output)).
 
 Output is UTF-8 on stdout and stderr, even when the locale is not, so a piped
 Windows run prints the same bytes as the TypeScript CLI.
@@ -90,7 +91,7 @@ first command that opens the graph. `version` and `mcp` still start.
 | `--llm-provider` without `--llm-model` | `pass --llm-model` |
 | Unknown LLM provider, or a first-party provider with another provider's prefix (`--llm-provider anthropic --llm-model gemini/x`) | See [errors](errors.md#messages). Python checks the provider only when litellm is installed. |
 | `--schema`, `--instructions`, `--prompts`: missing file, invalid JSON (including `NaN` or `Infinity`), bad schema, or a prompt template without `{text}` | An error before the command runs. The `SELFGRAPH_*` variables are checked the same way. |
-| Unknown store, mode, timeout, concurrency, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_PIN_NAMESPACE`, `SELFGRAPH_ALLOW_REMOTE_CODE`, or `SELFGRAPH_TOOLS` value | An error. |
+| Unknown store, mode, timeout, concurrency, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_PIN_NAMESPACE`, `SELFGRAPH_ALLOW_REMOTE_CODE`, `SELFGRAPH_TOOLS`, or `SELFGRAPH_OUTPUT` value | An error. |
 
 `kuzu`, `ladybug`, and `sqlite` ignore `--auth` and `--database`. Passing either flag prints a warning
 such as `warning: --database is ignored by store kuzu` on stderr. The same
@@ -102,6 +103,31 @@ command runs without it. `drop-namespace` refuses instead, with
 `invalid_setting`, so a misspelt `SELFGRAPH_NAMESPACE` cannot drop `default`.
 Other `SELFGRAPH_*` names, and the key variable named by
 `--llm-api-key-env`, are left alone.
+
+## Output
+
+These flags also go before or after the subcommand.
+
+| Flag | Meaning |
+|------|---------|
+| `--output` | `auto` (default), `json`, or `text`. `auto` prints text when stdout is a terminal and JSON when it is piped or redirected, so scripts get the same JSON as before. Default: `$SELFGRAPH_OUTPUT`, else `auto`; any other value fails with `invalid_setting`. |
+| `--color` | `auto` (default), `always`, or `never`, for text and for the `error[CODE]` prefix of an error on stderr. `auto` colors a terminal, unless `NO_COLOR` is set and not empty or `TERM` is `dumb`; a `FORCE_COLOR` other than `0` colors a pipe or a `dumb` terminal too. The flag also applies to an error in the command line itself, such as a missing argument. |
+| `-q`, `--quiet` | In text mode print only the ids a result holds (the written records, hits, or changed sources), or nothing. In both modes hide the library's progress and warning lines on stderr. Errors still print. |
+| `-v`, `--verbose` | In text mode add the result's warnings, its tiers, and a `took 0.12s` line. `-vv` also prints debug messages on stderr (Python only; TypeScript logs none). |
+
+Text mode summarizes these results, the same way in both CLIs:
+
+| Result | Text |
+|--------|------|
+| `search` | One line per hit: kind, id (the source id for a passage), score to three decimals, and matched terms; then `N hits` and any `reason`. |
+| `upsert` and `insert` | `source ID (VERSION)`, then counts of the entities and relations it created, updated, or left unchanged, preferences and decisions when there are any, and `retired: N relations` when the source lost some. |
+| `sync` and `code commits` | One line per changed source, such as `added notes.md (2 added, 0 kept, 0 retired)`, then a total such as `3 sources: 1 added, 2 unchanged`. |
+| `code index` | One line per changed file, then a total with the file statuses, skipped files, entities, and relations. |
+| `readiness` | `ready:` with the namespace, store, and counts, or `not ready:` with why, then one `lint CODE: COUNT` line per lint issue. |
+| An entity, a relation, or a list or page of them | One line each: `ID  NAME  (TYPE)` or `ID  FROM -[TYPE]-> TO`, then `next cursor: ...` when there is one. |
+
+Any other result, and every result in `json` mode, prints the JSON. Errors print
+the same structured lines on stderr in both modes ([exit codes](#exit-codes)).
 
 ## Commands
 
@@ -610,7 +636,7 @@ code appears by a `hint:` line from
 | Code | Meaning |
 |------|---------|
 | `0` | Success. |
-| `1` | A check that did not pass, after printing its JSON: `readiness` with `"ready": false` (the store is unreachable or the namespace is empty), `check-citations` with `"ok": false`, and `sync` with a `"failed"` source. A runtime failure: a missing id (`get`, `update`, `delete`, `not_found`), a conflict (`already_exists`), a backend or connection error (`query_failed` and the other store codes), or an LLM error (`extraction_failed` and the other LLM codes). A `get` for a missing id prints the error on stderr and nothing on stdout. The library and MCP return `null` instead. |
+| `1` | A check that did not pass, after printing its result: `readiness` with `"ready": false` (the store is unreachable or the namespace is empty), `check-citations` with `"ok": false`, and `sync` with a `"failed"` source. A runtime failure: a missing id (`get`, `update`, `delete`, `not_found`), a conflict (`already_exists`), a backend or connection error (`query_failed` and the other store codes), or an LLM error (`extraction_failed` and the other LLM codes). A `get` for a missing id prints the error on stderr and nothing on stdout. The library and MCP return `null` instead. |
 | `2` | Invalid input or usage, decided by the error code rather than the class: a bad flag or setting (`invalid_argument`, `unknown_key`, `invalid_setting`), a missing schema or a schema violation, a bad cursor, a missing or unreadable file (`insert facts nofile.json`, `--instructions nofile.json`), invalid JSON or `--schema`, `--instructions`, or `--prompts` content, or a malformed prompt template. `invalid_setting` is 2 even when a `StoreError` raises it, such as a `bolt://` URI that the HydraDB driver rejects. |
 | `130` | Interrupted with Ctrl-C. |
 | `141` | The reader of stdout closed early, as with `head`. |

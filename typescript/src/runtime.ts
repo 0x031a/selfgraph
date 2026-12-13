@@ -168,7 +168,14 @@ const FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkor
 const PARAM_REF = new RegExp(`\\$([${PY_WORD_CLASS}]+)`, "gu");
 
 export const SETTING_KEYS = Object.keys(DEFAULT_SETTINGS);
-const ENV_KEYS = [...SETTING_KEYS, "mcp_token", "mcp_allowed_hosts", "maintenance_every", "maintenance_prune"];
+const ENV_KEYS = [
+  ...SETTING_KEYS,
+  "mcp_token",
+  "mcp_allowed_hosts",
+  "maintenance_every",
+  "maintenance_prune",
+  "output",
+];
 const KEY_SETTINGS: Array<keyof GraphSettings> = ["llm_api_key", "llm_api_key_env"];
 
 /**
