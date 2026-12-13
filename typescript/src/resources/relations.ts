@@ -17,7 +17,7 @@ import type {
 } from "../models.js";
 import * as ops from "../ops.js";
 import type { Redactor } from "../redact.js";
-import { type ContradictionMode, canonicalRelationType, relationTypeForms } from "../schema.js";
+import { aliasRefs, type ContradictionMode, canonicalRelationType, relationTypeForms } from "../schema.js";
 import { checkOptions, keysOf, parseTime, requireBool, requireList } from "../validate.js";
 import { PAGE_KEYS, type PageOptions, paginate, parseEvidence, Resource, VERSIONS_KEYS } from "./common.js";
 
@@ -124,10 +124,11 @@ export class Relations extends Resource {
     const warnings: InsertWarning[] = [];
     const rel = await this.graph.write(async (tx, ns) => {
       warnings.length = 0;
+      const [from, to] = await aliasRefs(tx, ns, [fromEntity, toEntity], this.graph.schema);
       const fields = {
-        from_entity: fromEntity,
+        from_entity: from!,
         type: rtype,
-        to_entity: toEntity,
+        to_entity: to!,
         id: options.id,
         properties: options.properties ?? null,
         event_time: eventTime,

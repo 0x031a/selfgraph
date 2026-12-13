@@ -643,8 +643,11 @@ every page; other stores page by id.
 
 A store that cannot list every entity may implement `seed_candidates(ns, terms)`
 (`seedCandidates` in TypeScript). It returns the stored properties of the entities
-whose names hold one of the query words. `retrieve` and `search` then rank only
-those candidates with BM25, instead of reading every entity page.
+whose names hold one of the query words. The words are accent-free, and a word
+the query writes with accents is also sent as written, so a store that matches
+names as stored finds `José` for a query that spells it so. `retrieve` and
+`search` then rank only those candidates with BM25, instead of reading every
+entity page.
 `check_answerable` without `as_of` judges those candidates and the entities within
 `depth` hops of them, and sets `truncated` to true on its report, which leaves
 `truncated` out when it is false.

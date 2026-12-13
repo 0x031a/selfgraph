@@ -9,16 +9,17 @@ import re
 import sqlite3
 import time
 import weakref
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from functools import partial
 from typing import Any
 
+from .._serde import L_ENTITY
 from ..errors import StoreError, TransientError, mask_uri, split_scheme
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult, JsonValue
-from ._cypher import AutoCommitStore, require_keys
+from ._cypher import AutoCommitStore, entity_keys, require_keys
 from ._docrows import docs, edge_row, first_doc, merged_current_edge
 
 __all__ = ["SQLiteStore"]
@@ -35,6 +36,13 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS edges_from ON edges(ns, from_id, etype)",
     "CREATE INDEX IF NOT EXISTS edges_to ON edges(ns, to_id, etype)",
 )
+_KEY_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS entity_keys(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, "
+    "PRIMARY KEY(ns, key, id)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS entity_keys_id ON entity_keys(ns, id)",
+    "CREATE TRIGGER IF NOT EXISTS nodes_drop_keys AFTER DELETE ON nodes "
+    "BEGIN DELETE FROM entity_keys WHERE ns = old.ns AND id = old.id; END",
+)
 _EDGES = "SELECT r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, r.from_id AS fa, r.to_id AS tb, r.etype AS et"
 _NODES = "SELECT n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns"
 _JOIN = "edges r JOIN nodes a ON a.ns = r.ns AND a.id = r.from_id JOIN nodes b ON b.ns = r.ns AND b.id = r.to_id"
@@ -42,7 +50,7 @@ _INDEXED = ("source_id", "target_id")
 _PROPERTY_INDEXES = tuple(
     f"CREATE INDEX IF NOT EXISTS nodes_{key} ON nodes(label, json_extract(doc, '$.{key}'))" for key in _INDEXED
 )
-_SCHEMA_NAMES = frozenset(re.findall(r"EXISTS (\w+)", " ".join((*_SCHEMA, *_PROPERTY_INDEXES))))
+_SCHEMA_NAMES = frozenset(re.findall(r"EXISTS (\w+)", " ".join((*_SCHEMA, *_PROPERTY_INDEXES, *_KEY_SCHEMA))))
 _READONLY = "attempt to write a readonly database"
 _BATCH = 500
 _BUSY_MS = 5000
@@ -175,6 +183,7 @@ class SQLiteStore(AutoCommitStore):
         self._read_only = read_only and path != ":memory:"
         self.path = path if path == ":memory:" else os.path.abspath(path)
         self._indexed: frozenset[str] = frozenset()
+        self._keyed = False
         self._pool()
         _LIVE.add(self)
 
@@ -334,7 +343,7 @@ class SQLiteStore(AutoCommitStore):
         return {r["name"] for r in self._fetch("SELECT name FROM sqlite_master")}
 
     def _ensure_schema(self) -> set[str]:
-        """Create any missing tables and indexes, skipping the property indexes on a read-only file.
+        """Create any missing tables and indexes, skipping optional ones on a read-only file, and key earlier entities.
 
         @return (set[str]): the table and index names, read without the write lock when none is missing.
         """
@@ -344,13 +353,31 @@ class SQLiteStore(AutoCommitStore):
         with self._atomic():
             for stmt in _SCHEMA:
                 self._execute(stmt)
-            for stmt in _PROPERTY_INDEXES:
+            for stmt in (*_PROPERTY_INDEXES, *_KEY_SCHEMA):
                 try:
                     self._execute(stmt)
                 except StoreError as exc:
                     if exc.code != "read_only_store":
                         raise
+            if "entity_keys" not in names and "nodes_drop_keys" in self._schema_names():
+                for ns, id, doc in self._execute(
+                    "SELECT ns, id, doc FROM nodes WHERE label = ?", (L_ENTITY,)
+                ).fetchall():
+                    with suppress(ValueError):
+                        self._write_keys(ns, id, json.loads(doc))
         return self._schema_names()
+
+    def _write_keys(self, ns: str, id: str, props: dict) -> None:
+        """Replace the key rows of one entity, one per lookup key, so entities_matching reads it without a scan.
+
+        @param ns (str): namespace.
+        @param id (str): the entity id.
+        @param props (dict): the encoded entity properties.
+        @return (None): nothing.
+        """
+        self._execute("DELETE FROM entity_keys WHERE ns = ? AND id = ?", (ns, id))
+        rows = [(ns, key, id) for key in sorted(entity_keys(props))]
+        self._sqlite(self._conn.executemany, "INSERT INTO entity_keys(ns, key, id) VALUES (?, ?, ?)", rows)
 
     def _create_schema(self) -> None:
         """Set up the schema, rechecking it between lock attempts so processes opening a new file at once pass."""
@@ -360,6 +387,7 @@ class SQLiteStore(AutoCommitStore):
         finally:
             self._execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
         self._indexed = frozenset(key for key in _INDEXED if f"nodes_{key}" in names)
+        self._keyed = "nodes_drop_keys" in names
 
     async def initialize(self) -> None:
         await self._off(self._create_schema)
@@ -432,6 +460,8 @@ class SQLiteStore(AutoCommitStore):
                         "ON CONFLICT(ns, id) DO UPDATE SET label = excluded.label, doc = excluded.doc",
                         (ns, id, label, _jv(props)),
                     )
+                    if self._keyed and label == L_ENTITY:
+                        self._write_keys(ns, id, props)
 
         await self._off(write)
 
@@ -518,6 +548,26 @@ class SQLiteStore(AutoCommitStore):
         sql = f"{_NODES} FROM {_nodes_from(self._indexed, equals, any_of)} WHERE {' AND '.join(where)}"
         sql += f" ORDER BY {_order('n', 'id', order_by)}, n.id LIMIT ? OFFSET ?"
         return docs(await self._rows(sql, [*params, int(limit), int(skip)]))
+
+    async def entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]:
+        """Read the entities sharing a lookup key with some keys, through the key table instead of a scan.
+
+        @param ns (str): namespace.
+        @param keys (Iterable[str]): the keys, as resolution.lookup_keys derives them.
+        @return (list[dict]): the matching entities' properties, or every entity on a read-only file without the table.
+        """
+        if not self._keyed:
+            return docs(await self._rows(f"{_NODES} FROM nodes n WHERE n.ns = ? AND n.label = ?", (ns, L_ENTITY)))
+        keys = sorted(set(keys))
+        found: dict[str, dict] = {}
+        for i in range(0, len(keys), _BATCH):
+            batch = keys[i : i + _BATCH]
+            sql = (
+                f"{_NODES} FROM nodes n WHERE n.ns = ? AND n.label = ? AND n.id IN "
+                f"(SELECT k.id FROM entity_keys k WHERE k.ns = ? AND k.key IN ({_marks(batch)}))"
+            )
+            found.update((d["id"], d) for d in docs(await self._rows(sql, [ns, L_ENTITY, ns, *batch])))
+        return list(found.values())
 
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace.

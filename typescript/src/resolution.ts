@@ -51,7 +51,7 @@ import {
 } from "./models.js";
 import * as ops from "./ops.js";
 import type { EdgeRow, EdgeWrite, GraphPrimitives, LLMClient, Props } from "./protocols.js";
-import { fold, nameTokens } from "./retrieval.js";
+import { fold, nameTokens, plain } from "./retrieval.js";
 import { canonicalEntityType, entityIndex, lineage, type ParsedSchema, requireMode } from "./schema.js";
 import { decodeEntity, decodeEvidence } from "./serde.js";
 import { clamp, type Level } from "./tiers.js";
@@ -369,6 +369,26 @@ export function matchKeys(name: string, aliases: readonly string[], externalIds:
   return new Set([...forms, ...Object.entries(externalIds).map(([k, v]) => `xid:${dumps([k, v])}`)]);
 }
 
+/**
+ * The keys a store indexes an entity under: its match keys, and its accent-free forms and id name for lookups.
+ *
+ * @param eid (string): the entity id.
+ * @param name (string): the name.
+ * @param aliases (readonly string[]): the aliases.
+ * @param externalIds (Record<string, string>): the external ids.
+ * @return (Set<string>): the keys.
+ */
+export function lookupKeys(
+  eid: string,
+  name: string,
+  aliases: readonly string[],
+  externalIds: Record<string, string>,
+): Set<string> {
+  const at = eid.indexOf(":");
+  const forms = [...formsOf(name, aliases), ...formsOf(name, aliases, false), at < 0 ? "" : eid.slice(at + 1)];
+  return new Set([...matchKeys(name, aliases, externalIds), ...forms.map((f) => `plain:${plain(f)}`)]);
+}
+
 const noMatch = (): ResolutionDecision => ({ target_id: null, confidence: 0, reason: "no_match" });
 
 /**
@@ -543,22 +563,41 @@ function question(candidate: ParsedEntityInput, ent: Entity): string {
 }
 
 /**
- * Score one entity as a match for a looked up name, by the default resolver's alias and similarity signals.
+ * Score one entity as a match for a looked up name, by the default resolver's id, alias and similarity signals.
  *
  * @param name (string): the cleaned name looked up.
  * @param form (string): its folded form.
+ * @param bare (string): its folded form without accents.
  * @param ent (Entity): the stored entity.
  * @param fuzzy (boolean): also score similar names, as a fuzzy merge would.
  * @return (EntityMatch | null): the match, or null when nothing does.
  */
-function lookupMatch(name: string, form: string, ent: Entity, fuzzy: boolean): EntityMatch | null {
-  if (folded(ent.name) === form) return { entity: ent, score: 1, matched: "name" };
-  if (formsOf(ent.name, ent.aliases, false).has(form)) return { entity: ent, score: 1, matched: "alias" };
+function lookupMatch(name: string, form: string, bare: string, ent: Entity, fuzzy: boolean): EntityMatch | null {
+  const forms = formsOf(ent.name, ent.aliases, false);
+  const eid = ids.entityId(ent.type, name);
+  if (folded(ent.name) === form || eid === ent.id) return { entity: ent, score: 1, matched: "name" };
+  if (forms.has(form)) return { entity: ent, score: 1, matched: "alias" };
+  if (plain(ent.name) === bare || plain(eid) === plain(ent.id)) {
+    return { entity: ent, score: ALIAS_CONFIDENCE, matched: "name" };
+  }
+  if ([...forms].some((f) => plain(f) === bare)) return { entity: ent, score: ALIAS_CONFIDENCE, matched: "alias" };
   if (fuzzy && !distinctNames(name, ent.name)) {
     const score = nameSimilarity(name, ent.name);
     if (score >= DEFAULT_THRESHOLD) return { entity: ent, score, matched: "similarity" };
   }
   return null;
+}
+
+/**
+ * The index keys a name lookup reads: the folded and accent-free name, and the id names it derives.
+ *
+ * @param name (string): the cleaned name looked up.
+ * @param type (string | null): the schema type it derives ids under, or null for the plain and organisation rules.
+ * @return (string[]): the keys.
+ */
+function lookupIndex(name: string, type: string | null): string[] {
+  const slugs = (type === null ? ["", "company"] : [type]).map((t) => ids.canonicalName(t, name));
+  return [...new Set([`form:${fold(name)}`, ...[name, ...slugs].map((s) => `plain:${plain(s)}`)])].sort(comparePy);
 }
 
 /**
@@ -584,9 +623,13 @@ export async function findEntities(
 ): Promise<EntityMatch[]> {
   const external = args.external_id ?? null;
   const form = name === null ? "" : fold(name);
-  const index = external === null ? `form:${form}` : `xid:${dumps(external)}`;
+  const bare = name === null ? "" : plain(name);
+  const index =
+    external === null
+      ? lookupIndex(name!, args.type === null ? null : (args.canonical?.(args.type) ?? args.type))
+      : [`xid:${dumps(external)}`];
   const score = (ent: Entity): EntityMatch | null => {
-    if (external === null) return lookupMatch(name!, form, ent, args.fuzzy);
+    if (external === null) return lookupMatch(name!, form, bare, ent, args.fuzzy);
     const [system, value] = external;
     return Object.hasOwn(ent.external_ids, system) && ent.external_ids[system] === value
       ? { entity: ent, score: 1, matched: "external_id" }
@@ -596,7 +639,7 @@ export async function findEntities(
   const wanted = args.type === null ? null : key(args.type);
   async function* candidates(): AsyncGenerator<Props[]> {
     if (runner.entitiesMatching && !args.fuzzy) {
-      yield await runner.entitiesMatching(ns, [index]);
+      yield await runner.entitiesMatching(ns, index);
       return;
     }
     yield* ops.scanNodes(runner, ns, L_ENTITY);

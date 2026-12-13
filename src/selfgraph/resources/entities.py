@@ -24,7 +24,7 @@ from ..models import (
     _NoOptions,
     check_options,
 )
-from ..schema import canonical_entity_ref, canonical_entity_type
+from ..schema import alias_refs, canonical_entity_ref, canonical_entity_type
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
 
 __all__ = ["Entities"]
@@ -88,9 +88,10 @@ class Entities(Resource):
         )
 
     async def get(self, id: str, **options: Unpack[_NoOptions]) -> Entity | None:
-        """Look up an entity by its id. Return None if the entity is absent."""
+        """Look up an entity by its id, a schema type alias prefix read as the type's name. Return None if absent."""
         check_options("entities.get", options, [])
-        return await _ops.get_entity(await self._c._reader(), self._c.namespace, id)
+        reader, ns = await self._c._reader(), self._c.namespace
+        return await _ops.get_entity(reader, ns, (await alias_refs(reader, ns, [id], self._c.schema))[0])
 
     async def list(
         self,
@@ -164,7 +165,7 @@ class Entities(Resource):
         or external id.
 
         Args:
-            name: the name or alias, matched ignoring letter case; give this or external_id.
+            name: the name or alias, matched ignoring case, then accents, or by its id; give this or external_id.
             external_id: one {system: id} pair, matched exactly.
             type: keep only this type, ignoring letter case; with a schema, an alias matches its type.
             fuzzy: also return names whose similarity reaches the default resolver threshold.

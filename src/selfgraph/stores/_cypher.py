@@ -29,7 +29,7 @@ from ..errors import (
 )
 from ..ids import quote_label, quote_reltype, require_identifier
 from ..models import CypherResult, JsonValue, check_options
-from ..resolution import match_keys
+from ..resolution import lookup_keys
 
 CONNECT_TIMEOUT = 10.0
 READ_TIMEOUT = 30.0
@@ -336,13 +336,13 @@ def entity_keys(props: Mapping[str, Any]) -> frozenset[str]:
     """The match keys of a stored entity, none for a document that is not a readable entity.
 
     @param props (Mapping[str, Any]): the encoded entity properties.
-    @return (frozenset[str]): its keys, as resolution.match_keys derives them.
+    @return (frozenset[str]): its keys, as resolution.lookup_keys derives them.
     """
     try:
         ent = decode_entity(dict(props))
     except Exception:  # noqa: BLE001
         return frozenset()
-    return match_keys(ent.name, ent.aliases, ent.external_ids)
+    return lookup_keys(ent.id, ent.name, ent.aliases, ent.external_ids)
 
 
 def _with_keys(label: str, props: dict) -> dict:
@@ -784,7 +784,7 @@ class CypherPrimitives(CypherRunner):
         """Read the entities sharing a match key with some keys, and any entity stored without _keys.
 
         @param ns (str): namespace.
-        @param keys (Iterable[str]): the match keys, as resolution.match_keys derives them.
+        @param keys (Iterable[str]): the match keys, as resolution.lookup_keys derives them.
         @return (list[dict]): the matching entities' properties.
         """
         project = " RETURN properties(n) AS n" if self._node_page_maps else " RETURN n"

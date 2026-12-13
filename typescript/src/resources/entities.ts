@@ -15,7 +15,7 @@ import type {
 } from "../models.js";
 import * as ops from "../ops.js";
 import { findEntities, listMerges, mergeEntities, unmerge } from "../resolution.js";
-import { canonicalEntityRef, canonicalEntityType } from "../schema.js";
+import { aliasRefs, canonicalEntityRef, canonicalEntityType } from "../schema.js";
 import {
   checkOptions,
   keysOf,
@@ -83,8 +83,13 @@ export class Entities extends Resource {
     );
   }
 
+  /**
+   * Look up an entity by its id, a schema type alias prefix read as the type's name. Return null if absent.
+   */
   async get(id: string): Promise<Entity | null> {
-    return this.graph.read((store, ns) => ops.getEntity(store, ns, id));
+    return this.graph.read(async (store, ns) =>
+      ops.getEntity(store, ns, (await aliasRefs(store, ns, [id], this.graph.schema))[0]!),
+    );
   }
 
   /**
@@ -122,7 +127,7 @@ export class Entities extends Resource {
    * Look up the entities a name or an external id could mean, by the rules entity resolution merges with.
    * See also graph.search for ranked relevance across entities and passages; this resolves identity by name, alias, or external id.
    *
-   * @param name (string | null): the name or alias, matched ignoring letter case; null to look up options.external_id.
+   * @param name (string | null): the name or alias, matched ignoring letter case, then accents, or by the id it derives; null to look up options.external_id.
    * @param options (EntityFindOptions): external_id, one {system: id} pair matched exactly in place of a name; the type to keep, which ignores letter case and, with a schema, matches an alias's type; fuzzy, to also return names whose similarity reaches the default resolver threshold; the most matches to return, default 10.
    * @return (EntityMatch[]): each entity with its score and whether its name, an alias, a similar name, or the external id matched; highest score first, then by id. An entity only removed or replaced sources state, with no current relation, is left out.
    */

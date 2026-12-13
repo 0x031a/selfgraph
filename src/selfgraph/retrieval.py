@@ -337,6 +337,15 @@ def _short_tokens(text: str) -> set[str]:
     return {t for t in _word_runs(_CLITIC.sub("", _plain(text))) if len(t) == 1}
 
 
+def _accented_runs(text: str) -> set[str]:
+    """The content runs of a text that carry accents, as written but casefolded, for stores that match names as stored.
+
+    @param text (str): the text to tokenize.
+    @return (set[str]): the distinct runs whose accent-free form differs.
+    """
+    return {t for t in _runs(_fold(text)) if _plain(t) != t}
+
+
 def _code_words(text: str) -> str:
     """Append the parts of each camelCase or PascalCase word, so chargeCard also matches charge card.
 
@@ -679,6 +688,7 @@ async def _scan_seeds(
     as_of: AsOf | None,
     valid: list[Preference] | None,
     keep: Callable[[Entity], bool] | None = None,
+    accented: set[str] | frozenset[str] = frozenset(),
 ) -> list[tuple[Entity, float]]:
     """Rank every entity as a seed, as _select_seeds does, streaming id-ordered pages.
 
@@ -690,6 +700,7 @@ async def _scan_seeds(
     @param as_of (AsOf | None): score only the entities visible at this time, or None for all.
     @param valid (list[Preference] | None): the preference versions valid at as_of.
     @param keep (Callable[[Entity], bool] | None): score only the entities it accepts, or None for all.
+    @param accented (set[str] | frozenset[str]): the query's accented runs as written, also sent to seed_candidates.
     @return (list[tuple[Entity, float]]): seed entities with their scores, best first.
     """
     entries = None if as_of is not None else await _seed_index(graph, ns)
@@ -702,7 +713,7 @@ async def _scan_seeds(
     first_docs: list[tuple[str, list[str]]] | None = None
     pages_read = 0
     query_stems: set[str] | None = None
-    terms = query_tokens | exact
+    terms = query_tokens | exact | accented
     async for page in _entity_pages(graph, ns, as_of, valid, keep, terms):
         stats, docs = _seed_corpus(page, query_tokens, stats, retain=kept is not None)
         pages_read += 1
@@ -908,7 +919,9 @@ async def _embedding_seeds(
     model = getattr(embedder, "model", None)
     model = model if isinstance(model, str) else None
     best: list[tuple[Entity, float]] = []
-    async for page in _entity_pages(graph, ns, as_of, valid, keep, _tokens(query) | _short_tokens(query)):
+    async for page in _entity_pages(
+        graph, ns, as_of, valid, keep, _tokens(query) | _short_tokens(query) | _accented_runs(query)
+    ):
         texts = {e.id: _entity_text(e) for e in page}
         keys = {eid: embedding_key(model, text) for eid, text in texts.items()}
         found = {e.id: cache[(ns, e.id)][1] for e in page if cache.get((ns, e.id), ("", []))[0] == keys[e.id]}
@@ -973,7 +986,11 @@ async def _seed(
     tokens, exact, tier = _tokens(_code_words(query) if code else query), _short_tokens(query), "bm25"
     if seeds != "bm25" and graph.schema is not None:
         tokens, tier = expand_tokens(tokens, graph.schema, _tokens), "synonyms"
-    scored = await _scan_seeds(graph, ns, tokens, k, exact, as_of, valid, keep) if tokens or exact else []
+    scored = (
+        await _scan_seeds(graph, ns, tokens, k, exact, as_of, valid, keep, _accented_runs(query))
+        if tokens or exact
+        else []
+    )
     if seeds == "embeddings" and graph._embedder is not None:
         scored = _fuse([scored, await _embedding_seeds(graph, ns, query, k, as_of, valid, keep)], k)
         tier = "embeddings"
