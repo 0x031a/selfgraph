@@ -391,6 +391,21 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("stamps real time in a graph opened after time was frozen in the future", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2090-01-01T00:00:00Z") });
+    try {
+      await open().entities.create("Ann", "Person");
+    } finally {
+      vi.useRealTimers();
+    }
+    const g = open();
+    await g.entities.create("Bob", "Person");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const known = new Date();
+    expect((await g.entities.get("person:bob"))?.created_at.getTime()).toBeLessThanOrEqual(known.getTime());
+    expect((await g.retrieve("Bob", { known_at: known })).seeds.map((s) => s.id)).toEqual(["person:bob"]);
+  });
+
   it.each([499, 500, 501, 505, 1005])("pages every revision of one relation with %i revisions", async (count) => {
     const g = open();
     await g.entities.create("A", "T");
