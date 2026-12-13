@@ -426,6 +426,11 @@ WARNING_HINTS: dict[str, str] = {
         "same settings everywhere: pin `extraction` on every host, to `regex` when Python and TypeScript share it, "
         "since spaCy runs only in Python. After a change you made on purpose, this shows once."
     ),
+    "source_unchanged": (
+        "`insert.text` made no extraction and no writes, because a current, complete version of its `source_id` "
+        "already holds this exact text, with the same `event_time` and metadata, extracted with the same extraction "
+        "settings. Pass `force` to extract it again."
+    ),
     "grammar_missing": (
         "`code.index` parsed no file, because no grammar is installed for the languages of the files it found. "
         'Install them with `pip install "selfgraph[code]"` in Python, or `web-tree-sitter` and the grammar packages '

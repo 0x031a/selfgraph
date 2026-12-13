@@ -958,3 +958,13 @@ def test_namespace_selection_is_scoped_to_each_client(monkeypatch):
         assert srv._graph.namespace == "default"
 
     run(exercise())
+
+
+@needs_mcp
+def test_issue_1296_insert_text_skips_a_source_that_already_holds_the_text_unless_forced(server):
+    args = {"text": "Acme Corp hired Jane Doe.", "source_id": "note"}
+    assert run(server.call_tool("insert_text", args)).structured_content["counts"]["relations"]
+    again = run(server.call_tool("insert_text", args)).structured_content
+    assert again["counts"]["relations"] == 0 and [w["code"] for w in again["warnings"]] == ["source_unchanged"]
+    forced = run(server.call_tool("insert_text", {**args, "force": True})).structured_content
+    assert forced["counts"]["relations"]

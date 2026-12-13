@@ -1072,3 +1072,12 @@ def test_evidence_commands_and_parity_flags(capsys, tmp_path):
 def test_cli_rejects_proto_keys(capsys, tmp_path, flags):
     assert kuzu_main(tmp_path, "entity", "create", "--name", "Proto", "--type", "Person", *flags) == 2
     assert "property and external id keys cannot be '__proto__'" in capsys.readouterr().err
+
+
+def test_issue_1296_insert_text_skips_a_source_that_already_holds_the_text_unless_forced(capsys):
+    g = new_graph()
+    args = ["insert", "text", "Acme Corp hired Jane Doe.", "--source-id", "note"]
+    assert cli(g, args, capsys)["relations"]
+    again = cli(g, args, capsys)
+    assert again["relations"] == [] and [w["code"] for w in again["warnings"]] == ["source_unchanged"]
+    assert cli(g, [*args, "--force"], capsys)["relations"]

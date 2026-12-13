@@ -283,6 +283,16 @@ it("insert_text cuts the source diff and counts it", async () => {
   expect([replaced.source_diff!.retired.length, replaced.truncated]).toEqual([DEFAULT_PAGE_LIMIT, true]);
 });
 
+it("1296 insert_text skips a source that already holds the text unless forced", async () => {
+  await configure({ namespace: uniqueNs("mcp_insert_same") });
+  const args = { text: "Acme Corp hired Jane Doe.", source_id: "note" };
+  expect((await mcpOk<InsertReply>("insert_text", args)).counts.relations).toBeGreaterThan(0);
+  const again = await mcpOk<InsertReply>("insert_text", args);
+  expect([again.counts.relations, again.warnings.map((w) => w.code)]).toEqual([0, ["source_unchanged"]]);
+  const forced = await mcpOk<InsertReply>("insert_text", { ...args, force: true });
+  expect(forced.counts.relations).toBeGreaterThan(0);
+});
+
 it("insert reply keeps one warning of each code", () => {
   const page = DEFAULT_PAGE_LIMIT;
   const warnings = [
@@ -477,7 +487,7 @@ describe("MCP tools over Kuzu", () => {
     await configure();
     const keys = (name: string) => Object.keys(mcpTool(name).input).sort();
     expect(keys("insert_text")).toEqual(
-      "chunking contradiction event_time facts full_result instructions metadata prompts replace_source resolver schema schema_mode source_id text".split(
+      "chunking contradiction event_time facts force full_result instructions metadata prompts replace_source resolver schema schema_mode source_id text".split(
         " ",
       ),
     );

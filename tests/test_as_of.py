@@ -426,7 +426,7 @@ def test_known_at_quotes_an_entity_passage_once_its_evidence_was_recorded_and_a_
     run(g.insert.text("Ann met Bob.", source_id="note"))
     learned = instant()
     names.names = ["Ann", "Bob"]
-    run(g.insert.text("Ann met Bob.", source_id="note"))
+    run(g.insert.text("Ann met Bob.", source_id="note", force=True))
     assert "Ann met Bob." in run(g.retrieve(entity_ids=[bob])).context
     assert "Ann met Bob." not in run(g.retrieve(entity_ids=[bob], known_at=learned)).context
     assert "Ann met Bob." in run(g.retrieve("Bob", known_at=learned)).context

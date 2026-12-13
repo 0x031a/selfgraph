@@ -755,6 +755,15 @@ One warning covers the whole sync. The message counts the sources and names the
 tier this sync runs, and the tier they were last extracted with when it was
 `regex`, `spacy`, or `custom` under the same chunking.
 
+#### `source_unchanged`
+
+`insert.text` made no extraction and no writes, because a current, complete
+version of its `source_id` already holds this exact text, with the same
+`event_time` and metadata, extracted with the same extraction settings. Pass
+`force` to extract it again.
+
+The message names the source and the stored version id.
+
 #### `grammar_missing`
 
 `code.index` parsed no file, because no grammar is installed for the languages of

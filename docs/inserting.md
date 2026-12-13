@@ -35,6 +35,7 @@ result = await graph.insert.text(
 | `replace_source` | The text is the new content of `source_id`. See [Replacing a source](#replacing-a-source). |
 | `chunking` | `"tokens"` (default) or `"markdown"`. See [Chunking](#chunking). |
 | `redact` | Masks secrets and `<private>` blocks first. See [Redacting secrets](#redacting-secrets). |
+| `force` | Extracts the text again even when `source_id` already holds it. See [Inserting the same text again](#inserting-the-same-text-again). |
 
 Empty or whitespace-only text raises `ValidationError` before any LLM call.
 
@@ -55,6 +56,27 @@ Which extractor runs depends on what you configure:
 `extraction=` on the graph pins the choice: `"regex"` or `"spacy"` keeps the LLM
 out of extraction even when `llm=` is set, and `"llm"` requires one. The result's
 `tiers["extraction"]` names the engine that ran. See [tiers](tiers.md).
+
+### Inserting the same text again
+
+A retry, or a script that saves the same note twice, costs nothing. When a
+current version of `source_id` already holds exactly this text (line endings
+and a leading BOM aside, after [redaction](#redacting-secrets)), is complete,
+was stored with the same `event_time` and `metadata` (a date and its ISO text
+are the same time, and key order does not matter), and was extracted with the
+same extraction settings (extractor, model, prompts, instructions, schema, and
+chunking), `insert.text` makes no extraction and no writes. The result names
+that `source_version`, lists no facts, and carries a
+[`source_unchanged`](errors.md#source_unchanged) warning. With
+`replace_source`, the version must be the source's only current one, as in
+[`insert.sync`](#keeping-a-folder-in-sync), and `source_diff` lists every
+current relation of the source as kept. Pass `force=True` to extract it
+again: what the new extraction yields is added next to what the version already
+holds. A new `event_time` or `metadata` extracts the text again, so the new
+facts carry that event time and a custom extractor sees that metadata. The
+version keeps the `event_time` and metadata it was first stored with, so later
+inserts with the new values extract again too. Text given with `facts` is always
+written.
 
 ### Replacing a source
 
