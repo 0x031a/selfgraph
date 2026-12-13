@@ -3,12 +3,12 @@
 Use the [Python quickstart](../quickstart.md) or
 [TypeScript quickstart](../../typescript/README.md#quickstart) to build and
 query your first graph.
-These chapters use structured facts and an embedded Kuzu store. Each file
+These chapters use structured facts and the embedded SQLite store. Each file
 builds a fresh graph in memory and runs without a server or an LLM.
 
 Run the examples from the repository root. For Python, install the checkout
-with `pip install -e ".[kuzu]"`. For TypeScript, run `npm ci` and
-`npm run build` in `typescript/` first.
+with `pip install -e .`; SQLite needs no extra. For TypeScript, use Node 22.13
+or newer and run `npm ci` and `npm run build` in `typescript/` first.
 
 ## Read facts at a point in time
 

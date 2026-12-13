@@ -83,6 +83,19 @@ def test_examples_readme_lists_every_example():
     assert sorted(f.name for f in files if f"`{f.name}`" not in readme) == []
 
 
+def test_examples_tutorial_and_skill_use_a_store_that_needs_no_extra():
+    files = [
+        ROOT / "docs/tutorial/index.md",
+        ROOT / "skill/SKILL.md",
+        *(ROOT / "examples").glob("*.py"),
+        *(ROOT / "skill/examples").glob("*.py"),
+    ]
+    uses = [
+        f.relative_to(ROOT).as_posix() for f in files if re.search(r"KuzuStore|\[kuzu\]", f.read_text(encoding="utf-8"))
+    ]
+    assert uses == []
+
+
 def anchors(text):
     """List the anchors GitHub derives from the headings of a Markdown page.
 

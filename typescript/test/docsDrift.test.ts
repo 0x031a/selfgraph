@@ -129,6 +129,16 @@ it("lists every example in the examples README", () => {
   expect(files.filter((f) => !readme.includes(`\`${f}\``)).sort()).toEqual([]);
 });
 
+it("keeps the examples, tutorial and skill on a store that needs no extra package", () => {
+  const files = [
+    "docs/tutorial/index.md",
+    "skill/SKILL.md",
+    "skill/typescript/SKILL.md",
+    ...readdirSync(new URL("../examples", import.meta.url)).map((f) => `typescript/examples/${f}`),
+  ];
+  expect(files.filter((file) => /KuzuStore|\[kuzu\]/.test(read(file)))).toEqual([]);
+});
+
 /**
  * List relative links whose page is missing or whose anchor names no heading of it.
  *
