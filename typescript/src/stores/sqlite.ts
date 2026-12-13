@@ -40,6 +40,7 @@ const INDEXED = ["source_id", "target_id"];
 const PROPERTY_INDEXES = INDEXED.map(
   (key) => `CREATE INDEX IF NOT EXISTS nodes_${key} ON nodes(label, json_extract(doc, '$.${key}'))`,
 );
+const SCHEMA_NAMES = Array.from([...SCHEMA, ...PROPERTY_INDEXES].join(" ").matchAll(/EXISTS (\w+)/g), (m) => m[1]);
 const READONLY = "attempt to write a readonly database";
 const BATCH = 500;
 const BUSY_MS = 5000;
@@ -119,6 +120,24 @@ function nodesFrom(
   return key === undefined ? "nodes n" : `nodes n INDEXED BY nodes_${key}`;
 }
 
+/**
+ * Run a call, retrying it after a short random pause while the file is locked, until BUSY_MS runs out.
+ *
+ * @param call (() => T): the work, which may raise a locked error at once instead of waiting.
+ * @return (T): its result.
+ */
+function whileLocked<T>(call: () => T): T {
+  const deadline = Date.now() + BUSY_MS;
+  for (;;) {
+    try {
+      return call();
+    } catch (exc) {
+      if (!errorMessage(exc).includes("database is locked") || Date.now() >= deadline) throw exc;
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1 + Math.random() * 19);
+  }
+}
+
 const WRITE_QUEUES = new Map<string, object>();
 
 export interface SQLiteStoreOptions {
@@ -156,7 +175,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       if (this.path !== ":memory:" && !readOnly) mkdirSync(dirname(this.path), { recursive: true });
       this.db = new sqlite.DatabaseSync(this.path, { readOnly });
       this.db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`);
-      if (this.path !== ":memory:" && !readOnly) this.db.exec("PRAGMA journal_mode = WAL");
+      if (this.path !== ":memory:" && !readOnly) whileLocked(() => this.db.exec("PRAGMA journal_mode = WAL"));
       this.db.exec("PRAGMA busy_timeout = 0");
     } catch (exc) {
       throw new StoreError(`could not open SQLite database ${pyRepr(this.path)}`, {
@@ -195,6 +214,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     try {
       return call();
     } catch (exc) {
+      if (exc instanceof StoreError) throw exc;
       const message = errorMessage(exc);
       if (message.includes("database is locked")) {
         throw new TransientError(`SQLite database ${pyRepr(this.path)} is locked by another writer`, {
@@ -301,11 +321,20 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     return super.transaction(() => this.atomic(() => fn(this)));
   }
 
+  private schemaNames(): Set<unknown> {
+    return new Set(this.rows("SELECT name FROM sqlite_master").map((r) => r.name));
+  }
+
   /**
-   * Create the tables and indexes, skipping the property indexes on a read-only file, and note which exist.
+   * Create any missing tables and indexes, skipping the property indexes on a read-only file.
+   *
+   * @return (Set<unknown>): the table and index names, read without the write lock when none is missing.
    */
-  async initialize(): Promise<void> {
-    await this.atomic(() => {
+  private ensureSchema(): Set<unknown> {
+    const names = this.schemaNames();
+    if (SCHEMA_NAMES.every((name) => names.has(name))) return names;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
       for (const stmt of SCHEMA) this.write(stmt);
       for (const stmt of PROPERTY_INDEXES) {
         try {
@@ -314,8 +343,19 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
           if (!(exc instanceof StoreError && exc.code === "read_only_store")) throw exc;
         }
       }
-    });
-    const names = new Set(this.rows("SELECT name FROM sqlite_master WHERE type = 'index'").map((r) => r.name));
+      this.db.exec("COMMIT");
+    } catch (exc) {
+      this.db.exec("ROLLBACK");
+      throw exc;
+    }
+    return this.schemaNames();
+  }
+
+  /**
+   * Set up the schema, rechecking it between lock attempts so processes opening a new file at once pass.
+   */
+  async initialize(): Promise<void> {
+    const names = await this.retry(() => this.ensureSchema());
     this.indexed = new Set(INDEXED.filter((key) => names.has(`nodes_${key}`)));
   }
 

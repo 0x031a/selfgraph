@@ -1,10 +1,13 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
 import { KuzuStore, type LLMClient, SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
 import { storePackage } from "../src/install.js";
+import { sleep } from "../src/internal/time.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath } from "../src/runtime.js";
 import { LocalHydraDBStore } from "../src/stores/localHydradb.js";
 import { tempDir } from "./helpers.js";
@@ -16,6 +19,42 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+const SQL_PROCESS = `
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+const { createInterface } = await import("node:readline");
+const db = new DatabaseSync(process.argv[1]);
+for await (const line of createInterface({ input: process.stdin })) {
+  db.exec(line);
+  console.log("ok");
+}
+`;
+
+/**
+ * Open a SQLite file in another process that runs each statement it is sent, as another writer would.
+ *
+ * @param path (string): the database file.
+ * @return ({ sql, end }): sql runs statements there one at a time, end closes that process.
+ */
+function otherProcess(path: string) {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", SQL_PROCESS, path], {
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  return {
+    async sql(...statements: string[]): Promise<void> {
+      for (const statement of statements) {
+        child.stdin.write(`${statement}\n`);
+        expect((await lines.next()).value).toBe("ok");
+      }
+    },
+    async end(): Promise<void> {
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.stdin.end();
+      await exited;
+    },
+  };
+}
 
 it("raises missing_package on a Node older than 22.13", () => {
   vi.stubGlobal("process", { ...process, versions: { ...process.versions, node: "22.12.0" } });
@@ -457,6 +496,43 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     expect(await writes).toEqual([undefined, 0]);
     expect(await store.getNode("ns", "Entity", "x:y")).toMatchObject({ id: "x:y" });
     await store.close();
+  });
+
+  it("opens and reads while another process writes", async () => {
+    const path = join(dir, "other-writer.sqlite");
+    const g = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+    await g.insert.facts({ entities: [{ type: "Person", name: "Ann" }] });
+    await g.close();
+    const other = otherProcess(path);
+    await other.sql("BEGIN IMMEDIATE");
+    const started = Date.now();
+    const again = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+    expect((await again.entities.list()).items.map((e) => e.name)).toEqual(["Ann"]);
+    expect(Date.now() - started).toBeLessThan(2000);
+    await again.close();
+    await other.end();
+  });
+
+  it("opens a new file while another process creates it and keeps writing", async () => {
+    const scratch = new SQLiteStore(join(dir, "schema.sqlite"));
+    await scratch.initialize();
+    await scratch.close();
+    const reader = new sqlite!.DatabaseSync(join(dir, "schema.sqlite"));
+    const schema = reader
+      .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")
+      .all()
+      .map((row) => String(row.sql));
+    reader.close();
+    const path = join(dir, "created.sqlite");
+    const other = otherProcess(path);
+    await other.sql("PRAGMA journal_mode = WAL", "BEGIN IMMEDIATE");
+    const g = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+    const listed = g.entities.list();
+    await sleep(300);
+    await other.sql(...schema, "COMMIT", "BEGIN IMMEDIATE");
+    expect((await listed).items).toEqual([]);
+    await g.close();
+    await other.end();
   });
 
   it("raises a retryable write_conflict once the wait for a writer runs out", async () => {
