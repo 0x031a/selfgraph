@@ -57,6 +57,7 @@ const toml = (args: string[]) =>
 const TOML = toml(SERVER_ARGS);
 const entry = { command: SERVER_COMMAND, args: SERVER_ARGS };
 const kuzuEntry = { command: SERVER_COMMAND, args: KUZU_ARGS };
+const startLocal = { SELFGRAPH_START_LOCAL: "1" };
 
 /**
  * List every file and folder under a folder, relative to it, with forward slashes.
@@ -245,6 +246,29 @@ for (const [agent, rel] of [
     expect(install(where, [agent!, "--store", "sqlite", "--uri", "graph.sqlite"]).code).toBe(0);
     expect(install(where, [agent!, "--store", "sqlite", "--namespace", "second"]).code).toBe(0);
     expect(readFileSync(path, "utf8")).toContain("graph.sqlite");
+  });
+}
+
+for (const [agent, rel] of [
+  ["claude", ".mcp.json"],
+  ["codex", ".codex/config.toml"],
+]) {
+  it(`lets the ${agent} server start the local node unless the entry says otherwise`, () => {
+    const where = dirs();
+    const path = join(where.project, rel!);
+    const written = () =>
+      entryEnv(readFileSync(path, "utf8"), agent === "codex" ? null : "mcpServers").SELFGRAPH_START_LOCAL;
+    expect(install(where, [agent!]).code).toBe(0);
+    expect(written()).toBe("1");
+    expect(install(where, [agent!, "--store", "sqlite"]).code).toBe(0);
+    expect(written()).toBeUndefined();
+    expect(install(where, [agent!, "--store", "hydradb"]).code).toBe(0);
+    expect(written()).toBe("1");
+    writeFileSync(path, readFileSync(path, "utf8").replaceAll('"1"', '"0"'));
+    expect(install(where, [agent!]).out[0]).toBe(`${agent}: unchanged ${rel}`);
+    expect(written()).toBe("0");
+    expect(install(where, [agent!, "--store", "kuzu", "--uri", "graph.kuzu"]).code).toBe(0);
+    expect(written()).toBeUndefined();
   });
 }
 
@@ -647,7 +671,12 @@ describe("selfgraph install", () => {
     expect(SERVER_ARGS).toContain(`@hydradb/selfgraph@${version}`);
     expect(SERVER_ARGS).toContain("@modelcontextprotocol/sdk@1");
     expect(install(where, ["claude"]).code).toBe(0);
-    expect(server()).toEqual({ ...entry, type: "stdio", args: [...SERVER_ARGS, "--tools", "write", "--read-only"] });
+    expect(server()).toEqual({
+      ...entry,
+      type: "stdio",
+      args: [...SERVER_ARGS, "--tools", "write", "--read-only"],
+      env: { V: "x", ...startLocal },
+    });
     const memory = join(where.project, ".claude/skills/selfgraph/references/memory.md");
     expect(readFileSync(memory, "utf8")).toBe(READ_ONLY_MEMORY);
     expect(install(where, ["claude", "--tools", "Admin"]).code).toBe(0);
@@ -740,7 +769,7 @@ describe("selfgraph install", () => {
     );
     expect(install(where, ["codex"]).code).toBe(0);
     expect(readFileSync(path, "utf8")).toMatch(
-      /\ncwd = "\/srv\/team"\n# enabled = false\n\n\[mcp_servers\.selfgraph\.env\]\nSELFGRAPH_READ_ONLY = "1"\n$/,
+      /\ncwd = "\/srv\/team"\n# enabled = false\n\n\[mcp_servers\.selfgraph\.env\]\nSELFGRAPH_READ_ONLY = "1"\nSELFGRAPH_START_LOCAL = "1"\n$/,
     );
     expect(install(where, ["codex"]).out[0]).toBe("codex: unchanged .codex/config.toml");
   });
@@ -859,18 +888,21 @@ describe("selfgraph install", () => {
       "codex: wrote AGENTS.md",
       "Restart or reload the agent to pick up the change.",
     ]);
-    const stdio = { type: "stdio", ...entry };
+    const plain = { ...entry, env: startLocal };
+    const stdio = { type: "stdio", ...plain };
     for (const [path, key, value] of [
       [join(where.project, ".mcp.json"), "mcpServers", stdio],
       [join(where.project, ".cursor/mcp.json"), "mcpServers", stdio],
       [join(where.project, ".vscode/mcp.json"), "servers", stdio],
-      [join(where.project, ".gemini/settings.json"), "mcpServers", entry],
-      [join(where.home, ".codeium/windsurf/mcp_config.json"), "mcpServers", entry],
+      [join(where.project, ".gemini/settings.json"), "mcpServers", plain],
+      [join(where.home, ".codeium/windsurf/mcp_config.json"), "mcpServers", plain],
     ] as const) {
       expect(readFileSync(path, "utf8")).toBe(`${JSON.stringify({ [key]: { selfgraph: value } }, null, 2)}\n`);
     }
     expect(readFileSync(join(where.project, ".claude/skills/selfgraph/SKILL.md"), "utf8")).toBe(SKILL);
-    expect(readFileSync(join(where.project, ".codex/config.toml"), "utf8")).toBe(TOML);
+    expect(readFileSync(join(where.project, ".codex/config.toml"), "utf8")).toBe(
+      `${TOML}\n[mcp_servers.selfgraph.env]\nSELFGRAPH_START_LOCAL = "1"\n`,
+    );
   });
 
   it("writes the user files with --global", () => {
@@ -880,7 +912,9 @@ describe("selfgraph install", () => {
       "claude: wrote ~/.claude.json",
       "claude: wrote ~/.claude/skills/selfgraph/SKILL.md",
     ]);
-    expect(json(join(where.home, ".claude.json"))).toEqual({ mcpServers: { selfgraph: { type: "stdio", ...entry } } });
+    expect(json(join(where.home, ".claude.json"))).toEqual({
+      mcpServers: { selfgraph: { type: "stdio", ...entry, env: startLocal } },
+    });
     expect(readdirSync(where.project)).toEqual([]);
   });
 

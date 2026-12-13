@@ -49,7 +49,7 @@ const READINESS = "scripts/readiness.sh";
 export const ENTRY_SETTINGS = ["store", "uri", "database", "namespace"];
 const PACKAGE = "@hydradb/selfgraph";
 const SECRETS = ["auth", "llm_api_key"];
-const CONNECTION_ENV = ["SELFGRAPH_URI", "SELFGRAPH_AUTH", "SELFGRAPH_DATABASE"];
+const CONNECTION_ENV = ["SELFGRAPH_URI", "SELFGRAPH_AUTH", "SELFGRAPH_DATABASE", "SELFGRAPH_START_LOCAL"];
 const TOML_TABLE = "mcp_servers.selfgraph";
 const BARE_KEY = /[A-Za-z0-9_-]+/y;
 const HOOKS = ["post-commit", "post-merge", "post-checkout"];
@@ -982,11 +982,7 @@ export function planInstall(
             ...profileFlags(previousArgs(old, agent.key, shown), options.tools ?? null, options.readOnly === true),
           ];
         text = write(entry);
-        const store = (config: string) => entryStore(entryEnv(config, agent.key), entryArgs(config, agent.key));
-        if (entry && text !== null && old?.trim() && store(text) !== store(old)) {
-          entry.env = { ...Object.fromEntries(CONNECTION_ENV.map((name) => [name, null])), ...entry.env };
-          text = write(entry);
-        }
+        if (entry && text !== null) text = settledEntry(entry, old, text, agent.key, write, !options.existingOnly);
         const pkg =
           entry?.command === SERVER_COMMAND && text !== null
             ? storePackage(entryEnv(text, agent.key), entryArgs(text, agent.key))
@@ -1816,13 +1812,13 @@ function entryArgs(text: string, key: string | null, shown = ""): string[] {
 }
 
 /**
- * Name the store an entry resolves to, from its env and the flags in its args.
+ * Read an entry's env with the --store and --uri flags in its args applied over it.
  *
  * @param env (Record<string, string>): the entry's env.
  * @param args (string[]): the entry's args; --store and --uri after the selfgraph command override the env.
- * @return (string): the lowercase store name.
+ * @return (Record<string, string>): the env with SELFGRAPH_STORE and SELFGRAPH_URI taken from the flags when set.
  */
-function entryStore(env: Record<string, string>, args: string[] = []): string {
+function entryConnection(env: Record<string, string>, args: string[] = []): Record<string, string> {
   const flags: Record<string, string> = {};
   for (const [i, arg] of args.slice(commandAt(args) + 1).entries()) {
     const [name, value] = arg.includes("=")
@@ -1831,9 +1827,53 @@ function entryStore(env: Record<string, string>, args: string[] = []): string {
     if (name === "--store" || name === "--uri")
       flags[`SELFGRAPH_${name.slice(2).toUpperCase()}`] = value ?? args.slice(commandAt(args) + 1)[i + 1] ?? "";
   }
-  const merged = { ...env, ...flags };
+  return { ...env, ...flags };
+}
+
+/**
+ * Name the store an entry resolves to, from its env and the flags in its args.
+ *
+ * @param env (Record<string, string>): the entry's env.
+ * @param args (string[]): the entry's args; --store and --uri after the selfgraph command override the env.
+ * @return (string): the lowercase store name.
+ */
+function entryStore(env: Record<string, string>, args: string[] = []): string {
+  const merged = entryConnection(env, args);
   const settings = { ...DEFAULT_SETTINGS, store: merged.SELFGRAPH_STORE || null, uri: merged.SELFGRAPH_URI || null };
   return storeKind(settings as GraphSettings);
+}
+
+/**
+ * Merge an entry again when its store moved, clearing the old connection env, or when it opens this project's local
+ * HydraDB node and leaves start_local unset, adding SELFGRAPH_START_LOCAL=1.
+ *
+ * @param entry (ServerEntry): the entry install writes; its env gains the settings added.
+ * @param old (string | null): the config as it was read.
+ * @param text (string): the config text with the entry merged in.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @param write ((entry: ServerEntry) => string | null): merges an entry into the config as it was read.
+ * @param fresh (boolean): install is adding the entry, not only updating an existing one.
+ * @return (string | null): the config text.
+ */
+function settledEntry(
+  entry: ServerEntry,
+  old: string | null,
+  text: string,
+  key: string | null,
+  write: (entry: ServerEntry) => string | null,
+  fresh: boolean,
+): string | null {
+  const store = (config: string) => entryStore(entryEnv(config, key), entryArgs(config, key));
+  if (old?.trim() && store(text) !== store(old)) {
+    entry.env = { ...Object.fromEntries(CONNECTION_ENV.map((name) => [name, null])), ...entry.env };
+    const merged = write(entry);
+    if (merged === null) return merged;
+    text = merged;
+  }
+  const env = entryConnection(entryEnv(text, key), entryArgs(text, key));
+  if (!fresh || store(text) !== "hydradb" || env.SELFGRAPH_URI || env.SELFGRAPH_START_LOCAL !== undefined) return text;
+  entry.env = { ...entry.env, SELFGRAPH_START_LOCAL: "1" };
+  return write(entry);
 }
 
 /**
