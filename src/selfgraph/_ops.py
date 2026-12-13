@@ -4656,6 +4656,8 @@ def parse_as_of(
     if valid_mode is not None and (not isinstance(valid_mode, str) or valid_mode not in VALID_MODES):
         raise ValidationError(f"valid_mode must be overlaps or starts, got {valid_mode!r}", field="valid_mode")
     known = None if known is None else aware(known)
+    if known and isinstance(known_at, str) and not is_relative_time(known_at) and known.microsecond % 1000 == 0:
+        known += timedelta(microseconds=999)
     if start is None and end is None:
         if valid_mode == "starts":
             raise ValidationError("valid_mode starts needs valid_from or valid_to", field="valid_mode")

@@ -7,7 +7,7 @@ import { casefold } from "./internal/casefold.js";
 import { warnSchema } from "./internal/execution.js";
 import { dumps, loads } from "./internal/json.js";
 import { comparePy, deepEqual, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
-import { epochMicros, fromIso, jsonIso, now, toIso } from "./internal/time.js";
+import { endOfMilli, epochMicros, fromIso, jsonIso, now, toIso } from "./internal/time.js";
 import { ALNUM_CLASS, lower } from "./internal/unicode.js";
 import {
   childEdgeId,
@@ -90,6 +90,7 @@ import {
   checkOptions,
   hasControl,
   hasSurrogate,
+  isRelativeTime,
   keysOf,
   parseTime,
   requireBool,
@@ -4910,7 +4911,8 @@ export function parseAsOf(
 ): AsOf | null {
   const at = now();
   const valid = parseTime(asOf, "as_of", at);
-  const known = parseTime(knownAt, "known_at", at);
+  const parsedKnown = parseTime(knownAt, "known_at", at);
+  const known = isRelativeTime(knownAt) ? parsedKnown : endOfMilli(parsedKnown);
   const start = parseTime(validFrom, "valid_from", at);
   const end = parseTime(validTo, "valid_to", at);
   if (validMode != null && !(VALID_MODES as readonly unknown[]).includes(validMode)) {

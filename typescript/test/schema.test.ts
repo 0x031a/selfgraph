@@ -664,7 +664,8 @@ describe("validateAgainstSchema", () => {
     const spec = { entities: [{ name: "Event", properties: [{ name: "at", type: "datetime" }] }] };
     const codes = (value: unknown) =>
       check(spec, { entities: [{ type: "Event", name: "E", properties: { at: value } }] }).map((w) => w.code);
-    expect(["2024-01-02", "2024-01-02T03:04:05Z", "2024-01-02T03:04:05+05:30"].map(codes)).toEqual([[], [], []]);
+    const good = ["2024-01-02", "2024-01-02T03:04:05Z", "2024-01-02T03:04:05+05:30", "2024", "2024-03"];
+    expect(good.map(codes)).toEqual(Array(5).fill([]));
     expect(["yesterday", "", "2024-13-01", 5].map(codes)).toEqual(Array(4).fill(["property_type_mismatch"]));
   });
 

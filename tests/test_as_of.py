@@ -209,6 +209,14 @@ def test_known_at_reads_what_the_graph_held_before_a_backdated_correction():
     assert old.invalidated_known_at > learned
 
 
+def test_known_at_text_to_the_millisecond_covers_that_millisecond():
+    g = graph()
+    rel = run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))
+    stamp = rel.created_at.astimezone(timezone.utc)
+    for known_at in (stamp, stamp.isoformat(), stamp.isoformat(timespec="milliseconds")):
+        assert [r.id for r in run(g.neighbors("person:ann", known_at=known_at)).relations] == [rel.id]
+
+
 def test_known_at_leaves_out_what_was_written_later():
     g = graph()
     rel = run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))

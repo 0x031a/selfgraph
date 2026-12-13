@@ -701,7 +701,7 @@ export function propertySpecs(entity: ParsedEntityType, index: Map<string, Parse
 function typeOk(value: unknown, expected: PropertyType): boolean {
   if (value === null || value === undefined || expected === "json") return true;
   if (expected === "datetime") {
-    if (typeof value !== "string" || value.length < 10) return false;
+    if (typeof value !== "string") return false;
     try {
       parseTime(value, "value", null, false);
       return true;
@@ -1079,7 +1079,7 @@ function valueType(value: unknown): PropertyType | null {
   if (value === null || value === undefined) return null;
   if (typeof value === "boolean") return "boolean";
   if (typeof value === "number") return Number.isSafeInteger(value) ? "integer" : "float";
-  if (typeof value === "string") return typeOk(value, "datetime") ? "datetime" : "string";
+  if (typeof value === "string") return value.length >= 10 && typeOk(value, "datetime") ? "datetime" : "string";
   return "json";
 }
 
