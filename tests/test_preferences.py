@@ -2,6 +2,7 @@ import pytest
 from helpers import AUTO_COMMIT, HYDRADB, RAW_CYPHER, create_entities, fresh_graph, interrupt_write, new_graph, run
 
 from selfgraph import ConflictError, NotFoundError, StoreError, TransientError, ValidationError, preference_id
+from selfgraph.stores.hydradb import _MAX_WRITE_BYTES
 
 
 def seed(g):
@@ -163,7 +164,7 @@ def test_an_update_over_the_hydradb_message_limit_keeps_the_current_version():
     seed(g)
     pref = run(g.preferences.create("person:soham", "employer", "company:hydradb"))
     with pytest.raises(StoreError, match="Bolt message"):
-        run(g.preferences.update(pref.id, properties={"blob": "x" * 1_100_000}))
+        run(g.preferences.update(pref.id, properties={"blob": "x" * (_MAX_WRITE_BYTES + 1)}))
     current = run(g.preferences.get(pref.id))
     assert (current.revision, current.properties) == (1, {})
 

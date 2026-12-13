@@ -19,6 +19,7 @@ from helpers import (
 from selfgraph import ConflictError, NotFoundError, StoreError, SyncSelfGraph, ValidationError, _ops, entity_id
 from selfgraph._serde import L_MERGE
 from selfgraph.resources._common import encode_cursor
+from selfgraph.stores.hydradb import _MAX_WRITE_BYTES
 
 
 def test_create_get_update_delete():
@@ -437,12 +438,13 @@ def test_entity_and_relation_documents_over_32_kb_round_trip():
 @pytest.mark.skipif(not HYDRADB, reason="the Bolt message limit is HydraDB's")
 def test_an_insert_larger_than_one_hydradb_message_writes_every_entity():
     g = fresh_graph("split")
-    blob = "x" * 700_000
+    size = _MAX_WRITE_BYTES // 2 + 100_000
+    blob = "x" * size
     facts = {"entities": [{"type": "Doc", "name": f"Doc {i}", "properties": {"blob": blob}} for i in range(2)]}
     run(g.insert.facts(facts))
     assert [(e.name, len(e.properties["blob"])) for e in run(g.entities.list()).items] == [
-        ("Doc 0", 700_000),
-        ("Doc 1", 700_000),
+        ("Doc 0", size),
+        ("Doc 1", size),
     ]
 
 
