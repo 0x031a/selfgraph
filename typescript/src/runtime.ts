@@ -975,7 +975,7 @@ function requirePostgres(uri: string, database: string | null): void {
   }
 }
 
-const FILE_STORES: readonly string[] = ["kuzu", "ladybug", "sqlite"];
+export const FILE_STORES: readonly string[] = ["kuzu", "ladybug", "sqlite"];
 export const STORES: readonly string[] = [...Object.keys(SERVER_STORES), ...FILE_STORES];
 
 /**

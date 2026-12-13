@@ -21,9 +21,11 @@ from ._context import CONTEXT_FORMATS
 from ._diagram import DIAGRAM_FORMATS, neighbors_dot, neighbors_mermaid
 from ._diff import timeline_view
 from ._install import (
+    _ARG_SETTINGS,
     AGENTS,
     HYDRADB_INSTALL_WARNING,
     Change,
+    _secret,
     apply_changes,
     apply_hooks,
     install_llm,
@@ -2225,7 +2227,10 @@ def _install(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
         remove=args.remove,
         command=command,
         args=server_args,
-        settings={key: value for key, value in given.items() if key not in ("tools", "read_only")},
+        settings={
+            **_env_store(given, settings),
+            **{key: value for key, value in given.items() if key not in ("tools", "read_only")},
+        },
         cwd=Path.cwd(),
         home=Path.home(),
         tools=settings.tools if args.tools is not None else None,
@@ -2250,6 +2255,26 @@ def _install(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
 
 
 _CHECKED_STORES = ("sqlite", "kuzu")
+
+
+def _env_store(given: Mapping[str, str], settings: GraphSettings) -> dict[str, str]:
+    """The store settings set as SELFGRAPH_* variables and not as flags, which install writes as it writes flags.
+
+    @param given (Mapping[str, str]): the settings given as flags that the store does not ignore.
+    @param settings (GraphSettings): the effective settings, with the ignored ones unset.
+    @return (dict[str, str]): each store, uri, database, or namespace setting the environment sets, as typed; one
+        that holds a credential is left for the environment to supply.
+    """
+    return {
+        key: value
+        for key in _ARG_SETTINGS
+        if key not in given
+        and getattr(settings, key) is not None
+        and (value := os.environ.get(f"SELFGRAPH_{key.upper()}"))
+        and _secret({key: value}) is None
+    }
+
+
 _INHERITED_KEYS = ("store", "uri", "database", "read_only")
 
 
@@ -2381,19 +2406,20 @@ def _enable_llm(args: argparse.Namespace, settings: dict[str, str]) -> int:
     return 0
 
 
-def _code_hook(args: argparse.Namespace, settings: dict[str, str]) -> int:
+def _code_hook(args: argparse.Namespace, given: dict[str, str], settings: GraphSettings) -> int:
     """Add or remove the git hooks that index code on commit, merge, and checkout, and print one line per hook.
 
     @param args (argparse.Namespace): the parsed code hook install command.
-    @param settings (dict[str, str]): the settings given as flags that the store does not ignore.
+    @param given (dict[str, str]): the settings given as flags that the store does not ignore.
+    @param settings (GraphSettings): the effective settings, with the ignored ones unset.
     @return (int): the process exit code.
     """
-    command, server_args = server_command()
+    command, server_args = server_command(bare=False)
     changes = plan_hooks(
         args.directories,
         remove=args.remove,
         command=[command, *server_args[:-1]],
-        settings=settings,
+        settings={**_env_store(given, settings), **given},
         commits=args.commits,
     )
     lines = apply_hooks(changes)
@@ -2496,7 +2522,7 @@ def main(argv: list[str] | None = None) -> int:
             with _diagnostics():
                 return _enable_llm(args, given) if args.command == "llm" else _install(args, given, settings)
         if args.command == "code" and args.action == "hook":
-            return _code_hook(args, given)
+            return _code_hook(args, given, settings)
         return asyncio.run(_run_with_diagnostics(args, settings))
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())

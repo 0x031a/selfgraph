@@ -67,6 +67,67 @@ const kuzuEntry = { command: SERVER_COMMAND, args: KUZU_ARGS };
 const tree = (root: string): string[] =>
   (readdirSync(root, { recursive: true }) as string[]).map((p) => p.split(sep).join("/")).sort();
 
+it("writes an absolute embedded store path into a global config", () => {
+  const where = dirs();
+  expect(install(where, ["codex", "--global", "--store", "sqlite", "--uri", "./graph.sqlite"]).code).toBe(0);
+  const uri = JSON.stringify(join(where.project, "graph.sqlite"));
+  expect(readFileSync(join(where.home, ".codex/config.toml"), "utf8")).toContain(`SELFGRAPH_URI = ${uri}\n`);
+  expect(install(where, ["claude", "--global", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687"]).code).toBe(0);
+  const env = (json(join(where.home, ".claude.json")) as { mcpServers: { selfgraph: { env: Record<string, string> } } })
+    .mcpServers.selfgraph.env;
+  expect(env.SELFGRAPH_URI).toBe("bolt://127.0.0.1:7687");
+});
+
+it("writes the store set in the environment into the entry", () => {
+  const where = dirs();
+  const env = {
+    SELFGRAPH_STORE: "sqlite",
+    SELFGRAPH_URI: join(where.project, "work.sqlite"),
+    SELFGRAPH_NAMESPACE: "work",
+  };
+  const res = runCli(["install", "claude", "--namespace", "team"], {
+    cwd: where.project,
+    env: { ...NO_SETTINGS, ...env, SELFGRAPH_DATABASE: "ignored", HOME: where.home, USERPROFILE: where.home },
+  });
+  expect(res.code).toBe(0);
+  const entry = json(join(where.project, ".mcp.json")) as { mcpServers: { selfgraph: { env: unknown } } };
+  expect(entry.mcpServers.selfgraph.env).toEqual({ ...env, SELFGRAPH_NAMESPACE: "team" });
+});
+
+it("never writes a credential into the skill or from the environment", () => {
+  const where = dirs();
+  const uri = "bolt://neo4j:s3cret@127.0.0.1:7687";
+  const res = runCli(["install", "claude"], {
+    cwd: where.project,
+    env: { ...NO_SETTINGS, SELFGRAPH_STORE: "neo4j", SELFGRAPH_URI: uri, HOME: where.home, USERPROFILE: where.home },
+  });
+  expect(res.code).toBe(0);
+  const entry = json(join(where.project, ".mcp.json")) as { mcpServers: { selfgraph: { env: unknown } } };
+  expect(entry.mcpServers.selfgraph.env).toEqual({ SELFGRAPH_STORE: "neo4j" });
+  expect(install(where, ["claude", "--global", "--store", "neo4j", "--uri", uri]).code).toBe(0);
+  expect(readFileSync(join(where.home, ".claude.json"), "utf8")).toContain("s3cret");
+  const readiness = readFileSync(join(where.home, ".claude/skills/selfgraph/scripts/readiness.sh"), "utf8");
+  expect([readiness.includes("export SELFGRAPH_STORE=neo4j\n"), readiness.includes("s3cret")]).toEqual([true, false]);
+});
+
+it.skipIf(process.platform === "win32")("writes a readiness script that checks the store the server opens", () => {
+  const where = dirs();
+  const uri = join(where.project, "team db.sqlite");
+  expect(install(where, ["claude", "--store", "sqlite", "--uri", uri, "--namespace", "it's"]).code).toBe(0);
+  const bin = join(where.home, "bin");
+  mkdirSync(bin);
+  writeFileSync(
+    join(bin, "selfgraph"),
+    '#!/bin/sh\nprintf "%s\\n" "$SELFGRAPH_STORE" "$SELFGRAPH_URI" "$SELFGRAPH_NAMESPACE" "$@"\n',
+  );
+  chmodSync(join(bin, "selfgraph"), 0o755);
+  const script = join(where.project, ".claude/skills/selfgraph/scripts/readiness.sh");
+  const run = spawnSync("sh", [script, "--json"], { encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin` } });
+  expect(run.stdout.split("\n")).toEqual(["sqlite", uri, "it's", "readiness", "--json", ""]);
+  expect(install(where, ["claude", "--namespace", "other"]).code).toBe(0);
+  expect(readFileSync(script, "utf8")).toContain("export SELFGRAPH_NAMESPACE=other\n");
+});
+
 it("installs, repairs, and removes the skill directory", () => {
   const where = dirs();
   const target = join(where.project, ".claude/skills/selfgraph");
@@ -496,7 +557,11 @@ describe("selfgraph install", () => {
   it.each([
     [[], {}, SERVER_ARGS],
     [["--store", "kuzu", "--uri", "./g.kuzu"], {}, KUZU_ARGS],
-    [[], { SELFGRAPH_STORE: "falkordb", SELFGRAPH_URI: "127.0.0.1:6379" }, SERVER_ARGS],
+    [
+      [],
+      { SELFGRAPH_STORE: "falkordb", SELFGRAPH_URI: "127.0.0.1:6379" },
+      [...SERVER_ARGS.slice(0, -2), "-p", "falkordb", "selfgraph", "mcp"],
+    ],
     [["--store", "neo4j", "--uri", "bolt://127.0.0.1:7687"], {}, SERVER_ARGS],
     [
       ["--store", "falkordb", "--uri", "127.0.0.1:6379"],
