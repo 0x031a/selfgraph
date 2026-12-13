@@ -1980,7 +1980,7 @@ def build_parser() -> argparse.ArgumentParser:
     _id_command(ent, "entities", "delete", help="delete an entity with its relations, preferences, and decisions")
 
     rel = sub.add_parser(
-        "relation", help="create/get/list/versions/evidence/update/certify/delete relations"
+        "relation", help="create/get/list/versions/evidence/update/correct/certify/delete relations"
     ).add_subparsers(dest="action", required=True)
     rc = rel.add_parser(
         "create", help="create a relation; fail if its current id exists, except a retired relation is reasserted"
@@ -2053,6 +2053,13 @@ def build_parser() -> argparse.ArgumentParser:
             ),
         )
     )
+    rco = rel.add_parser("correct", help="fix when a relation version took effect, in place, instead of adding one")
+    rco.add_argument("id")
+    rco.add_argument(
+        "--event-time", type=_time("event_time"), required=True, help=f"when the version really took effect ({_ISO})"
+    )
+    rco.add_argument("--revision", type=int, help="the revision to correct (default: the current one)")
+    rco.set_defaults(func=lambda g, a: g.relations.correct(a.id, event_time=a.event_time, revision=a.revision))
     rce = rel.add_parser("certify", help="mark a current relation as verified, so nothing retires it automatically")
     rce.add_argument("id")
     rce.add_argument("--by", required=True, help="who verified it")

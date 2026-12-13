@@ -266,7 +266,7 @@ function suite(spec: StoreSpec): void {
     expect(diff.relations_added.map((r) => [r.id, r.revision])).toEqual([[first.id, 1]]);
     expect(diff.relations_revised.map((r) => [r.id, r.revision])).toEqual([[first.id, 2]]);
     expect(diff.entities_created.map((e) => e.id)).toEqual(["company:acme", "person:ann"]);
-    expect(diff.limitations).toEqual(["Entity edits are not visible."]);
+    expect(diff.limitations).toEqual(["Entity edits are not visible.", "Event time corrections are not visible."]);
     const boundary = await g.diff(first.created_at, second.created_at);
     expect(boundary.relations_added).toEqual([]);
     expect(boundary.relations_revised.map((r) => r.revision)).toEqual([2]);
@@ -590,7 +590,7 @@ function suite(spec: StoreSpec): void {
       [likes.id]: ["prune", "person:bob", "LIKES", "company:acme"],
       "relation:x2": ["dedupe", "person:bob", "KNOWS", "company:acme"],
     });
-    expect(d.limitations).toEqual(["Entity edits are not visible."]);
+    expect(d.limitations).toEqual(["Entity edits are not visible.", "Event time corrections are not visible."]);
     const changes = diffTimeline(d).map((e) => e.change);
     expect([
       changes.filter((c) => c === "entity_deleted").length,

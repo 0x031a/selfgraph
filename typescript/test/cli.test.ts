@@ -228,7 +228,7 @@ describe("built CLI against Kuzu", () => {
       relations_certified: [{ id: rel.id }],
       preferences_added: [{ id: pref.id }],
       decisions_created: [{ id: decision.id }],
-      limitations: ["Entity edits are not visible."],
+      limitations: ["Entity edits are not visible.", "Event time corrections are not visible."],
     });
     const anvil = cli([...args, "--entity", "T:Anvil", "--json"]).out as Record<string, Array<{ id: string }>>;
     expect(anvil.entities_created!.map((e) => e.id)).toEqual(["t:anvil"]);
@@ -242,8 +242,11 @@ describe("built CLI against Kuzu", () => {
       "preference_added",
     ]);
     const lines = (cli([...args, "--entity", "t:anvil", "--timeline"]).out as string).trimEnd().split("\n");
-    expect(lines[1]).toBe("Note: Entity edits are not visible.");
-    expect(lines.slice(2).map((line) => line.split(" ").slice(1).join(" "))).toEqual([
+    expect(lines.slice(1, 3)).toEqual([
+      "Note: Entity edits are not visible.",
+      "Note: Event time corrections are not visible.",
+    ]);
+    expect(lines.slice(3).map((line) => line.split(" ").slice(1).join(" "))).toEqual([
       "entity_created t:anvil",
       `relation_added ${rel.id} revision 1`,
       `relation_certified ${rel.id} revision 1`,
@@ -731,6 +734,9 @@ describe("built CLI against Kuzu", () => {
     const ns = ["--namespace", "cli_update"];
     seed(ns, "a", "b", "c");
     const rel = (cli([...kuzu, ...ns, "relation", "create", "t:a", "KNOWS", "t:b"]).out as { id: string }).id;
+    const correct = ["relation", "correct", rel, "--event-time", "2022-01-01", "--revision", "1"];
+    const corrected = cli([...kuzu, ...ns, ...correct]);
+    expect(corrected.out).toMatchObject({ relation: { event_time: "2022-01-01T00:00:00Z" }, changed: [] });
     const pref = (cli([...kuzu, ...ns, "preference", "create", "t:a", "likes", "t:b"]).out as { id: string }).id;
     const decision = (...args: string[]) => cli([...kuzu, ...ns, "decision", ...args]);
     const update = (...args: string[]) => decision("update", "decision:d", ...args);

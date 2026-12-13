@@ -679,6 +679,7 @@ methods (`runCypher`) and options in a trailing object
 | `relations.list(valid_from=, valid_to=, valid_mode=)`, also `search`, `retrieve`, `neighbors` | `--valid-from`, `--valid-to`, `--valid-mode` | `valid_from`, `valid_to`, `valid_mode` |
 | `insert.facts(..., placeholders=True)`, `entities.list(placeholder=True)` | `insert facts --placeholders`, `entity list --placeholder` | `insert_facts` `placeholders`, `list_entities` `placeholder` |
 | `relations.update(id, set_properties=, remove_properties=, event_time=, evidence=)` | `relation update ID --set KEY=VALUE --remove KEY --event-time T --evidence JSON` | `update_relation` `set_properties`, `remove_properties`, `event_time`, `evidence` |
+| `relations.correct(id, event_time=, revision=)` | `relation correct ID --event-time T --revision N` | `correct_relation` `id`, `event_time`, `revision` |
 | `evidence=[{...}]` on `relations.create` | `relation create --evidence JSON` | `create_relation` `evidence` |
 | `relations.versions(id, newest_first=False)` | `relation versions ID --oldest-first` | `relation_versions` `newest_first: false` |
 | `relations.evidence` | `relation evidence` | `relation_evidence` |
@@ -735,7 +736,7 @@ follow, a last line `Next cursor: CURSOR`; pass it as `--cursor` with the same
 `--since` and `--entity` for the next page ([pages](retrieval.md#pages)). With
 `--json` the result carries `next_cursor`; `--timeline --json` with `--limit` or
 `--cursor` prints `since`, `until`, `events`, `limitations`, and `next_cursor`.
-Entity edits are not visible. JSON includes this note in `limitations`.
+Entity edits and event time corrections are not visible. JSON includes these notes in `limitations`.
 See [diff semantics and limits](retrieval.md#changes-between-known-times).
 
 

@@ -77,6 +77,9 @@ export {
   type ContextEvidence,
   type ContextLabel,
   type ContextRecord,
+  type CorrectedPreference,
+  type CorrectedRelation,
+  type Correction,
   type CypherResult,
   type CypherRow,
   DateTimeInput,
@@ -193,6 +196,7 @@ export {
   SameEntity,
 } from "./resolution.js";
 export type {
+  CorrectOptions,
   DecayOptions,
   DecisionCreateOptions,
   DecisionListOptions,

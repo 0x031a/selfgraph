@@ -98,6 +98,7 @@ const relation = (id: string, from: string, to: string): Relation => ({
   certified_at: null,
   certified_by: null,
   certifications: [],
+  corrections: [],
 });
 
 function suite(spec: StoreSpec): void {

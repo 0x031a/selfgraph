@@ -1,3 +1,4 @@
+import { ValidationError } from "../errors.js";
 import { canonicalId } from "../ids.js";
 import {
   type DateTimeInput,
@@ -161,6 +162,25 @@ export class Decisions extends Resource {
       else (out as Record<string, unknown>)[key] = value;
     }
     return this.graph.write((tx, ns) => ops.updateTrace(tx, ns, id, out));
+  }
+
+  /**
+   * Correct when a decision took effect. A decision keeps no versions, so its event_time is set in place.
+   *
+   * @param id (string): the decision id.
+   * @param options ({ event_time: DateTimeInput }): when the decision really took effect.
+   * @return (DecisionTrace): the corrected trace.
+   */
+  async correct(id: string, options: { event_time: DateTimeInput }): Promise<DecisionTrace> {
+    checkOptions("decisions.correct", options, ["event_time"]);
+    ops.validateOwnId("decision", id);
+    const eventTime = parseTime(options.event_time, "event_time");
+    if (eventTime === null) {
+      throw new ValidationError(`correcting decision ${id} needs event_time, the time it really took effect`, {
+        field: "event_time",
+      });
+    }
+    return this.graph.write((tx, ns) => ops.updateTrace(tx, ns, id, { event_time: eventTime }));
   }
 
   async delete(id: string): Promise<DeleteResult> {

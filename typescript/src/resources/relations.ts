@@ -6,6 +6,7 @@ import { warnSchema } from "../internal/execution.js";
 import { pyStrip } from "../internal/py.js";
 import { now, toIso } from "../internal/time.js";
 import type {
+  CorrectedRelation,
   DateTimeInput,
   DeleteResult,
   Evidence,
@@ -20,6 +21,8 @@ import type { Redactor } from "../redact.js";
 import { aliasRefs, type ContradictionMode, canonicalRelationType, relationTypeForms } from "../schema.js";
 import { checkOptions, keysOf, parseTime, requireBool, requireList } from "../validate.js";
 import {
+  CORRECT_KEYS,
+  type CorrectOptions,
   GET_KEYS,
   type GetOptions,
   PAGE_KEYS,
@@ -242,6 +245,25 @@ export class Relations extends Resource {
     const { contradiction, caps } = this.graph.contradictionFor(null, this.graph.schema);
     return this.graph.write((tx, ns) =>
       ops.updateRelation(tx, ns, id, args, this.graph.schemaCheck, { contradiction, caps }),
+    );
+  }
+
+  /**
+   * Correct when a revision of a relation took effect, in place, instead of adding a later version.
+   *
+   * update with event_time says the new values start later, so the old version still answers until then. correct says the old start was wrong: the revision answers only from the new time, and under supersede the relations it retired are retired from the new time instead, so reads as_of between the two times return them again. Moving the start earlier retires what the revision now overlaps at a max_count endpoint, as an insert at that time would. A read with known_at before the correction still sees the old time.
+   *
+   * @param id (string): the relation id.
+   * @param options (CorrectOptions): event_time, when the revision really took effect, and revision, the one to correct (default the current one).
+   * @return (CorrectedRelation): the corrected revision, and the ids of the relations whose validity changed; throws ValidationError for a retired relation or an unknown revision.
+   */
+  async correct(id: string, options: CorrectOptions): Promise<CorrectedRelation> {
+    checkOptions("relations.correct", options, CORRECT_KEYS);
+    ops.validateOwnId("relation", id);
+    await this.graph.ensureReady();
+    const { contradiction, caps } = this.graph.contradictionFor(null, this.graph.schema);
+    return this.graph.write((tx, ns) =>
+      ops.correctRelation(tx, ns, id, options.event_time, options.revision ?? null, { contradiction, caps }),
     );
   }
 
