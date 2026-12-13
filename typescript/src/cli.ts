@@ -441,6 +441,13 @@ const EVIDENCE_HELP =
   "evidence as JSON: {source_id, chunk_id?, quote?, start_offset?, end_offset?, confidence?} or an array of them (repeatable)";
 
 const listOrNull = (items: string[]): string[] | null => (items.length ? items : null);
+/** Return the --relation-type values and those of its deprecated --type alias, warning when --type was given. */
+const relationTypes = (o: { relationType: string[]; type: string[] }, command: string): string[] | null => {
+  if (o.type.length) {
+    process.stderr.write(`warning: ${command} --type filters relation types and is deprecated; use --relation-type\n`);
+  }
+  return listOrNull([...o.relationType, ...o.type]);
+};
 
 const checkedSettings = new WeakMap<object, GraphSettings>();
 
@@ -2313,7 +2320,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description("list the entities within --depth hops of an entity, nearest first")
     .option("--depth <n>", `hops to walk, 1 to ${MAX_DEPTH}`, intArg("--depth"), NEIGHBORS_DEFAULTS.depth)
     .addOption(directionOption())
-    .option("--type <type>", "follow only relations of this type (repeatable)", collect, [])
+    .option("--relation-type <type>", "follow only relations of this type (repeatable)", collect, [])
+    .option("--type <type>", "deprecated alias of --relation-type", collect, [])
     .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
     .option("--valid-from <iso>", `inclusive start of an event-time range (${ISO})`, timeArg("valid_from"))
@@ -2328,7 +2336,7 @@ export function buildParser(): Command<[], GlobalOptions> {
           await g.neighbors(id, {
             depth: o.depth,
             direction: o.direction,
-            types: listOrNull(o.type),
+            types: relationTypes(o, "neighbors"),
             limit: o.limit,
             as_of: o.asOf,
             known_at: o.knownAt,
@@ -2346,7 +2354,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description("find one shortest path between two entities")
     .option("--max-depth <n>", `most hops, 1 to ${MAX_DEPTH}`, intArg("--max-depth"), PATH_DEFAULTS.max_depth)
     .addOption(directionOption())
-    .option("--type <type>", "follow only relations of this type (repeatable)", collect, [])
+    .option("--relation-type <type>", "follow only relations of this type (repeatable)", collect, [])
+    .option("--type <type>", "deprecated alias of --relation-type", collect, [])
     .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
     .addOption(formatOption())
@@ -2356,7 +2365,7 @@ export function buildParser(): Command<[], GlobalOptions> {
           await g.findPath(fromId, toId, {
             max_depth: o.maxDepth,
             direction: o.direction,
-            types: listOrNull(o.type),
+            types: relationTypes(o, "path"),
             as_of: o.asOf,
             known_at: o.knownAt,
           }),
@@ -2494,7 +2503,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--since <REF>", "start from the declarations changed since REF: --diff REF...HEAD")
     .option("--out", "follow what it reaches instead of what reaches it")
     .option("--depth <n>", "most hops (default: until nothing new is reached)", intArg("--depth"))
-    .option("--type <type>", "follow this relation type instead (repeatable)", collect, [])
+    .option("--relation-type <type>", "follow this relation type instead (repeatable)", collect, [])
+    .option("--type <type>", "deprecated alias of --relation-type", collect, [])
     .option("--limit <n>", "most entities to return", intArg("--limit"), IMPACT_DEFAULTS.limit)
     .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
@@ -2508,7 +2518,7 @@ export function buildParser(): Command<[], GlobalOptions> {
         }
         const options: CodeImpactOptions = {
           direction: o.out === true ? "out" : "in",
-          types: listOrNull(o.type),
+          types: relationTypes(o, "code impact"),
           max_depth: o.depth ?? null,
           limit: o.limit,
           as_of: o.asOf,
