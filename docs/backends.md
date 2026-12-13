@@ -29,8 +29,10 @@ HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"))
 
 Neo4j and Memgraph are tested on Bolt.
 
-`SelfGraph.close()`, or leaving `async with`, closes the store you passed in.
-Build a new store for each `SelfGraph` ([errors](errors.md#messages)).
+`SelfGraph.close()`, or leaving `async with`, closes the store you passed in
+once no other open `SelfGraph` uses it. Several graphs, one per namespace, can
+share one store; it stays open until the last of them closes. A closed store
+cannot be reused, so build a new one after that ([errors](errors.md#messages)).
 `close()` waits up to 30 seconds for writes that are already running before it
 closes the store, and still closes it when the wait is cancelled. That covers
 the whole of `insert.text`, `insert.facts`, `insert.sync`, `code.index` and

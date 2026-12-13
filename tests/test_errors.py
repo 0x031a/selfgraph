@@ -733,7 +733,7 @@ def test_cypher_result_depth_is_a_coded_error(kind):
         ),
         (
             "store_closed",
-            "This store instance has been closed, possibly by closing its graph. Create a new store for the new graph; do not reuse the closed store.",
+            "This store instance has been closed because the last SelfGraph using it closed or close() was called on the store. Open a new store for the next graph; do not reuse the closed store.",
         ),
         (
             "store_unreachable",

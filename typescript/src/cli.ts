@@ -700,6 +700,16 @@ function isSqlite(path: string): boolean {
   }
 }
 
+/** Run one call on a namespace of a store through a graph closed after it, leaving the store open. */
+async function inNamespace<T>(store: GraphStore, namespace: string, call: (g: SelfGraph) => Promise<T>): Promise<T> {
+  const g = new SelfGraph(store, { namespace });
+  try {
+    return await call(g);
+  } finally {
+    await g.close();
+  }
+}
+
 /**
  * Copy every namespace of one store, history included, into another that holds none, through snapshots.
  *
@@ -742,16 +752,16 @@ async function copyGraph(
       });
     }
     const undo = async () => {
-      for (const ns of written) await new SelfGraph(target, { namespace: ns }).dropNamespace().catch(() => {});
+      for (const ns of written) await inNamespace(target, ns, (g) => g.dropNamespace()).catch(() => {});
     };
     const copied: Record<string, unknown>[] = [];
     process.on("SIGINT", stop);
     try {
       for (const ns of names) {
         if (signal) break;
-        const rows = await new SelfGraph(source, { namespace: ns }).exportSnapshot();
+        const rows = await inNamespace(source, ns, (g) => g.exportSnapshot());
         written.push(ns);
-        copied.push({ namespace: ns, ...(await new SelfGraph(target, { namespace: ns }).importSnapshot(rows)) });
+        copied.push({ namespace: ns, ...(await inNamespace(target, ns, (g) => g.importSnapshot(rows))) });
       }
     } catch (exc) {
       process.off("SIGINT", stop);

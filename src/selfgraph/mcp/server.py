@@ -31,7 +31,7 @@ from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits
 from .._diff import timeline_view
 from .._ops import parse_interval
 from ..citations import check_citations as _check_citations
-from ..client import SelfGraph
+from ..client import SelfGraph, release_store
 from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, internal_error, surface_hint
 from ..extraction.chunking import Chunking
 from ..ids import MAX_SAFE_INTEGER, _has_control, _has_surrogate, _require_namespace, type_name
@@ -295,7 +295,7 @@ async def configure(settings: GraphSettings | None = None) -> None:
 
 
 async def close() -> None:
-    """Close the cached graph, cancelling and closing one still opening; the next tool call reopens it.
+    """Close the cached graph and its store, cancelling and closing one still opening; the next tool call reopens it.
 
     @return (None): nothing.
     """
@@ -310,6 +310,7 @@ async def close() -> None:
             await opening.result().close()
     if graph is not None:
         await graph.close()
+        await release_store(graph.store, every=True)
 
 
 def _opened(opening: asyncio.Future[SelfGraph]) -> bool:

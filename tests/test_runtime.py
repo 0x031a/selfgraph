@@ -834,7 +834,10 @@ def test_a_closed_store_says_so_on_reuse():
     run(g.close())
     again = SelfGraph(store, namespace="closed-reuse")
     for call in (again.initialize(), again.entities.list()):
-        with pytest.raises(StoreError, match=r"^this store is closed; create a new store for each SelfGraph$"):
+        with pytest.raises(
+            StoreError,
+            match=r"^this store is closed because its last SelfGraph closed or close\(\) was called on it; open a new store$",
+        ):
             run(call)
 
 

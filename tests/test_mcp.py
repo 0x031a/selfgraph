@@ -73,6 +73,9 @@ def test_namespace_tools_list_switch_and_scope_every_tool():
         counts = {n["namespace"]: (n["entities"], n["relations"]) for n in listed["namespaces"]}
         assert (counts[first], counts[second]) == ((2, 1), (1, 0))
         run(srv.close())
+        with pytest.raises(selfgraph.StoreError) as err:
+            run(selfgraph.SelfGraph(store=store, namespace=first).entities.list())
+        assert err.value.code == "store_closed"
         assert [e["id"] for e in run(srv.list_entities())["items"]] == ["person:solo"]
         back = run(srv.use_namespace(first))
         assert back == {"namespace": first, "previous": second, "entities": 2, "relations": 1, "empty": False}
@@ -142,6 +145,7 @@ class _SlowGraph:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
         self.closed = 0
+        self.store = None
 
     async def initialize(self):
         self.started.set()
