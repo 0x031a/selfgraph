@@ -414,6 +414,7 @@ class SelfGraph:
         )
         self._embeddings = EmbeddingCache()
         self._seed_index: dict[str, tuple[str | None, list | None]] = {}
+        self._answer_index: dict[str, tuple[str | None, tuple]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
             tiers.require_tier("extraction", extraction)
@@ -786,6 +787,7 @@ class SelfGraph:
             result = await self.store.run_cypher(query, params, timeout=timeout, max_rows=max_rows)
         finally:
             self._seed_index.clear()
+            self._answer_index.clear()
         if len(result.rows) > max_rows:
             raise cypher_rows_error(max_rows)
         return result
@@ -1443,6 +1445,7 @@ class SelfGraph:
                 await asyncio.sleep(random.uniform(0, backoff))
             finally:
                 self._seed_index.clear()
+                self._answer_index.clear()
 
     async def _write(self, op: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
         """Run an _ops write inside a transaction with the namespace injected.
