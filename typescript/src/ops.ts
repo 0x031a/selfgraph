@@ -6621,6 +6621,34 @@ async function supersedeSource(
   known: Date,
   restated = false,
 ): Promise<[string[], InsertWarning[], NodeRow[]]> {
+  const rows = await versionNodes(runner, ns, sourceId);
+  const knownAt = toIso(known);
+  let historicalMarks: NodeRow[] | null = null;
+  const written = rows.find((row) => row.id === keep);
+  if (written?.event_time && written.created_at === knownAt) {
+    const starts = rows.map((row) => [epochMicros(fromIso(row.event_time ?? row.created_at)!), row] as const);
+    const atMicros = epochMicros(at);
+    const later = starts.filter(([start]) => start > atMicros).sort(([a], [b]) => a - b)[0]?.[1];
+    if (later !== undefined) {
+      historicalMarks = [];
+      for (const [start, row] of starts) {
+        const end = row.replaced_at as string | null | undefined;
+        if (row.id !== keep && (start > atMicros || (end != null && epochMicros(fromIso(end)!) <= atMicros))) continue;
+        const newEnd = row.id === keep ? ((later.event_time ?? later.created_at) as string) : toIso(at);
+        const successor = row.id === keep ? (later.id as string) : keep;
+        const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+        if (end != null) {
+          history.at(-1)!.until = knownAt;
+          history.at(-1)!.valid_until = end;
+        }
+        history.push({ at: newEnd, by: successor, known_at: knownAt, until: null });
+        historicalMarks.push([
+          row.id as string,
+          { ...row, replaced_at: newEnd, replaced_by: successor, replacements_json: dumps(history) },
+        ]);
+      }
+    }
+  }
   const candidates = [...new Set(stale)].sort(comparePy);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
@@ -6674,10 +6702,8 @@ async function supersedeSource(
     at,
     known,
   );
-  const knownAt = toIso(known);
-  const marks: NodeRow[] = [];
-  const rows = await versionNodes(runner, ns, sourceId);
-  for (const row of rows) {
+  const marks = historicalMarks ?? [];
+  for (const row of historicalMarks === null ? rows : []) {
     const replacedBy = row.replaced_by ?? null;
     const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
     if (row.id === keep && replacedBy !== null) {

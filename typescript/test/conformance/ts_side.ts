@@ -4976,6 +4976,31 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   if (JSON.stringify(out.restore_source) !== JSON.stringify([[berlin], [paris], [paris], [paris], [berlin]])) {
     throw new Error(`restored source quoted wrongly: ${JSON.stringify(out.restore_source)}`);
   }
+  const backfill = new SelfGraph(graph.store, { namespace: `${graph.namespace}_backfill`, extraction: "regex" });
+  const backfillTexts = ["Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."] as const;
+  for (const [index, year] of [
+    [2, 2004],
+    [0, 2000],
+    [1, 2002],
+  ] as const) {
+    await backfill.insert.text(backfillTexts[index], {
+      source_id: "note",
+      event_time: `${year}-01-01T00:00:00Z`,
+      replace_source: true,
+    });
+  }
+  const backfilledSource = [];
+  for (const date of ["2001-01-01T00:00:00Z", "2002-01-01T00:00:00Z", "2004-01-01T00:00:00Z", null]) {
+    const result = await backfill.search("Ann lives", { kinds: ["passage"], as_of: date });
+    backfilledSource.push(result.hits.map((hit) => hit.passage?.text));
+  }
+  out.backfilled_source = backfilledSource;
+  if (
+    JSON.stringify(backfilledSource) !==
+    JSON.stringify([[backfillTexts[0]], [backfillTexts[1]], [backfillTexts[2]], [backfillTexts[2]]])
+  ) {
+    throw new Error(`backfilled source quoted wrongly: ${JSON.stringify(backfilledSource)}`);
+  }
   const synced = new SelfGraph(graph.store, { namespace: `${graph.namespace}_sync`, extraction: "regex" });
   const folder = { "a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin." };
   const syncFirst = await synced.insert.sync(folder);

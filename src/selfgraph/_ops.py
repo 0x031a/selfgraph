@@ -6138,6 +6138,36 @@ async def _supersede_source(
     @return (tuple[list[str], list[InsertWarning], list[tuple[str, dict]]]): the retired relation ids, one warning per
         decision, and the version marks still to write, empty unless keep is None.
     """
+    rows = await _version_nodes(runner, ns, source_id)
+    known_at = to_iso(known)
+    historical_marks = None
+    written = next((row for row in rows if row["id"] == keep), None)
+    if written is not None and written.get("event_time") and written["created_at"] == known_at:
+        starts = [(aware(from_iso(row.get("event_time") or row["created_at"])), row["id"], row) for row in rows]
+        later = min(((start, sid) for start, sid, _ in starts if start > at), default=None)
+        if later is not None:
+            historical_marks = []
+            for start, sid, row in starts:
+                end = row.get("replaced_at")
+                if sid == keep:
+                    boundary, successor = later
+                elif start <= at and (end is None or at < aware(from_iso(end))):
+                    boundary, successor = at, keep
+                else:
+                    continue
+                history = _loads(row.get("replacements_json"), [])
+                if end is not None:
+                    history[-1]["until"] = known_at
+                    history[-1]["valid_until"] = end
+                new_end = to_iso(boundary)
+                history.append({"at": new_end, "by": successor, "known_at": known_at, "until": None})
+                historical_marks.append(
+                    (
+                        sid,
+                        {**row, "replaced_at": new_end, "replaced_by": successor, "replacements_json": _dumps(history)},
+                    )
+                )
+
     candidates = sorted(set(stale))
     support, active = await _source_support(runner, ns, source_id, keep, candidates, restated)
     if keep is None:
@@ -6185,10 +6215,8 @@ async def _supersede_source(
     await _restore_stances(
         runner, ns, stances, partial(_source_support, runner, ns, source_id, keep, restated=restated), at, known
     )
-    known_at = to_iso(known)
-    marks = []
-    rows = await _version_nodes(runner, ns, source_id)
-    for row in rows:
+    marks = historical_marks or []
+    for row in rows if historical_marks is None else []:
         history = _loads(row.get("replacements_json"), [])
         if row["id"] == keep and row.get("replaced_by") is not None:
             history[-1]["until"] = known_at

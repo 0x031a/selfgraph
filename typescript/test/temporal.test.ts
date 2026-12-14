@@ -775,6 +775,26 @@ function suite(spec: StoreSpec): void {
     expect(await quoted(await instant())).toEqual([berlin]);
   });
 
+  it("source backfill preserves newer versions", async () => {
+    const g = open();
+    const versions = ["Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."] as const;
+    const insert = (text: string, year: number) =>
+      g.insert.text(text, { source_id: "note", event_time: at(year), replace_source: true });
+    await insert(versions[0], 2000);
+    await insert(versions[2], 2004);
+    const before = await instant();
+    await insert(versions[1], 2002);
+
+    const quoted = async (options: { as_of?: Date; known_at?: Date } = {}) =>
+      (await g.search("Ann lives", { kinds: ["passage"], ...options })).hits.map((hit) => hit.passage?.text);
+
+    expect(await quoted({ as_of: at(2001) })).toEqual([versions[0]]);
+    expect(await quoted({ as_of: at(2002) })).toEqual([versions[1]]);
+    expect(await quoted({ as_of: at(2003), known_at: before })).toEqual([versions[0]]);
+    expect(await quoted({ as_of: at(2004) })).toEqual([versions[2]]);
+    expect(await quoted()).toEqual([versions[2]]);
+  });
+
   it("a restored source version stays replaced before its restore", async () => {
     const g = open();
     await g.insert.facts({ entities: PEOPLE });

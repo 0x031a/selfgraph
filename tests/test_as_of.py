@@ -314,6 +314,25 @@ def test_known_at_keeps_passages_through_reinserts_and_replacement_history():
     assert quoted(instant()) == ["Ann works at Acme in Berlin."]
 
 
+def test_source_backfill_preserves_newer_versions():
+    g = graph()
+    versions = ["Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."]
+    for index, year in ((0, 2000), (2, 2004)):
+        run(g.insert.text(versions[index], source_id="note", event_time=utc(year), replace_source=True))
+    before = instant()
+    run(g.insert.text(versions[1], source_id="note", event_time=utc(2002), replace_source=True))
+
+    def quoted(**options):
+        result = run(g.search("Ann lives", kinds=["passage"], **options))
+        return [hit.passage.text for hit in result.hits]
+
+    assert quoted(as_of=utc(2001)) == [versions[0]]
+    assert quoted(as_of=utc(2002)) == [versions[1]]
+    assert quoted(as_of=utc(2003), known_at=before) == [versions[0]]
+    assert quoted(as_of=utc(2004)) == [versions[2]]
+    assert quoted() == [versions[2]]
+
+
 def test_a_restored_source_version_stays_replaced_before_its_restore():
     g = graph()
     run(g.insert.text("Ann works at Acme in Berlin.", source_id="note", event_time=utc(2020)))

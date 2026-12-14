@@ -4214,6 +4214,17 @@ async def write(graph):
         await quoted(as_of="2099-01-01T00:00:00Z"),
     ]
     assert out["restore_source"] == [[berlin], [paris], [paris], [paris], [berlin]], out["restore_source"]
+    backfill = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_backfill", extraction="regex")
+    versions = ["Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."]
+    for index, year in ((2, 2004), (0, 2000), (1, 2002)):
+        await backfill.insert.text(
+            versions[index], source_id="note", event_time=f"{year}-01-01T00:00:00Z", replace_source=True
+        )
+    out["backfilled_source"] = []
+    for date in ("2001-01-01T00:00:00Z", "2002-01-01T00:00:00Z", "2004-01-01T00:00:00Z", None):
+        result = await backfill.search("Ann lives", kinds=["passage"], as_of=date)
+        out["backfilled_source"].append([hit.passage.text for hit in result.hits])
+    assert out["backfilled_source"] == [[versions[0]], [versions[1]], [versions[2]], [versions[2]]]
     synced = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_sync", extraction="regex")
     folder = {"a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin."}
     sync_first = await synced.insert.sync(folder)
