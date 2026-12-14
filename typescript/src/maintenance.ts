@@ -330,12 +330,13 @@ export async function mergeRelations(
     evidence,
   });
   const gone = found.map((rel) => ({
-    props: { id: rel.id },
+    props: { id: rel.id, created_at: toIso(rel.created_at) },
     type: rel.type,
     from_id: rel.from_entity,
     to_id: rel.to_entity,
   }));
   const rids = found.map((rel) => rel.id);
+  await ops.bury(runner, ns, "dedupe", [], gone);
   const tids = await ops.tracesTouchingRelations(runner, ns, rids);
   await ops.repointSteps(runner, ns, tids.keys(), new Map(rids.map((rid) => [rid, survivor])));
   const versionsLost: Record<string, number> = {};
@@ -345,7 +346,6 @@ export async function mergeRelations(
     await ops.deleteEvidence(runner, ns, rid);
   }
   await ops.repointRetired(runner, ns, gone, new Map(rids.map((rid) => [rid, survivor])));
-  await ops.bury(runner, ns, "dedupe", [], gone);
   const group: DedupeGroup = {
     from_entity: ends[0],
     type: ends[1],

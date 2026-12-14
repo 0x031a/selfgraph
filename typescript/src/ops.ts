@@ -2399,6 +2399,9 @@ export async function deleteEntities(
   }
   const rids = dedupList([...seen.values()]);
   counts.deleted_relation_versions = seen.size;
+  const at = now();
+  const history = [...outgoing, ...incoming].filter((edge) => isRelationType(edge.type));
+  await bury(runner, ns, cause, stored.values(), newest.values(), at, history);
   const profiles = [...foundProfiles.keys()];
   const goneProfiles = new Set(profiles);
   const merges = dedupList([...survived, ...absorbed].map(idOf));
@@ -2441,23 +2444,49 @@ export async function deleteEntities(
   for (const batch of batches(merges)) await runner.deleteNodes(ns, L_MERGE, batch);
   counts.deleted_entities = eids.length;
   counts.warnings = certifiedDeleted(newest.values());
-  const at = now();
-  const history = [...outgoing, ...incoming].filter((edge) => isRelationType(edge.type));
-  await bury(runner, ns, cause, stored.values(), newest.values(), at, history);
   counts.restored_relations = await resettleEndpoints(runner, ns, newest.values(), caps, at);
   return counts;
 }
 
 /**
- * Write a tombstone for each deleted entity and relation, so a diff reports the delete.
+ * Find the tombstones a delete left before it was cut off, so a retry of that delete keeps them.
+ *
+ * A tombstone belongs to an interrupted delete when its target is still stored and was last written at or before the
+ * tombstone's deleted_at; a target written after it was created again since an earlier delete.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param kind ("entity" | "relation"): the kind of target.
+ * @param written (Map<string, Date>): when each still stored target was last written.
+ * @return (Promise<Set<string>>): the ids of the targets that already have such a tombstone.
+ */
+async function interrupted(
+  runner: Runner,
+  ns: string,
+  kind: "entity" | "relation",
+  written: ReadonlyMap<string, Date>,
+): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (const row of await nodesWhere(runner, ns, L_TOMBSTONE, "target_id", [...written.keys()].sort(), { kind })) {
+    const last = written.get(row.target_id as string)!;
+    if (epochMicros(fromIso(row.deleted_at as string)!) >= epochMicros(last)) found.add(row.target_id as string);
+  }
+  return found;
+}
+
+/**
+ * Write a tombstone for each entity and relation about to be deleted, so a diff reports the delete.
+ *
+ * Call it before the first delete, since a relation's versions exist nowhere else once they are deleted. A target
+ * that an earlier, cut-off delete already buried keeps that tombstone, so retrying the delete adds no second one.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param cause (Tombstone["cause"]): "delete", "prune", or "dedupe".
- * @param entities (Iterable<Props>): the deleted entity nodes.
- * @param relations (Iterable<EdgeRow>): one edge row of each deleted relation.
+ * @param entities (Iterable<Props>): the stored entity nodes.
+ * @param relations (Iterable<EdgeRow>): one edge row of each relation, its newest version.
  * @param deletedAt (Date): the delete time, shared with the restores it causes.
- * @param history (Iterable<EdgeRow>): every deleted version of those relations, in any order and possibly repeated.
+ * @param history (Iterable<EdgeRow>): every version of those relations, in any order and possibly repeated.
  */
 export async function bury(
   runner: Runner,
@@ -2469,6 +2498,8 @@ export async function bury(
   history: Iterable<EdgeRow> = [],
 ): Promise<void> {
   const at = toIso(deletedAt)!;
+  const stored = [...entities];
+  const newest = [...relations];
   const versions = new Map<string, Map<number, Props>>();
   for (const edge of history) {
     const { ns: _, ...props } = edge.props;
@@ -2476,8 +2507,8 @@ export async function bury(
     byRevision.set(revisionOf(edge), props);
     versions.set(idOf(props), byRevision);
   }
-  const rows: Props[] = [...entities].map((e) => ({ kind: "entity", target_id: e.id, type: e.type }));
-  for (const e of relations) {
+  const rows: Props[] = stored.map((e) => ({ kind: "entity", target_id: e.id, type: e.type }));
+  for (const e of newest) {
     const row: Props = {
       kind: "relation",
       target_id: idOf(e.props),
@@ -2489,10 +2520,26 @@ export async function bury(
     if (kept) row.versions_json = dumps([...kept].sort(([a], [b]) => a - b).map(([, v]) => v));
     rows.push(row);
   }
-  const nodes = rows.map((row): NodeRow => {
-    const tid = ids.tombstoneId(row.kind as string, row.target_id as string, at);
-    return [tid, { ...row, id: tid, ns, cause, deleted_at: at }];
-  });
+  const buried = await interrupted(
+    runner,
+    ns,
+    "entity",
+    new Map(stored.map((e) => [e.id as string, fromIso(e.updated_at as string)!])),
+  );
+  for (const id of await interrupted(
+    runner,
+    ns,
+    "relation",
+    new Map(newest.map((e) => [idOf(e.props), fromIso(e.props.created_at as string)!])),
+  )) {
+    buried.add(id);
+  }
+  const nodes = rows
+    .filter((row) => !buried.has(row.target_id as string))
+    .map((row): NodeRow => {
+      const tid = ids.tombstoneId(row.kind as string, row.target_id as string, at);
+      return [tid, { ...row, id: tid, ns, cause, deleted_at: at }];
+    });
   for (const batch of batches(nodes)) await runner.upsertNodes(ns, L_TOMBSTONE, batch);
 }
 
@@ -2534,6 +2581,9 @@ export async function deleteRelations(
   const versions = await relationVersions(runner, ns, dedupList(rids));
   if (!versions.size) return counts;
   const found = [...versions.keys()];
+  const newest = [...versions.values()].map((edges) => newestEdge(edges)!);
+  const at = now();
+  await bury(runner, ns, cause, [], newest, at, [...versions.values()].flat());
   counts.deleted_decisions = await deleteTraces(runner, ns, await tracesTouchingRelations(runner, ns, found));
   for (const batch of batches(found, RELATION_ID_BATCH)) {
     if (runner.deleteEdgesFrom) {
@@ -2544,10 +2594,7 @@ export async function deleteRelations(
     }
   }
   await deleteNodesWhere(runner, ns, L_EVIDENCE, "target_id", found);
-  const newest = [...versions.values()].map((edges) => newestEdge(edges)!);
   counts.warnings = certifiedDeleted(newest);
-  const at = now();
-  await bury(runner, ns, cause, [], newest, at, [...versions.values()].flat());
   counts.restored_relations = await resettleEndpoints(runner, ns, newest, caps, at);
   return counts;
 }

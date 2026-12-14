@@ -589,9 +589,16 @@ async def merge_relations(
         evidence=evidence,
     )
     gone = [
-        {"props": {"id": rel.id}, "type": rel.type, "from_id": rel.from_entity, "to_id": rel.to_entity} for rel in found
+        {
+            "props": {"id": rel.id, "created_at": to_iso(rel.created_at)},
+            "type": rel.type,
+            "from_id": rel.from_entity,
+            "to_id": rel.to_entity,
+        }
+        for rel in found
     ]
     found = [rel.id for rel in found]
+    await _ops.bury(runner, ns, "dedupe", [], gone)
     tids = await _ops._traces_touching_relations(runner, ns, found)
     await _ops._repoint_steps(runner, ns, tids, dict.fromkeys(found, survivor))
     versions_lost: dict[str, int] = {}
@@ -600,7 +607,6 @@ async def merge_relations(
         counts["deleted_relation_versions"] += versions_lost[rid]
         await _ops._delete_evidence(runner, ns, rid)
     await _ops.repoint_retired(runner, ns, gone, dict.fromkeys(found, survivor))
-    await _ops.bury(runner, ns, "dedupe", [], gone)
     group = DedupeGroup(
         from_entity=ends[0],
         type=ends[1],
