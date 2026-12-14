@@ -84,17 +84,6 @@ class Provider(LLMClient, Embedder, Protocol):
 
 
 @runtime_checkable
-class NamespaceCounts(Protocol):
-    async def count_nodes_in_ns(self, ns: str, label: str, /) -> int:
-        """Count nodes of one label in a namespace."""
-        ...
-
-    async def count_edge_versions_in_ns(self, ns: str, /) -> dict[tuple[str, str, bool], int]:
-        """Count edges in a namespace by endpoint labels and current status."""
-        ...
-
-
-@runtime_checkable
 class GraphPrimitives(Protocol):
     async def run_cypher(
         self,
@@ -156,6 +145,14 @@ class GraphPrimitives(Protocol):
         id_gt: str | None = None,
     ) -> list[dict]:
         """Read one page of a label's nodes matching exact values or any of some values per property."""
+        ...
+
+    async def count_nodes_in_ns(self, ns: str, label: str, /) -> int:
+        """Count nodes of one label in a namespace."""
+        ...
+
+    async def count_edge_versions_in_ns(self, ns: str, /) -> dict[tuple[str, str, bool], int]:
+        """Count edges in a namespace by endpoint labels and current status."""
         ...
 
     async def count_nodes_by_ns(self, label: str, /) -> dict[str, int]:

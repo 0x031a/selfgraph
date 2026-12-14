@@ -797,6 +797,19 @@ class CypherPrimitives(CypherRunner):
             return [graph_properties(r["n"].items(), lambda value: value) for r in res.rows]
         return [r["n"] for r in res.rows]
 
+    async def count_nodes_in_ns(self, ns: str, label: str) -> int:
+        res = await self._run(f"MATCH (n:{label}) WHERE n.ns = $ns RETURN count(n) AS n", {"ns": ns})
+        return count_of(res.rows)
+
+    async def count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]:
+        res = await self._run(
+            "MATCH (a)-[r]->(b) WHERE r.ns = $ns UNWIND labels(a) AS fl UNWIND labels(b) AS tl "
+            "WITH fl, tl, r WHERE fl IN $labels AND tl IN $labels RETURN fl, tl, "
+            "coalesce(r.is_current, false) AS active, count(*) AS n",
+            {"ns": ns, "labels": list(LABELS)},
+        )
+        return {(r["fl"], r["tl"], r["active"] is True): r["n"] for r in res.rows}
+
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace.
 

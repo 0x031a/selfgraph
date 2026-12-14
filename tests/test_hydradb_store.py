@@ -484,12 +484,13 @@ def test_drop_counts_only_the_requested_namespace_in_one_edge_read(monkeypatch):
 
     monkeypatch.setattr(target.store, "_exec", record)
 
-    def counts(graph, dry_run):
-        result = run(graph.drop_namespace(dry_run=dry_run, confirm=graph.namespace))
-        return result.relations, result.relation_history, result.preferences, result.preference_history
-
-    assert counts(target, True) == counts(target, False) == (1, 1, 1, 1)
-    assert counts(target, True) == (0, 0, 0, 0)
-    assert counts(other, False) == (1, 1, 1, 1)
+    preview = run(target.drop_namespace(dry_run=True, confirm=target.namespace))
+    assert preview.entities == 3
+    assert (preview.relations, preview.relation_history) == (1, 1)
+    assert (preview.preferences, preview.preference_history) == (1, 1)
+    assert run(target.drop_namespace()) == preview.model_copy(update={"dry_run": False})
+    empty = run(target.drop_namespace(dry_run=True, confirm=target.namespace))
+    assert (empty.nodes, empty.entities, empty.relations, empty.preferences) == (0, 0, 0, 0)
+    assert run(other.drop_namespace()) == preview.model_copy(update={"dry_run": False, "namespace": other.namespace})
     assert sum("RELATES" in q for q, _ in statements) == 3
     assert all(".ns = $ns" in query and params["ns"] == target.namespace for query, params in statements)

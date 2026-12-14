@@ -43,8 +43,9 @@ function suite(spec: StoreSpec) {
         return execute(query, params);
       };
       const counts = { relations: 1, relation_history: 1, preferences: 1, preference_history: 1 };
-      expect(await graph.dropNamespace({ dry_run: true, confirm: graph.namespace })).toMatchObject(counts);
-      expect(await graph.dropNamespace()).toMatchObject(counts);
+      const preview = await graph.dropNamespace({ dry_run: true, confirm: graph.namespace });
+      expect(preview).toMatchObject(counts);
+      expect(await graph.dropNamespace()).toEqual({ ...preview, dry_run: false });
       expect((await graph.dropNamespace({ dry_run: true, confirm: graph.namespace })).nodes).toBe(0);
       expect(statements.filter((q) => q.includes("RELATES"))).toHaveLength(3);
       queue.exec = execute;
