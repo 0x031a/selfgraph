@@ -1948,8 +1948,15 @@ export function npmCli(bins: string[]): string | undefined {
 }
 
 /**
- * Run npm in the server folder with this Node: the npm-cli.js beside it, else one in an absolute PATH folder, and with
- * no relative or node_modules/.bin folder on PATH, so nothing in the folder install runs from takes part.
+ * The variables npm sets for a command it starts, such as npm_config_registry from a project's .npmrc. Install keeps
+ * them away from the npm it runs, so a project that starts install through npm or npx does not set that npm's config.
+ */
+const NPM_VARIABLES = /^(npm_.*|init_cwd|node)$/i;
+
+/**
+ * Run npm in the server folder with this Node: the npm-cli.js beside it, else one in an absolute PATH folder, with
+ * no relative or node_modules/.bin folder on PATH and none of the variables npm sets, so nothing in the folder install
+ * runs from takes part.
  *
  * @param folder (string): the server folder, which is also the working folder.
  * @param args (string[]): the npm arguments.
@@ -1965,7 +1972,10 @@ function runNpm(folder: string, args: string[]): void {
   if (cli === undefined) throw new Error("npm-cli.js not found");
   execFileSync(process.execPath, [cli, ...args], {
     cwd: folder,
-    env: { ...process.env, [key]: bins.join(delimiter) },
+    env: {
+      ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !NPM_VARIABLES.test(name))),
+      [key]: bins.join(delimiter),
+    },
     stdio: ["ignore", 2, 2],
   });
 }
