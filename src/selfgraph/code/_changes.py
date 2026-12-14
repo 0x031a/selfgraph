@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 __all__ = ["Changes", "change_impact", "diff_changes", "git_diff", "read_changes"]
 
 _HUNK = re.compile(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_ESCAPE = re.compile(rb"\\([0-7]{3}|.)", re.DOTALL)
+_ESCAPES = {b"a": b"\a", b"b": b"\b", b"t": b"\t", b"n": b"\n", b"v": b"\v", b"f": b"\f", b"r": b"\r"}
 _LINE_BREAK = re.compile(r"\r\n|\n|\r")
 
 
@@ -47,6 +50,22 @@ def _runs(numbers: list[int]) -> list[tuple[int, int]]:
     return runs
 
 
+def _unquote(path: str) -> str:
+    """Decode a path git prints in double quotes, with backslash escapes and octal UTF-8 bytes.
+
+    @param path (str): the path as the diff has it.
+    @return (str): the decoded path, or the path unchanged when it is not quoted.
+    """
+    quoted = _QUOTED.fullmatch(path)
+    if quoted is None:
+        return path
+    raw = _ESCAPE.sub(
+        lambda m: bytes([int(m[1], 8) & 0xFF]) if len(m[1]) == 3 else _ESCAPES.get(m[1], m[1]),
+        quoted[1].encode("utf-8", "surrogatepass"),
+    )
+    return raw.decode("utf-8", "replace")
+
+
 def _diff_path(header: str, prefix: str) -> str | None:
     """Read the path of a "---" or "+++" line, without git's a/ or b/ prefix.
 
@@ -54,7 +73,7 @@ def _diff_path(header: str, prefix: str) -> str | None:
     @param prefix (str): "a/" for the old side, "b/" for the new.
     @return (str | None): the path, or None for /dev/null.
     """
-    path = header.split("\t", 1)[0]
+    path = _unquote(header.split("\t", 1)[0])
     if path == "/dev/null":
         return None
     return path.removeprefix(prefix)

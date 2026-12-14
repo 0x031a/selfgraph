@@ -132,6 +132,16 @@ def test_unified_diff_parsing_keeps_added_lines_deletion_points_and_removed_line
     assert changes.removed == {"x.py": [(4, 5), (7, 7)]}
 
 
+def test_a_quoted_path_is_decoded_as_git_wrote_it():
+    def paths(old, new):
+        read = diff_changes(f"--- {old}\n+++ {new}\n@@ -1 +1 @@\n-a\n+b\n")
+        return [*read.removed, *read.lines]
+
+    assert paths(r'"a/caf\303\251.py"', r'"b/caf\303\251.py"') == ["café.py", "café.py"]
+    assert paths(r'"a/\"q\"\\\t.py"', r'"b/\346\227\245 x.py"') == ['"q"\\\t.py', "日 x.py"]
+    assert paths('a/"half.py', "b/a b.py\t") == ['"half.py', "a b.py"]
+
+
 def test_change_impact_rejects_bad_changes():
     g = graph()
     for changes, message in (

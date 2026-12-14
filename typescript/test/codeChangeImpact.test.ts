@@ -167,6 +167,16 @@ function suite(spec: StoreSpec): void {
   });
 }
 
+it("decodes a quoted path as git wrote it", () => {
+  const paths = (before: string, after: string) => {
+    const read = diffChanges(`--- ${before}\n+++ ${after}\n@@ -1 +1 @@\n-a\n+b\n`);
+    return [...read.removed.keys(), ...read.lines.keys()];
+  };
+  expect(paths(String.raw`"a/caf\303\251.py"`, String.raw`"b/caf\303\251.py"`)).toEqual(["café.py", "café.py"]);
+  expect(paths(String.raw`"a/\"q\"\\\t.py"`, String.raw`"b/\346\227\245 x.py"`)).toEqual(['"q"\\\t.py', "日 x.py"]);
+  expect(paths('a/"half.py', "b/a b.py\t")).toEqual(['"half.py', "a b.py"]);
+});
+
 it("reads added lines, deletion points, and removed lines from a unified diff", () => {
   const changes = diffChanges(
     "--- a/x.py\n+++ b/x.py\n@@ -3,5 +3,3 @@ ctx\n a\n-b\n--- not a header\n+c\n d\n-e\n\\ No newline at end of file\n" +
