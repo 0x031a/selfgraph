@@ -861,9 +861,10 @@ function literal(raw: string): string | null {
 }
 
 /**
- * Read the HTTP methods a route lists, as string literals or RequestMethod names, in a bracketed list or alone.
+ * Read the HTTP methods a route lists, as string literals or method constants, in a bracketed list or alone.
  *
- * @param raw (string): the methods argument as written, such as '["GET", "POST"]' or "RequestMethod.PUT".
+ * @param raw (string): the methods argument as written, such as '["GET", "POST"]', "RequestMethod.PUT", or
+ *   "http.MethodPut".
  * @return (string[] | null): the methods in upper case, or null when one of them is not a literal method.
  */
 function methods(raw: string): string[] | null {
@@ -872,7 +873,8 @@ function methods(raw: string): string[] | null {
   const out: string[] = [];
   for (const item of inner.split(",").map((part) => pyStrip(part))) {
     let value = item ? literal(item) : "";
-    if (value === null && item.startsWith("RequestMethod.")) value = item.slice("RequestMethod.".length);
+    const name = value === null ? HTTP.constants.find((c) => item.startsWith(c)) : undefined;
+    if (name !== undefined) value = item.slice(name.length);
     if (value === null || (value && !HTTP.methods.includes(value.toUpperCase()))) return null;
     if (value && !out.includes(value.toUpperCase())) out.push(value.toUpperCase());
   }
