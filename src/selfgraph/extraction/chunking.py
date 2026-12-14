@@ -223,6 +223,17 @@ def _pipe_cells(row: str) -> list[str]:
     return cells[int(not cells[0]) : len(cells) - int(not cells[-1])]
 
 
+def _is_heading(row: str) -> bool:
+    """Tell whether a line opens an ATX heading without a backtracking regex.
+
+    @param row (str): one markdown line.
+    @return (bool): whether the line is a heading.
+    """
+    body = row.lstrip(" ")
+    marks = len(body) - len(body.lstrip("#"))
+    return len(row) - len(body) <= 3 and 1 <= marks <= 6 and body[marks : marks + 1] in ("", " ", "\t")
+
+
 def _pipe_table(rows: list[str], i: int, offset: int, length: int) -> tuple[int, int, int] | None:
     """Find the source span of a table at a possible delimiter row.
 
@@ -235,12 +246,12 @@ def _pipe_table(rows: list[str], i: int, offset: int, length: int) -> tuple[int,
     cells = _pipe_cells(rows[i])
     if not cells or not all(re.fullmatch(r":?-+:?", cell.strip()) for cell in cells):
         return None
-    if len(_pipe_cells(rows[i - 1])) != len(cells) or _HEADING.fullmatch(rows[i - 1]):
+    if len(_pipe_cells(rows[i - 1])) != len(cells) or _is_heading(rows[i - 1]):
         return None
     body = end = offset + len(rows[i]) + 1
     for j in range(i + 1, len(rows)):
         row = rows[j]
-        if _FENCE.match(row) or _HEADING.fullmatch(row) or not _pipe_cells(row):
+        if _FENCE.match(row) or _is_heading(row) or not _pipe_cells(row):
             break
         if (
             j + 1 < len(rows)

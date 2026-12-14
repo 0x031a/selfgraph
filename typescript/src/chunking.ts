@@ -237,6 +237,15 @@ function pipeCells(row: string): string[] {
   return cells.slice(Number(!cells[0]), cells.length - Number(!cells[cells.length - 1]));
 }
 
+/** Tell whether a line opens an ATX heading without a backtracking regex. @param row (string): one markdown line. @return (boolean): whether the line is a heading. */
+function isHeading(row: string): boolean {
+  let i = 0;
+  while (row[i] === " ") i++;
+  let j = i;
+  while (row[j] === "#") j++;
+  return i <= 3 && j - i >= 1 && j - i <= 6 && (j === row.length || row[j] === " " || row[j] === "\t");
+}
+
 /**
  * Find the source span of a table at a possible delimiter row.
  *
@@ -248,12 +257,12 @@ function pipeCells(row: string): string[] {
 function pipeTable(rows: string[], i: number, offset: number): TableSpan | undefined {
   const cells = pipeCells(rows[i]!);
   if (!cells.length || !cells.every((cell) => /^:?-+:?$/.test(pyStrip(cell)))) return;
-  if (pipeCells(rows[i - 1]!).length !== cells.length || HEADING.test(rows[i - 1]!)) return;
+  if (pipeCells(rows[i - 1]!).length !== cells.length || isHeading(rows[i - 1]!)) return;
   const body = offset + cpLen(rows[i]!) + 1;
   let end = body;
   for (let j = i + 1; j < rows.length; j++) {
     const row = rows[j]!;
-    if (FENCE.test(row) || HEADING.test(row) || !pipeCells(row).length) break;
+    if (FENCE.test(row) || isHeading(row) || !pipeCells(row).length) break;
     const next = rows[j + 1];
     if (next && /^[ \t:|\-\r]+$/.test(next) && next.includes("|") && next.includes("-")) break;
     end += cpLen(row) + Number(j + 1 < rows.length);

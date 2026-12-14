@@ -48,6 +48,24 @@ it("repeats table labels in retrieved markdown continuations", async () => {
   expect(passage?.text.startsWith(header)).toBe(true);
 });
 
+it("markdown table scan stays linear on long tab runs", () => {
+  setTokenizer(null);
+  try {
+    const tabs = "\t".repeat(50_000);
+    const header = "| a | b |\n|---|---|\n";
+    const rows = Array.from({ length: 60 }, (_, i) => `| ${i} | ${i * 7} |\n`).join("");
+    const doc = `#${tabs}Sales\n${header}${rows}| big |${tabs}x |\n#${tabs}|\n`;
+    const began = performance.now();
+    const chunks = chunkMarkdown(doc, { max_tokens: 64, overlap_tokens: 0 });
+    expect(performance.now() - began).toBeLessThan(5000);
+    expect(chunks.find((c) => c.text.includes("| 59 | 413 |"))?.text.startsWith(header)).toBe(true);
+    const cps = Array.from(doc);
+    for (const c of chunks) expect(c.text.includes(cps.slice(c.start_offset, c.end_offset).join(""))).toBe(true);
+  } finally {
+    setTokenizer(getEncoding("cl100k_base"));
+  }
+});
+
 it.each([false, true])("keeps table headers local and bounded (fallback %s)", (fallback) => {
   if (fallback) setTokenizer(null);
   try {
