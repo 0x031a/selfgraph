@@ -192,34 +192,32 @@ it("never truncates or removes a token draft another thread is writing", () => {
   expect([readFileSync(theirs, "utf8"), readdirSync(folder).length]).toEqual(["theirs\n", 4]);
 });
 
-it.skipIf(process.platform === "win32")(
-  "never runs a docker or graph-node from the working folder through an empty PATH entry",
-  async () => {
-    const app = process.cwd();
-    const calls = join(bin, "calls");
-    for (const name of ["docker", "graph-node"]) {
-      writeFileSync(join(app, name), `#!/bin/sh\necho "${name} $1" >> ${calls}\nexit 1\n`);
-      chmodSync(join(app, name), 0o755);
+it.skipIf(process.platform === "win32")("finds docker only as a file in a non-empty PATH entry", async () => {
+  const app = process.cwd();
+  const calls = join(bin, "calls");
+  for (const name of ["docker", "graph-node"]) {
+    writeFileSync(join(app, name), `#!/bin/sh\necho "${name} $1" >> ${calls}\nexit 1\n`);
+    chmodSync(join(app, name), 0o755);
+    mkdirSync(join(bin, name));
+  }
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  nodeToken(folder);
+  vi.mocked(process.cwd).mockRestore();
+  const cwd = process.cwd();
+  process.chdir(app);
+  try {
+    for (const path of [`${bin}:`, `:${bin}`, `${bin}::${bin}`, ""]) {
+      vi.stubEnv("PATH", path);
+      expect(canStartNode()).toBe(false);
+      const raised = await ensureNode(folder, port, true).catch((exc: unknown) => exc);
+      expect((raised as StoreError).message).toContain("neither graph-node nor docker is on PATH");
     }
-    const folder = defaultStorePath("hydradb");
-    const port = nodePort(folder);
-    nodeToken(folder);
-    vi.mocked(process.cwd).mockRestore();
-    const cwd = process.cwd();
-    process.chdir(app);
-    try {
-      for (const path of [`${bin}:`, `:${bin}`, `${bin}::${bin}`, ""]) {
-        vi.stubEnv("PATH", path);
-        expect(canStartNode()).toBe(false);
-        const raised = await ensureNode(folder, port, true).catch((exc: unknown) => exc);
-        expect((raised as StoreError).message).toContain("neither graph-node nor docker is on PATH");
-      }
-      expect(existsSync(calls)).toBe(false);
-    } finally {
-      process.chdir(cwd);
-    }
-  },
-);
+    expect(existsSync(calls)).toBe(false);
+  } finally {
+    process.chdir(cwd);
+  }
+});
 
 it.skipIf(process.platform === "win32")("fails at once with docker's error when docker run fails", async () => {
   writeFileSync(
