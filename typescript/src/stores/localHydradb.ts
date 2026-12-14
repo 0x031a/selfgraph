@@ -10,6 +10,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -153,13 +154,21 @@ function clearLeases(folder: string): void {
   }
 }
 
+/**
+ * Find an executable in the non-empty PATH entries only, so an empty entry (a trailing colon) never picks a file
+ * from the working folder, such as a cloned repo's own `./docker`.
+ *
+ * @param name (string): the command, such as docker.
+ * @return (string | null): the path of the first executable file with that name, or null when no entry holds one.
+ */
 function which(name: string): string | null {
   const suffixes = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE").split(";") : [""];
   for (const dir of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
     for (const suffix of suffixes) {
+      const path = join(dir, name + suffix);
       try {
-        accessSync(join(dir, name + suffix), constants.X_OK);
-        return join(dir, name + suffix);
+        accessSync(path, constants.X_OK);
+        if (statSync(path).isFile()) return path;
       } catch {}
     }
   }

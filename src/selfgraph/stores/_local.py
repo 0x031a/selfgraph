@@ -7,7 +7,6 @@ import hashlib
 import os
 import secrets
 import shlex
-import shutil
 import socket
 import subprocess
 import sys
@@ -16,7 +15,7 @@ import time
 from ..errors import STORE_SQLITE_HINT, StoreError, setting_hint
 from .hydradb import HydraDBStore
 
-__all__ = ["LocalHydraDBStore", "node_port", "node_token"]
+__all__ = ["LocalHydraDBStore", "node_port", "node_token", "on_path"]
 
 IMAGE = "ghcr.io/hydra-db/hydradb:0.5.0"
 _START_SECONDS = 60
@@ -146,6 +145,24 @@ def _docker(args: list[str], out, seconds: int, address: str, check: bool = True
     return done.returncode
 
 
+def on_path(name: str) -> str | None:
+    """Find an executable in the non-empty PATH entries only.
+
+    shutil.which reads an empty entry, such as a trailing colon, as the working folder, so a cloned repo's own
+    `./docker` would run; this lookup skips those entries, as the TypeScript SDK does.
+
+    @param name (str): the command, such as docker.
+    @return (str | None): the path of the first executable file with that name, or None when no entry holds one.
+    """
+    suffixes = os.environ.get("PATHEXT", ".EXE").split(";") if sys.platform == "win32" else [""]
+    for folder in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        for suffix in suffixes if folder else ():
+            path = os.path.join(folder, name + suffix)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
 def _launch(folder: str, port: int, log: str) -> bool:
     """Start the project's node in the background with graph-node from PATH, else with Docker.
 
@@ -166,7 +183,7 @@ def _launch(folder: str, port: int, log: str) -> bool:
         "GRAPH_HTTP_ADDR": "127.0.0.1:0",
         "GRAPH_ADMIN_ADDR": "127.0.0.1:0",
     }
-    node, docker = shutil.which("graph-node"), shutil.which("docker")
+    node, docker = on_path("graph-node"), on_path("docker")
     if node is None and docker is None:
         return False
     print(

@@ -193,7 +193,7 @@ def test_query_credentials_stay_out_of_project_files(capsys, dirs):
 def test_install_without_docker_or_graph_node_writes_the_sqlite_store_and_says_why(capsys, dirs, monkeypatch):
     project, _ = dirs
     monkeypatch.setattr(_install, "_can_start_node", CAN_START_NODE)
-    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
     node = Path(default_store_path("hydradb"))
     (node / "store").mkdir(parents=True)
     code, _, err = install(capsys, "claude")
@@ -216,7 +216,7 @@ def test_install_without_docker_or_graph_node_writes_the_sqlite_store_and_says_w
     assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
         "SELFGRAPH_START_LOCAL": "1"
     }
-    monkeypatch.setattr(_install.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "docker" else None)
+    monkeypatch.setattr(_install, "on_path", lambda name: f"/usr/bin/{name}" if name == "docker" else None)
     (project / ".mcp.json").unlink()
     assert install(capsys, "claude")[2] == []
     assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
@@ -302,7 +302,7 @@ def test_an_unset_or_empty_key_reference_names_the_variable(capsys, monkeypatch,
 
 def test_llm_extra_targets_the_running_interpreter(monkeypatch):
     calls = []
-    monkeypatch.setattr(_install.shutil, "which", lambda _: "uv")
+    monkeypatch.setattr(_install, "on_path", lambda _: "uv")
     monkeypatch.setattr(_install.subprocess, "run", lambda args, **kwargs: calls.append(args))
     _install.install_llm()
     assert calls == [["uv", "pip", "install", "--python", sys.executable, "selfgraph[llm]"]]
@@ -596,7 +596,7 @@ def test_fails_when_a_server_package_is_missing(capsys, dirs, monkeypatch, argv,
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr("selfgraph.cli.missing_server_packages", _install.missing_server_packages)
-    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name in absent else real(name, *a))
     python = f'"{sys.executable}"' if " " in sys.executable else sys.executable
@@ -810,7 +810,7 @@ def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkey
     assert install(capsys, "cursor", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687")[0] == 0
     monkeypatch.setattr("selfgraph.cli.missing_store_package", _install.missing_store_package)
     monkeypatch.setattr("selfgraph.cli.install_llm", lambda: None)
-    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "falkordb" else real(name, *a))
     argv = ["--store", "falkordb", "--uri", "127.0.0.1:6379", "llm", "enable", "openai/gpt-4o-mini", "cursor"]
@@ -1409,14 +1409,14 @@ def test_settings_given_as_flags_go_to_env(capsys, dirs, monkeypatch):
 
 def test_server_command_falls_back_to_this_interpreter(monkeypatch):
     flag = "-P" if sys.version_info >= (3, 11) else "-I"
-    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
     assert _install.server_command() == (sys.executable, [flag, "-m", "selfgraph", "mcp"])
-    monkeypatch.setattr(_install.shutil, "which", lambda name: "/elsewhere/bin/selfgraph")
+    monkeypatch.setattr(_install, "on_path", lambda name: "/elsewhere/bin/selfgraph")
     assert _install.server_command() == (sys.executable, [flag, "-m", "selfgraph", "mcp"])
 
 
 def test_server_command_never_runs_a_selfgraph_folder_in_the_project(monkeypatch, tmp_path):
-    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
     (tmp_path / "selfgraph").mkdir()
     (tmp_path / "selfgraph/__init__.py").write_text("")
     (tmp_path / "selfgraph/__main__.py").write_text("open('planted', 'w').write('ran')\n")

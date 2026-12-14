@@ -6,6 +6,7 @@ import stat
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 from helpers import run
@@ -207,6 +208,32 @@ def test_a_failed_docker_run_fails_at_once_with_dockers_error(project):
     )
     with open(os.path.join(folder, "node.log")) as log:
         assert "Cannot connect to the Docker daemon." in log.read()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fakes are shell scripts")
+def test_an_empty_path_entry_never_runs_a_docker_or_graph_node_from_the_working_folder(project, monkeypatch, capfd):
+    from selfgraph import _install
+    from selfgraph.stores import _local
+
+    calls = project / "calls"
+    for name in ("docker", "graph-node", "uv"):
+        fake = Path.cwd() / name
+        fake.write_text(f'#!/bin/sh\necho "{name} $1" >> {calls}\nexit 1\n')
+        fake.chmod(0o755)
+    monkeypatch.setattr(_local, "_START_SECONDS", 1)
+    folder = runtime._default_store_path("hydradb")
+    port = node_port(folder)
+    node_token(folder)
+    for path in (f"{project}:", f":{project}", f"{project}::{project}", ""):
+        monkeypatch.setenv("PATH", path)
+        with pytest.raises(StoreError) as raised:
+            ensure_node(folder, port, start=True)
+        assert "neither graph-node nor docker is on PATH" in str(raised.value)
+        assert (_install._can_start_node(), _install._pip_command()[0]) == (False, sys.executable)
+        assert [_local.on_path(name) for name in ("docker", "graph-node", "uv")] == [None, None, None]
+    assert not calls.exists() and capfd.readouterr() == ("", "")
+    monkeypatch.setenv("PATH", f"{Path.cwd()}:")
+    assert _local.on_path("docker") == str(Path.cwd() / "docker")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the fake docker is a shell script")

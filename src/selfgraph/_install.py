@@ -7,7 +7,6 @@ import logging
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import sysconfig
@@ -29,6 +28,7 @@ from .runtime import (
     parse_json,
     store_kind,
 )
+from .stores._local import on_path
 
 __all__ = [
     "AGENTS",
@@ -146,7 +146,7 @@ def _pip_command() -> list[str]:
 
     @return (list[str]): the command, before the package specs.
     """
-    uv = shutil.which("uv")
+    uv = on_path("uv")
     return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
 
 
@@ -361,7 +361,7 @@ def _can_start_node() -> bool:
 
     @return (bool): True when either is found.
     """
-    return bool(shutil.which("graph-node") or shutil.which("docker"))
+    return on_path("graph-node") is not None or on_path("docker") is not None
 
 
 def entry_settings(text: str, key: str | None) -> dict[str, str]:
@@ -519,7 +519,7 @@ def server_command(bare: bool = True) -> tuple[str, list[str]]:
     @return (tuple[str, list[str]]): `selfgraph` when allowed and the one on PATH belongs to this install, else this
         interpreter with the working folder kept off sys.path.
     """
-    found = shutil.which(_SERVER) if bare else None
+    found = on_path(_SERVER) if bare else None
     if found:
         script = Path(sysconfig.get_path("scripts")) / Path(found).name
         if script.exists() and Path(found).resolve() == script.resolve():
