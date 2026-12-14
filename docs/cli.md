@@ -2,7 +2,8 @@
 
 Installing the package puts a `selfgraph` command on your path. For TypeScript,
 `npx @hydradb/selfgraph` takes the same flags and commands and prints the same
-JSON. The CLI wraps the same API as the library.
+JSON. The CLI wraps the same API as the library. On a terminal it prints a short
+text summary instead; piped or redirected, it prints JSON ([output](#output)).
 
 Output is UTF-8 on stdout and stderr, even when the locale is not, so a piped
 Windows run prints the same bytes as the TypeScript CLI.
@@ -59,6 +60,7 @@ When both forms come from the same place, `--llm-api-key-env` wins.
 | `--llm-provider`, `--llm-model`, `--llm-api-key`, `--llm-base-url` | LLM settings for `insert text`. A provider-prefixed model such as `openai/gpt-4o-mini` needs no `--llm-provider`. Routers such as `openrouter`, and any `--llm-base-url`, take vendor-prefixed models. |
 | `--llm-timeout` | Seconds to wait for each LLM call, default 120. A positive decimal or exponent number in ASCII digits, such as `30`, `1.5`, or `1e1`; no underscores, no `0x` prefix. |
 | `--llm-concurrency` | Chunks `insert text` extracts at once, default 4, each running four LLM calls. A positive integer in ASCII digits, at most 9007199254740991. Results merge in chunk order. |
+| `--llm-max-tokens` | Most output tokens each LLM call may use, default 8192. A positive integer in ASCII digits, at most 9007199254740991. |
 | `--schema` | A [schema](schema.md) JSON file applied to every insert and stored for the namespace, or inline JSON when the value starts with `{`. Without it, the namespace's stored schema applies. |
 | `--instructions`, `--prompts` | Extraction instructions and prompt templates, as a JSON file or inline JSON ([custom prompts](inserting.md#custom-prompts)). |
 | `--schema-mode` | `warn` (default), `strict`, or `off`. |
@@ -90,7 +92,7 @@ first command that opens the graph. `version` and `mcp` still start.
 | `--llm-provider` without `--llm-model` | `pass --llm-model` |
 | Unknown LLM provider, or a first-party provider with another provider's prefix (`--llm-provider anthropic --llm-model gemini/x`) | See [errors](errors.md#messages). Python checks the provider only when litellm is installed. |
 | `--schema`, `--instructions`, `--prompts`: missing file, invalid JSON (including `NaN` or `Infinity`), bad schema, or a prompt template without `{text}` | An error before the command runs. The `SELFGRAPH_*` variables are checked the same way. |
-| Unknown store, mode, timeout, concurrency, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_PIN_NAMESPACE`, `SELFGRAPH_ALLOW_REMOTE_CODE`, or `SELFGRAPH_TOOLS` value | An error. |
+| Unknown store, mode, timeout, concurrency, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_PIN_NAMESPACE`, `SELFGRAPH_ALLOW_REMOTE_CODE`, `SELFGRAPH_TOOLS`, or `SELFGRAPH_OUTPUT` value | An error. |
 
 `kuzu`, `ladybug`, and `sqlite` ignore `--auth` and `--database`. Passing either flag prints a warning
 such as `warning: --database is ignored by store kuzu` on stderr. The same
@@ -102,6 +104,31 @@ command runs without it. `drop-namespace` refuses instead, with
 `invalid_setting`, so a misspelt `SELFGRAPH_NAMESPACE` cannot drop `default`.
 Other `SELFGRAPH_*` names, and the key variable named by
 `--llm-api-key-env`, are left alone.
+
+## Output
+
+These flags also go before or after the subcommand.
+
+| Flag | Meaning |
+|------|---------|
+| `--output` | `auto` (default), `json`, or `text`. `auto` prints text when stdout is a terminal and JSON when it is piped or redirected, so scripts get the same JSON as before. Default: `$SELFGRAPH_OUTPUT`, else `auto`; any other value fails with `invalid_setting`. |
+| `--color` | `auto` (default), `always`, or `never`, for text and for the `error[CODE]` prefix of an error on stderr. `auto` colors a terminal, unless `NO_COLOR` is set and not empty or `TERM` is `dumb`; a `FORCE_COLOR` other than `0` colors a pipe or a `dumb` terminal too. The flag also applies to an error in the command line itself, such as a missing argument. |
+| `-q`, `--quiet` | In text mode print only the ids a result holds (the written records, hits, or changed sources), or nothing. In both modes hide the library's progress and warning lines on stderr. Errors still print. |
+| `-v`, `--verbose` | In text mode add the result's warnings, its tiers, and a `took 0.12s` line. `-vv` also prints debug messages on stderr (Python only; TypeScript logs none). |
+
+Text mode summarizes these results, the same way in both CLIs:
+
+| Result | Text |
+|--------|------|
+| `search` | One line per hit: kind, id (the source id for a passage), score to three decimals, and matched terms; then `N hits` and any `reason`. |
+| `upsert` and `insert` | `source ID (VERSION)`, then counts of the entities and relations it created, updated, or left unchanged, preferences and decisions when there are any, and `retired: N relations` when the source lost some. |
+| `sync` and `code commits` | One line per changed source, such as `added notes.md (2 added, 0 kept, 0 retired)`, then a total such as `3 sources: 1 added, 2 unchanged`. |
+| `code index` | One line per changed file, then a total with the file statuses, skipped files, entities, and relations. |
+| `readiness` | `ready:` with the namespace, store, and counts, or `not ready:` with why, then one `lint CODE: COUNT` line per lint issue. |
+| An entity, a relation, or a list or page of them | One line each: `ID  NAME  (TYPE)` or `ID  FROM -[TYPE]-> TO`, then `next cursor: ...` when there is one. |
+
+Any other result, and every result in `json` mode, prints the JSON. Errors print
+the same structured lines on stderr in both modes ([exit codes](#exit-codes)).
 
 ## Commands
 
@@ -125,7 +152,7 @@ such as `curl URL | selfgraph insert facts -` gets the whole input.
 | `export snapshot [FILE]` | Writes every stored row of the namespace, history and timestamps included, as JSONL to `FILE`, or to stdout without one or for `-`, so `export snapshot - \| gzip > backup.gz` works ([Snapshot backup and restore](retrieval.md#snapshot-backup-and-restore)). With `FILE`, it prints the file and the node and edge counts. |
 | `import snapshot FILE` | Restores a snapshot from `FILE`, or `-` for stdin, into the active namespace, which must hold no data, and prints the node and edge counts. A file that lacks its closing `end` row, or whose counts differ, fails before anything is written. |
 | `drop-namespace --yes [--confirm NAME]` | Deletes everything the active namespace stores, history, tombstones, and stored schema included, and prints the namespace, the nodes deleted, and the counts by kind ([Dropping a namespace](retrieval.md#dropping-a-namespace)). `--yes` is required unless `--dry-run`, which prints the counts and deletes nothing. `--confirm NAME` must match the active namespace; without it, on a terminal, the command asks for the name. |
-| `migrate [--from FILE] [--to FILE] [--to-store ladybug]` | Copies every namespace of a Kuzu or SQLite file into this project's [local HydraDB node](backends.md#the-local-hydradb-node) through [snapshots](retrieval.md#snapshot-backup-and-restore), history and timestamps included, and prints the source path, the node's URI, and the node and edge counts of each namespace. The source defaults to this project's [SQLite file, else its Kuzu file, else `~/.selfgraph/default.kuzu`](backends.md#switching-from-kuzu-or-sqlite), and it ignores the store flags and `SELFGRAPH_*` store settings other than `--start-local`, so name another file with `--from`. It refuses a node where a namespace holds data, deletion records included, and names those namespaces for `drop-namespace`; a copy that fails or is stopped with Ctrl-C drops the namespaces it wrote; and it marks the project migrated once every namespace copied, so the default store becomes HydraDB. `--to` copies into a new or empty SQLite file instead: it copies into a `.migrating` file beside it and renames it over the target only when the copy succeeds, so a failed copy leaves the target as it was, and it refuses a target that already holds data. `--to-store ladybug` copies the same way into a new or empty [LadybugDB](backends.md#ladybugdb) file, `--to` or else this project's `.ladybug` file. A source namespace that holds only deletion records is skipped with a note on stderr. The source file is left as it was. |
+| `migrate [--from FILE] [--to FILE] [--to-store ladybug]` | Copies every namespace of a Kuzu or SQLite file into this project's [local HydraDB node](backends.md#the-local-hydradb-node) through [snapshots](retrieval.md#snapshot-backup-and-restore), history and timestamps included, and prints the source path, the node's URI, and the node and edge counts of each namespace. The source defaults to this project's [SQLite file, else its Kuzu file, else `~/.selfgraph/default.kuzu`](backends.md#switching-from-kuzu-or-sqlite); name another file with `--from`. With `--store` (or `SELFGRAPH_STORE`) set, it copies into that store at `--uri`, `--auth`, and `--database` instead, only the namespace `--namespace` (or `SELFGRAPH_NAMESPACE`) names when one is set, refuses only the namespaces it would copy that the store already holds, refuses a store file that is the source file, writes no `migrated` mark, and fails with `invalid_argument` when `--to` or `--to-store` is also given ([Moving to a server store](backends.md#moving-to-a-server-store)). It refuses a node where a namespace holds data, deletion records included, and names those namespaces for `drop-namespace`; a copy that fails or is stopped with Ctrl-C drops the namespaces it wrote; and it marks the project migrated once every namespace copied, so the default store becomes HydraDB. `--to` copies into a new or empty SQLite file instead: it copies into a `.migrating` file beside it and renames it over the target only when the copy succeeds, so a failed copy leaves the target as it was, and it refuses a target that already holds data. `--to-store ladybug` copies the same way into a new or empty [LadybugDB](backends.md#ladybugdb) file, `--to` or else this project's `.ladybug` file. A source namespace that holds only deletion records is skipped with a note on stderr. The source file is left as it was. |
 | `query` | Runs one raw Cypher statement in the backend's own dialect. See [`query`](#query). |
 | `retrieve` | Retrieves context for a query. See [`retrieve`](#retrieve). |
 | `check-citations ANSWER_FILE --evidence FILE` | Checks the `[n]` citations in an answer file, or `-` for stdin, against the JSON `retrieve --numbered` printed, and prints the report ([citing the context](retrieval.md#citing-the-context)). It opens no store, and exits 1 when the report is not `ok`. |
@@ -172,7 +199,7 @@ instructions file.
 
 | Argument | Meaning |
 |----------|---------|
-| `AGENT` | `claude`, `cursor`, `vscode`, `gemini`, `windsurf`, or `codex`. Default: every agent whose config folder exists in the scope. |
+| `AGENT` | `claude`, `cursor`, `vscode`, `gemini`, `windsurf`, or `codex`. Default: every agent whose config folder exists in the scope; in a project with none, the one agent set up in the home folder. |
 | `--global` | Write the user-level file instead of the project's. `vscode` has none. |
 | `--dry-run` | Print what would change and write nothing. |
 | `--remove` | Delete the `selfgraph` entry, the Claude Code skill, and the memory block, keeping the rest. A file left with nothing else is deleted, unless it is a symlink. Only the skill files install wrote are deleted, then the skill folder and `.claude/skills/` if left empty. |
@@ -610,7 +637,7 @@ code appears by a `hint:` line from
 | Code | Meaning |
 |------|---------|
 | `0` | Success. |
-| `1` | A check that did not pass, after printing its JSON: `readiness` with `"ready": false` (the store is unreachable or the namespace is empty), `check-citations` with `"ok": false`, and `sync` with a `"failed"` source. A runtime failure: a missing id (`get`, `update`, `delete`, `not_found`), a conflict (`already_exists`), a backend or connection error (`query_failed` and the other store codes), or an LLM error (`extraction_failed` and the other LLM codes). A `get` for a missing id prints the error on stderr and nothing on stdout. The library and MCP return `null` instead. |
+| `1` | A check that did not pass, after printing its result: `readiness` with `"ready": false` (the store is unreachable or the namespace is empty), `check-citations` with `"ok": false`, and `sync` with a `"failed"` source. A runtime failure: a missing id (`get`, `update`, `delete`, `not_found`), a conflict (`already_exists`), a backend or connection error (`query_failed` and the other store codes), or an LLM error (`extraction_failed` and the other LLM codes). A `get` for a missing id prints the error on stderr and nothing on stdout. The library and MCP return `null` instead. |
 | `2` | Invalid input or usage, decided by the error code rather than the class: a bad flag or setting (`invalid_argument`, `unknown_key`, `invalid_setting`), a missing schema or a schema violation, a bad cursor, a missing or unreadable file (`insert facts nofile.json`, `--instructions nofile.json`), invalid JSON or `--schema`, `--instructions`, or `--prompts` content, or a malformed prompt template. `invalid_setting` is 2 even when a `StoreError` raises it, such as a `bolt://` URI that the HydraDB driver rejects. |
 | `130` | Interrupted with Ctrl-C. |
 | `141` | The reader of stdout closed early, as with `head`. |
@@ -642,6 +669,7 @@ methods (`runCypher`) and options in a trailing object
 | `external_ids={"crm": "42"}` | `--external-id crm=42` | `external_ids` |
 | `properties={...}` | `--prop KEY=VALUE` | `properties` |
 | `entities.update(id, properties=, remove_properties=, aliases=, remove_aliases=)` | `entity update ID --prop`, `--remove-prop`, `--alias`, `--remove-alias` | `update_entity` same names |
+| `entities.get(id, as_of=, known_at=)`, also `relations`, `preferences`, `decisions` | `entity get ID --as-of T --known-at T`, also `relation`, `preference`, `decision` | `get_entity` `id`, `as_of`, `known_at`, also `get_relation`, `get_preference`, `get_decision` |
 | `entities.find(name, type=, fuzzy=, limit=)` | `entity find NAME --type T --fuzzy --limit N` | `find_entities` same names |
 | `entities.find(external_id={"crm": "42"})` | `entity find --external-id crm=42` | `find_entities` `external_id` |
 | `entities.evidence`, `merges`, `unmerge(merge_id)` | `entity evidence`, `merges`, `unmerge` | `entity_evidence`, `entity_merges`, `unmerge_entity` |
@@ -652,6 +680,7 @@ methods (`runCypher`) and options in a trailing object
 | `relations.list(valid_from=, valid_to=, valid_mode=)`, also `search`, `retrieve`, `neighbors` | `--valid-from`, `--valid-to`, `--valid-mode` | `valid_from`, `valid_to`, `valid_mode` |
 | `insert.facts(..., placeholders=True)`, `entities.list(placeholder=True)` | `insert facts --placeholders`, `entity list --placeholder` | `insert_facts` `placeholders`, `list_entities` `placeholder` |
 | `relations.update(id, set_properties=, remove_properties=, event_time=, evidence=)` | `relation update ID --set KEY=VALUE --remove KEY --event-time T --evidence JSON` | `update_relation` `set_properties`, `remove_properties`, `event_time`, `evidence` |
+| `relations.correct(id, event_time=, revision=)` | `relation correct ID --event-time T --revision N` | `correct_relation` `id`, `event_time`, `revision` |
 | `evidence=[{...}]` on `relations.create` | `relation create --evidence JSON` | `create_relation` `evidence` |
 | `relations.versions(id, newest_first=False)` | `relation versions ID --oldest-first` | `relation_versions` `newest_first: false` |
 | `relations.evidence` | `relation evidence` | `relation_evidence` |
@@ -708,12 +737,12 @@ follow, a last line `Next cursor: CURSOR`; pass it as `--cursor` with the same
 `--since` and `--entity` for the next page ([pages](retrieval.md#pages)). With
 `--json` the result carries `next_cursor`; `--timeline --json` with `--limit` or
 `--cursor` prints `since`, `until`, `events`, `limitations`, and `next_cursor`.
-Entity edits are not visible. JSON includes this note in `limitations`.
+Entity edits and event time corrections are not visible. JSON includes these notes in `limitations`.
 See [diff semantics and limits](retrieval.md#changes-between-known-times).
 
 
 `selfgraph llm enable provider/model [AGENT...] --api-key-env MY_KEY` installs the
-extraction extra and merges LLM settings into existing server entries. Add `--dry-run`
+extraction extra (TypeScript: into `~/.selfgraph/mcp`) and merges LLM settings into existing entries. Add `--dry-run`
 to print the diff without installing or writing, or `--global` for user entries.
 Without `--api-key-env`, the provider's own key variable, such as `OPENAI_API_KEY`, is used.
 `selfgraph install --llm-api-key-env MY_KEY` also accepts a named key reference.

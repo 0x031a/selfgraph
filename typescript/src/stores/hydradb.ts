@@ -388,14 +388,14 @@ const sidKey = (ns: string, sid: string): bigint => surrogateKey(ns, `\x00sid\x0
 const labelKey = (label: string): bigint => surrogateKey("", `\x00label\x00${label}`);
 
 /**
- * Count the rows of each ns value.
+ * Read the rows of a grouped count into a count per namespace.
  *
- * @param rows (CypherResult["rows"]): rows with an ns column.
- * @return (Map<string, number>): the number of rows per namespace.
+ * @param rows (CypherResult["rows"]): rows with an ns column and a c count.
+ * @return (Map<string, number>): the count per namespace.
  */
-function tally(rows: CypherResult["rows"]): Map<string, number> {
+function perNamespace(rows: CypherResult["rows"]): Map<string, number> {
   const counts = new Map<string, number>();
-  for (const { ns } of rows) if (ns != null) counts.set(ns as string, (counts.get(ns as string) ?? 0) + 1);
+  for (const { ns, c } of rows) if (ns != null) counts.set(ns as string, Number(c));
   return counts;
 }
 
@@ -421,6 +421,16 @@ interface Lease {
 }
 
 export type HydraDBStoreOptions = BoltStoreOptions;
+
+/**
+ * Whether a match_edges list filter can match nothing, so the call skips its query.
+ *
+ * @param from_in (readonly string[] | undefined): the from_in filter.
+ * @param to_in (readonly string[] | undefined): the to_in filter.
+ * @return (boolean): true when either filter was given empty.
+ */
+const emptyEdgeFilter = (from_in?: readonly string[] | null, to_in?: readonly string[] | null): boolean =>
+  (from_in != null && from_in.length === 0) || (to_in != null && to_in.length === 0);
 
 export class HydraDBStore extends AutoCommitStore implements GraphStore {
   override readonly isolatesProcesses = true;
@@ -1088,7 +1098,9 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
 
   async matchNodes(ns: string, label: string, options: MatchNodesOptions = {}): Promise<Props[]> {
     const { equals, any_of, skip = 0, limit = DEFAULT_MATCH_LIMIT, id_gt } = options;
-    if (!sortedEntries(equals).length && !sortedEntries(any_of).length) {
+    const anyOfEntries = sortedEntries(any_of);
+    if (anyOfEntries.some(([, values]) => !(values as readonly unknown[]).length)) return [];
+    if (!sortedEntries(equals).length && !anyOfEntries.length) {
       const key = sortKey(ns, label);
       const params: Props = { skip, limit };
       const where = [`n.\`${key}\` STARTS WITH ''`];
@@ -1117,7 +1129,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       pattern = keyed("n", label, equals, params);
       where = [same("n", "ns", "ns")];
     }
-    sortedEntries(any_of).forEach(([key, values], i) => {
+    anyOfEntries.forEach(([key, values], i) => {
       if (key === "id") return;
       where.push(`n.\`${requireIdentifier(key)}\` IN $in${i}`);
       params[`in${i}`] = [...(values as unknown[])];
@@ -1133,18 +1145,19 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Count the nodes of a label in each namespace, reading one row per node and tallying them.
+   * Count the nodes of a label in each namespace with one grouped count.
    *
    * @param label (string): the node label.
    * @return (Map<string, number>): the count per namespace, for namespaces holding any.
    */
   async countNodesByNs(label: string): Promise<Map<string, number>> {
-    const res = await this._run(`MATCH (n:${label}) RETURN n.ns AS ns`, null, [labelKey(label)]);
-    return tally(res.rows);
+    const res = await this._run(`MATCH (n:${label}) RETURN n.ns AS ns, count(*) AS c`, null, [labelKey(label)]);
+    return perNamespace(res.rows);
   }
 
   /**
-   * Count the edges between two node labels in each namespace, reading one row per edge and tallying them.
+   * Count the edges between two node labels in each namespace with one grouped count.
+   * The edge rows carry their end labels, so the count needs no join to the end nodes.
    *
    * @param fromLabel (string): the source node label.
    * @param toLabel (string): the destination node label.
@@ -1156,9 +1169,12 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     toLabel: string,
     options: CountEdgesOptions = {},
   ): Promise<Map<string, number>> {
-    const where = options.current_only ? " WHERE r.is_current = true" : "";
-    const res = await this._run(`MATCH (a:${fromLabel})-[r:${EDGE}]->(b:${toLabel})${where} RETURN r.ns AS ns`);
-    return tally(res.rows);
+    const where = ["r.fl = $from_label", "r.tl = $to_label", ...(options.current_only ? ["r.is_current = true"] : [])];
+    const res = await this._run(
+      `MATCH ()-[r:${EDGE}]->() WHERE ${where.join(" AND ")} RETURN r.ns AS ns, count(*) AS c`,
+      { from_label: fromLabel, to_label: toLabel },
+    );
+    return perNamespace(res.rows);
   }
 
   async deleteNode(ns: string, label: string, id: string): Promise<void> {
@@ -1408,6 +1424,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    * @return (number): the number of deleted versions.
    */
   async deleteEdgesFrom(ns: string, ids: readonly string[], sources: readonly string[]): Promise<number> {
+    if (!ids.length || !sources.length) return 0;
     const res = await this._run(
       `MATCH (a)-[r:${EDGE}]->() WHERE a.id IN $sources AND ${same("r", "ns", "ns")} AND NOT (NOT r.sid IN $sids) DELETE r RETURN count(r) AS n`,
       { ns, sids: [...ids], sources: [...new Set(sources)].map((s) => surrogateKey(ns, s)) },
@@ -1430,6 +1447,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       limit = DEFAULT_MATCH_LIMIT,
       id_gt,
     } = options;
+    if (emptyEdgeFilter(from_in, to_in)) return [];
     const params: Props = { ns, skip, limit };
     let apat = `a:${from_label}`;
     let bpat = to_label ? `b:${to_label}` : "b";

@@ -165,6 +165,25 @@ same ids and records as every other store.
   works from an `atexit` handler.
 - An insert reads the stored versions of its relations up to 256 ids per query,
   like the other writable stores, not one query per relation.
+- An `entity_keys` table holds each entity's folded names, aliases, and
+  external ids, so an insert or `entities.find` reads only the entities it
+  could match instead of every entity. Opening a file made before the table
+  existed fills it once; a read-only file without it reads every entity. An
+  entity another writer changed is re-keyed by the same notes as
+  `entity_terms_v2` below before the next lookup.
+- An `entity_terms_v2` table holds the folded names, word stems, and multi-word
+  phrases of each entity's name and aliases, and the first two characters of a
+  name in Chinese, Japanese, Thai, Lao, Khmer, or Burmese, so a question word
+  that runs a name into other words still finds it. `check_answerable` without
+  `as_of` reads through it only the entities a question can name, the
+  relations within `depth - 1` hops of the ones it names, and the distinct
+  entity types, relation types, and property keys, which SQLite collects
+  without returning every record. The report is the same as a full read.
+  Opening a file made before the table existed, or with the older
+  `entity_terms` table, fills it once from the stored entities; a read-only file without it reads every entity. Triggers on the
+  node table note each entity any writer adds, changes, or deletes, older
+  releases included, and the next `check_answerable` updates their rows first.
+  A read-only file with such notes pending reads every entity.
 - It has no Cypher engine. `run_cypher` raises
   [`unsupported_read`](errors.md#unsupported_read); read through the typed calls.
 - It expands a leading `~` and creates the file's folder if needed. `:memory:`
@@ -258,6 +277,35 @@ Both SDKs do the same. Then either:
   (`SELFGRAPH_STORE`, or `"SELFGRAPH_STORE": "sqlite"` in an MCP entry's `env`).
   With no URI and no project `.kuzu` file, `--store kuzu` opens
   `~/.selfgraph/default.kuzu` when it exists, with a warning that names it.
+
+## Moving to a server store
+
+To move a Kuzu or SQLite graph into a server store such as Neo4j, history
+included, name the store in the settings when you run `migrate`:
+
+```bash
+selfgraph --store neo4j --uri bolt://localhost:7687 --auth neo4j:secret migrate --from old.sqlite
+```
+
+It copies every namespace of the file into that store, or with `--namespace`
+(or `SELFGRAPH_NAMESPACE`) only that one, under the same name. It refuses when
+the store already holds data in a namespace it would copy, naming those
+namespaces, and leaves the store's other namespaces alone. A copy that fails or
+is stopped with Ctrl-C drops the namespaces it wrote. It writes no `migrated`
+mark, since the default store is unchanged; keep passing the store settings to
+use the copy. `--to` and `--to-store` cannot be combined with a store setting.
+A store file that is the source file itself, such as `SELFGRAPH_STORE=sqlite`
+with no `--uri`, is refused with `invalid_argument` on `field: uri` before it
+is opened. Both SDKs' CLIs do the same.
+
+The [snapshot](retrieval.md#snapshot-backup-and-restore) route copies one
+namespace at a time and also works between any two stores, but an import that
+fails leaves what it wrote:
+
+```bash
+selfgraph --store sqlite --uri old.sqlite --namespace team export snapshot team.jsonl
+selfgraph --store neo4j --uri bolt://localhost:7687 --auth neo4j:secret --namespace team import snapshot team.jsonl
+```
 
 ## Store options
 
@@ -354,6 +402,8 @@ and the other `SELFGRAPH_*` variables. Every setting is validated when the graph
 is built.
 
 ```python
+from selfgraph import SelfGraph
+
 SelfGraph.connect(store="hydradb", uri="bolt://127.0.0.1:7687", auth="neo4j:<token>")
 SelfGraph.connect(store="kuzu", uri="graph.kuzu")
 SelfGraph.connect(store="neo4j", uri="bolt://localhost:7687", auth="neo4j:password")

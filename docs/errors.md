@@ -78,6 +78,11 @@ An argument, input field, or option has an invalid value. Use the message and `f
 A time takes an ISO 8601 value such as `2024-01-02T03:04:05Z`, `2024-01-02`,
 `2024-01`, or `2024` within years 1 to 9999, and the message says so when a time is at fault.
 
+`correct` on a relation or preference raises it with `field="event_time"` when
+the new start is at or after the next revision's start or the version's own
+end, such as `relation ID revision 1 cannot start at T; it must start before
+T2, when revision 2 starts`. Pick a time before that limit.
+
 Remote code fetch or ref failures, including missing git, use `invalid_argument`
 with `field="roots"`. Install git and check the repository, ref, and git access.
 The error omits the URL and git output so credentials are not exposed.
@@ -88,7 +93,7 @@ also raises `invalid_argument` with `field="roots"`, before any fetch.
 
 The call does not accept the key or option named in the message. Rename it to the `did you mean` suggestion when present; otherwise check the accepted keys for that call. Preserve the intended value.
 
-Every public method of the graph and its resources that takes arguments raises it for an option it does not take, so a misspelled keyword argument in Python is this error rather than a bare `TypeError`. The message names the method as TypeScript does, such as `unknown option 'kind' for search` or `unknown option 'as_of' for entities.get`.
+Every public method of the graph and its resources that takes arguments raises it for an option it does not take, so a misspelled keyword argument in Python is this error rather than a bare `TypeError`. The message names the method as TypeScript does, such as `unknown option 'kind' for search` or `unknown option 'valid_from' for entities.get`.
 
 #### `credential_in_project`
 
@@ -333,7 +338,8 @@ The provider does not know the model. Check the model name and the provider.
 #### `invalid_llm_output`
 
 The model, or a custom LLM client, returned output that does not match the
-pass's schema. Use another model, or fix the client.
+pass's schema, or a reply cut off at `max_tokens`. Raise `max_tokens`, use
+another model, or fix the client.
 
 #### `invalid_prompt_template`
 

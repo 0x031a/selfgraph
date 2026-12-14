@@ -84,6 +84,7 @@ from .models import (
     LLMConfig,
     PruneResult,
     Relation,
+    SnapshotRow,
     SyncResult,
     as_input,
     check_options,
@@ -121,6 +122,7 @@ __all__ = [
     "blank_lexical_tokens",
     "bind_params",
     "ignored_settings",
+    "cypher_etypes",
     "cypher_names",
     "checked_cypher",
     "namespace_listing",
@@ -166,6 +168,7 @@ class GraphSettings:
     llm_base_url: str | None = None
     llm_timeout: float | str | None = None
     llm_concurrency: int | str | None = None
+    llm_max_tokens: int | str | None = None
     schema: str | Schema | Mapping[str, Any] | None = None
     instructions: str | ExtractionInstructions | Mapping[str, Any] | None = None
     prompts: str | ExtractionPrompts | Mapping[str, Any] | None = None
@@ -200,7 +203,7 @@ class GraphSettings:
 
 
 SETTING_KEYS = tuple(f.name for f in fields(GraphSettings))
-_ENV_KEYS = (*SETTING_KEYS, "mcp_token", "mcp_allowed_hosts", "maintenance_every", "maintenance_prune")
+_ENV_KEYS = (*SETTING_KEYS, "mcp_token", "mcp_allowed_hosts", "maintenance_every", "maintenance_prune", "output")
 _KEY_SETTINGS = ("llm_api_key", "llm_api_key_env")
 
 
@@ -251,7 +254,7 @@ def misspelt_env_text(name: str, meant: str) -> str:
 
 
 def _stdin_utf8() -> str:
-    """Read stdin as strict UTF-8, whatever error handler the locale chose.
+    """Read stdin as strict UTF-8, dropping a leading byte order mark, whatever error handler the locale chose.
 
     `sys.stdin` decodes with the locale's handler, which is surrogateescape on
     macOS, so invalid bytes would arrive as lone surrogates instead of raising
@@ -261,12 +264,12 @@ def _stdin_utf8() -> str:
     """
     buffer = getattr(sys.stdin, "buffer", None)
     if buffer is None:
-        return sys.stdin.read().encode("utf-8", "surrogateescape").decode("utf-8")
-    return buffer.read().decode("utf-8")
+        return sys.stdin.read().encode("utf-8", "surrogateescape").decode("utf-8-sig")
+    return buffer.read().decode("utf-8-sig")
 
 
 def read_text(path: str) -> str:
-    """Read a UTF-8 text file, or stdin when the path is '-'.
+    """Read a UTF-8 text file, or stdin when the path is '-'. A leading byte order mark is dropped.
 
     @param path (str): the file path, or '-'.
     @return (str): the text.
@@ -274,7 +277,7 @@ def read_text(path: str) -> str:
     try:
         if path == "-":
             return _stdin_utf8()
-        return Path(path).read_text(encoding="utf-8")
+        return Path(path).read_text(encoding="utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ValidationError(
             f"cannot read {path!r}: not valid UTF-8; save the file as UTF-8 and try again",
@@ -349,6 +352,12 @@ _PATTERN_NAMES = re.compile(
 )
 _NAME_PART = re.compile(r"`([^`]+)`|(\w+)")
 _NAME_LITERAL = re.compile(r"""(?:\.\s*name\s*=|\bname\s*:)\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")""")
+_QUOTED = r"""(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")"""
+_QUOTED_RAW = r"""(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
+_ETYPE_FILTER = re.compile(
+    rf"""(?:\.\s*etype\s*=|\betype\s*:)\s*{_QUOTED}|\.\s*etype\s+[Ii][Nn]\s*\[((?:[^\]'"]|{_QUOTED_RAW})*)\]"""
+)
+_QUOTED_ITEM = re.compile(_QUOTED)
 _LISTED_NAMES = 20
 
 
@@ -370,6 +379,22 @@ def cypher_names(query: str) -> tuple[list[str], list[str], list[str]]:
     return list(labels), list(types), list(literals)
 
 
+def cypher_etypes(query: str) -> list[str]:
+    """Read the relation types a Cypher query compares to r.etype, as = 'x', {etype: 'x'}, or IN ['x', 'y'].
+
+    @param query (str): the Cypher query.
+    @return (list[str]): the distinct relation types, in order.
+    """
+    found: dict[str, None] = {}
+    for match in _ETYPE_FILTER.finditer(query):
+        single, double, items = match.groups()
+        if items is None:
+            found[single if single is not None else double] = None
+        for one, two in _QUOTED_ITEM.findall(items or ""):
+            found[one or two] = None
+    return list(found)
+
+
 def _squash(text: str) -> str:
     """Collapse whitespace and casefold, so a literal matches a stored name that differs only in case or spacing.
 
@@ -387,12 +412,13 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
     @return (list[str]): one note per suspect label, relationship type, or name literal.
     """
     labels, types, literals = cypher_names(query)
-    if not (labels or types or literals):
+    edge = getattr(graph.store, "relation_edge", None)
+    etypes = cypher_etypes(query) if edge else []
+    if not (labels or types or literals or etypes):
         return []
     ns = graph.namespace
     entities = await scan_entities(graph.store, ns)
     relations = await scan_relations(graph.store, ns, await read_at(graph.store, ns))
-    edge = getattr(graph.store, "relation_edge", None)
     advice = f"match [r:{edge}] and filter on r.etype"
     physical = {*LABELS, *EDGE_TYPES, *PREFERENCE_EDGE_TYPES, *getattr(graph.store, "query_labels", ())}
     type_match = getattr(graph.store, "type_match", None) or ""
@@ -402,9 +428,10 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
         t for t in entity_types if type_match and t not in physical and not (type_label and type_label.fullmatch(t))
     }
     notes = []
+    stored_types = sorted({r.type for r in relations})
     for kind, used, stored in (
         ("label", labels, entity_types),
-        ("relationship type", types, sorted({r.type for r in relations})),
+        ("relationship type", types, stored_types),
     ):
         listed = ", ".join(stored[:_LISTED_NAMES]) or "none"
         for name in used:
@@ -420,6 +447,10 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
                 continue
             note = f"{kind} {name!r} is not stored in namespace {ns!r}; stored: {listed}"
             notes.append(f"{note}; {advice}" if on_edge else note)
+    listed = ", ".join(stored_types[:_LISTED_NAMES]) or "none"
+    for name in etypes:
+        if name not in physical and name not in stored_types and name not in types:
+            notes.append(f"relationship type {name!r} is not stored in namespace {ns!r}; stored: {listed}")
     names = {e.name for e in entities}
     squashed: dict[str, str] = {}
     for name in sorted(names):
@@ -438,8 +469,9 @@ async def checked_cypher(graph: SelfGraph, query: str, params: Mapping[str, Any]
     physical names count as stored) and each name literal no entity has exactly while one differs only by letter
     case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to
     match that type and filter on r.etype, and on a store that keeps an entity type out of labels, such as Kuzu, a
-    note says how to match that type. Notes go in the result's warnings, or are appended to the StoreError of a
-    failed query. The checks read every entity and relation, so they run only then.
+    note says how to match that type. A note also names each r.etype value in a filter that the namespace never
+    stored. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read
+    every entity and relation, so they run only then.
 
     @param graph (SelfGraph): the open graph.
     @param query (str): the Cypher query.
@@ -871,7 +903,7 @@ def _is_sqlite(path: str) -> bool:
         raise
 
 
-_Reading = tuple[list[str], list[str], Callable[[str], Awaitable[list[dict[str, Any]]]]]
+_Reading = tuple[list[str], list[str], Callable[[str], Awaitable[list[SnapshotRow] | list[dict[str, Any]]]]]
 _DUMP = (
     "import sys; sys.path = [p for p in sys.path if p]; from selfgraph.runtime import dump_graph; "
     "dump_graph(sys.argv[1])"
@@ -917,7 +949,7 @@ def dump_graph(path: str) -> None:
         async with _read_store(KuzuStore(path)) as (names, skipped, export):
             put({"namespaces": names, "skipped": skipped})
             for ns in names:
-                put(await export(ns))
+                put([row.model_dump() if isinstance(row, BaseModel) else row for row in await export(ns)])
 
     try:
         asyncio.run(dump())
@@ -949,27 +981,50 @@ async def _read_apart(path: str) -> AsyncIterator[_Reading]:
 
     try:
         head = await line()
-        yield head["namespaces"], head["skipped"], lambda _ns: line()
+        order = iter(head["namespaces"])
+
+        async def export(ns: str) -> Any:
+            """Read one namespace's snapshot rows, skipping the lines of the namespaces before it.
+
+            @param ns (str): the namespace, in the order the reader listed them.
+            @return (Any): the namespace's snapshot rows.
+            """
+            while next(order) != ns:
+                await line()
+            return await line()
+
+        yield head["namespaces"], head["skipped"], export
     finally:
         if child.returncode is None:
             child.kill()
         await child.wait()
 
 
-async def _copy_graph(source: GraphStore | str, target: GraphStore, to: str, hint: str) -> list[dict[str, Any]]:
+async def _copy_graph(
+    source: GraphStore | str, target: GraphStore, to: str, hint: str, only: str | None = None, shared: bool = False
+) -> list[dict[str, Any]]:
     """Copy every namespace of one store, history included, into another that holds none, through snapshots.
 
     @param source (GraphStore | str): the store to read, or a Kuzu file to read in a child process.
     @param target (GraphStore): the store to write; the namespaces this call wrote are dropped when it fails.
     @param to (str): the target's path or URI, for the error when it already holds data.
     @param hint (str): how to proceed when the target already holds data.
+    @param only (str | None): the one namespace to copy, else every one.
+    @param shared (bool): refuse only the copied namespaces the target holds, not every one it holds.
     @return (list[dict[str, Any]]): the nodes and edges written per namespace.
     """
     reading = _read_apart(source) if isinstance(source, str) else _read_store(source)
     async with reading as (names, skipped, export), SelfGraph(store=target) as writer:
+        if only is not None:
+            if only not in names and only not in skipped:
+                raise ValidationError(
+                    f"the graph to migrate has no namespace {only!r}; it holds {', '.join(map(repr, names)) or 'none'}",
+                    field="namespace",
+                )
+            names, skipped = [ns for ns in names if ns == only], [ns for ns in skipped if ns == only]
         for ns in skipped:
             print(f"note: namespace {ns!r} holds only deletion records, so migrate skips it", file=sys.stderr)
-        held = {info.namespace for info in await writer.namespaces()}
+        held = {info.namespace for info in await writer.namespaces() if not shared or info.namespace in names}
         held.update([ns for ns in names if await holds_rows(target, ns)])
         if held:
             raise ValidationError(
@@ -981,7 +1036,8 @@ async def _copy_graph(source: GraphStore | str, target: GraphStore, to: str, hin
             for ns in names:
                 rows = await export(ns)
                 written.append(ns)
-                copied.append({"namespace": ns, **await _in_namespace(target, ns, SelfGraph.import_snapshot, rows)})
+                counts = await _in_namespace(target, ns, SelfGraph.import_snapshot, rows)
+                copied.append({"namespace": ns, **counts.model_dump()})
         except BaseException:
             for ns in written:
                 with suppress(Exception):
@@ -995,6 +1051,8 @@ async def migrate_graph(
     target: str | None = None,
     start: bool | str | None = None,
     to_store: str | None = None,
+    into: GraphSettings | None = None,
+    only: str | None = None,
 ) -> dict[str, Any]:
     """Copy every namespace of a Kuzu or SQLite file, history included, into this project's HydraDB node or a new file.
 
@@ -1004,6 +1062,9 @@ async def migrate_graph(
         the LadybugDB file with to_store ladybug (default this project's).
     @param start (bool | str | None): the start_local setting: start the project's node when none runs.
     @param to_store (str | None): ladybug to copy into a LadybugDB file, else None.
+    @param into (GraphSettings | None): the store settings to copy into instead, its namespaces kept apart from the
+        target's others; no migrated marker is written.
+    @param only (str | None): with into, the one namespace to copy, else every one.
     @return (dict[str, Any]): the source path, the target path or URI, and the nodes and edges written per namespace.
     """
     from .stores._local import LocalHydraDBStore
@@ -1011,6 +1072,13 @@ async def migrate_graph(
     from .stores.ladybug import LadybugStore
     from .stores.sqlite import SQLiteStore
 
+    if into is not None and (target is not None or to_store is not None):
+        flag = "--to" if target is not None else "--to-store"
+        raise ValidationError(
+            f"cannot pass both --store and {flag} to migrate; --store copies into the store it names and {flag} "
+            "into a file, so drop one",
+            field="store",
+        )
     if source is None:
         source = _default_store_path("sqlite")
         source = source if os.path.exists(source) else _kuzu_file()
@@ -1020,8 +1088,27 @@ async def migrate_graph(
             f"there is no Kuzu or SQLite graph at {source!r}; pass --from with its path", field="from"
         )
     sqlite = _is_sqlite(source)
+    if into is not None:
+        into = check_settings(replace(into, namespace=only or into.namespace))
+        kind = store_kind(into)
+        path = into.uri or (_kuzu_file() if kind == "kuzu" else _default_store_path(kind))
+        to = os.path.abspath(os.path.expanduser(path)) if kind in _FILE_STORES else ""
+        if to and os.path.realpath(to) == os.path.realpath(source):
+            raise ValidationError(
+                f"cannot migrate {source!r} into itself; pass --uri with another store, or --from with the file "
+                "to copy",
+                field="uri",
+            )
+        reader: GraphStore | str = SQLiteStore(source) if sqlite else source if kind == "ladybug" else KuzuStore(source)
+        store = _build_store(into)
+        to = to or (mask_uri(into.uri) if into.uri else f"bolt://127.0.0.1:{getattr(store, 'port', '')}")
+        hint = (
+            "drop each there with selfgraph drop-namespace --yes and the same --store and --namespace, or copy into "
+            "another store"
+        )
+        return {"from": source, "to": to, "namespaces": await _copy_graph(reader, store, to, hint, only, shared=True)}
     if to_store == "ladybug":
-        reader: GraphStore | str = SQLiteStore(source) if sqlite else source
+        reader = SQLiteStore(source) if sqlite else source
         open_target, sidecars = LadybugStore, ("", ".wal")
         target = target or _default_store_path("ladybug")
     else:
@@ -1087,26 +1174,42 @@ def _llm_timeout(value: float | str | None) -> float:
     return seconds
 
 
-def _llm_concurrency(value: int | str | None) -> int:
-    """Parse the LLM concurrency setting: how many chunks extract at once, a positive integer, default 4.
+def _positive_integer(value: int | str | None, field: str) -> int | None:
+    """Parse a positive integer setting such as llm_concurrency.
 
-    @param value (int | str | None): the setting, or None for the default.
-    @return (int): the number of chunks.
+    @param value (int | str | None): the setting, or None or empty when unset.
+    @param field (str): the setting's name for the error.
+    @return (int | None): the integer, or None when unset.
     """
     if value is None or value == "":
-        return LLM_CONCURRENCY
+        return None
     text = value.strip() if isinstance(value, str) else value
     if isinstance(text, str):
         match = _LLM_CONCURRENCY_NUMBER.fullmatch(text)
         digits = match[1].lstrip("0") if match else None
         text = int(digits or "0") if digits is not None and len(digits) <= len(str(MAX_SAFE_INTEGER)) else None
     if type(text) is not int or not 1 <= text <= MAX_SAFE_INTEGER:
-        raise ValidationError(
-            f"llm_concurrency must be a positive integer, got {value!r}",
-            code="invalid_setting",
-            field="llm_concurrency",
-        )
+        raise ValidationError(f"{field} must be a positive integer, got {value!r}", code="invalid_setting", field=field)
     return text
+
+
+def _llm_concurrency(value: int | str | None) -> int:
+    """Parse the LLM concurrency setting: how many chunks extract at once, a positive integer, default 4.
+
+    @param value (int | str | None): the setting, or None for the default.
+    @return (int): the number of chunks.
+    """
+    parsed = _positive_integer(value, "llm_concurrency")
+    return LLM_CONCURRENCY if parsed is None else parsed
+
+
+def _llm_max_tokens(value: int | str | None) -> int | None:
+    """Parse the LLM max_tokens setting: the most output tokens per call, a positive integer.
+
+    @param value (int | str | None): the setting, or None when unset.
+    @return (int | None): the limit, or None for the default.
+    """
+    return _positive_integer(value, "llm_max_tokens")
 
 
 def _redact_setting(value: bool | str | Sequence[str] | None) -> bool | list[str]:
@@ -1222,6 +1325,7 @@ def _build_llm(settings: GraphSettings) -> LLMConfig | None:
         base_url=settings.llm_base_url,
         timeout=_llm_timeout(settings.llm_timeout),
         concurrency=_llm_concurrency(settings.llm_concurrency),
+        max_tokens=_llm_max_tokens(settings.llm_max_tokens),
     )
 
 
@@ -1286,6 +1390,7 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
         require_resolver(settings.resolver)
     _llm_timeout(settings.llm_timeout)
     _llm_concurrency(settings.llm_concurrency)
+    _llm_max_tokens(settings.llm_max_tokens)
     read_only = _switch(settings.read_only)
     pin_namespace = _pinned_namespace(settings)
     allow_remote_code = _switch(settings.allow_remote_code, "allow_remote_code")
@@ -1390,16 +1495,20 @@ async def namespace_listing(graph: SelfGraph, pinned: bool = False) -> dict[str,
     return {"active": graph.namespace, "namespaces": to_jsonable(held)}
 
 
-async def current_relation(graph: SelfGraph, rid: str, hint: str) -> Relation | None:
+async def current_relation(
+    graph: SelfGraph, rid: str, hint: str, as_of: str | None = None, known_at: str | None = None
+) -> Relation | None:
     """Fetch the current version of a relation, failing with who retired it when a contradiction did.
 
     @param graph (SelfGraph): the graph.
     @param rid (str): the relation id.
     @param hint (str): how to read a retired relation on this surface, appended to the error.
-    @return (Relation | None): the current version, or None when the id has no version.
+    @param as_of (str | None): fetch the version valid at this time instead, never failing for a retired one.
+    @param known_at (str | None): read only what the graph held at this time; alone, it also sets as_of.
+    @return (Relation | None): the version, or None when the id has no version.
     """
-    rel = await graph.relations.get(rid)
-    if rel is not None:
+    rel = await graph.relations.get(rid, as_of=as_of, known_at=known_at)
+    if rel is not None or as_of is not None or known_at is not None:
         return rel
     try:
         latest = (await graph.relations.versions(rid))[0]

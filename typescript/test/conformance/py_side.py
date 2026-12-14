@@ -21,6 +21,8 @@ from pydantic import ValidationError as PydanticValidationError
 from pydantic import create_model, validate_call
 
 from selfgraph import (
+    DefaultResolver,
+    Entity,
     EntityInput,
     EvidenceInput,
     Extraction,
@@ -38,6 +40,7 @@ from selfgraph import (
     neighbors_dot,
     neighbors_mermaid,
 )
+from selfgraph._human import summary
 from selfgraph._install import _merge_toml, apply_changes, hook_block, merge_hook, plan_install
 from selfgraph._ops import parse_interval, parse_time, store_schema, stored_schema
 from selfgraph._serde import json_iso
@@ -96,7 +99,7 @@ from selfgraph.models import (
     validation_error,
 )
 from selfgraph.resources._common import encode_cursor
-from selfgraph.retrieval import _token_list, _tokens
+from selfgraph.retrieval import _token_list, _tokens, answer_keys
 from selfgraph.runtime import (
     SYNC_GLOBS,
     TOOL_PROFILES,
@@ -109,6 +112,7 @@ from selfgraph.runtime import (
     _tool_profile,
     check_settings,
     code_roots,
+    cypher_etypes,
     dumps,
     misspelt_env,
     misspelt_env_text,
@@ -285,6 +289,8 @@ TABLES = [
             {"name": "slots", "type": "int4range"},
             {"name": "tags", "type": "integer[]"},
             {"name": "untyped"},
+            {"name": "state", "type": "enum('created','updated')"},
+            {"name": "shape", "type": "set('point','int')"},
         ],
     },
     {"name": "sales.invoices", "columns": [{"name": "invoice_date", "type": "date"}, {"name": "id", "type": "uuid"}]},
@@ -642,7 +648,14 @@ LLM_SETTING_CASES = [
 
 def llm_task_settings():
     result = [model_shorthand("openai/group/model").model_dump(include={"provider", "model"})]
-    for value in ('{"entities":{"enabled":false}}', '{"seeds":{"enabled":"false"}}', '{"unknown":{}}'):
+    for value in (
+        '{"entities":{"enabled":false}}',
+        '{"seeds":{"enabled":"false"}}',
+        '{"unknown":{}}',
+        '{"entities":{"max_tokens":4000}}',
+        '{"relations":{"max_tokens":0}}',
+        '{"seeds":{"max_tokens":5}}',
+    ):
         try:
             result.append(check_settings(GraphSettings(store="kuzu", llm_tasks=value)).llm_tasks)
         except ValidationError as exc:
@@ -944,6 +957,57 @@ def resolved_extracted_names():
         warnings,
     )
     return {"extraction": to_jsonable(facts), "warnings": to_jsonable(warnings)}
+
+
+SHARED_ALIAS_PAIRS = [
+    ("Person", "John Smith", ["John"], "John Carter", ["John"]),
+    ("Person", "Barack Obama", ["Obama"], "Michelle Obama", ["Obama"]),
+    ("Organization", "Global Ventures", ["Global"], "Global Foods", ["Global"]),
+    ("Organization", "Apple", ["AI"], "Anthropic", ["AI"]),
+    ("Organization", "Acme Holdings", ["Inc"], "Zenith Labs", ["Inc"]),
+    ("Organization", "Acme Ltd", ["2024"], "Zenith Labs", ["2024"]),
+    ("Person", "Barack Obama", ["President Obama"], "Barack H. Obama", ["President Obama"]),
+    ("Person", "Barack Obama", ["Obama"], "Barack H. Obama", ["Obama"]),
+    ("Organization", "International Business Machines", ["IBM"], "IBM Corp", ["IBM"]),
+    ("Person", "Obama", [], "Barack Obama", ["Obama"]),
+    ("Person", "Jay", ["jd"], "J D", ["JD"]),
+    ("Person", "Adam Smith", ["Mr. Smith"], "Will Smith", ["Mr. Smith"]),
+    ("Person", "Adam Smith", ["Dr. Smith"], "Will Smith", ["Dr. Smith"]),
+    ("Organization", "United States", ["US"], "U.S. Steel", ["US"]),
+    ("Location", "United States", ["US"], "United States of America", ["US"]),
+    ("Organization", "United Nations", ["UN"], "U.N.", ["UN"]),
+    ("Organization", "International Business Machines", ["IBM"], "Big Blue", ["IBM"]),
+    ("Organization", "American Airlines", ["AA"], "Alcoholics Anonymous", ["AA"]),
+    ("Organization", "Associated Press", ["AP"], "Advanced Placement", ["AP"]),
+    ("Person", "John Smith", ["John"], "John Carter", ["John."]),
+    ("Person", "John Smith", ["John"], "Jon Carter", ["Jon"]),
+    ("Person", "Barack Obama", ["Obama"], "Michelle Obama", ["Obama."]),
+    ("Organization", "Global Ventures", ["Global"], "Global Foods", ["Global."]),
+]
+
+
+def shared_alias_verdicts():
+    """Score each pair in both directions, exact and fuzzy, for whether the default resolver merges them on a shared alias.
+
+    @return (list): for each pair the reason or None of the candidate scored against the stored entity, both ways, then fuzzy.
+    """
+    stamp = datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+    def stored(t, n, a):
+        return Entity(id=ids.entity_id(t, n), type=t, name=n, aliases=a, created_at=stamp, updated_at=stamp)
+
+    def reason(resolver, t, n, a, other, other_aliases):
+        hit = resolver.score(EntityInput(type=t, name=n, aliases=a), stored(t, other, other_aliases))
+        return hit and [hit[0], hit[1]]
+
+    out = []
+    for t, n, a, other, other_aliases in SHARED_ALIAS_PAIRS:
+        row = []
+        for fuzzy in (False, True):
+            r = DefaultResolver(fuzzy=fuzzy)
+            row += [reason(r, t, n, a, other, other_aliases), reason(r, t, other, other_aliases, n, a)]
+        out.append(row)
+    return out
 
 
 def dropped_extracted_entities():
@@ -1267,6 +1331,7 @@ def schema_warnings():
         "lenient_event_times": [json_iso(_lenient_event_time(value)) for value in LENIENT_EVENT_TIMES],
         "repeated_extracted_relations": repeated_extracted_relations(),
         "resolved_extracted_names": resolved_extracted_names(),
+        "shared_alias_verdicts": shared_alias_verdicts(),
         "dropped_extracted_entities": dropped_extracted_entities(),
         "dropped_extracted_items": dropped_extracted_items(),
         "credential_masking": credential_masking(),
@@ -1394,6 +1459,7 @@ CODE_IGNORE_CASES = [
         ["docs/x/y.md", "o/docs/y.md", "p/tmp/", "vendor/", "vendor/x", "a/b"],
     ],
     [[["f[0-9]\n[!a]b\n[]x]\n[a-]\n[ab\n[z-a]\n[a&&b]", ""]], ["f3", "fx", "cb", "ab", "]", "-", "[ab", "&", "z"]],
+    [[["\ufeffvendor_stuff/\n*.log", ""]], ["vendor_stuff/", "s/vendor_stuff/", "a.log", "app.py"]],
     [
         [["\\#h\n\\!b\na\\*b\nt\\ \n# c\n?.py\r\n", ""]],
         ["#h", "!b", "a*b", "axb", "t ", "a.py", "\U0001f600.py", "ab.py"],
@@ -1405,6 +1471,15 @@ CODE_IGNORE_CASES = [
     [
         [["[a-c-e]x\n[a-b--c]y\n[\\--a]z\n[!]]w\na**/b\n" + "*a" * 10 + "b", ""]],
         ["dx", "-x", "-y", ".y", "Zz", "]w", "aw", "ab", "ax/b", "a" * 40, "a" * 10 + "b"],
+    ],
+    [
+        [
+            [
+                "_[[:digit:]]\n[[:lower:]][![:alpha:]]\n[[:upper:]][[:xdigit:]]\n[[:punct:]]b\n[[:digit:]-z]c\n[[:alpha:]]\n[a-[:digit:]]\n[[:blank:]]e\n[[:nope:]]c",
+                "",
+            ]
+        ],
+        ["_5", "a1", "AF", "Ag", "!b", "-c", "bc", "é", "0d]", " e", "\te"],
     ],
 ]
 SYNC_GLOB_CASES = [
@@ -1735,6 +1810,7 @@ CODE_PARSE_SOURCES = [
     "def long(a='" + "\U0001f600" * 600 + "'):\n    return '" + "\u00e9" * 2500 + "'\n",
     "def broken(:\n    pass\nclass Ok:\n    def m(self): pass\nlam = lambda: 0\n",
     'class Acct:\n    __tablename__ = "accounts"\n    __tablename__\u00e9 = "other"\n',
+    "def load(): ...\ndef walrus(xs):\n    ys = [(load := x) for x in xs]\n    return load()\n",
 ]
 CODE_PARSE_FILES = [
     (
@@ -1798,6 +1874,10 @@ CODE_PARSE_FILES = [
         "web/api.js",
         'app.get("/a/:id", show);\nfetch("//h.io/a/1?x#y", { method: "PUT" });\nfetch(`/b`, { method: m });\n',
     ),
+    (
+        "web/template-path.js",
+        "app.get(`/static`, show);\napp.get(`/dynamic/${id}`, show);\n",
+    ),
     ("lib/bad.cpp", "void A\x01::f() {}\nclass EXPORT_API B { int x; };\nvoid g() {}\n"),
 ]
 
@@ -1822,6 +1902,7 @@ def code_parse():
                 "calls": [asdict(c) for c in f.calls],
                 "bindings": [asdict(b) for b in f.bindings],
                 "scopes": f.scopes,
+                "comprehensions": f.comprehensions,
                 "routes": [asdict(r) for r in f.routes],
                 "requests": [asdict(r) for r in f.requests],
                 "notices": [n.model_dump() for n in f.notices],
@@ -2021,7 +2102,8 @@ TERM_FOLDING_QUESTIONS = [
 async def term_folding():
     """Tokenize accented and CJK text, search it, and check dated questions, as search and term matching see them.
 
-    @return (dict): the tokens of each text, the hits of each query, and the answerability of each question.
+    @return (dict): the tokens of each text, the hits of each query, the answerability of each question, and the
+        answer keys of each text, query, and question.
     """
     async with SelfGraph(KuzuStore(":memory:")) as g:
         none = {"entities": [], "relations": []}
@@ -2044,6 +2126,69 @@ async def term_folding():
         answerable.append(await g.check_answerable("x", terms=["Ann Lee", "2025"]))
     return {
         "tokens": [_token_list(text) for text in TERM_FOLDING_TEXTS],
+        "hits": [[[h.kind, h.id, h.score, h.matched] for h in found] for found in hits],
+        "answerable": to_jsonable(answerable),
+        "keys": [
+            sorted(answer_keys([t])) for t in (*TERM_FOLDING_TEXTS, *TERM_FOLDING_QUERIES, *TERM_FOLDING_QUESTIONS)
+        ],
+    }
+
+
+UNSPACED_TEXTS = [
+    "สมชายทำงานที่ธนาคารกรุงเทพ",
+    "ສົມພອນເຮັດວຽກຢູ່ທະນາຄານ",
+    "សុខដារាធ្វើការនៅធនាគារ",
+    "အောင်ကျော်သည်ဘဏ်တွင်အလုပ်လုပ်သည်",
+    "张伟在阿里巴巴工作",
+    "ผ้าฝ้ายราคาสองร้อยบาท",
+    "田中太郎は東京の会社で働いています",
+    "张伟住在北京",
+    "민수는 회사에서 일해요",
+    "田中太郎は銀行で働いています",
+    "田中太郎の祖父は医者です",
+    "田中太郎は住所を変えた",
+    "민수는 집중을 좋아해요",
+    "ひろしは学生です",
+]
+UNSPACED_QUERIES = ["ธนาคาร", "ທະນາຄານ", "ធនាគារ", "ဘဏ်", "阿里巴巴"]
+UNSPACED_QUESTIONS = [
+    "张伟在哪里工作？",
+    "田中太郎はどこで働いていますか？",
+    "สมชายทำงานที่ไหน",
+    "ສົມພອນເຮັດວຽກຢູ່ໃສ",
+    "Where does Ann Lee work?",
+    "ผ้าไหมราคาเท่าไหร่",
+    "อาคารไหม้เมื่อไหร่",
+    "အောင်ကျော်ဘာသာဘာသင်သလဲ",
+    "张伟教几何吗",
+    "张伟喜欢几何",
+    "张伟住哪里？",
+    "田中太郎は東京で働いていますか？",
+    "สมชายทำงานที่ไหนครับ",
+    "민수는 어느 회사에 다녀요?",
+    "田中太郎はどこへ行きましたか？",
+    "田中太郎の父は誰ですか？",
+    "田中太郎はどこに住んでいますか？",
+    "민수 집 좋아해요?",
+    "ひろしはどこ？",
+]
+
+
+async def unspaced_scripts():
+    """Tokenize, search, and check questions in Thai, Lao, Khmer, Burmese, Chinese, and Japanese.
+
+    @return (dict): the tokens of each text, the hits of each query, and the answerability of each question.
+    """
+    async with SelfGraph(KuzuStore(":memory:")) as g:
+        none = {"entities": [], "relations": []}
+        for i, text in enumerate(UNSPACED_TEXTS):
+            await g.insert.text(text, source_id=f"u{i}", facts=none)
+        names = ["张伟", "田中太郎", "สมชาย", "ສົມພອນ", "Ann Lee", "အောင်ကျော်", "ひろし"]
+        await g.insert.facts({"entities": [{"type": "Person", "name": n} for n in names]})
+        hits = [(await g.search(q)).hits for q in UNSPACED_QUERIES]
+        answerable = [await g.check_answerable(q) for q in UNSPACED_QUESTIONS]
+    return {
+        "tokens": [_token_list(text) for text in UNSPACED_TEXTS],
         "hits": [[[h.kind, h.id, h.score, h.matched] for h in found] for found in hits],
         "answerable": to_jsonable(answerable),
     }
@@ -2378,6 +2523,10 @@ FACTS_TYPE_CASES = [
         for offset in ("start_offset", "end_offset")
         for value in ("2", True, False)
     ],
+    *[
+        {"relations": [{**_JOINED, "evidence": [{"source_id": "s", "quote": quote}]}]}
+        for quote in ("a\x00b", "a\ud83db")
+    ],
     {"relations": [{**_JOINED, "event_time": "2021"}]},
     {"relations": [{**_JOINED, "event_time": 2021}]},
     {"relations": [{**_JOINED, "event_time": True}]},
@@ -2585,6 +2734,37 @@ async def failed_sync(graph):
     return {
         "sources": [[s.source_id, s.status] for s in result.sources],
         "warnings": [[w.code, w.source_id, w.message] for w in result.warnings],
+    }
+
+
+async def sources_retire(graph):
+    """List two sources written as facts, retire one, and read it again, as the TypeScript side does.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each listed source's id, versions, and counts, the retire result, the retired source, and the error.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_sources")
+    people = [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}]
+    works = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
+    knows = {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "company:acme"}
+    await g.insert.facts({"entities": people, "relations": [works, knows]}, source_id="crm")
+    await g.insert.facts({"entities": people, "relations": [works]}, source_id="wiki")
+
+    def info(s):
+        return [s.id, s.source_id, s.source_version, len(s.versions), s.entities, s.relations, s.retired_at is None]
+
+    listed = [info(s) for s in (await g.sources.list()).items]
+    result = await g.sources.retire("crm")
+    try:
+        await g.sources.retire("nope")
+    except NotFoundError as exc:
+        error = [exc.code, str(exc).replace(g.namespace, "NS")]
+    return {
+        "listed": listed,
+        "retired": result.source_diff.retired,
+        "warnings": [[w.code, w.source_id, w.message] for w in result.warnings],
+        "after": info(await g.sources.get("crm")),
+        "error": error,
     }
 
 
@@ -3101,6 +3281,11 @@ async def error_of(call):
     return "accepted"
 
 
+ETYPE_QUERY = (
+    "MATCH (a)-[r:R {etype: 'A'}]->(b), (b)-[s:R]->(c) WHERE s.etype = \"B\" AND r.etype in ['C', \"D\\\"x\", 'G]H'] "
+    "AND a.name = 'E' AND r.etype <> 'F' RETURN a"
+)
+
 HTTP_OPTIONS = [
     ("0.0.0.0", 8765),
     ("::", "8765"),
@@ -3150,6 +3335,7 @@ async def choice_errors(graph):
     return {
         "cypher_query_length": await error_of(graph.run_cypher("RETURN 1 // " + "é" * 32_768)),
         "cypher_keyword_boundary": {"blocked": mcp_server._is_blocked_query("RETURN 42SET")},
+        "cypher_etype_filters": cypher_etypes(ETYPE_QUERY),
         "mcp_http_options": [
             await error_of(asyncio.to_thread(mcp_server._http_options, host, port, "")) for host, port in HTTP_OPTIONS
         ],
@@ -3212,6 +3398,11 @@ async def choice_errors(graph):
         "rel_create_evidence_item": await error_of(
             graph.relations.create("person:jane-doe", "KNOWS", "company:acme", evidence=[Opaque()])
         ),
+        "rel_create_evidence_nul_quote": await error_of(
+            graph.relations.create(
+                "person:jane-doe", "KNOWS", "company:acme", evidence=[{"source_id": "s", "quote": "a\x00b"}]
+            )
+        ),
         "rel_update_evidence": await error_of(graph.relations.update(works_at, evidence=Opaque())),
         "rel_update_evidence_item": await error_of(graph.relations.update(works_at, evidence=[Opaque()])),
         "rel_create_evidence_mapping": await error_of(
@@ -3261,10 +3452,14 @@ async def choice_errors(graph):
         "schema_max_count_zero": await error_of(
             graph.insert.facts({}, schema={"relations": [{"type": "R", "from": {"max_count": 0}}]})
         ),
+        "schema_relation_alias_empty": await error_of(
+            graph.insert.facts({}, schema={"relations": [{"type": "WORKS_AT", "aliases": ["!!!"]}]})
+        ),
         "retrieve_as_of_text": await error_of(graph.retrieve("x", as_of="soon")),
         "range_with_as_of": await error_of(graph.retrieve("x", as_of="2024-08-01", valid_from="2024-07-01")),
         "range_reversed": await error_of(graph.search("x", valid_from="2024-10-01", valid_to="2024-07-01")),
         "range_starts_alone": await error_of(graph.relations.list(valid_mode="starts")),
+        "relations_empty_type": [await error_of(graph.relations.list(type=blank)) for blank in ("", " ")],
         "range_bad_mode": await error_of(graph.retrieve("x", valid_from="2024-07-01", valid_mode="during")),
         "entity_missing_near": await error_of(graph.entities.delete("person:jane-do")),
         "read_missing_near": [
@@ -3323,6 +3518,28 @@ async def preference_delete_counts(graph):
             done = await g.maintenance.prune(older_than=later, types=["Company", "Topic"], dry_run=False)
             out[case] = [done.deleted.deleted_preference_versions]
     return out
+
+
+async def deleted_relation_history(graph):
+    """Create, revise, and delete a relation, then read the versions its tombstone keeps and what a diff lists.
+
+    @param graph (SelfGraph): the graph whose store hosts the isolated case.
+    @return (dict): the kept versions, and the diff's added, revised, and deleted relations.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_deleted_history")
+    await g.entities.create("Ann", "Person")
+    await g.entities.create("Bo", "Person")
+    rel = await g.relations.create("person:ann", "KNOWS", "person:bo", properties={"how": "work"})
+    await g.relations.update(rel.id, set_properties={"since": "2019"}, remove_properties=["how"])
+    await g.relations.delete(rel.id)
+    [tombstone] = await g.store.match_nodes(g.namespace, "Tombstone")
+    d = await g.diff("1900-01-01", "2100-01-01")
+    return {
+        "versions": json.loads(tombstone["versions_json"]),
+        "added": [[r.id, r.revision, r.properties] for r in d.relations_added],
+        "revised": [[r.id, r.revision, r.properties] for r in d.relations_revised],
+        "deleted": [[t.id, t.from_entity, t.type, t.to_entity] for t in d.relations_deleted],
+    }
 
 
 async def repeated_id_replays(graph):
@@ -3461,6 +3678,32 @@ async def symbol_entity_ids(graph):
         "entities": [[e.id, e.name, e.aliases] for e in (await g.entities.list(type="Language")).items],
         "relations": [[r.from_entity, r.to_entity] for r in (await g.relations.list(type="USES")).items],
     }
+
+
+async def _source_restore_boundaries(graph):
+    """Read repeated and backfilled source restores from the SDK.
+
+    @param graph (SelfGraph): the graph under test.
+    @return (list): the quoted passages at and after each restore.
+    """
+    paris, rome = "Ann lives in Paris.", "Ann lives in Rome."
+    acme, globex = "Ann works at Acme.", "Ann works at Globex."
+    cases = (
+        (((paris, 2000), (rome, 2004), (paris, 2008), (paris, 2008)), (2006, 2009, None)),
+        (((acme, 2000), (globex, 2004), (acme, 2002)), (2001, 2003, 2005, None)),
+    )
+    result = []
+    for i, (writes, years) in enumerate(cases):
+        g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_restores_{i}", extraction="regex")
+        for text, year in writes:
+            await g.insert.text(text, source_id="note", event_time=f"{year}-01-01T00:00:00Z", replace_source=True)
+        quoted = []
+        for year in years:
+            date = None if year is None else f"{year}-01-01T00:00:00Z"
+            hits = (await g.search("Ann", kinds=["passage"], as_of=date)).hits
+            quoted.append([hit.passage.text for hit in hits])
+        result.append(quoted)
+    return result
 
 
 async def write(graph):
@@ -3626,6 +3869,7 @@ async def write(graph):
     out["synced_folder"] = await synced_folder(graph)
     out["failed_sync"] = await failed_sync(graph)
     out["line_ending_sync"] = await line_ending_sync(graph)
+    out["sources_retire"] = await sources_retire(graph)
     out["merge_key_order"] = await merge_key_order(graph)
     out["external_id_errors"] = []
     for bad in ({"crm": ""}, {"crm": " \t"}):
@@ -4067,6 +4311,18 @@ async def write(graph):
         await quoted(as_of="2099-01-01T00:00:00Z"),
     ]
     assert out["restore_source"] == [[berlin], [paris], [paris], [paris], [berlin]], out["restore_source"]
+    backfill = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_backfill", extraction="regex")
+    versions = ["Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."]
+    for index, year in ((2, 2004), (0, 2000), (1, 2002), (1, 2002)):
+        await backfill.insert.text(
+            versions[index], source_id="note", event_time=f"{year}-01-01T00:00:00Z", replace_source=True
+        )
+    out["backfilled_source"] = []
+    for date in ("2001-01-01T00:00:00Z", "2002-01-01T00:00:00Z", "2004-01-01T00:00:00Z", None):
+        result = await backfill.search("Ann lives", kinds=["passage"], as_of=date)
+        out["backfilled_source"].append([hit.passage.text for hit in result.hits])
+    assert out["backfilled_source"] == [[versions[0]], [versions[1]], [versions[2]], [versions[2]]]
+    out["source_restore_boundaries"] = await _source_restore_boundaries(graph)
     synced = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_sync", extraction="regex")
     folder = {"a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin."}
     sync_first = await synced.insert.sync(folder)
@@ -4097,6 +4353,7 @@ async def write(graph):
     out["diagrams"] = await diagrams(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["citations"] = await citations(graph)
+    out["text_summaries"] = await text_summaries(graph)
     out["entity_lookup"] = await entity_lookup(graph)
     migrated = SelfGraph(graph.store, namespace=graph.namespace + "_attr")
     await migrated.entities.create("A", "Person", properties={"old": [None, False, 0]})
@@ -4361,6 +4618,7 @@ async def write(graph):
         "relation": len((await graph.relations.get(large_rel.id)).properties["blob"]),
     }
     out["preference_delete_counts"] = await preference_delete_counts(graph)
+    out["deleted_relation_history"] = await deleted_relation_history(graph)
     out["repeated_id_replays"] = await repeated_id_replays(graph)
     out["rows_folded"] = await rows_folded(graph)
     out["placeholders"] = await placeholders(graph)
@@ -4412,6 +4670,9 @@ MARKDOWN_DOC = (
 )
 
 
+ARABIC_LIST = "مقدمة قصيرة هنا\n١. البند الأول في القائمة\nسطر آخر بعد القائمة\n٢. البند الثاني\n"
+
+
 async def markdown_chunking(graph):
     """Chunk markdown by heading, store each chunk's section, and show it above the retrieved passages.
 
@@ -4434,7 +4695,12 @@ async def markdown_chunking(graph):
                     "# Code\n" + ("~~~txt\n" + "# sample\n" * 10 + "~~~\n\n") * 4,
                     "# List\n" + "- item with detail\n" * 200,
                     "# Table\n" + ("| A | B |\n| --- | --- |\n" + "| row | value |\n" * 10 + "\n") * 4,
+                    "| Region | FY2024 | FY2023 |\n|---|---|---|\n" + "| Aurora | 917 | 608 |\n" * 24,
+                    "# Setup\n```npm install``` installs it.\n- ```a`\n# Pricing\nbody",
                 ]
+            ],
+            "arabic_list": [
+                [c.text for c in chunk_markdown(ARABIC_LIST, max_tokens=size, overlap_tokens=0)] for size in (20, 40)
             ],
             "stored": await g.store.child_nodes(
                 g.namespace, "SourceVersion", sv, "HAS_CHUNK", "Chunk", order_by="index"
@@ -4972,6 +5238,36 @@ async def supersede(graph):
     ]
     ended = [[3, True, None, []], [2, False, None, [["ops", True]]], [1, False, None, [["hr", True]]]]
     assert out["certified_history"] == ended, out["certified_history"]
+    fixing = SelfGraph(
+        graph.store, namespace=graph.namespace + "-correct", schema=SUPERSEDE_SCHEMA, contradiction="supersede"
+    )
+    await fixing.initialize()
+    await fixing.insert.facts({"entities": [people[0], *companies[:2]]})
+    first = await fixing.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01")
+    later = await fixing.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2022-01-01")
+    fixed = await fixing.relations.correct(later.id, event_time="2025-01-01")
+    restated = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex"}
+    await fixing.insert.facts({"relations": [{**restated, "properties": {"role": "cfo"}, "event_time": "2022-01-01"}]})
+    out["corrected_start"] = [fixed.changed] + [
+        [
+            [
+                v.revision,
+                v.is_current,
+                v.invalidated_by,
+                _serde.json_iso(v.event_time) if v.event_time else None,
+                [_serde.json_iso(c.event_time) if c.event_time else None for c in v.corrections],
+                _serde.json_iso(v.invalidated_at) if v.invalidated_at else None,
+            ]
+            for v in await fixing.relations.versions(rid)
+        ]
+        for rid in (first.id, later.id)
+    ]
+    await fixing.relations.update(later.id, set_properties={"role": "cto"}, event_time="2027-01-01")
+    try:
+        await fixing.relations.correct(later.id, event_time="2028-01-01", revision=1)
+        out["corrected_too_late"] = None
+    except ValidationError as exc:
+        out["corrected_too_late"] = [exc.code, exc.field, str(exc)]
     return out
 
 
@@ -5371,12 +5667,14 @@ async def renamed_types(graph):
     await g.entities.create("Ann", "Employer")
     plan = await g.maintenance.rename_type("company", "Employer")
     done = await g.maintenance.rename_type("company", "Employer", dry_run=False)
+    relation_noop = await g.maintenance.rename_type("works at", "WORKS_AT", kind="relation", dry_run=False)
     relation = await g.maintenance.rename_type("works at", "employed_by", kind="relation", dry_run=False)
     return to_jsonable(
         {
             "plan": plan,
             "done": done,
             "relation": relation,
+            "relation_noop": relation_noop,
             "edges": [
                 await graph.store.match_edges(ns, from_label=label) for label in ("Entity", "Profile", "DecisionTrace")
             ],
@@ -5435,8 +5733,10 @@ async def code_change_impact(graph):
     ranges = {"s.py": [[3, 4], [9, 9], [11, 11]], "a.py": [[4, 5]]}
     return to_jsonable(
         {
+            "quoted": await g.code.change_impact('--- a/s.py\n+++ "b/caf\\303\\251 \\"x\\".py"\n@@ -1 +1 @@\n+z\n'),
             "diff": await g.code.change_impact(CHANGE_DIFF),
             "ranges": await g.code.change_impact(ranges, direction="out", max_depth=1, limit=1),
+            "renamed": await g.code.change_impact("diff --git a/s.py b/a.py\nrename from s.py\nrename to a.py\n"),
             "errors": [
                 await error_of(g.code.change_impact(3)),
                 await error_of(g.code.change_impact({"a.py": "1-2"})),
@@ -5644,6 +5944,16 @@ async def duplicate_groups(graph):
         {"type": "Product", "name": "Initech"},
         {"type": "Place", "name": "\u00c9cole", "aliases": ["NYC"]},
         {"type": "Place", "name": "Ecole Normale", "aliases": ["nyc"]},
+        {"type": "Georgian", "name": "First", "aliases": ["თბილისი"]},
+        {"type": "Georgian", "name": "Second", "aliases": ["თბილისი"]},
+        {"type": "Ordinal", "name": "First", "aliases": ["ª"]},
+        {"type": "Ordinal", "name": "Second", "aliases": ["ª"]},
+        {"type": "Modifier", "name": "First", "aliases": ["ʰ"]},
+        {"type": "Modifier", "name": "Second", "aliases": ["ʰ"]},
+        {"type": "Generic", "name": "First", "aliases": ["the company"]},
+        {"type": "Generic", "name": "Second", "aliases": ["the company"]},
+        {"type": "Mixed", "name": "First", "aliases": ["თბილისი labs"]},
+        {"type": "Mixed", "name": "Second", "aliases": ["თბილისი labs"]},
         {"type": "Project", "name": "Project 12"},
         {"type": "Project", "name": "Project 13"},
         {"type": "Team", "name": "TeamA"},
@@ -5751,7 +6061,13 @@ async def citations(graph):
         "Zoë lives in Århus [2]. She moved in 2021 [1]!\r\nShe teaches 3 classes.[1][3]",
         "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
         "Dr. Zoë, Ph.D. [1] Árhus 2021 [2].",
+        "Acme Corp. She teaches 3 classes [1].",
+        "Zoë Corp. moved in 2021 [1].",
+        "U.S. schools expanded. Zoë lives in Århus [2].",
+        "Oslo Inc. and Århus Ltd. teach 3 classes in the U.S. [1].",
         "Oslo hosts 9 schools [40, 41].",
+        "She teaches 3 robots in oslo [1].",
+        "Zoë is in Århus [4, 5].",
     ]
     return to_jsonable(
         {
@@ -5767,6 +6083,22 @@ async def citations(graph):
             ],
         }
     )
+
+
+async def text_summaries(graph):
+    """Render real insert, search, list, and preference results as the CLI's text summaries, verbose and quiet."""
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_text")
+    facts = {
+        "entities": [{"type": "Person", "name": "Zoë"}, {"type": "City", "name": "Århus"}],
+        "relations": [{"from_entity": "person:zoë", "type": "LIVES_IN", "to_entity": "city:århus"}],
+    }
+    results = [await g.insert.facts(facts, source_id="s"), await g.insert.facts(facts, source_id="s")]
+    results += [
+        await g.search("Zoë"),
+        await g.entities.list(),
+        await g.preferences.create("person:zoë", "home", "city:århus"),
+    ]
+    return [[summary(to_jsonable(r), verbose=1), summary(to_jsonable(r), quiet=True)] for r in results]
 
 
 async def retrieval_entity_ids(graph):
@@ -5959,7 +6291,7 @@ async def export_round_trip(graph):
     await g.insert.facts(EXPORT_LATER)
     first = await g.export_facts()
     await back.insert.facts(first, placeholders=True)
-    return {"first": first, "second": await back.export_facts()}
+    return to_jsonable({"first": first, "second": await back.export_facts()})
 
 
 async def snapshot_case(graph):
@@ -5969,7 +6301,7 @@ async def snapshot_case(graph):
     @return (dict): each row's shape, the drop dry run's counts, and each error's fields.
     """
     exported = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_export")
-    rows = await exported.export_snapshot()
+    rows = [row.model_dump() for row in await exported.export_snapshot()]
     empty = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_snapshot")
     entity = next(r for r in rows if r.get("label") == "Entity")
     bad = [
@@ -6433,7 +6765,7 @@ async def dump(graph, ns):
             },
             "raw_steps": sorted(await store.match_nodes(ns, "DecisionStep"), key=lambda row: row["id"]),
             "raw_entities": raw_entities,
-            "export_facts": await graph.export_facts(),
+            "export_facts": to_jsonable(await graph.export_facts()),
             "filters": filters,
             "evidence": evidence,
             "raw_evidence": sorted(raw_evidence, key=lambda r: r["id"]),
@@ -6943,6 +7275,9 @@ async def main():
     if cmd == "pinned_unicode":
         json.dump(pinned_unicode(), sys.stdout, ensure_ascii=False)
         return
+    if cmd == "unspaced_scripts":
+        json.dump(await unspaced_scripts(), sys.stdout, ensure_ascii=False)
+        return
     if cmd == "answerable_passages":
         json.dump(await answerable_passages(), sys.stdout, ensure_ascii=False)
         return
@@ -6959,7 +7294,7 @@ async def main():
                 result.append(await second.entities.get(entity.id) is None)
                 await second.insert.facts({"entities": [{"name": "Jane", "type": "Person"}]})
                 await second.entities.delete(entity.id)
-                result.append(await first.entities.get(entity.id) == entity)
+                result.append(getattr(await first.entities.get(entity.id), "id", None) == entity.id)
         path = sys.argv[4]
         first = KuzuStore(path)
         for db_kwargs in ({"read_only": True}, {"read_only": True, "max_db_size": 1024}):

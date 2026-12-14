@@ -22,6 +22,7 @@ from ._cypher_guard import (
     cypher_rows_error,
 )
 from ._diff import about_entity, decode_diff_cursor, graph_diff, page
+from ._embedding_cache import EmbeddingCache
 from ._execution import _WRITE_WARNINGS, _WRITING, _store_call
 from ._export import facts_document, obsidian_vault
 from ._maintenance import index_lint, inspect, scan_entities, scan_relations
@@ -59,7 +60,7 @@ from .ids import (
 )
 from .insert import Insert
 from .llm.base import EmbedderArg, LLMArg, build_embedder, resolve_llm
-from .llm.tasks import PASSES, LLMTasks, check_llm_tasks, resolved_passes, task_llm, task_tier
+from .llm.tasks import PASSES, LLMTasks, check_llm_tasks, resolved_passes, task_client, task_llm, task_tier
 from .models import (
     AnswerabilityReport,
     CitationReport,
@@ -67,6 +68,7 @@ from .models import (
     DecisionTrace,
     DecisionTraceInput,
     DropNamespaceResult,
+    ExportFacts,
     Extraction,
     ExtractionInstructions,
     ExtractionPrompts,
@@ -81,6 +83,8 @@ from .models import (
     Readiness,
     RetrievalResult,
     SearchResult,
+    SnapshotImport,
+    SnapshotRow,
     SourceDiff,
     _NoOptions,
     as_input,
@@ -100,7 +104,7 @@ from .resolution import (
     save_merges,
     trim_resolution,
 )
-from .resources import Decisions, Entities, Maintenance, Preferences, Relations
+from .resources import Decisions, Entities, Maintenance, Preferences, Relations, Sources
 from .resources._common import page_limit
 from .retrieval import KINDS, first_number, followed, require_hops
 from .retrieval import check_answerable as _check_answerable
@@ -225,6 +229,7 @@ class _ConnectionOptions(TypedDict, total=False):
     llm_base_url: str | None
     llm_timeout: float | str | None
     llm_concurrency: int | str | None
+    llm_max_tokens: int | str | None
     schema: str | Schema | Mapping[str, Any] | None
     instructions: str | ExtractionInstructions | Mapping[str, Any] | None
     prompts: str | ExtractionPrompts | Mapping[str, Any] | None
@@ -325,8 +330,8 @@ class SelfGraph:
         Args:
             store: Backend that holds the graph.
             llm: Configuration or client for model-based capabilities.
-            llm_tasks: Per-task model settings, one entry per task with enabled and model; a task without
-                an entry uses llm.
+            llm_tasks: Per-task model settings, one entry per task with enabled, model, and max_tokens; a task
+                without an entry uses llm.
             instructions: Domain guidance for text extraction.
             prompts: Templates that override the default extraction prompts.
             extractor: Custom text extractor.
@@ -407,7 +412,7 @@ class SelfGraph:
         self._score_context = (
             reranker.score if reranker is not None else provider.rerank if provider is not None else None
         )
-        self._embeddings: dict[tuple[str, str], tuple[str, list[float]]] = {}
+        self._embeddings = EmbeddingCache()
         self._seed_index: dict[str, tuple[str | None, list | None]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
@@ -425,8 +430,18 @@ class SelfGraph:
         shared_embedder = build_embedder(embedder) if embedder is not None and max_tier == "max" else None
         self._embedder = self._task_model("seeds", build_embedder, shared_embedder)
         self._rerank_embedder = self._task_model("rerank", build_embedder, shared_embedder)
-        self._judge_llm = self._task_model("contradiction", lambda model: task_llm(model, llm), default_llm)
-        self._resolver_llm = self._task_model("resolution", lambda model: task_llm(model, llm), default_llm)
+        self._judge_llm = task_client(
+            tasks,
+            "contradiction",
+            self._task_model("contradiction", lambda model: task_llm(model, llm), default_llm),
+            default_llm,
+        )
+        self._resolver_llm = task_client(
+            tasks,
+            "resolution",
+            self._task_model("resolution", lambda model: task_llm(model, llm), default_llm),
+            default_llm,
+        )
         if seeds is None:
             seeds = self._task_default("seeds", preset["seeds"])
             if seeds == "embeddings" and self._embedder is None and tasks.get("seeds", {}).get("enabled") is not True:
@@ -471,6 +486,7 @@ class SelfGraph:
         self.relations = Relations(self)
         self.preferences = Preferences(self)
         self.decisions = Decisions(self)
+        self.sources = Sources(self)
         self.maintenance = Maintenance(self)
         self.insert = Insert(self)
         self.content = self.insert
@@ -1288,7 +1304,7 @@ class SelfGraph:
         return obsidian_vault(entities, relations, preferences, decisions)
 
     @_store_call
-    async def export_facts(self) -> dict[str, Any]:
+    async def export_facts(self) -> ExportFacts:
         """Export the namespace's current state as facts that insert.facts reads back, each list ordered by id.
 
         Entities come with aliases, external ids, and properties; current relations with properties, evidence, and
@@ -1296,7 +1312,7 @@ class SelfGraph:
         and source history are left out, so inserting the export into an empty namespace and exporting again gives
         the same JSON.
 
-        @return (dict[str, Any]): the facts, as JSON-ready data.
+        @return (ExportFacts): the facts, whose model_dump keeps only the fields each record sets.
         """
         reader = await self._reader()
         ns = self.namespace
@@ -1312,19 +1328,21 @@ class SelfGraph:
         )
 
     @_store_call
-    async def export_snapshot(self) -> list[dict[str, Any]]:
+    async def export_snapshot(self) -> list[SnapshotRow]:
         """Export every stored row of the namespace, for a backup that import_snapshot restores in full.
 
         Unlike export_facts, the snapshot keeps retired relation versions, sources with their versions and passages,
         evidence, merge records, profiles, and decisions, each with its stored timestamps, so a restored graph
         answers as_of, known_at, and passage search as the original did.
 
-        @return (list[dict[str, Any]]): the header row, node and edge rows, then the end row with their counts.
+        @return (list[SnapshotRow]): the header row, node and edge rows, then the end row with their counts.
         """
         return await snapshot_rows(await self._reader(), self.namespace)
 
     @_store_call
-    async def import_snapshot(self, rows: list[dict[str, Any]], **options: Unpack[_NoOptions]) -> dict[str, int]:
+    async def import_snapshot(
+        self, rows: Sequence[SnapshotRow | dict[str, Any]], **options: Unpack[_NoOptions]
+    ) -> SnapshotImport:
         """Restore an export_snapshot into this graph's namespace, which must hold no data.
 
         Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or
@@ -1333,8 +1351,8 @@ class SelfGraph:
         row, whose end row counts differ, or that a read would reject as malformed raise ValidationError before
         anything is written.
 
-        @param rows (list[dict[str, Any]]): the rows export_snapshot returned.
-        @return (dict[str, int]): the nodes and edges written.
+        @param rows (Sequence[SnapshotRow | dict[str, Any]]): the rows export_snapshot returned, or their JSON objects.
+        @return (SnapshotImport): the nodes and edges written.
         """
         check_options("import_snapshot", options, [])
         checked = check_snapshot(rows)
@@ -1438,8 +1456,11 @@ class SelfGraph:
             found: list[InsertWarning] = []
             token = _WRITE_WARNINGS.set(found)
             try:
+                since = now()
                 result = await op(tx, self.namespace, *args, **kwargs)
-                for record in result if isinstance(result, list) else [result]:
+                records = result if isinstance(result, list) else [result]
+                _ops.stamp_outcomes(records, since)
+                for record in records:
                     if hasattr(record, "warnings"):
                         record.warnings.extend(w for w in found if w not in record.warnings)
                 return result
@@ -1602,7 +1623,6 @@ class SelfGraph:
         @return (InsertResult): the insert result.
         """
         await self._ensure_ready()
-        created_at = now()
         ns = self.namespace
         warnings = list(warnings or [])
         active_schema = schema if schema is not None else self._schema
@@ -1621,6 +1641,7 @@ class SelfGraph:
             used = {"extraction": extraction, **used}
 
         async def _apply(tx: Any) -> InsertResult:
+            created_at = now()
             _ops._require_datetime("event_time", default_event_time)
             if replace_source and source_id is not None:
                 await _ops.lock_keys(tx, ns, [source_node_id(source_id)])
@@ -1677,6 +1698,7 @@ class SelfGraph:
             source_version: str | None = None
             base_evidence = []
             prior = await _ops.source_targets(tx, ns, source_id) if replace_source and source_id else set()
+            had = await _ops.current_versions(tx, ns, source_id) if source_id is not None else []
             restates = False
             if restated and source_id is not None:
                 version = source_version_id(source_id, content_hash((parsed_text or "").encode("utf-8")))
@@ -1809,7 +1831,7 @@ class SelfGraph:
                     ([], [])
                     if incomplete and held is None
                     else await _ops.replace_source(
-                        tx, ns, source_id, source_version, stale - kept, at, created_at, restates
+                        tx, ns, source_id, source_version, stale - kept, at, created_at, restates, source_version in had
                     )
                 )
                 found.extend(notes)
@@ -1853,6 +1875,6 @@ class SelfGraph:
                 tiers=used,
                 source_diff=diff,
             )
-            return fold_bridges(result, bridged)
+            return _ops.insert_outcomes(fold_bridges(result, bridged), had, created_at)
 
         return await self._in_tx(_apply)

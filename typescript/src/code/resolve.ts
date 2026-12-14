@@ -533,6 +533,7 @@ class File {
   readonly spaces = new Map<string, Sym>();
   readonly scopes: Scope[];
   readonly scopeStarts: number[];
+  readonly comprehensions: Set<string>;
   readonly top: Scope;
 
   constructor(readonly model: FileModel) {
@@ -557,6 +558,7 @@ class File {
     for (const [a, b] of model.scopes) if (a > 0 || b < whole) spans.set(`${a}:${b}`, [a, b]);
     this.scopes = [...spans.values()].sort((x, y) => x[0] - y[0] || y[1] - x[1]).map(([a, b]) => new Scope(a, b));
     this.scopeStarts = this.scopes.map((s) => s.start);
+    this.comprehensions = new Set((model.comprehensions ?? []).map(([a, b]) => `${a}:${b}`));
     const stack: Scope[] = [];
     for (const scope of this.scopes) {
       while (stack.length && stack[stack.length - 1]!.end < scope.end) stack.pop();
@@ -632,11 +634,13 @@ class Resolver {
   readonly byPath = new Map<string, File>();
   readonly cache = new Map<string, unknown>();
   readonly active = new Set<string>();
+  readonly starred = new Map<string, [boolean, Value | null]>();
   readonly packages = new Map<string, Map<string, Sym[]>>();
   readonly packageFiles = new Map<string, File[]>();
   readonly extensions = new Map<string, Map<string, Sym[]>>();
   readonly globals = new Map<string, [File, Binding][]>();
   deep = false;
+  cut = false;
 
   constructor(project: ProjectModel) {
     this.roots = project.roots;
@@ -756,8 +760,10 @@ class Resolver {
       let scope = this.scopeAt(f, b.span.start);
       if (b.kind === "write") {
         while (scope.parent !== null && !scope.names.has(b.name)) scope = scope.parent;
+      } else if (b.kind === "walrus") {
+        while (scope.parent !== null && f.comprehensions.has(`${scope.start}:${scope.end}`)) scope = scope.parent;
       }
-      if (["var", "loop", "enter", "write"].includes(b.kind)) add(scope, b.name, ["var", b]);
+      if (["var", "loop", "enter", "write", "walrus"].includes(b.kind)) add(scope, b.name, ["var", b]);
       else if (b.kind === "using" || b.kind === "bound") add(scope, b.name, [b.kind, b]);
       else if (b.kind === "import") add(scope, this.local(f, b), ["import", b]);
       else if (b.kind === "star" && b.name === "global") {
@@ -1082,6 +1088,7 @@ class Resolver {
       const held = entries.filter((entry) => entry[0] === "var").map(([, value]) => value as Binding);
       const before = f.r.shadows ? held.filter((b) => f.slice(b.span.end, offset).includes(";")) : [];
       if (held.length && !types) return ["var", [f, before.length ? before.slice(-1) : held], "scope"];
+      if (entries.some(([kind]) => kind === "import")) return null;
       const stars: [File, Binding][] = scope.stars.map((star) => [f, star]);
       if (scope.parent === null) stars.push(...(this.globals.get(`${f.root}\0${f.model.source.language}`) ?? []));
       if (declared) deferred.push(...stars);
@@ -1285,7 +1292,7 @@ class Resolver {
       return null;
     }
     let module = lifted;
-    if (!member && !b.name && f.m.local === "first") module = module.split(sep)[0]!;
+    if (!member && !b.name && b.kind !== "star" && f.m.local === "first") module = module.split(sep)[0]!;
     let result = this.module(f, module);
     if (member) {
       result = this.member(result, member, types) ?? this.module(f, this.join(f, module, member));
@@ -1308,7 +1315,7 @@ class Resolver {
       }
     }
     this.active.delete(key);
-    this.cache.set(key, result);
+    if (!this.cut) this.cache.set(key, result);
     return result;
   }
 
@@ -1403,7 +1410,8 @@ class Resolver {
       let hit: Value | null;
       if (name === "default") {
         const exported = m.model.bindings.filter((b) => b.kind === "default").map((b) => b.name);
-        hit = exported.length ? this.top(m, exported[0]!, types) : null;
+        const held = exported[0] ?? (m.top.names.has(name) ? name : null);
+        hit = held !== null ? this.top(m, held, types) : null;
       } else {
         hit = this.top(m, name, types);
       }
@@ -1435,11 +1443,40 @@ class Resolver {
         if (hit !== null) return ["sym", hit];
       }
     }
+    return m.top.stars.length ? this.throughStars(m, name, types) : null;
+  }
+
+  /**
+   * Look a name up through a file's star imports, reading each file once per search so a cycle of them ends.
+   *
+   * @param m (File): the file.
+   * @param name (string): the name.
+   * @param types (boolean): whether the name is in a type position.
+   * @return (Value | null): the binding, or null.
+   */
+  throughStars(m: File, name: string, types: boolean): Value | null {
+    const key = `${m.sid}\0${name}\0${types}`;
+    const held = this.starred.get(key);
+    if (held !== undefined) {
+      this.cut = this.cut || !held[0];
+      return held[1];
+    }
+    const outermost = !this.starred.size;
+    this.starred.set(key, [false, null]);
+    let found: Value | null = null;
     for (const star of m.top.stars) {
       const hit = this.member(this.importOf(m, star), name, types);
-      if (hit !== null && hit[0] !== "mod") return hit;
+      if (hit !== null && hit[0] !== "mod") {
+        found = hit;
+        break;
+      }
     }
-    return null;
+    this.starred.set(key, [true, found]);
+    if (outermost) {
+      this.starred.clear();
+      this.cut = false;
+    }
+    return found;
   }
 
   /**
@@ -1998,7 +2035,11 @@ class Resolver {
       }
       const held = current.fields.get(name);
       if (held?.length) {
+        const key = `method\0${current.id}\0${name}`;
+        if (this.active.has(key)) return null;
+        this.active.add(key);
         const outcomes = held.map(([f, b]) => this.evaluate(f, b.span.start, b.value, 1));
+        this.active.delete(key);
         const found =
           this.declared(
             held.map(([, b]) => b),

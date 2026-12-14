@@ -222,7 +222,8 @@ describe("DefaultResolver", () => {
       new DefaultResolver({ fuzzy }).decide(input({ type: "Person", name, aliases }), stored).target_id;
     expect(decide("Jonathon Smith", [], true)).toBeNull();
     expect(decide("Janie", ["Jane"])).toBe("person:jane");
-    expect(decide("Jay", ["jd"])).toBe("person:jd");
+    expect(decide("Jay", ["Jd"])).toBe("person:jd");
+    expect(decide("Jay", ["jd"])).toBeNull();
   });
 
   it("validates its arguments, reads the env setting, and merges lexical matches without asking the LLM", async () => {
@@ -2099,6 +2100,94 @@ function suite(spec: StoreSpec) {
       [entityId("Person", "Jon Smyth"), entityId("Person", "John Smith"), "llm"],
     ]);
     expect(yes.calls).toHaveLength(1);
+  });
+
+  it("keeps determiner-prefixed and all-lowercase aliases without merging on them", async () => {
+    const alameda = storedEntity({
+      id: "organization:alameda-research",
+      type: "Organization",
+      name: "Alameda Research",
+      aliases: [
+        "Alameda",
+        "the company",
+        "company",
+        "A Startup",
+        "An Org",
+        "This Firm",
+        "That Case",
+        "These",
+        "Those",
+        "თბილისი labs",
+      ],
+    });
+    for (const alias of [
+      "the company",
+      "The Company",
+      "THE COMPANY",
+      "a startup",
+      "A Startup",
+      "an org",
+      "this firm",
+      "that case",
+      "these",
+      "those",
+      "company",
+      "თბილისი labs",
+    ]) {
+      for (const fuzzy of [false, true]) {
+        const decision = new DefaultResolver({ fuzzy }).decide(
+          input({ type: "Organization", name: "Uber Technologies", aliases: [alias] }),
+          [alameda],
+        );
+        expect(decision.target_id).toBeNull();
+      }
+    }
+    expect(
+      new DefaultResolver().decide(input({ type: "Organization", name: "Other", aliases: ["Alameda"] }), [alameda])
+        .target_id,
+    ).toBe(alameda.id);
+    expect(new DefaultResolver().decide(input({ type: "Organization", name: "alameda" }), [alameda]).target_id).toBe(
+      alameda.id,
+    );
+    const cased = [
+      storedEntity({
+        id: "person:t",
+        type: "Person",
+        name: "Target",
+        aliases: ["Theseus", "北京", "42", "თბილისი", "ª", "ʰ", "თბილისი Labs"],
+      }),
+    ];
+    for (const alias of ["Theseus", "北京", "თბილისი", "ª", "ʰ", "თბილისი Labs"]) {
+      expect(
+        new DefaultResolver().decide(input({ type: "Person", name: "Other", aliases: [alias] }), cased).target_id,
+      ).toBe("person:t");
+    }
+    expect(
+      new DefaultResolver().decide(input({ type: "Person", name: "Other", aliases: ["42"] }), cased).target_id,
+    ).toBeNull();
+
+    const g = open({ resolver: "default" });
+    const alamedaId = entityId("Organization", "Alameda Research");
+    const uberId = entityId("Organization", "Uber Technologies");
+    const boeingId = entityId("Organization", "Boeing");
+    for (const [source, ent] of [
+      ["a1", { type: "Organization", name: "Alameda Research", aliases: ["Alameda", "the company"] }],
+      ["a2", { type: "Organization", name: "Uber Technologies", aliases: ["Uber", "the company"] }],
+      ["a3", { type: "Organization", name: "Boeing", aliases: ["the company"] }],
+    ] as const) {
+      const res = await g.insert.facts({ entities: [ent] }, { source_id: source });
+      expect(res.merges).toEqual([]);
+      expect(res.warnings).toEqual([]);
+    }
+    expect((await g.entities.list({ limit: 100 })).items.map((e) => e.id).sort()).toEqual(
+      [alamedaId, uberId, boeingId].sort(),
+    );
+    expect((await g.entities.get(alamedaId))?.aliases).toContain("the company");
+    expect((await g.entities.get(uberId))?.aliases).toContain("the company");
+    expect((await g.entities.get(boeingId))?.aliases).toContain("the company");
+    expect((await g.entities.find("the company")).map((m) => m.entity.id).sort()).toEqual(
+      [alamedaId, uberId, boeingId].sort(),
+    );
   });
 }
 

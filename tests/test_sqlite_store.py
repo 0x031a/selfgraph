@@ -15,7 +15,7 @@ from helpers import AB_FACTS, extracting_llm, run
 
 from selfgraph import SelfGraph, SQLiteStore
 from selfgraph.errors import StoreError, TransientError
-from selfgraph.stores.sqlite import _KEY_SCHEMA, _PROPERTY_INDEXES, _SCHEMA
+from selfgraph.stores.sqlite import _KEY_SCHEMA, _PROPERTY_INDEXES, _SCHEMA, _TERMS
 
 
 def test_sqlite_store_persists_a_graph_across_reopen(tmp_path):
@@ -247,7 +247,7 @@ def test_sqlite_store_opens_a_new_file_while_another_process_creates_it_and_keep
             g = SelfGraph(store=SQLiteStore(path), namespace="sq")
             listed = asyncio.create_task(g.entities.list())
             await asyncio.sleep(0.3)
-            sql(*_SCHEMA, *_PROPERTY_INDEXES, *_KEY_SCHEMA, "COMMIT", "BEGIN IMMEDIATE")
+            sql(*_SCHEMA, *_PROPERTY_INDEXES, *_KEY_SCHEMA, *_TERMS, "COMMIT", "BEGIN IMMEDIATE")
             try:
                 return (await listed).items
             finally:
@@ -466,6 +466,20 @@ def test_sqlite_find_reads_the_entity_key_table_instead_of_every_entity(tmp_path
     run(g.close())
 
 
+def test_sqlite_insert_resolves_an_alias_another_writer_added_without_key_rows(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    run(g.insert.facts({"entities": [{"name": "Robert Smith", "type": "Person"}]}))
+    run(g.close())
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE nodes SET doc = json_set(doc, '$.aliases', json('[\"Bobby\"]')) WHERE label = 'Entity'")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    res = run(g.insert.facts({"entities": [{"name": "Bobby", "type": "Person"}]}))
+    assert [e.id for e in res.entities] == ["person:robert-smith"]
+    assert [m.entity.id for m in run(g.entities.find("Bobby"))] == ["person:robert-smith"]
+    run(g.close())
+
+
 def test_sqlite_read_only_setting_refuses_writes_and_keeps_reads(tmp_path):
     path = str(tmp_path / "graph.sqlite")
 
@@ -483,3 +497,19 @@ def test_sqlite_read_only_setting_refuses_writes_and_keeps_reads(tmp_path):
     assert err.code == "read_only_store"
     assert str(err) == "SQLite statement failed: this SQLite database is open read-only and refuses writes"
     assert bob is None
+
+
+def test_sqlite_store_reads_the_edges_of_one_entity_through_the_endpoint_indexes():
+    store = SQLiteStore(":memory:")
+    g = SelfGraph(store=store, namespace="sq")
+    run(g.initialize())
+    run(g.insert.facts(AB_FACTS))
+    with _recorded(store) as seen:
+        for filters in ({"from_id": "t:a"}, {"to_id": "t:b"}, {"from_in": ["t:a"]}, {"to_in": ["t:b"]}):
+            assert run(store.match_edges("sq", from_label="Entity", **filters))
+    reads = [(sql, params) for sql, params in seen if "FROM edges r JOIN nodes a" in sql]
+    assert len(reads) == 4
+    for sql, params in reads:
+        plan = " ".join(row[3] for row in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params))
+        assert re.search(r"INDEX edges_(from|to) ", plan), (sql, plan)
+    run(g.close())

@@ -38,7 +38,9 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
 
 - With no agent named, it installs for each agent whose folder (`.claude/`,
   `.cursor/`, and so on) already exists in the project, or in your home folder
-  with `--global`. An agent with one scope uses it, so `windsurf` always writes
+  with `--global`. When the project has no agent folder, it uses the one agent
+  set up in your home folder; when it finds several there, it lists them and
+  stops, so name one. An agent with one scope uses it, so `windsurf` always writes
   the user file, and `vscode --global` fails.
 - For `claude`, it also copies the SelfGraph skill to
   the `.claude/skills/selfgraph/` directory, or under `~/.claude/` with `--global`.
@@ -141,19 +143,30 @@ entry whose store settings hold a `${VAR}` reference, which the agent expands
 when it starts the server, that loads an `envFile`, that sets a URI with no
 store, or that leaves a server URI or Postgres database to the agent's
 environment, is not checked. A disabled entry (`enabled = false` in Codex, `"disabled": true` in JSON),
-`--dry-run`, and `--remove` skip the check. The TypeScript command writes
-the `npx` command below, with `--prefix /` so npx never runs a
-`@hydradb/selfgraph` found in the project's `node_modules`. npx still puts the
-project's `node_modules/.bin` on PATH, so a `node` or `sh` committed there runs
-when the agent starts the server; use the Python command for projects you do
-not trust. It adds the package the store needs: `-p kuzu` for
-embedded Kuzu, `-p falkordb`, or `-p pg`. Run again over an
-existing `npx` entry, it keeps its arguments and adds whichever of
-`@hydradb/selfgraph`, `@modelcontextprotocol/sdk`, and the store package they
-lack, and `--prefix /` when it has no `--prefix`. It pins `@hydradb/selfgraph` to the version that runs the install and
-`@modelcontextprotocol/sdk` to the major version it supports, such as
-`@modelcontextprotocol/sdk@1`, and replaces an unversioned spec of either with
-that pin; a version already in the entry is kept. Restart or reload the agent afterwards.
+`--dry-run`, and `--remove` skip the check.
+
+The TypeScript command keeps the server's packages in `~/.selfgraph/mcp`, outside
+every project, and writes a command that runs that copy by absolute path:
+`~/.selfgraph/mcp/node_modules/.bin/selfgraph mcp`, or on Windows the `node.exe`
+that ran install with that folder's `node_modules\@hydradb\selfgraph\dist\cli.js`.
+No package runner starts the server, so a `node`, `sh`, or `selfgraph` in a
+project's `node_modules/.bin` never runs. Before it writes any file, install adds
+to that folder whichever of these it lacks: `@hydradb/selfgraph` at its own
+version, `@modelcontextprotocol/sdk` at the major version it supports, the store
+package (`kuzu`, `@ladybugdb/core`, `falkordb`, or `pg`), and the LLM packages of
+the model and each `llm_tasks` model set in the entry's env or `--llm-*` args. It
+runs the npm beside the running Node, else the first one in an absolute `PATH`
+folder, with that Node, from that folder, and with no relative or
+`node_modules/.bin` folder on `PATH`. A package already there keeps its version.
+When npm fails, install fails with code `missing_package`, names the
+`npm install` line to run, and writes no file. `--dry-run` and `--remove` leave
+the folder alone.
+
+Over an `npx` entry, install writes this command, keeps the arguments after
+`selfgraph`, such as `--store kuzu`, and drops the `npx` options and `-p`
+packages. The command holds a path under your home folder (and on Windows the
+path of Node), so a committed project config works only on your machine; each
+teammate runs install. On Windows, run install again after moving Node. Restart or reload the agent afterwards.
 
 ## Client config
 
@@ -178,13 +191,17 @@ and exits at once with status 130. The client launches it from its config:
 }
 ```
 
-For TypeScript, use `"command": "npx"` with
-`"args": ["--prefix", "/", "-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk@1", "selfgraph", "mcp"]`.
-Neo4j, Memgraph, HydraDB (the default store), and SQLite (on Node 22.13 or
-later) need no extra package. For embedded Kuzu add `-p kuzu`, for FalkorDB
-`-p falkordb`, and for Postgres `-p pg`. The first start with `kuzu` downloads
-about 185 MB. If the client stops the server before the download completes,
-start the server again.
+For TypeScript, run `selfgraph install`, which writes the command for you. To
+write it by hand, run
+`npm install --prefix ~/.selfgraph/mcp @hydradb/selfgraph @modelcontextprotocol/sdk@1`
+and use the absolute path of `~/.selfgraph/mcp/node_modules/.bin/selfgraph` as
+`"command"` with `"args": ["mcp"]` (on Windows, `node.exe` with the absolute path
+of that folder's `node_modules\@hydradb\selfgraph\dist\cli.js`). Do not start
+the server with `npx`: it runs a `node` or `sh` found in the `node_modules/.bin`
+of the folder the agent opens. Neo4j, Memgraph, HydraDB (the default store), and
+SQLite (on Node 22.13 or later) need no extra package. For embedded Kuzu add
+`kuzu` to the `npm install` line, for FalkorDB `falkordb`, and for Postgres `pg`.
+Installing `kuzu` downloads about 185 MB.
 
 **Set variables in `env`.** Stdio clients start the server without your shell
 environment, so `SELFGRAPH_*` variables exported in a terminal do not reach it.
@@ -403,7 +420,7 @@ read the graph but not change it.
 
 ## Tools
 
-Both servers register the same 58 tools with `--tools all`. Read-only mode serves 28 of them.
+Both servers register the same 59 tools with `--tools all`. Read-only mode serves 28 of them.
 With `--no-pin-namespace` it also serves `use_namespace` and `run_cypher`.
 Arguments keep the library's names.
 Optional ones are in brackets.
@@ -429,24 +446,29 @@ default 50) and `[cursor]`.
 | `update_entity` | `id`, `[name]`, `[type]`, `[aliases]`, `[external_ids]`, `[properties]`, `[remove_aliases]`, `[remove_properties]` |
 | `list_entities` | `[type]`, `[name]`, `[placeholder]` (true for placeholders only, false for the rest) |
 | `find_entities` | `[name]` or `[external_id]` (one `{system: id}` pair), `[type]`, `[fuzzy]`, `[limit]` (default 10) ([looking up entities](resolution.md#looking-up-entities)) |
-| `get_entity`, `delete_entity`, `entity_evidence`, `entity_merges` | `id` |
+| `get_entity` | `id`, `[as_of]`, `[known_at]` ([as of a point in time](retrieval.md#as-of-a-point-in-time)) |
+| `delete_entity`, `entity_evidence`, `entity_merges` | `id` |
 | `merge_entities` | `survivor_id`, `absorbed_id` ([merging by hand](resolution.md#merging-stored-entities-by-hand)) |
 | `unmerge_entity` | `merge_id` |
 | `retype_entity` | `id`, `type` ([changing one entity's type](resources.md#changing-an-entitys-type)) |
 | `create_relation` | `from_entity`, `type`, `to_entity`, `[id]`, `[properties]`, `[event_time]`, `[contradiction]`, `[evidence]` |
 | `update_relation` | `id`, `[set_properties]`, `[remove_properties]`, `[event_time]`, `[evidence]` |
+| `correct_relation` | `id`, `event_time`, `[revision]` ([correcting a start time](resources.md#correcting-a-start-time)) |
 | `list_relations` | `[from_entity]`, `[type]`, `[to_entity]`, `[include_invalidated]`, `[valid_from]`, `[valid_to]`, `[valid_mode]` ([event-time range](retrieval.md#over-a-range-of-event-time)) |
-| `get_relation`, `delete_relation`, `relation_evidence`, `uncertify_relation` | `id` |
+| `get_relation` | `id`, `[as_of]`, `[known_at]` |
+| `delete_relation`, `relation_evidence`, `uncertify_relation` | `id` |
 | `certify_relation` | `id`, `by` |
 | `relation_versions`, `preference_versions` | `id`, `[newest_first]` (default true) |
 | `create_preference` | `subject_entity`, `key`, `value_entity`, `[stance]`, `[id]`, `[about_entity]`, `[strength]`, `[properties]`, `[event_time]` |
 | `update_preference` | `id`, `[strength]`, `[properties]`, `[remove_properties]`, `[event_time]`, `[clear]` |
 | `list_preferences` | `[subject_entity]`, `[key]`, `[stance]` |
-| `get_preference`, `delete_preference` | `id` |
+| `get_preference` | `id`, `[as_of]`, `[known_at]` |
+| `delete_preference` | `id` |
 | `create_decision` | `title`, `[steps]` (default `[]`), `[id]`, `[actor_entity]`, `[summary]`, `[rationale]`, `[outcome_entity]`, `[alternative_entities]`, `[status]`, `[event_time]` |
 | `update_decision` | `id`, `[title]`, `[steps]`, `[actor_entity]`, `[summary]`, `[rationale]`, `[outcome_entity]`, `[alternative_entities]`, `[status]`, `[event_time]`, `[clear]` |
 | `list_decisions` | `[actor_entity]`, `[status]` |
-| `get_decision`, `delete_decision` | `id` |
+| `get_decision` | `id`, `[as_of]`, `[known_at]` |
+| `delete_decision` | `id` |
 | `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]` (`bfs`, `dfs`, or `ppr`), `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[at_commit]` (a git commit, [reading at a commit](code.md#reading-at-a-commit)), `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]`, `[include_subgraph]` (default false; [result size](#result-size)) |
 | `check_citations` | `answer` ([citations](#citations)) |
 | `search` | `query`, `[types]`, `[kinds]` (`entity`, `passage`), `[k]` (default 20), `[seeds]`, `[rerank]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]` ([search](retrieval.md#search)) |
@@ -491,7 +513,8 @@ the most data return a bounded result by default.
   and `retired` their first 50 ids. `warnings` holds the first warning of each
   code, then the earliest others, up to 50. `counts` gives the full length of
   each list (`counts.source_diff` for `source_diff`), and `truncated` is true
-  when a list was cut. `sync_folder` returns each source's insert result the
+  when a list was cut. `status` and `outcomes` are kept as the
+  [insert result](inserting.md) gives them. `sync_folder` returns each source's insert result the
   same way, cuts each source's `source_diff` to its first 50 ids with their
   full lengths in the source's `counts.source_diff`, keeps the first warnings
   as above with their full number in `counts.warnings`, and sets `truncated`
@@ -835,7 +858,7 @@ times such as `7d` for the `(since, until]` known-time window. It returns the sa
 uncertified relations; added and revised preferences; created and updated
 decisions; merges and unmerges; added source versions; and deleted entities and
 relations. `until` defaults to now. It scans stored records, not a full audit
-log. Entity edits are not visible; `limitations` includes that note. `entity` keeps only the changes
+log. Entity edits and event time corrections are not visible; `limitations` includes those notes. `entity` keeps only the changes
 that involve that entity id ([one entity](retrieval.md#one-entity)).
 `timeline: true` returns `since`, `until`, `events`, `limitations` and
 `next_cursor` instead of the lists, each event `{at, change, record}`, oldest

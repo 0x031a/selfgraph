@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { maskUri, ValidationError } from "../errors.js";
@@ -33,7 +34,6 @@ export interface CommitFacts {
   relations: Array<{ from_entity: string; type: string; to_entity: string; evidence: Array<{ source_id: string }> }>;
 }
 
-const FORMAT = "%x1e%H%x00%P%x00%an%x00%cI%x00%B%x00";
 // biome-ignore lint/suspicious/noControlCharactersInRegex: entity names must not hold control characters
 const CONTROL = /[\x00-\x1f\x7f-\x9f]+/g;
 
@@ -105,7 +105,9 @@ export function readCommits(
       field: "revisions",
     });
   }
-  const args = ["log", `--format=${FORMAT}`, `--max-count=${limit}`, "--raw", "--no-abbrev", "--patch", "--unified=0"];
+  const marker = randomBytes(16).toString("hex");
+  const format = `--format=%x1e${marker}%x00%H%x00%P%x00%an%x00%cI%x00%B%x00${marker}%x00`;
+  const args = ["log", format, `--max-count=${limit}`, "--raw", "--no-abbrev", "--patch", "--unified=0"];
   args.push("--no-renames", "--relative", "--diff-merges=first-parent", "--no-color", "--no-ext-diff", "--no-textconv");
   let printed: string;
   try {
@@ -118,11 +120,14 @@ export function readCommits(
   }
   const prefixed = <T>(table: Map<string, T>) => new Map([...table].map(([p, v]) => [prefix + p, v]));
   return printed
-    .split("\x1e")
+    .split(`\x1e${marker}\x00`)
     .slice(1)
     .map((record) => {
-      const [sha, parents, author, time, message, ...rest] = record.split("\x00");
-      const diff = rest.join("\x00");
+      const [sha, parents, author, time, ...rest] = record.split("\x00");
+      const body = rest.join("\x00");
+      const end = body.indexOf(`\x00${marker}\x00`);
+      const message = body.slice(0, end);
+      const diff = body.slice(end + marker.length + 2);
       const changes = diffChanges(diff);
       return {
         sha: sha!,

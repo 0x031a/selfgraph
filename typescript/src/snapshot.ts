@@ -31,7 +31,40 @@ const NODE_DECODERS: Readonly<Record<string, (props: Props) => unknown>> = {
   [L_TRACE]: (props) => decodeTrace(props, []),
 };
 
-export type SnapshotRow = Record<string, unknown>;
+export interface SnapshotHeader {
+  kind: "snapshot";
+  version: number;
+  namespace: string;
+}
+
+export interface SnapshotNode {
+  kind: "node";
+  label: string;
+  props: Props;
+}
+
+export interface SnapshotEdge {
+  kind: "edge";
+  type: string;
+  from_label: string;
+  from_id: string;
+  to_label: string;
+  to_id: string;
+  props: Props;
+}
+
+export interface SnapshotEnd {
+  kind: "end";
+  nodes: number;
+  edges: number;
+}
+
+export type SnapshotRow = SnapshotHeader | SnapshotNode | SnapshotEdge | SnapshotEnd;
+
+export interface SnapshotImport {
+  nodes: number;
+  edges: number;
+}
 
 /**
  * Drop the namespace from stored properties, so a snapshot restores into any namespace.
@@ -95,15 +128,15 @@ function validRow(row: unknown): boolean {
 /**
  * The decoder a read applies to a node or edge row, or null for a row no typed read decodes.
  *
- * @param row (SnapshotRow): a node or edge row.
- * @return (((row: SnapshotRow) => unknown) | null): the decoder, given the row.
+ * @param row (SnapshotNode | SnapshotEdge): a node or edge row.
+ * @return (((row: SnapshotNode | SnapshotEdge) => unknown) | null): the decoder, given the row.
  */
-function rowDecoder(row: SnapshotRow): ((row: SnapshotRow) => unknown) | null {
+function rowDecoder(row: SnapshotNode | SnapshotEdge): ((row: SnapshotNode | SnapshotEdge) => unknown) | null {
   if (row.kind === "node") {
-    const decode = NODE_DECODERS[row.label as string];
-    return decode ? (node) => decode(node.props as Props) : null;
+    const decode = NODE_DECODERS[row.label];
+    return decode ? (node) => decode(node.props) : null;
   }
-  const type = row.type as string;
+  const type = row.type;
   if (row.from_label === L_ENTITY && row.to_label === L_ENTITY && ops.isRelationType(type)) {
     return (edge) => ops.relationOf(edge as unknown as EdgeRow);
   }
@@ -117,17 +150,17 @@ function rowDecoder(row: SnapshotRow): ((row: SnapshotRow) => unknown) | null {
  * Decode a node or edge row the way a read decodes it, so a malformed row fails before anything is written.
  *
  * @param i (number): the row's index in the snapshot.
- * @param row (SnapshotRow): a node or edge row.
+ * @param row (SnapshotNode | SnapshotEdge): a node or edge row.
  * @return (void): throws ValidationError naming the row when a read would reject it.
  */
-function checkDecodes(i: number, row: SnapshotRow): void {
+function checkDecodes(i: number, row: SnapshotNode | SnapshotEdge): void {
   try {
     rowDecoder(row)?.(row);
   } catch (err) {
     if (!(err instanceof StoreError)) throw err;
     const what = row.kind === "node" ? `${row.label} node` : `${row.type} edge`;
     throw new ValidationError(
-      `snapshot row ${i} holds a malformed ${what} ${pyRepr((row.props as Props).id)} that reads would reject; nothing was written`,
+      `snapshot row ${i} holds a malformed ${what} ${pyRepr(row.props.id)} that reads would reject; nothing was written`,
       { field: "snapshot" },
     );
   }
@@ -162,9 +195,9 @@ function checkEnd(rows: unknown[]): void {
  * Validate snapshot rows: a version 1 header, node rows, edge rows between those nodes, and a matching end row.
  *
  * @param rows (unknown): the rows, as exportSnapshot returns them.
- * @return (SnapshotRow[]): the node and edge rows.
+ * @return ((SnapshotNode | SnapshotEdge)[]): the node and edge rows.
  */
-export function checkSnapshot(rows: unknown): SnapshotRow[] {
+export function checkSnapshot(rows: unknown): (SnapshotNode | SnapshotEdge)[] {
   if (!Array.isArray(rows)) {
     throw new ValidationError(`snapshot must be a list of rows, got ${typeName(rows)}`, { field: "snapshot" });
   }
@@ -180,14 +213,18 @@ export function checkSnapshot(rows: unknown): SnapshotRow[] {
       throw new ValidationError(`snapshot row ${i} is not a valid node or edge row`, { field: "snapshot" });
     }
   });
-  const checked = rows.slice(1, -1) as SnapshotRow[];
+  const checked = rows.slice(1, -1) as (SnapshotNode | SnapshotEdge)[];
   const key = (label: unknown, id: unknown) => JSON.stringify([label, id]);
-  const held = new Set(
-    checked.filter((row) => row.kind === "node").map((row) => key(row.label, (row.props as Props).id)),
-  );
+  const held = new Set(checked.flatMap((row) => (row.kind === "node" ? [key(row.label, row.props.id)] : [])));
   checked.forEach((row, i) => {
-    for (const end of row.kind === "edge" ? ["from", "to"] : []) {
-      const [label, id] = [row[`${end}_label`] as string, row[`${end}_id`] as string];
+    const ends =
+      row.kind === "edge"
+        ? [
+            ["from", row.from_label, row.from_id],
+            ["to", row.to_label, row.to_id],
+          ]
+        : [];
+    for (const [end, label, id] of ends) {
       if (!held.has(key(label, id))) {
         throw new ValidationError(
           `snapshot row ${i + 1} is an edge whose ${end} node ${label} ${pyRepr(id)} is not a node row in the snapshot`,
@@ -219,14 +256,14 @@ export async function holdsRows(runner: GraphPrimitives, ns: string): Promise<bo
  *
  * @param runner (GraphPrimitives): the store, inside a transaction.
  * @param ns (string): the namespace to restore into.
- * @param rows (SnapshotRow[]): node and edge rows from checkSnapshot.
- * @return ({ nodes: number; edges: number }): the nodes and edges written.
+ * @param rows ((SnapshotNode | SnapshotEdge)[]): node and edge rows from checkSnapshot.
+ * @return (SnapshotImport): the nodes and edges written.
  */
 export async function restoreRows(
   runner: GraphPrimitives,
   ns: string,
-  rows: SnapshotRow[],
-): Promise<{ nodes: number; edges: number }> {
+  rows: (SnapshotNode | SnapshotEdge)[],
+): Promise<SnapshotImport> {
   if (await holdsRows(runner, ns)) {
     throw new ValidationError(
       `cannot import a snapshot into namespace ${pyRepr(ns)}: it already holds data; import into an empty namespace`,
@@ -237,19 +274,19 @@ export async function restoreRows(
   const edges = new Map<string, { from: string; to: string; rows: EdgeWrite[] }>();
   const keepStored = (await runner.getNode(ns, L_SCHEMA, L_SCHEMA)) !== null;
   for (const row of rows) {
-    if (keepStored && row.label === L_SCHEMA) continue;
-    const props: Props = { ...(row.props as Props), ns };
+    if (keepStored && row.kind === "node" && row.label === L_SCHEMA) continue;
+    const props: Props = { ...row.props, ns };
     if (row.kind === "node") {
-      const label = row.label as string;
+      const label = row.label;
       const extra = label === L_ENTITY ? ((props.type as string | undefined) ?? null) : null;
       const key = JSON.stringify([label, extra]);
       if (!nodes.has(key)) nodes.set(key, { label, extra, rows: [] });
       nodes.get(key)!.rows.push([props.id as string, props]);
     } else {
-      const [from, to] = [row.from_label as string, row.to_label as string];
+      const [from, to] = [row.from_label, row.to_label];
       const key = JSON.stringify([from, to]);
       if (!edges.has(key)) edges.set(key, { from, to, rows: [] });
-      edges.get(key)!.rows.push([row.type as string, row.from_id as string, row.to_id as string, props]);
+      edges.get(key)!.rows.push([row.type, row.from_id, row.to_id, props]);
     }
   }
   for (const group of nodes.values()) ops.precheckNodes(runner, ns, group.label, group.rows);

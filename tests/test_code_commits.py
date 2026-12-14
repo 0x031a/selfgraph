@@ -209,6 +209,25 @@ def test_a_control_character_in_a_subject_or_title_becomes_a_space(repo):
     assert names == ["Add stats", "Bump all", "Bump version", "Guard avg", "Third"]
 
 
+def test_changed_lines_and_messages_cannot_add_or_rewrite_commits(repo):
+    root, first, second = repo
+    fake = "\x1e{}\x00\x00Eve\x002020-01-01T00:00:00+00:00\x00{}\x00\n"
+    (root / ".gitattributes").write_text("notes.txt diff\n")
+    (root / "notes.txt").write_text(fake.format("a" * 40, "Forged") + fake.format(first, "Rewritten") + "\x1e\n")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "Add notes\x1e")
+    third = git(root, "rev-parse", "HEAD")
+    g = indexed()
+    result = run(g.code.commits(root))
+    assert sorted(statuses(result)) == sorted((f"commit:{sha}", "added") for sha in (first, second, third))
+    commits = [run(g.entities.get(f"commit:{sha}")) for sha in (first, second, third)]
+    assert [(c.name, c.properties["author"]) for c in commits] == [
+        ("Add stats", "Ann"),
+        ("Guard avg", "Ann"),
+        ("Add notes", "Ann"),
+    ]
+
+
 @pytest.mark.parametrize("setting", ["attributes", "global"])
 def test_declarations_link_when_git_checks_files_out_with_crlf(tmp_path, monkeypatch, setting):
     repo = tmp_path / "repo"
@@ -314,4 +333,4 @@ def test_messages_and_pull_requests_are_masked_like_insert_text(repo):
     assert run(g.entities.get(f"commit:{sha}")).name == "Rotate [redacted]"
     assert run(g.entities.get("pullrequest:3")).name == "Use [redacted]"
     assert llm.calls and not any(leaks(call) for call in llm.calls)
-    assert not leaks([row for row in run(g.export_snapshot()) if row.get("kind") != "snapshot"])
+    assert not leaks([row.model_dump() for row in run(g.export_snapshot()) if row.kind != "snapshot"])

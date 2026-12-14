@@ -7,8 +7,8 @@ import { parseIso, toIso } from "./internal/time.js";
 import { STANCES } from "./labels.js";
 import {
   didYouMean,
-  hasSurrogate,
   isBlank,
+  isUnstorable,
   keyHint,
   rejectProtoKeys,
   requireCleanJson,
@@ -44,10 +44,12 @@ export type Stance = z.infer<typeof Stance>;
 export const Status = z.enum(["active", "completed", "reversed"]);
 export type Status = z.infer<typeof Status>;
 
+export type Outcome = "created" | "updated" | "unchanged";
+
 export const DEFAULT_STANCE: Stance = "preference";
 export const DEFAULT_STATUS: Status = "completed";
 
-export const LLM_DEFAULTS = { temperature: 0, max_retries: 3, timeout: 120, concurrency: 4 } as const;
+export const LLM_DEFAULTS = { temperature: 0, max_retries: 3, timeout: 120, concurrency: 4, max_tokens: 8192 } as const;
 
 export const DateTimeInput = z.union([z.date(), z.string()]).transform((value, ctx) => {
   if (value instanceof Date) {
@@ -134,6 +136,8 @@ export const EvidenceSchema = z.object({
 export interface Entity {
   /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** What this write did to the record; null when the record is read back. */
+  outcome: Outcome | null;
   /** The deterministic id, type:name in slug form. */
   id: string;
   /** The entity type, the schema's name when one matches. */
@@ -169,9 +173,18 @@ export interface Certification {
   until: Date | null;
 }
 
+export interface Correction {
+  /** The event time the version had before. */
+  event_time: Date | null;
+  /** When the correction was written. */
+  at: Date;
+}
+
 export interface Relation {
   /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** What this write did to the record; null when the record is read back. */
+  outcome: Outcome | null;
   /** The deterministic id, the same for every version. */
   id: string;
   /** The version number, from 1. */
@@ -208,11 +221,22 @@ export interface Relation {
   certified_by: string | null;
   /** Every certification of this version, oldest first. */
   certifications: Certification[];
+  /** Earlier event times this version had, oldest first. */
+  corrections: Correction[];
+}
+
+export interface CorrectedRelation {
+  /** The corrected version. */
+  relation: Relation;
+  /** The ids of relations whose validity the correction changed. */
+  changed: string[];
 }
 
 export interface Preference {
   /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** What this write did to the record; null when the record is read back. */
+  outcome: Outcome | null;
   /** The deterministic id, the same for every version. */
   id: string;
   /** The version number, from 1. */
@@ -245,6 +269,15 @@ export interface Preference {
   invalidated_by: string | null;
   /** When the retirement was written. */
   invalidated_known_at: Date | null;
+  /** Earlier event times this version had, oldest first. */
+  corrections: Correction[];
+}
+
+export interface CorrectedPreference {
+  /** The corrected version. */
+  preference: Preference;
+  /** The ids of preferences whose validity the correction changed. */
+  changed: string[];
 }
 
 export interface DecisionStep {
@@ -261,6 +294,8 @@ export interface DecisionStep {
 export interface DecisionTrace {
   /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** What this write did to the record; null when the record is read back. */
+  outcome: Outcome | null;
   /** The deterministic id, from the actor and title. */
   id: string;
   /** The id of the entity that made the decision. */
@@ -379,6 +414,25 @@ export interface SourceVersion {
   created_at: Date;
 }
 
+export interface SourceInfo {
+  id: string;
+  source_id: string;
+  source_version: string | null;
+  versions: SourceVersion[];
+  created_at: Date | null;
+  retired_at: Date | null;
+  entities: number;
+  relations: number;
+  preferences: number;
+  decisions: number;
+}
+
+export interface SourceRetireResult {
+  source_id: string;
+  source_diff: SourceDiff;
+  warnings: InsertWarning[];
+}
+
 export interface Tombstone {
   id: string;
   kind: "entity" | "relation";
@@ -438,6 +492,20 @@ export interface GraphDiff {
   next_cursor: string | null;
 }
 
+/**
+ * Count no record of any kind as created, updated, or unchanged.
+ *
+ * @return (Record<string, Record<Outcome, number>>): zero of each outcome for entities, relations, preferences, and decisions.
+ */
+export function noOutcomes(): Record<string, Record<Outcome, number>> {
+  return Object.fromEntries(
+    ["entities", "relations", "preferences", "decisions"].map((kind) => [
+      kind,
+      { created: 0, updated: 0, unchanged: 0 },
+    ]),
+  );
+}
+
 export interface InsertResult {
   /** The source the facts were read from, if any. */
   source_id: string | null;
@@ -461,6 +529,10 @@ export interface InsertResult {
   tiers: Record<string, string>;
   /** With replace_source, the relations kept, added, and retired. */
   source_diff: SourceDiff | null;
+  /** Whether the insert created, updated, or left unchanged the source. */
+  status: Outcome;
+  /** Per record kind, how many records were created, updated, or unchanged. */
+  outcomes: Record<string, Record<Outcome, number>>;
 }
 
 export type SyncStatus = "unchanged" | "added" | "updated" | "removed" | "failed";
@@ -675,8 +747,8 @@ export const EvidenceInput = z.strictObject({
   source_id: noControl("evidence source_id"),
   chunk_id: nullable(noControl("evidence chunk_id")),
   quote: nullable(z.string()).transform((value) => {
-    if (value !== null && hasSurrogate(value)) {
-      throw new ValidationError("evidence quote cannot contain unpaired surrogate characters");
+    if (value !== null && isUnstorable(value)) {
+      throw new ValidationError("evidence quote cannot contain NUL or unpaired surrogate characters");
     }
     return value;
   }),
@@ -769,6 +841,7 @@ export const Extraction = z.strictObject({
 });
 export type Extraction = DeepReadonly<z.input<typeof Extraction>>;
 export type ParsedExtraction = z.output<typeof Extraction>;
+export type ExportFacts = Extraction;
 export type FactsInput = Omit<Extraction, "relations"> & {
   readonly relations?: ReadonlyArray<
     Omit<RelationInput, "evidence"> & {
@@ -900,6 +973,7 @@ export const LLMConfig = z
     max_retries: z.number().int().min(0).default(LLM_DEFAULTS.max_retries),
     timeout: z.number().positive().nullable().default(LLM_DEFAULTS.timeout),
     concurrency: z.number().int().min(1).default(LLM_DEFAULTS.concurrency),
+    max_tokens: z.number().int().min(1).nullable().default(null),
   })
   .superRefine((config) => {
     requireMatchingPrefix(config.provider, config.model, config.base_url);

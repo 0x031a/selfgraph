@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from helpers import (
     ANN_ACME_GLOBEX,
@@ -14,7 +16,8 @@ from helpers import (
     works_at,
 )
 
-from selfgraph import ExtractionError, Schema, StoreError, ValidationError, ids
+from selfgraph import ExtractionError, LLMConfig, Schema, StoreError, ValidationError, ids
+from selfgraph._embedding_cache import EmbeddingCache
 from selfgraph.contradiction import _line
 from selfgraph.retrieval import _format_props
 from selfgraph.runtime import build_graph
@@ -100,6 +103,37 @@ def test_llm_tasks_route_judge_and_resolution_overrides():
     assert len(resolver.calls) == len(judge.prompts) == 1
     assert [rel.id for rel in run(g.relations.list()).items] == [GLOBEX]
     assert default.calls == []
+
+
+def test_llm_tasks_set_max_tokens_and_inherit_the_graph_value(monkeypatch):
+    pytest.importorskip("instructor")
+    litellm = pytest.importorskip("litellm")
+    sent = {}
+
+    async def acompletion(**kwargs):
+        name = kwargs["tools"][0]["function"]["name"]
+        sent[name] = kwargs["max_tokens"]
+        kind = name.removesuffix("Out").lower()
+        function = {"name": name, "arguments": json.dumps({kind: []})}
+        message = {"role": "assistant", "tool_calls": [{"id": "t1", "type": "function", "function": function}]}
+        return litellm.ModelResponse(choices=[{"index": 0, "message": message, "finish_reason": "tool_calls"}])
+
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    tasks = {
+        "entities": {"max_tokens": 4000},
+        "relations": {"model": "openai/gpt-4o"},
+        "contradiction": {"enabled": True, "max_tokens": 300},
+    }
+    g = fresh_graph(llm=LLMConfig(provider="openai", model="gpt-4o-mini", max_tokens=1000), llm_tasks=tasks)
+    run(g.insert.text("Ann works at Acme."))
+    assert sent == {"EntitiesOut": 4000, "RelationsOut": 1000, "PreferencesOut": 1000, "DecisionsOut": 1000}
+    assert (g._judge_llm.max_tokens, g._resolver_llm.max_tokens) == (300, 1000)
+    sent.clear()
+    run(fresh_graph(llm="openai/gpt-4o-mini").insert.text("Ann works at Acme."))
+    assert set(sent.values()) == {8192}
+    with pytest.raises(ValidationError) as caught:
+        fresh_graph(llm=FakeLLM(), llm_tasks={"entities": {"max_tokens": 10}})
+    assert (caught.value.code, caught.value.field) == ("invalid_setting", "llm_tasks.entities.max_tokens")
 
 
 def test_llm_tasks_route_distinct_embedding_tasks_and_respect_the_cap():
@@ -788,6 +822,51 @@ def test_embedding_seeding_keeps_vectors_in_memory_when_the_store_refuses_them(m
     assert [s.id for s in run(g.retrieve("feline")).seeds] == ["animal:cat"]
     assert embedder.calls == [["feline"], ["Cat Animal"], ["feline"]]
     assert refused == ["EntityEmbedding"]
+
+
+def test_embedding_cache_charge_for_a_fixed_entry():
+    cache = EmbeddingCache()
+    cache.put(("cache_repro", "item:00042"), "f" * 24, [0.0] * 1536, evict=True)
+    assert cache.bytes_used == 12724
+
+
+@pytest.mark.parametrize(("budget", "stored_count"), [(4096, 2), (1024, 3)])
+def test_embedding_cache_evicts_by_bytes_and_reuses_stored_vectors(monkeypatch, budget, stored_count):
+    class WideEmbedder(Embedder):
+        async def embed(self, texts):
+            self.calls.append(list(texts))
+            return [
+                [1.0, 0.0] + [0.0] * 254 if text in ("feline", "Cat Animal") else [0.5, 1.0] + [0.0] * 254
+                for text in texts
+            ]
+
+    embedder = WideEmbedder()
+    g = fresh_graph("tier", embedder=embedder, seeds="embeddings")
+    g._embeddings = EmbeddingCache(budget)
+    run(g.insert.facts({"entities": [{"type": "Animal", "name": name} for name in ("Cat", "Dog", "Owl")]}))
+    before = run(g.retrieve("feline", depth=0, k=3))
+
+    assert [seed.id for seed in before.seeds] == ["animal:cat", "animal:dog", "animal:owl"]
+    assert len(g._embeddings) == 3 - stored_count
+    assert g._embeddings.bytes_used <= budget
+
+    match_nodes = g.store.match_nodes
+    reads = []
+
+    async def record_embeddings(ns, label, **options):
+        rows = await match_nodes(ns, label, **options)
+        if label == "EntityEmbedding":
+            reads.extend(row["entity_id"] for row in rows)
+        return rows
+
+    monkeypatch.setattr(g.store, "match_nodes", record_embeddings)
+    for _ in range(2):
+        reads.clear()
+        embedder.calls.clear()
+        assert run(g.retrieve("feline", depth=0, k=3)).seeds == before.seeds
+        assert embedder.calls == [["feline"]]
+        assert len(set(reads)) == stored_count
+        assert g._embeddings.bytes_used <= budget
 
 
 def test_embedding_seeding_rejects_mismatched_dimensions_and_can_retry():

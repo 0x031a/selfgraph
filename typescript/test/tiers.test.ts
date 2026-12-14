@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { z } from "zod";
+import type { GraphAccess } from "../src/access.js";
 
 import {
   buildEmbedder,
@@ -15,6 +16,7 @@ import {
   StoreError,
   ValidationError,
 } from "../src/index.js";
+import { EmbeddingCache } from "../src/internal/embeddingCache.js";
 import { comparePy, pySplitLines } from "../src/internal/py.js";
 import { callTool, close as closeMcp, configure as configureMcp } from "../src/mcp.js";
 import { stem } from "../src/terms.js";
@@ -190,6 +192,56 @@ function suite(spec: StoreSpec): void {
       "claude-x": ["https://api.anthropic.com/v1/messages", "sk-env"],
       own: ["http://127.0.0.1:8/v1/chat/completions", "Bearer sk-graph"],
     });
+  });
+
+  it("sets max_tokens per task and inherits the graph value", async () => {
+    const sent: Record<string, unknown> = {};
+    vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as {
+        model: string;
+        max_tokens?: number;
+        response_format: { json_schema: { schema: { properties: Record<string, unknown> } } };
+      };
+      const kind = Object.keys(body.response_format.json_schema.schema.properties)[0]!;
+      sent[kind] = body.max_tokens;
+      const message = { role: "assistant", content: JSON.stringify({ [kind]: [] }) };
+      return Response.json({
+        id: "c1",
+        object: "chat.completion",
+        created: 0,
+        model: body.model,
+        choices: [{ index: 0, message, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      });
+    });
+    const gateway = { provider: "openai", base_url: "https://gateway.example/v1", api_key: "sk-test" };
+    try {
+      const g = open({
+        llm: { ...gateway, model: "gpt-4o-mini", max_tokens: 1000 },
+        llm_tasks: {
+          entities: { max_tokens: 4000 },
+          relations: { model: { ...gateway, model: "gpt-4o" } },
+          contradiction: { enabled: true, max_tokens: 300 },
+        },
+      });
+      await g.insert.text("Ann works at Acme.");
+      expect(sent).toEqual({ entities: 4000, relations: 1000, preferences: 1000, decisions: 1000 });
+      const tiers = (g as unknown as { graph: { tiers: { llm: { max_tokens: number } } } }).graph.tiers;
+      expect(tiers.llm.max_tokens).toBe(300);
+      for (const key of Object.keys(sent)) delete sent[key];
+      await open({ llm: { ...gateway, model: "gpt-4o-mini" } }).insert.text("Ann works at Acme.");
+      expect(new Set(Object.values(sent))).toEqual(new Set([8192]));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const caught = (() => {
+      try {
+        open({ llm: new Judge(), llm_tasks: { entities: { max_tokens: 10 } } });
+      } catch (exc) {
+        return exc as ValidationError;
+      }
+    })();
+    expect([caught?.code, caught?.field]).toEqual(["invalid_setting", "llm_tasks.entities.max_tokens"]);
   });
 
   it("routes distinct embedding tasks and respects the cap", async () => {
@@ -685,6 +737,54 @@ function suite(spec: StoreSpec): void {
     expect((await g.retrieve("feline")).seeds.map((s) => s.id)).toEqual(["animal:cat"]);
     expect(embedder.calls).toEqual([["feline"], ["Cat Animal"], ["feline"]]);
     expect(refuse.mock.calls.map(([, label]) => label)).toEqual(["EntityEmbedding"]);
+  });
+
+  it("evicts embedding vectors by bytes and reuses stored vectors", async () => {
+    for (const [budget, storedCount] of [
+      [4096, 2],
+      [1024, 3],
+    ] as const) {
+      const calls: string[][] = [];
+      const embedder: Embedder = {
+        async embed(texts) {
+          calls.push([...texts]);
+          return texts.map((text) => {
+            const head = text === "feline" || text === "Cat Animal" ? [1, 0] : [0.5, 1];
+            return head.concat(Array<number>(254).fill(0));
+          });
+        },
+      };
+      const g = open({ embedder, seeds: "embeddings" });
+      const cache = new EmbeddingCache(budget);
+      (g as unknown as { graph: GraphAccess }).graph.tiers.embeddings = cache;
+      await g.insert.facts({ entities: ["Cat", "Dog", "Owl"].map((name) => ({ type: "Animal", name })) });
+      const query = { depth: 0, k: 3 };
+      const before = await g.retrieve("feline", query);
+
+      expect(before.seeds.map((seed) => seed.id)).toEqual(["animal:cat", "animal:dog", "animal:owl"]);
+      expect(cache.size).toBe(3 - storedCount);
+      expect(cache.bytesUsed).toBeLessThanOrEqual(budget);
+
+      const matchNodes = vi.spyOn(g.store, "matchNodes");
+      for (let repeat = 0; repeat < 2; repeat++) {
+        matchNodes.mockClear();
+        calls.length = 0;
+        expect((await g.retrieve("feline", query)).seeds).toEqual(before.seeds);
+        expect(calls).toEqual([["feline"]]);
+        const idsRead = matchNodes.mock.calls
+          .filter(([, label]) => label === "EntityEmbedding")
+          .flatMap(([, , options]) => options?.any_of?.id ?? []);
+        expect(new Set(idsRead).size).toBe(storedCount);
+        expect(cache.bytesUsed).toBeLessThanOrEqual(budget);
+      }
+      matchNodes.mockRestore();
+    }
+  });
+
+  it("embedding cache charges the same bytes as Python for a fixed entry", () => {
+    const cache = new EmbeddingCache();
+    cache.put("cache_repro", "item:00042", "f".repeat(24), new Array<number>(1536).fill(0), true);
+    expect(cache.bytesUsed).toBe(12724);
   });
 
   it("embedding seeding rejects mismatched dimensions and can retry", async () => {

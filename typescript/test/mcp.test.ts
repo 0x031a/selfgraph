@@ -34,7 +34,7 @@ const BYPASSES = [
 const READS = ["MATCH (n) RETURN n.set AS x;", "RETURN 1; MATCH (n) RETURN n"];
 
 const TOOL_NAMES =
-  `certify_relation check_answerable check_citations check_readiness code_impact create_decision create_entity create_preference
+  `certify_relation check_answerable check_citations check_readiness code_impact correct_relation create_decision create_entity create_preference
   create_relation delete_decision delete_entity delete_preference delete_relation draft_schema_from_tables entity_evidence entity_merges
   find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff index_code insert_facts insert_text
   list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations maintenance_duplicate_entities
@@ -207,7 +207,7 @@ it("graph_diff returns stored changes and validates the window", async () => {
     until: "2100-01-01",
   });
   expect(result.entities_created.map((e) => e.id)).toEqual(["person:ann"]);
-  expect(result.limitations).toEqual(["Entity edits are not visible."]);
+  expect(result.limitations).toEqual(["Entity edits are not visible.", "Event time corrections are not visible."]);
   expect((await callTool("graph_diff", { since: "2100-01-01", until: "1900-01-01" })).isError).toBe(true);
   await mcpOk("create_entity", { name: "Anvil", type: "Tool" });
   const anvil = await mcpOk<{ entities_created: { id: string }[] }>("graph_diff", {
@@ -562,6 +562,11 @@ describe("MCP tools over Kuzu", () => {
     expect(rel.event_time).toMatch(/^2020-01-02T03:04:05/);
     const updated = await mcpOk("update_relation", { id: rel.id, set_properties: { w: 1 }, event_time: "2021-01-01" });
     expect(updated.event_time).toMatch(/^2021-01-01/);
+    const corrected = await mcpOk<{ relation: { event_time: string }; changed: string[] }>("correct_relation", {
+      id: rel.id,
+      event_time: "2021-06-01",
+    });
+    expect([corrected.relation.event_time, corrected.changed]).toEqual(["2021-06-01T00:00:00Z", []]);
     const prefArgs = { subject_entity: "t:b", key: "employer", value_entity: "t:a", event_time: "2019-05-05" };
     let pref = await mcpOk("create_preference", prefArgs);
     expect(pref.event_time).toMatch(/^2019-05-05/);
@@ -948,6 +953,15 @@ describe("MCP tools over Kuzu", () => {
       "invalid now: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)",
     );
     expect(await mcpOk("get_entity", { id: "t:a" })).not.toBeNull();
+  });
+
+  it("reads one entity or relation as of a time", async () => {
+    await configure({ namespace: "mcp_point_as_of" });
+    await mcpOk("insert_facts", { facts: A_KNOWS_B });
+    expect(await mcpOk("get_entity", { id: "t:a", as_of: "2000-01-01" })).toBeNull();
+    expect((await mcpOk("get_entity", { id: "t:a" })).id).toBe("t:a");
+    const [rel] = (await mcpOk<{ items: Array<{ id: string }> }>("list_relations", {})).items;
+    expect(await mcpOk("get_relation", { id: rel!.id, as_of: "2000-01-01" })).toBeNull();
   });
 
   it("takes a resolver on insert and unmerges by id", async () => {

@@ -717,9 +717,10 @@ async def insert_text(
 ) -> dict[str, Any]:
     """Extract and upsert facts from text. Uses the
     configured LLM; with none configured, extract the entities and relations yourself and pass them as facts,
-    because the built-in LLM-free extractor is coarse. With facts, nothing is extracted, the text is still stored
-    as the source for passages, citations, and replace_source, and evidence without a source_id cites this one,
-    and instructions and prompts must be left out. event_time (ISO 8601 or relative such as 7d) is
+    because the built-in LLM-free extractor is coarse. The text is always stored as a source for passages and
+    citations; without source_id its id is text:<digest of the text>, so the same text maps to one source. With
+    facts, nothing is extracted, evidence without a source_id cites this source, and instructions and prompts must
+    be left out. event_time (ISO 8601 or relative such as 7d) is
     the default valid time for what is extracted; metadata is stored on the source.
 
     Idempotent: ids are derived deterministically from content, so re-inserting the
@@ -942,10 +943,12 @@ async def create_entity(
     )
 
 
-async def get_entity(id: str) -> dict[str, Any] | None:
-    """Fetch one entity by id, or null if it does not exist."""
+async def get_entity(id: str, as_of: str | None = None, known_at: str | None = None) -> dict[str, Any] | None:
+    """Fetch one entity by id, or null if it does not exist. as_of (ISO 8601 or relative such as 7d) reads it as it
+    stood then, with the properties stored then, or null when retrieve would not show it then; known_at reads only
+    what the graph held at that time."""
     g = await _graph_handle()
-    return to_jsonable(await g.entities.get(id))
+    return to_jsonable(await g.entities.get(id, as_of=as_of, known_at=known_at))
 
 
 async def list_entities(
@@ -1078,12 +1081,13 @@ async def create_relation(
     )
 
 
-async def get_relation(id: str) -> dict[str, Any] | None:
+async def get_relation(id: str, as_of: str | None = None, known_at: str | None = None) -> dict[str, Any] | None:
     """Fetch the current version of a relationship by id, or null for an unknown id. A relationship a
-    contradiction retired fails with the relation that retired it; read it with relation_versions."""
+    contradiction retired fails with the relation that retired it; read it with relation_versions. as_of and
+    known_at fetch instead the version valid at that time, as in retrieve, or null."""
     g = await _graph_handle()
     hint = "use relation_versions or list_relations with include_invalidated"
-    return to_jsonable(await current_relation(g, id, hint))
+    return to_jsonable(await current_relation(g, id, hint, as_of, known_at))
 
 
 async def list_relations(
@@ -1138,6 +1142,16 @@ async def update_relation(
     )
     g = await _graph_handle()
     return to_jsonable(await g.relations.update(id, **changes))
+
+
+async def correct_relation(id: str, event_time: str, revision: PositiveInteger | None = None) -> dict[str, Any]:
+    """Correct when a relationship version took effect (event_time, ISO 8601 or relative such as 7d), in place,
+    when the recorded start was wrong. Unlike update_relation with event_time, which says new values start later, the
+    version answers only from the new time, and relationships it retired come back for the time between. revision
+    picks an older version; omit it for the current one. Returns the corrected relation and the ids whose validity
+    changed."""
+    g = await _graph_handle()
+    return to_jsonable(await g.relations.correct(id, event_time=event_time, revision=revision))
 
 
 async def certify_relation(id: str, by: str) -> dict[str, Any]:
@@ -1247,10 +1261,11 @@ async def update_preference(
     return to_jsonable(await g.preferences.update(id, **changes))
 
 
-async def get_preference(id: str) -> dict[str, Any] | None:
-    """Fetch the current version of a preference by id, or null."""
+async def get_preference(id: str, as_of: str | None = None, known_at: str | None = None) -> dict[str, Any] | None:
+    """Fetch the current version of a preference by id, or null. as_of and known_at fetch instead the version valid
+    at that time, as in retrieve."""
     g = await _graph_handle()
-    return to_jsonable(await g.preferences.get(id))
+    return to_jsonable(await g.preferences.get(id, as_of=as_of, known_at=known_at))
 
 
 async def delete_preference(id: str) -> dict[str, Any]:
@@ -1330,10 +1345,11 @@ async def delete_decision(id: str) -> dict[str, Any]:
     return to_jsonable(await g.decisions.delete(id))
 
 
-async def get_decision(id: str) -> dict[str, Any] | None:
-    """Fetch one decision trace by id, or null."""
+async def get_decision(id: str, as_of: str | None = None, known_at: str | None = None) -> dict[str, Any] | None:
+    """Fetch one decision trace by id, or null. as_of and known_at return it only when retrieve would show it at
+    that time."""
     g = await _graph_handle()
-    return to_jsonable(await g.decisions.get(id))
+    return to_jsonable(await g.decisions.get(id, as_of=as_of, known_at=known_at))
 
 
 async def list_decisions(
@@ -1444,7 +1460,7 @@ async def retrieve(
 async def check_citations(answer: str) -> dict[str, Any]:
     """Check an answer's [n] citations against every numbered retrieve of this session, without an LLM. Returns ok,
     unknown (cited numbers no retrieve returned), uncited (sentences with no [n]), and unsupported (cited sentences
-    with numbers or capitalized names none of their cited records hold, with the missing terms)."""
+    with words none of their cited records hold, with the missing terms)."""
     held = _session_evidence.get(_evidence)
     if not held:
         raise ValidationError("no numbered retrieve in this session; call retrieve with numbered true first")
@@ -1740,6 +1756,7 @@ TOOLS = [
     get_relation,
     list_relations,
     update_relation,
+    correct_relation,
     relation_versions,
     relation_evidence,
     certify_relation,

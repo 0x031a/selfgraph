@@ -26,6 +26,8 @@ near = await graph.neighbors("file:src/app.py", direction="out", depth=2)
 ```
 
 ```ts
+import { KuzuStore, SelfGraph } from "@hydradb/selfgraph";
+
 const graph = new SelfGraph(new KuzuStore("code.kuzu"), { namespace: "myapp" });
 const result = await graph.code.index("./myapp", { languages: ["typescript"] });
 ```
@@ -333,11 +335,16 @@ instead of an id. It takes unified diff text, such as `git diff` prints, or
 each path's changed `[start, end]` line ranges, and the same options as
 `impact`. Each changed range maps to the innermost declarations whose `line`
 to `end_line` it overlaps, or to the `File` when it falls in none. A hunk that
-only deletes lines maps to the declaration around the place it deleted from.
+only deletes lines maps to the declaration around the place it deleted from. A
+file the diff reports as renamed counts as changed in full, and the declarations
+indexed under its old path as deleted.
 The walk then starts from all of them at once.
 
 ```python
+import subprocess
+
 result = await graph.code.change_impact({"src/stats.py": [(2, 2)]})
+diff_text = subprocess.run(["git", "diff"], capture_output=True, text=True, check=True).stdout
 result = await graph.code.change_impact(diff_text, max_depth=2)
 ```
 
@@ -480,10 +487,19 @@ annotation. Parameters written `:name`, `<name>`, or `<int:name>` become `{name}
 so `/users/:id` and `/users/<int:id>` both give `/users/{id}`. A route that takes
 every method, such as `http.HandleFunc` without a method or `@RequestMapping`
 without `method`, has the method `ANY`. Nothing is guessed: a route whose path,
-methods, or class prefix is not a plain literal, such as an f-string, a template
+methods, or prefix is not a plain literal, such as an f-string, a template
 with `${...}`, or `methods=METHODS`, gives no endpoint. A Java path without a
 leading `/` gets one, as the mapping annotations add it; in other languages such
 a path is not a route.
+
+A literal `prefix` on the FastAPI `APIRouter` or `url_prefix` on the Flask
+`Blueprint` a route is registered on starts its path, when the file that
+registers the route creates the router: `@router.get("/{id}")` after
+`router = APIRouter(prefix="/users")` is `GET /users/{id}`. A router created with
+`**options` or `*args` and no `prefix` of its own may hold one, so its routes give no
+endpoint. A prefix given where
+a router is mounted, such as `include_router(router, prefix="/api")` or
+`app.use("/api", router)`, is not read.
 
 The handler is the decorated or annotated function. A handler passed by name,
 such as `getUser` or `s.getItem`, resolves the way a call to that name would, and

@@ -40,6 +40,8 @@ import {
   R_TO,
 } from "./labels.js";
 import {
+  type CorrectedPreference,
+  type CorrectedRelation,
   type DateTimeInput,
   DEFAULT_STANCE,
   type DecisionStep,
@@ -47,10 +49,12 @@ import {
   type DeleteResult,
   type Entity,
   type Evidence,
+  type InsertResult,
   type InsertWarning,
   insertWarning,
   type JsonObject,
   type NamespaceInfo,
+  type Outcome,
   type ParsedEntityInput,
   type ParsedEvidenceInput,
   type ParsedExtraction,
@@ -58,6 +62,7 @@ import {
   type ParsedRelationInput,
   type Preference,
   type Relation,
+  type SourceInfo,
   Stance,
   Status,
   type Tombstone,
@@ -78,6 +83,7 @@ import {
   decodeEvidence,
   decodePreference,
   decodeRelation,
+  decodeSourceVersion,
   decodeTrace,
   encodeEntityProps,
   encodeEvidenceProps,
@@ -91,6 +97,7 @@ import {
   hasControl,
   hasSurrogate,
   isRelativeTime,
+  isUnstorable,
   keysOf,
   parseTime,
   requireBool,
@@ -363,8 +370,8 @@ function requireCleanEvidence(ev: unknown): void {
   if (ev.quote != null) {
     if (typeof ev.quote !== "string")
       throw new ValidationError(`evidence quote must be a string, got ${typeName(ev.quote)}`);
-    if (hasSurrogate(ev.quote))
-      throw new ValidationError("evidence quote cannot contain unpaired surrogate characters");
+    if (isUnstorable(ev.quote))
+      throw new ValidationError("evidence quote cannot contain NUL or unpaired surrogate characters");
   }
   if (ev.confidence != null) requireUnit("evidence confidence", ev.confidence, true);
   for (const [name, offset] of [
@@ -441,6 +448,62 @@ export const dedupList = (items: readonly string[]): string[] => [...new Set(ite
 export const uniqueById = <T extends { id: string }>(items: readonly T[]): T[] => [
   ...new Map(items.map((item) => [item.id, item] as const)).values(),
 ];
+
+/**
+ * Mark each written record created, updated, or unchanged by whether this write, begun at since, stamped it.
+ *
+ * @param records (readonly unknown[]): entities, relations, preferences, and decisions; anything else, and a record whose outcome its write already set, is left alone.
+ * @param since (Date): the time the write began, before it stamped anything.
+ * @return (Record<Outcome, number>): how many records got each outcome.
+ */
+export function stampOutcomes(records: readonly unknown[], since: Date): Record<Outcome, number> {
+  const counts: Record<Outcome, number> = { created: 0, updated: 0, unchanged: 0 };
+  const start = epochMicros(since);
+  for (const item of records) {
+    if (item === null || typeof item !== "object" || !("outcome" in item)) continue;
+    const record = item as {
+      outcome: Outcome | null;
+      created_at: Date;
+      updated_at?: Date;
+      invalidated_known_at?: Date | null;
+      revision?: number;
+    };
+    const stamps = [record.updated_at, record.invalidated_known_at];
+    if (record.outcome === null) {
+      if (epochMicros(record.created_at) >= start) {
+        record.outcome = (record.revision ?? 1) === 1 ? "created" : "updated";
+      } else if (stamps.some((t) => t != null && epochMicros(t) >= start)) {
+        record.outcome = "updated";
+      } else {
+        record.outcome = "unchanged";
+      }
+    }
+    counts[record.outcome] += 1;
+  }
+  return counts;
+}
+
+/**
+ * Stamp an insert's records with their outcomes, and the insert with its status and the counts of each.
+ *
+ * @param result (InsertResult): the insert's result.
+ * @param had (readonly string[]): the source's current versions before the insert, empty for none or no source.
+ * @param since (Date): the time the insert began, before it stamped anything.
+ * @return (InsertResult): the result with status and outcomes.
+ */
+export function insertOutcomes(result: InsertResult, had: readonly string[], since: Date): InsertResult {
+  const kinds = ["entities", "relations", "preferences", "decisions"] as const;
+  const outcomes = Object.fromEntries(kinds.map((kind) => [kind, stampOutcomes(result[kind], since)]));
+  const counts = Object.values(outcomes);
+  const moved = result.merges.length > 0 || (result.source_diff?.retired.length ?? 0) > 0;
+  const changed = moved || counts.some((c) => c.created + c.updated > 0);
+  const fresh = !moved && counts.every((c) => c.updated + c.unchanged === 0);
+  let status: Outcome;
+  if (result.source_id !== null && !had.length) status = "created";
+  else if (!changed && (result.source_id === null || had.includes(result.source_version ?? ""))) status = "unchanged";
+  else status = result.source_id === null && fresh ? "created" : "updated";
+  return { ...result, status, outcomes };
+}
 
 /**
  * Dedup an entity's aliases after cleaning each like a name, dropping blank ones and any equal to the name.
@@ -1136,6 +1199,7 @@ export async function missingEntity(runner: Runner, ns: string, eid: string): Pr
       if ((row.id as string).startsWith(stem)) ids.add(row.id as string);
     }
   }
+  ids.delete(eid);
   const suggestion = suggestKey(eid, [...ids]);
   return new NotFoundError("Entity", eid, undefined, { namespace: ns, suggestion });
 }
@@ -2378,7 +2442,8 @@ export async function deleteEntities(
   counts.deleted_entities = eids.length;
   counts.warnings = certifiedDeleted(newest.values());
   const at = now();
-  await bury(runner, ns, cause, stored.values(), newest.values(), at);
+  const history = [...outgoing, ...incoming].filter((edge) => isRelationType(edge.type));
+  await bury(runner, ns, cause, stored.values(), newest.values(), at, history);
   counts.restored_relations = await resettleEndpoints(runner, ns, newest.values(), caps, at);
   return counts;
 }
@@ -2392,6 +2457,7 @@ export async function deleteEntities(
  * @param entities (Iterable<Props>): the deleted entity nodes.
  * @param relations (Iterable<EdgeRow>): one edge row of each deleted relation.
  * @param deletedAt (Date): the delete time, shared with the restores it causes.
+ * @param history (Iterable<EdgeRow>): every deleted version of those relations, in any order and possibly repeated.
  */
 export async function bury(
   runner: Runner,
@@ -2400,11 +2466,28 @@ export async function bury(
   entities: Iterable<Props>,
   relations: Iterable<EdgeRow>,
   deletedAt: Date = now(),
+  history: Iterable<EdgeRow> = [],
 ): Promise<void> {
   const at = toIso(deletedAt)!;
+  const versions = new Map<string, Map<number, Props>>();
+  for (const edge of history) {
+    const { ns: _, ...props } = edge.props;
+    const byRevision = versions.get(idOf(props)) ?? new Map<number, Props>();
+    byRevision.set(revisionOf(edge), props);
+    versions.set(idOf(props), byRevision);
+  }
   const rows: Props[] = [...entities].map((e) => ({ kind: "entity", target_id: e.id, type: e.type }));
   for (const e of relations) {
-    rows.push({ kind: "relation", target_id: idOf(e.props), type: e.type, from_entity: e.from_id, to_entity: e.to_id });
+    const row: Props = {
+      kind: "relation",
+      target_id: idOf(e.props),
+      type: e.type,
+      from_entity: e.from_id,
+      to_entity: e.to_id,
+    };
+    const kept = versions.get(idOf(e.props));
+    if (kept) row.versions_json = dumps([...kept].sort(([a], [b]) => a - b).map(([, v]) => v));
+    rows.push(row);
   }
   const nodes = rows.map((row): NodeRow => {
     const tid = ids.tombstoneId(row.kind as string, row.target_id as string, at);
@@ -2464,7 +2547,7 @@ export async function deleteRelations(
   const newest = [...versions.values()].map((edges) => newestEdge(edges)!);
   counts.warnings = certifiedDeleted(newest);
   const at = now();
-  await bury(runner, ns, cause, [], newest, at);
+  await bury(runner, ns, cause, [], newest, at, [...versions.values()].flat());
   counts.restored_relations = await resettleEndpoints(runner, ns, newest, caps, at);
   return counts;
 }
@@ -2519,7 +2602,7 @@ async function typedEdgeVersions(
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param rid (string): the relation id.
- * @param at (AsOf | null): fetch the version valid at this time (see readAt) instead of the current one.
+ * @param at (AsOf | null): fetch the version valid at this time (see readAt) instead of the current one, with source_count recounted for at.known.
  * @return (Promise<Relation | null>): the current version, or null.
  */
 export async function getRelationCurrent(
@@ -2529,8 +2612,10 @@ export async function getRelationCurrent(
   at: AsOf | null = null,
 ): Promise<Relation | null> {
   requireStr("relation id", rid);
-  if (at !== null && (!at.scheduled || at.scheduled.has(rid)))
-    return versionAsOf((await typedEdgeVersions(runner, ns, rid, isRelationType)).map(relationOf), at);
+  if (at !== null && (!at.scheduled || at.scheduled.has(rid))) {
+    const picked = versionAsOf((await typedEdgeVersions(runner, ns, rid, isRelationType)).map(relationOf), at);
+    return picked === null ? null : (await withKnownSources(runner, ns, [picked], at.known))[0]!;
+  }
   const edge = await runner.getCurrentEdge(ns, rid);
   return edge === null || !isRelationType(edge.type) ? null : relationOf(edge);
 }
@@ -2903,10 +2988,10 @@ const rankOf = (rel: Relation): Rank => [
 /**
  * When a relation's latest unbroken stretch of validity began; a reassertion after a retirement starts a new one.
  *
- * @param versions (readonly Relation[]): versions of one relation.
+ * @param versions (readonly (Relation | Preference)[]): versions of one relation or preference.
  * @return (Date): the start of the newest version's stretch.
  */
-function runStart(versions: readonly Relation[]): Date {
+function runStart(versions: readonly (Relation | Preference)[]): Date {
   const ordered = [...versions].sort((a, b) => b.revision - a.revision);
   let start = effectiveTime(ordered[0]!);
   for (let i = 1; i < ordered.length; i++) {
@@ -3984,12 +4069,59 @@ function foldRelations(keyed: readonly KeyedRelation[], defaultEventTime: Date |
 }
 
 /**
+ * Report whether the newest version that ever had a start had it corrected away.
+ *
+ * @param named (Date): the start an insert gives.
+ * @param versions (ReadonlyArray<Relation | Preference>): every version of the relation or preference.
+ * @return (boolean): true when the insert restates a start known to be wrong.
+ */
+function correctedAway(named: Date, versions: ReadonlyArray<Relation | Preference>): boolean {
+  const start = toIso(named);
+  for (const version of [...versions].sort((a, b) => b.revision - a.revision)) {
+    if (toIso(version.event_time) === start) return false;
+    if (version.corrections.some((c) => toIso(c.event_time) === start)) return true;
+  }
+  return false;
+}
+
+/**
+ * Find the stored relations an insert restates with a start that was corrected away.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param stored (ReadonlyMap<string, EdgeRow>): the newest edge of each stored relation by id.
+ * @param starts (ReadonlyMap<string, Date | null>): the start the insert gives each relation.
+ * @return (Map<string, Date | null>): the stored start each of those relations keeps, by id.
+ */
+async function correctedRelations(
+  runner: Runner,
+  ns: string,
+  stored: ReadonlyMap<string, EdgeRow>,
+  starts: ReadonlyMap<string, Date | null>,
+): Promise<Map<string, Date | null>> {
+  const held = new Map([...stored].map(([rid, edge]) => [rid, relationOf(edge).event_time ?? null] as const));
+  const differ = [...held].filter(([rid, at]) => starts.get(rid) != null && toIso(starts.get(rid)) !== toIso(at));
+  const kept = new Map<string, Date | null>();
+  if (!differ.length) return kept;
+  const versions = await relationVersions(
+    runner,
+    ns,
+    differ.map(([rid]) => rid),
+  );
+  for (const [rid, edges] of versions) {
+    if (correctedAway(starts.get(rid)!, edges.map(relationOf))) kept.set(rid, held.get(rid)!);
+  }
+  return kept;
+}
+
+/**
  * Insert-semantics upsert of many relations: merge properties, versioning on change, recording evidence.
  *
  * Relations are read and written in batches; inputs that share an id are folded into one input first, so a
  * repeated id writes at most one new revision, and replaying the same inputs writes none. A relation invalidated
  * by a contradiction is reasserted, as a new current revision, by an input whose effective time is at or after its
- * invalidation; an earlier input restates history and leaves it retired.
+ * invalidation; an earlier input restates history and leaves it retired. An input that gives a start a correction
+ * replaced keeps the corrected one (see correctRelation).
  * A superseded relation is retired in place: its version keeps its revision and gains invalidated_at and
  * invalidated_by, so the version list shows exactly the writes that happened. In supersede mode each constrained
  * endpoint the batch touches is settled once after the whole batch (see Contradictions.settle): an input older than
@@ -4060,8 +4192,10 @@ export async function upsertRelations(
   const retires = new Map<string, readonly [string, Props]>();
   const out: Array<readonly [string, number, Relation]> = [];
   const moved = new Set<string>();
+  const starts = new Map(keyed.map((k) => [k.rid, k.rel.event_time ?? defaultEventTime ?? null] as const));
+  for (const [rid, start] of await correctedRelations(runner, ns, stored, starts)) starts.set(rid, start);
   for (const { rid, rtype, rel } of keyed) {
-    const named = rel.event_time ?? defaultEventTime ?? null;
+    const named = starts.get(rid)!;
     let edge = current.get(rid);
     let props: Props;
     let write = true;
@@ -4757,7 +4891,7 @@ export async function listRelations(
   if (args.from_in != null) requireList("from_in filter", args.from_in);
   if (args.to_in != null) requireList("to_in filter", args.to_in);
   const all = args.include_invalidated === true;
-  const rtype = args.type ? ids.normalizeRelType(args.type) : null;
+  const rtype = args.type == null ? null : ids.normalizeRelType(args.type);
   const types = new Set(rtype === null ? [] : [rtype, ...[...(args.aliases ?? [])].map(ids.normalizeRelType)]);
   const filter = {
     from_label: L_ENTITY,
@@ -4948,7 +5082,7 @@ export function versionIn<T extends Relation | Preference>(versions: readonly T[
   const inside = new Map<number, Date>();
   for (const version of versions) {
     if (!knownBy(version.created_at, asOf.known)) continue;
-    const t = effectiveTime(version);
+    const t = effectiveTime(asKnown(version, asOf.known));
     const micros = epochMicros(t);
     if ((start === null || micros >= epochMicros(start)) && (end === null || micros < epochMicros(end))) {
       inside.set(micros, t);
@@ -4975,6 +5109,21 @@ export function knownBy(stamp: Date | null, known: Date | null): boolean {
 }
 
 /**
+ * Show a version with the event time it had at a known time, undoing the corrections written after it.
+ *
+ * @param version (T): the version.
+ * @param known (Date | null): the time read on the knowledge axis, or null for everything stored.
+ * @return (T): the version as the graph held it then.
+ */
+function asKnown<T extends Relation | Preference>(version: T, known: Date | null): T {
+  const corrections = (version as Partial<Relation>).corrections ?? [];
+  const later = corrections.filter((c) => !knownBy(c.at, known));
+  if (!later.length) return version;
+  const kept = corrections.filter((c) => knownBy(c.at, known));
+  return { ...version, event_time: later[0]!.event_time, corrections: kept };
+}
+
+/**
  * Pick the version of a relation or preference that was valid at a point in time.
  *
  * The picked version is the highest revision whose effective time is at or before asOf.valid, so a later write
@@ -4992,6 +5141,7 @@ export function versionAsOf<T extends Relation | Preference>(versions: Iterable<
   const at = epochMicros(asOf.valid);
   const ordered = [...versions]
     .filter((v) => knownBy(v.created_at, asOf.known))
+    .map((v) => asKnown(v, asOf.known))
     .sort((a, b) => a.revision - b.revision);
   let picked: T | null = null;
   for (const version of ordered) {
@@ -5037,7 +5187,7 @@ export function versionAsOf<T extends Relation | Preference>(versions: Iterable<
  * @param retired (boolean): keep the newest version of one invalidated by then instead of leaving it out.
  * @return (T[]): the valid versions, one per id at most.
  */
-function pickAsOf<T extends Relation | Preference>(
+export function pickAsOf<T extends Relation | Preference>(
   edges: readonly EdgeRow[],
   decode: (e: EdgeRow) => T,
   asOf: AsOf,
@@ -5632,7 +5782,238 @@ export async function certifyRelation(
     warnSchema(warnings);
     rel = (await newestRelation(runner, ns, rid))!;
   }
+  if (rows.length) rel.outcome = "updated";
   return rel;
+}
+
+/**
+ * Read, under its lock, the revision of a relation or preference that a correction rewrites.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param id (string): the relation or preference id.
+ * @param kind ("relation" | "preference"): the record kind.
+ * @param eventTime (unknown): when the revision really took effect.
+ * @param revision (number | null): the revision to correct, or null for the current one.
+ * @return ([Date, Relation | Preference, EdgeRow]): the new event time, the current version, and the target's edge row; throws ValidationError for a missing time, a retired record, an unknown revision, or a time at or after the next revision's start or the target's end.
+ */
+async function revisionToCorrect(
+  runner: Runner,
+  ns: string,
+  id: string,
+  kind: "relation" | "preference",
+  eventTime: unknown,
+  revision: number | null,
+): Promise<[Date, Relation | Preference, EdgeRow]> {
+  const when = parseTime(eventTime, "event_time");
+  if (when === null) {
+    throw new ValidationError(`correcting ${kind} ${id} needs event_time, the time the revision really took effect`, {
+      field: "event_time",
+    });
+  }
+  if (revision !== null) requireInt("revision", revision);
+  const keep = kind === "relation" ? isRelationType : isPreferenceType;
+  const versionOf = (e: EdgeRow): Relation | Preference => (kind === "relation" ? relationOf(e) : preferenceOf(e));
+  let current: Relation | Preference;
+  try {
+    current =
+      kind === "relation"
+        ? await lockCurrent(runner, ns, id, kind, getRelationCurrent, newestRelation, (r) => [L_ENTITY, r.from_entity])
+        : await lockCurrent(runner, ns, id, kind, getPreference, newestPreference, (p) => [L_PROFILE, p.profile_id]);
+  } catch (e) {
+    if (!(e instanceof ValidationError) || e.code !== `${kind}_invalidated`) throw e;
+    const newest = versionOf(newestEdge(await typedEdgeVersions(runner, ns, id, keep))!);
+    const by = newest.invalidated_by
+      ? newestEdge(await typedEdgeVersions(runner, ns, newest.invalidated_by, keep))
+      : null;
+    if (by === null || versionOf(by).invalidated_by !== id) throw e;
+    if (kind === "relation") await runner.lockNode(ns, L_ENTITY, (newest as Relation).from_entity);
+    else await runner.lockNode(ns, L_PROFILE, (newest as Preference).profile_id);
+    current = newest;
+  }
+  const target = revision ?? current.revision;
+  const edges = new Map((await typedEdgeVersions(runner, ns, id, keep)).map((e) => [revisionOf(e), e]));
+  const edge = edges.get(target);
+  if (edge === undefined) {
+    throw new ValidationError(
+      `${kind} ${id} has no revision ${target}; its revisions run from ${Math.min(...edges.keys())} to ${Math.max(...edges.keys())}`,
+      { field: "revision" },
+    );
+  }
+  const was = versionOf(edge);
+  if (toIso(was.event_time) !== toIso(when)) {
+    const limits: [Date, string][] = [...edges]
+      .filter(([r]) => r > target)
+      .map(([r, e]) => [effectiveTime(versionOf(e)), `revision ${r} starts`]);
+    if (was.invalidated_at) limits.push([was.invalidated_at, "it ends"]);
+    const [limit, reason] = limits.reduce<[Date, string] | [null, string]>(
+      (best, next) => (best[0] === null || epochMicros(next[0]) < epochMicros(best[0]) ? next : best),
+      [null, ""],
+    );
+    if (limit !== null && epochMicros(when) >= epochMicros(limit)) {
+      throw new ValidationError(
+        `${kind} ${id} revision ${target} cannot start at ${toIso(when)}; it must start before ${toIso(limit)}, when ${reason}`,
+        { field: "event_time" },
+      );
+    }
+  }
+  return [when, current, edge];
+}
+
+/**
+ * Rewrite a version's event time in place, keeping the old one in its corrections.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param edge (EdgeRow): the version's edge row, updated in place.
+ * @param was (Relation | Preference): the version before the correction.
+ * @param when (Date): the new event time.
+ * @param fromLabel (string): the label of the edge's source node.
+ * @return (Date): when the correction was written.
+ */
+async function writeCorrection(
+  runner: Runner,
+  ns: string,
+  edge: EdgeRow,
+  was: Relation | Preference,
+  when: Date,
+  fromLabel: string,
+): Promise<Date> {
+  const at = now();
+  const history = was.corrections.map((c) => ({ event_time: toIso(c.event_time), at: toIso(c.at) }));
+  history.push({ event_time: toIso(was.event_time), at: toIso(at) });
+  edge.props = { ...edge.props, event_time: toIso(when), corrections_json: dumps(history) };
+  const row: EdgeWrite = [edge.type, edge.from_id, edge.to_id, edge.props];
+  precheckEdges(runner, ns, fromLabel, L_ENTITY, [row]);
+  await schedule(runner, ns, [edge.props]);
+  await runner.createEdges(ns, fromLabel, L_ENTITY, [row]);
+  return at;
+}
+
+/**
+ * Move when a revision of a relation took effect, in place, settling its max_count endpoints again under supersede.
+ *
+ * The old event time stays in the revision's corrections, so a read with known_at before the correction still sees
+ * it. Unlike updateRelation, which adds a revision that takes effect later, the corrected revision no longer answers
+ * for the time between its old and new start, and the relations it retired are retired from the new start instead.
+ * The same time again settles without rewriting, which finishes a correction an auto-commit store left half written.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rid (string): the relation id.
+ * @param eventTime (unknown): when the revision really took effect.
+ * @param revision (number | null): the revision to correct, or null for the current one.
+ * @param options (ContradictionOptions): "supersede" settles the endpoints again; any other mode leaves them as they are.
+ * @return (CorrectedRelation): the corrected revision as stored after settling, and the ids of the relations whose validity changed; throws ValidationError for a retired relation or an unknown revision.
+ */
+export async function correctRelation(
+  runner: Runner,
+  ns: string,
+  rid: string,
+  eventTime: unknown,
+  revision: number | null = null,
+  options: ContradictionOptions = {},
+): Promise<CorrectedRelation> {
+  const [when, current, edge] = await revisionToCorrect(runner, ns, rid, "relation", eventTime, revision);
+  const was = relationOf(edge);
+  const same = toIso(was.event_time) === toIso(when);
+  const ends = [edge.type, edge.from_id, edge.to_id] as const;
+  const caps = options.caps ?? new Map<string, RelationCap>();
+  const settle = options.contradiction === "supersede" && capSlots(caps, ...ends).length > 0;
+  if (same && !settle) return { relation: was, changed: [] };
+  const validity = async (): Promise<Map<string, string>> => {
+    const found = settle ? await endpointEdges(runner, ns, caps, [ends]) : new Map<string, EdgeRow>();
+    return new Map(
+      [...found].map(([k, e]) => [k, JSON.stringify([Boolean(e.props.is_current), e.props.invalidated_at ?? null])]),
+    );
+  };
+  for (const eid of relationLockIds(settle ? caps : null, [ends])) await runner.lockNode(ns, L_ENTITY, eid);
+  const before = await validity();
+  const at = same ? now() : await writeCorrection(runner, ns, edge, was, when, L_ENTITY);
+  if (settle) await resettleEndpoints(runner, ns, [edge], caps, at);
+  if (same && settle) await settleUncertified(runner, ns, current as Relation, caps, at);
+  const after = await validity();
+  const changed = [...new Set([...before.keys(), ...after.keys()])]
+    .filter((k) => before.get(k) !== after.get(k))
+    .sort(comparePy);
+  const fresh = (await typedEdgeVersions(runner, ns, rid, isRelationType)).find((e) => revisionOf(e) === was.revision)!;
+  return { relation: relationOf(fresh), changed };
+}
+
+/**
+ * Move when a revision of a preference took effect, in place, settling again the opposite stance it retired.
+ *
+ * The old event time stays in the revision's corrections, as correctRelation keeps it. When any revision moves, the opposite stance this preference retired is retired from the new start of its stretch instead, or comes back as current, retiring this one, when it now took effect later. The same time again settles without rewriting, which finishes a correction an auto-commit store left half written.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param pid (string): the preference id.
+ * @param eventTime (unknown): when the revision really took effect.
+ * @param revision (number | null): the revision to correct, or null for the current one.
+ * @return (CorrectedPreference): the corrected revision as stored after settling, and the ids of the preferences whose validity changed; throws ValidationError for a retired preference or an unknown revision.
+ */
+export async function correctPreference(
+  runner: Runner,
+  ns: string,
+  pid: string,
+  eventTime: unknown,
+  revision: number | null = null,
+): Promise<CorrectedPreference> {
+  const [when, , edge] = await revisionToCorrect(runner, ns, pid, "preference", eventTime, revision);
+  const was = preferenceOf(edge);
+  const same = toIso(was.event_time) === toIso(when);
+  const at = same ? now() : await writeCorrection(runner, ns, edge, was, when, L_PROFILE);
+  const opposite = STANCES.find((s) => s !== was.stance)!;
+  const rivalId = ids.preferenceId(was.subject_entity, opposite, was.key, was.value_entity);
+  const rivals = await typedEdgeVersions(runner, ns, rivalId, isPreferenceType);
+  const rivalEdge = newestEdge(rivals);
+  const mine = preferenceOf(edge);
+  if (rivalEdge === null) return { preference: mine, changed: [] };
+  const rival = preferenceOf(rivalEdge);
+  const versions = await typedEdgeVersions(runner, ns, pid, isPreferenceType);
+  const newest = newestEdge(versions)!;
+  const start = runStart(versions.map(preferenceOf));
+  let rows: EdgeRow[];
+  let changed: string[];
+  if (rival.is_current) {
+    const revived = rivals.some((e) => revisionOf(e) === rival.revision - 1 && e.props.invalidated_by === pid);
+    if (!(revived && newest.props.is_current && epochMicros(start) <= epochMicros(effectiveTime(rival)))) {
+      return { preference: mine, changed: [] };
+    }
+    rows = [retiredEdge(newest, rivalId, effectiveTime(rival), at)];
+    changed = [pid];
+  } else if (rival.invalidated_by !== pid) {
+    return { preference: mine, changed: [] };
+  } else if (epochMicros(start) > epochMicros(effectiveTime(rival))) {
+    if (rival.invalidated_at && epochMicros(rival.invalidated_at) === epochMicros(start)) {
+      return { preference: mine, changed: [] };
+    }
+    rows = [retiredEdge(rivalEdge, pid, start, at)];
+    changed = [rivalId];
+  } else {
+    const back = {
+      ...rivalEdge.props,
+      invalidated_at: null,
+      invalidated_by: null,
+      invalidated_known_at: null,
+      is_current: true,
+      revision: rival.revision + 1,
+      created_at: toIso(at),
+      event_time: toIso(effectiveTime(rival)),
+    };
+    rows = [{ ...rivalEdge, props: back }, retiredEdge(newest, rivalId, effectiveTime(rival), at)];
+    changed = [pid, rivalId].sort(comparePy);
+  }
+  const written = rows.map((e): EdgeWrite => [e.type, e.from_id, e.to_id, e.props]);
+  precheckEdges(runner, ns, L_PROFILE, L_ENTITY, written);
+  await schedule(
+    runner,
+    ns,
+    written.map(([, , , props]) => props),
+  );
+  await runner.createEdges(ns, L_PROFILE, L_ENTITY, written);
+  const shown = rows.find((e) => e.props.id === pid && revisionOf(e) === was.revision) ?? edge;
+  return { preference: preferenceOf(shown), changed };
 }
 
 const versionsOf = (runner: Runner, ns: string, sourceId: string): Promise<Props[]> =>
@@ -5857,6 +6238,7 @@ export async function bumpWriteGeneration(runner: Runner, ns: string): Promise<v
  * @param restated (boolean): the write restated the whole source, so a candidate it did not produce again is retired
  *   at the insert's effective time even when its evidence is from the version just recorded, as when the text is
  *   unchanged but what it yields is not.
+ * @param wasCurrent (boolean): the kept version was linked and current before recording it again.
  * @return ([string[], InsertWarning[]]): the retired relation ids, and one warning per decision.
  */
 export async function replaceSource(
@@ -5868,12 +6250,25 @@ export async function replaceSource(
   at: Date,
   known: Date,
   restated = false,
+  wasCurrent = false,
 ): Promise<[string[], InsertWarning[]]> {
   const stored = restated ? null : await runner.getNode(ns, L_SOURCE_VERSION, version);
   if (stored !== null && (stored.replaced_by ?? null) === null) {
-    at = fromIso((stored.event_time ?? stored.created_at) as string)!;
+    at = sourceVersionStart(stored);
   }
-  return supersedeSource(runner, ns, sourceId, version, version, stale, at, known, restated);
+  const [retired, warnings] = await supersedeSource(
+    runner,
+    ns,
+    sourceId,
+    version,
+    version,
+    stale,
+    at,
+    known,
+    restated,
+    wasCurrent,
+  );
+  return [retired, warnings];
 }
 
 /**
@@ -5928,6 +6323,8 @@ export async function heldTargets(
 /**
  * Retire a source that is gone, as replaceSource retires what a new version no longer states: every current version,
  * linked or not, is marked replaced by the newest of them, which each retired relation stores as invalidated_by.
+ * The versions are marked last, so on an auto-commit store a retry after a failed attempt still finds the source
+ * current and finishes the counts.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -5949,9 +6346,111 @@ export async function removeSource(
   const current = unreplaced(await versionNodes(runner, ns, sourceId));
   if (!current.length) return null;
   const stale = await sourceTargets(runner, ns, sourceId);
-  const [retired, warnings] = await supersedeSource(runner, ns, sourceId, null, current.at(-1)!, stale, at, known);
+  const [retired, warnings, marks] = await supersedeSource(
+    runner,
+    ns,
+    sourceId,
+    null,
+    current.at(-1)!,
+    stale,
+    at,
+    known,
+  );
   await resettleRetired(runner, ns, retired, caps, known, (ids) => statedElsewhere(runner, ns, sourceId, ids));
+  if (marks.length) await runner.upsertNodes(ns, L_SOURCE_VERSION, marks);
   return [retired, warnings];
+}
+
+/**
+ * Retire a stored source as removeSource does, failing when the namespace never stored it.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param at (Date): when the source stopped stating its facts.
+ * @param known (Date): the timestamp of the write.
+ * @param caps (ReadonlyMap<string, RelationCap> | null): the schema's max_count limits, or null without a schema.
+ * @return ([string[], InsertWarning[]] | null): what removeSource returns.
+ */
+export async function retireSource(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  at: Date,
+  known: Date,
+  caps: ReadonlyMap<string, RelationCap> | null = null,
+): Promise<[string[], InsertWarning[]] | null> {
+  if ((await runner.getNode(ns, L_SOURCE, ids.sourceNodeId(sourceId))) === null) {
+    throw new NotFoundError("Source", sourceId, undefined, { namespace: ns });
+  }
+  return removeSource(runner, ns, sourceId, at, known, caps);
+}
+
+/**
+ * Describe a stored source: its versions, the current one, when it was retired, and what it backs.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param row (Props): the source node.
+ * @return (SourceInfo): the source.
+ */
+async function sourceInfo(runner: Runner, ns: string, row: Props): Promise<SourceInfo> {
+  const sourceId = row.source_id as string;
+  const rows = (await versionNodes(runner, ns, sourceId)).sort(
+    (a, b) => comparePy(a.created_at as string, b.created_at as string) || comparePy(a.id as string, b.id as string),
+  );
+  const current = unreplaced(rows);
+  const ended = rows.filter((v) => v.replaced_at).map((v) => fromIso(v.replaced_at as string)!.getTime());
+  const kinds: Record<string, number> = { relation: 0, preference: 0, decision: 0, entity: 0 };
+  for (const target of await sourceTargets(runner, ns, sourceId)) {
+    const kind = target.split(":", 1)[0]!;
+    kinds[kind in kinds ? kind : "entity"]! += 1;
+  }
+  const versions = rows.map(decodeSourceVersion);
+  return {
+    id: row.id as string,
+    source_id: sourceId,
+    source_version: current.at(-1) ?? null,
+    versions,
+    created_at: versions[0]?.created_at ?? null,
+    retired_at: ended.length && !current.length ? new Date(Math.max(...ended)) : null,
+    entities: kinds.entity!,
+    relations: kinds.relation!,
+    preferences: kinds.preference!,
+    decisions: kinds.decision!,
+  };
+}
+
+/**
+ * Look up a stored source by its id.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @return (SourceInfo | null): the source, or null when the namespace never stored it.
+ */
+export async function getSource(runner: Runner, ns: string, sourceId: string): Promise<SourceInfo | null> {
+  const row = await runner.getNode(ns, L_SOURCE, ids.sourceNodeId(sourceId));
+  return row === null ? null : sourceInfo(runner, ns, row);
+}
+
+/**
+ * List stored sources in id order.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param args ({ skip: number; limit: number; after?: string | null }): the page window and the node id to list after.
+ * @return (SourceInfo[]): the sources.
+ */
+export async function listSources(
+  runner: Runner,
+  ns: string,
+  args: { skip: number; limit: number; after?: string | null },
+): Promise<SourceInfo[]> {
+  const rows = await runner.matchNodes(ns, L_SOURCE, { skip: args.skip, limit: args.limit, id_gt: args.after });
+  const out: SourceInfo[] = [];
+  for (const row of rows) out.push(await sourceInfo(runner, ns, row));
+  return out;
 }
 
 /**
@@ -6156,9 +6655,67 @@ async function restoreStances(
 }
 
 /**
+ * Read the effective start of a source version's most recent activation.
+ * @param row (Props): the stored source version.
+ * @return (Date): its most recent restore time or its first effective time.
+ */
+function sourceVersionStart(row: Props): Date {
+  const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+  let following: Record<string, string | null> | undefined;
+  for (const replacement of history.reverse()) {
+    const restored = fromIso(replacement.valid_until);
+    const shortened =
+      restored !== null &&
+      following !== undefined &&
+      following.known_at === replacement.until &&
+      epochMicros(restored) === epochMicros(fromIso(replacement.at)!) &&
+      epochMicros(fromIso(following.at)!) <= epochMicros(restored);
+    if (restored !== null && !shortened) return restored;
+    following = replacement;
+  }
+  return fromIso(row.event_time ?? row.created_at)!;
+}
+
+/**
+ * Close a backfilled source version at the next version's effective start.
+ * @param rows (Props[]): every stored version of the source.
+ * @param keep (string): the version being added or restored.
+ * @param at (Date): when the version takes effect.
+ * @param known (Date): when the graph learned about the write.
+ * @return (NodeRow[] | null): the changed rows, or null for a write at the end of the timeline.
+ */
+function sourceBackfillMarks(rows: Props[], keep: string, at: Date, known: Date): NodeRow[] | null {
+  const atMicros = epochMicros(at);
+  const starts = rows.map((row) => ({ row, id: idOf(row), start: sourceVersionStart(row) }));
+  const later = starts
+    .filter(({ id, start }) => id !== keep && epochMicros(start) > atMicros)
+    .sort((a, b) => epochMicros(a.start) - epochMicros(b.start) || comparePy(a.id, b.id))[0];
+  if (later === undefined) return null;
+  const knownAt = toIso(known);
+  const marks: NodeRow[] = [];
+  for (const { row, id, start } of starts) {
+    const end = fromIso(row.replaced_at);
+    if (id !== keep && (epochMicros(start) > atMicros || (end && epochMicros(end) <= atMicros))) continue;
+    const boundary = id === keep ? later.start : at;
+    const successor = id === keep ? later.id : keep;
+    if (end !== null && epochMicros(end) === epochMicros(boundary) && row.replaced_by === successor) continue;
+    const newEnd = toIso(boundary);
+    const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+    if (end !== null) {
+      history.at(-1)!.until = knownAt;
+      history.at(-1)!.valid_until = id === keep ? toIso(at) : (row.replaced_at as string);
+    }
+    history.push({ at: newEnd, by: successor, known_at: knownAt, until: null });
+    marks.push([id, { ...row, replaced_at: newEnd, replaced_by: successor, replacements_json: dumps(history) }]);
+  }
+  return marks;
+}
+
+/**
  * Retire the candidates no current evidence supports, mark every version of the source but one replaced, and
  * recount the sources of each candidate, counting the kept version's evidence even when restated, and, when the kept
- * version was replaced before, of each of its targets.
+ * version was replaced before, of each of its targets. A removed source's version marks are returned unwritten, for
+ * the caller to write last.
  *
  * A relation or preference is retired at the effective time, and a decision is marked reversed. A preference or
  * decision written by hand stays, and a preference a retired opposite stance superseded comes back when still stated.
@@ -6172,7 +6729,8 @@ async function restoreStances(
  * @param at (Date): the effective time of the retirements and replacements.
  * @param known (Date): the timestamp of the write.
  * @param restated (boolean): evidence from this source no longer supports a candidate, whatever its version.
- * @return ([string[], InsertWarning[]]): the retired relation ids, and one warning per decision.
+ * @param wasCurrent (boolean): the kept version was linked and current before recording it again.
+ * @return ([string[], InsertWarning[], NodeRow[]]): the retired relation ids, one warning per decision, and the version marks still to write, empty unless keep is null.
  */
 async function supersedeSource(
   runner: Runner,
@@ -6184,7 +6742,11 @@ async function supersedeSource(
   at: Date,
   known: Date,
   restated = false,
-): Promise<[string[], InsertWarning[]]> {
+  wasCurrent = false,
+): Promise<[string[], InsertWarning[], NodeRow[]]> {
+  const rows = await versionNodes(runner, ns, sourceId);
+  const knownAt = toIso(known);
+  const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known);
   const candidates = [...new Set(stale)].sort(comparePy);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
@@ -6238,10 +6800,8 @@ async function supersedeSource(
     at,
     known,
   );
-  const knownAt = toIso(known);
-  const marks: NodeRow[] = [];
-  const rows = await versionNodes(runner, ns, sourceId);
-  for (const row of rows) {
+  const marks = historicalMarks ?? [];
+  for (const row of historicalMarks === null ? rows : []) {
     const replacedBy = row.replaced_by ?? null;
     const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
     if (row.id === keep && replacedBy !== null) {
@@ -6257,7 +6817,7 @@ async function supersedeSource(
       marks.push([row.id as string, { ...row, ...mark }]);
     }
   }
-  if (marks.length) await runner.upsertNodes(ns, L_SOURCE_VERSION, marks);
+  if (marks.length && keep !== null) await runner.upsertNodes(ns, L_SOURCE_VERSION, marks);
   const held = restated ? (await sourceSupport(runner, ns, sourceId, keep, candidates))[1] : active;
   const counts = new Map(
     candidates.map((rid) => [rid, new Set((support.get(rid) ?? []).filter(held).map((r) => r.source_id)).size]),
@@ -6272,7 +6832,7 @@ async function supersedeSource(
     for (const target of restored) counts.set(target, live.get(target)?.size ?? 0);
   }
   await writeSourceCounts(runner, ns, counts);
-  return [retired, warnings];
+  return [retired, warnings, keep === null ? marks : []];
 }
 
 /**
@@ -6486,7 +7046,7 @@ export async function requirePreferenceIdentities(
 /**
  * Insert-semantics upsert of a preference: merge properties, versioning on change.
  *
- * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it or names an event time after its retirement, one a replaced source retired is current again, and a reasserted one does not inherit the retired event time. With settle, a preference that becomes current settles with its opposite stance by effective time (see settlePreference).
+ * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it or names an event time after its retirement, one a replaced source retired is current again, and a reasserted one does not inherit the retired event time. One given a start a correction replaced keeps the corrected one (see correctPreference). With settle, a preference that becomes current settles with its opposite stance by effective time (see settlePreference).
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -6509,7 +7069,7 @@ export async function upsertPreference(
   validateStrength(pref.strength);
   validateOwnId("preference", pref.id);
   const pid = pref.id || ids.preferenceId(pref.subject_entity, pref.stance, pref.key, pref.value_entity);
-  const named = pref.event_time ?? defaultEventTime ?? null;
+  let named = pref.event_time ?? defaultEventTime ?? null;
   await requirePreferenceRefs(runner, ns, pref);
   const profileId = await ensureProfile(runner, ns, pref.subject_entity, createdAt);
 
@@ -6520,6 +7080,10 @@ export async function upsertPreference(
   if (current !== null) foundCurrent(claim);
   else if (base !== null) requireUnshared(claim, pid, "preference");
   if (base !== null) requireSamePreference(pid, preferenceIdentity(base), preferenceIdentity(pref));
+  if (base !== null && named !== null && toIso(named) !== toIso(base.event_time)) {
+    const versions = (await typedEdgeVersions(runner, ns, pid, isPreferenceType)).map(preferenceOf);
+    if (correctedAway(named, versions)) named = base.event_time;
+  }
   const eventTime = named ?? (base?.invalidated_at == null ? (base?.event_time ?? null) : null);
   const strength = base === null || pref.strength != null ? pref.strength : base.strength;
   const aboutEntity = base === null || pref.about_entity != null ? pref.about_entity : base.about_entity;

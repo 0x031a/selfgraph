@@ -1,5 +1,5 @@
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -27,6 +27,16 @@ const NESTED =
 const TYPED =
   "function helper(): number {\n  return 1;\n}\nclass Box {}\nexport function make(run: () => void): Box {\n" +
   "  const inner = () => helper();\n  run();\n  inner();\n  return new Box();\n}\n";
+const SHADOWED = {
+  "a.py":
+    "def load(*args):\n    return args\n\n\ndef used():\n    return load()\n\n\ndef inner_import():\n    from json import load\n\n    return load()\n\n\ndef comprehension(xs):\n    return [load() for load in xs], {load: load(v) for load, v in xs}\n\n\ndef variadic(*load):\n    return load()\n\n\ndef keywords(**load):\n    return load()\n\n\ndef lambdas():\n    return lambda load: load()\n\n\ndef matched(v):\n    match v:\n        case [load, *_]:\n            return load()\n\n\ndef walrus(xs):\n    ys = [(load := x) for x in xs]\n    return load()\n\n\ndef nested(xs):\n    ys = [{(load := x) for x in row} for row in xs]\n    return load()\n\n\ndef in_lambda(xs):\n    pick = lambda: [(load := x) for x in xs]\n    return load()\n",
+  "b.ts":
+    "export function save() {}\nexport function used() {\n  save();\n}\nexport function props({ save }: any) {\n  save();\n}\nexport function rest(...save: any[]) {\n  save();\n}\nexport const single = save => save();\nexport function* yielded(save: any) {\n  save();\n}\nexport function caught() {\n  try {\n  } catch (save) {\n    save();\n  }\n  save();\n}\n",
+  "c.go":
+    "package c\n\nfunc load() {}\n\nfunc used() { load() }\n\nfunc picked(v any) {\n\tswitch load := v.(type) {\n\tcase func():\n\t\tload()\n\t}\n}\n\nfunc received(c chan func()) {\n\tselect {\n\tcase load := <-c:\n\t\tload()\n\t}\n}\n\ntype Worker struct{}\n\nfunc (w Worker) Run() {}\n\nfunc assigned(c chan Worker) {\n\tvar w Worker\n\tselect {\n\tcase w = <-c:\n\t\tw.Run()\n\t}\n}\n",
+  "d.rs":
+    "fn load() {}\nfn used() { load(); }\nfn some(f: X) { if let Some(load) = f { load(); } }\nfn each(f: X) { while let Some(load) = f { load(); } }\nfn arm(f: X) { match f { Some(load) => load(), _ => {} } }\nfn closure() { let z = |load| load(); }\n",
+};
 const RESOLVED = [
   ["CALLS", "method:py/basic/a.py:widget.run", "function:py/basic/a.py:helper"],
   ["CONSTRUCTS", "method:py/basic/a.py:service.__init__", "class:py/basic/a.py:widget"],
@@ -708,6 +718,33 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
     expect(callers.sort()).toEqual(["function:b.py:far", "function:m.py:call"]);
   });
 
+  it("indexes star import cycles and a field set from its own method", async () => {
+    const cycles = tempDir("sg-code-cycles-");
+    const files = {
+      "app.py": "from pkg import helper\n\n\ndef run():\n    return helper()\n",
+      "client.py":
+        "class Client:\n    def __init__(self):\n        self.token = self.token()\n\n" +
+        "    def login(self):\n        return self.token()\n",
+      "pkg/__init__.py": "from .api import *\nfrom .util import *\n",
+      "pkg/api.py": "from . import helper, util\n\n\ndef get():\n    return helper(), util.helper()\n",
+      "pkg/util.py": "def helper():\n    return 1\n",
+      "a.ts": 'export * from "./b";\nexport function one() {}\n',
+      "b.ts": 'export * from "./a";\nexport function two() {}\n',
+      "c.ts": 'import { missing, one } from "./b";\nexport function use() {\n  missing();\n  one();\n}\n',
+    };
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(cycles, name)), { recursive: true });
+      writeFileSync(join(cycles, name), text);
+    }
+    const g = open();
+    await g.code.index(cycles);
+    expect((await resolved(g)).filter((edge) => edge.startsWith("CALLS")).sort()).toEqual([
+      "CALLS function:app.py:run function:pkg/util.py:helper import",
+      "CALLS function:c.ts:use function:a.ts:one import",
+      "CALLS function:pkg/api.py:get function:pkg/util.py:helper import",
+    ]);
+  });
+
   it("keeps a call on a variable whose bindings disagree as a call site", async () => {
     writeFileSync(join(flow, "m.py"), AMBIGUOUS);
     const g = open();
@@ -733,6 +770,32 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
     const g = open();
     await g.code.index(selfcopy);
     expect(await resolved(g)).toEqual(["CALLS function:m.ts:use function:m.ts:helper scope"]);
+  });
+
+  it("follows a re-exported default from a default import", async () => {
+    const defaults = tempDir("sg-code-default-");
+    const files = {
+      "Button.ts": "export default function Button() {}\nexport class Panel {}\n",
+      "index.ts": 'export { default } from "./Button";\n',
+      "star.ts": 'export * from "./Button";\n',
+      "named.ts": 'export { Panel as default } from "./Button";\n',
+      "local.ts": "function make() {}\nexport { make as default };\n",
+      "use.ts":
+        'import Button from "./index";\nimport Panel from "./named";\nimport make from "./local";\n' +
+        'import Missing from "./star";\n' +
+        "export function use() {\n  Button();\n  make();\n  Missing();\n  return new Panel();\n}\n",
+      "enc.py": "def default(value):\n    return value\n",
+      "use.py": "from enc import default\n\n\ndef dump():\n    return default(1)\n",
+    };
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(defaults, name), text);
+    const g = open();
+    await g.code.index(defaults);
+    expect((await resolved(g)).filter((edge) => edge.startsWith("C")).sort()).toEqual([
+      "CALLS function:use.py:dump function:enc.py:default import",
+      "CALLS function:use.ts:use function:button.ts:button import",
+      "CALLS function:use.ts:use function:local.ts:make import",
+      "CONSTRUCTS function:use.ts:use class:button.ts:panel import",
+    ]);
   });
 
   it("follows class bases for super calls and never the interfaces a class implements", async () => {
@@ -785,6 +848,27 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
       "EXTENDS class:box.java:box class:box.java:base scope",
       "EXTENDS class:sup.ts:b class:sup.ts:a scope",
     ]);
+  });
+
+  it("keeps calls on a local name that hides a function as call sites", async () => {
+    const shadowed = tempDir("sg-code-shadowed-");
+    for (const [name, text] of Object.entries(SHADOWED)) writeFileSync(join(shadowed, name), text);
+    const g = open();
+    await g.code.index(shadowed);
+    expect((await resolved(g)).sort()).toEqual([
+      "CALLS function:a.py:in_lambda function:a.py:load scope",
+      "CALLS function:a.py:used function:a.py:load scope",
+      "CALLS function:b.ts:caught function:b.ts:save scope",
+      "CALLS function:b.ts:used function:b.ts:save scope",
+      "CALLS function:c.go:assigned method:c.go:worker.run member",
+      "CALLS function:c.go:used function:c.go:load scope",
+      "CALLS function:d.rs:used function:d.rs:load scope",
+    ]);
+    for (const rebound of ["if router := make():", "if [(router := r) for r in made]:"]) {
+      const text = `router = APIRouter(prefix="/a")\n${rebound}\n    @router.get("/b")\n    def b(): ...\n`;
+      const model = await parseFile({ root: 0, path: "r.py", source_id: "r.py", language: "python", text });
+      expect(model.routes.map((r) => r.path)).toEqual(["/b"]);
+    }
   });
 
   it("re-resolves callers when a callee changes and retires their edges when it is deleted", async () => {

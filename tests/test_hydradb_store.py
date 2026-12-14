@@ -386,3 +386,81 @@ def test_a_write_stalled_past_its_lease_refuses_its_writes_after_a_takeover(monk
         return caught.value.code, found
 
     assert run(go()) == ("write_conflict", [True, False])
+
+
+def test_counts_by_namespace_read_one_row_per_namespace_and_only_the_asked_edges():
+    store = make_store()
+    first, second = unique_ns("count"), unique_ns("count_other")
+    nodes = {first: ("x:a", "x:b", "x:c"), second: ("x:a", "x:b")}
+    edges = {first: (("r1", "x:a", "x:b", True), ("r2", "x:a", "x:c", False)), second: (("r1", "x:a", "x:b", True),)}
+
+    async def go():
+        try:
+            await store.initialize()
+            for ns, names in nodes.items():
+                for node in names:
+                    await store.upsert_node(ns, "Source", node, _props(ns, node))
+                await store.upsert_node(ns, "Profile", "p:one", _props(ns, "p:one"))
+            for ns, rows in edges.items():
+                for rid, source, target, current in rows:
+                    props = {"id": rid, "ns": ns, "revision": 1, "is_current": current}
+                    assert await store.create_edge(ns, "LINK", "Source", source, "Source", target, props)
+            props = {"id": "r3", "ns": first, "revision": 1, "is_current": True}
+            assert await store.create_edge(first, "LINK", "Profile", "p:one", "Source", "x:a", props)
+
+            run_query, rows_read = store._run, []
+
+            async def recording(*args, **kwargs):
+                res = await run_query(*args, **kwargs)
+                rows_read.append(len(res.rows))
+                return res
+
+            store._run = recording
+            try:
+                sources = await store.count_nodes_by_ns("Source")
+                every = await store.count_edges_by_ns("Source", "Source")
+            finally:
+                store._run = run_query
+            assert (sources[first], sources[second]) == (3, 2)
+            assert (every[first], every[second]) == (2, 1)
+            assert rows_read == [len(sources), len(every)]
+            current = await store.count_edges_by_ns("Source", "Source", current_only=True)
+            assert (current[first], current[second]) == (1, 1)
+            assert (await store.count_nodes_by_ns("Profile"))[first] == 1
+            assert (await store.count_edges_by_ns("Profile", "Source"))[first] == 1
+        finally:
+            for ns, names in nodes.items():
+                for node in names:
+                    await store.delete_node(ns, "Source", node)
+                await store.delete_node(ns, "Profile", "p:one")
+            await store.close()
+
+    run(go())
+
+
+def test_empty_list_filters_succeed_against_hydradb():
+    ns = unique_ns("empty")
+    g = SelfGraph(make_store(), namespace=ns)
+
+    async def go():
+        await g.initialize()
+        await g.entities.create("Ann", "Person")
+        rel = await g.relations.create("person:ann", "LINKS", "person:ann")
+        empty = [
+            await g.store.match_nodes(ns, "Entity", any_of={"id": []}),
+            await g.store.match_nodes(ns, "Entity", any_of={"type": []}),
+            await g.store.match_nodes(ns, "Entity", any_of={"id": ["person:ann"], "type": []}),
+            await g.store.match_edges(ns, from_label="Entity", from_in=[]),
+            await g.store.match_edges(ns, from_label="Entity", to_in=[]),
+            await g.store.match_edges(ns, from_label="Entity", from_id="person:ann", to_in=[]),
+        ]
+        zero = [
+            await g.store.delete_edges_from(ns, [], ["person:ann"]),
+            await g.store.delete_edges_from(ns, ["r:1"], []),
+        ]
+        kept = (await g.entities.get("person:ann")).id == "person:ann"
+        edge = (await g.relations.get(rel.id)).id == rel.id
+        await g.close()
+        return empty, zero, kept, edge
+
+    assert run(go()) == ([[], [], [], [], [], []], [0, 0], True, True)

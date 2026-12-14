@@ -316,8 +316,8 @@ def _history_graph():
 
 
 def _history(g):
-    edges = [r for r in run(g.export_snapshot()) if r["kind"] == "edge" and r["type"] in ("KNOWS", "WORKS_AT")]
-    return sorted((e["props"]["id"], e["props"]["revision"], e["props"].get("is_current")) for e in edges)
+    edges = [r for r in run(g.export_snapshot()) if r.kind == "edge" and r.type in ("KNOWS", "WORKS_AT")]
+    return sorted((e.props["id"], e.props["revision"], e.props.get("is_current")) for e in edges)
 
 
 def test_a_history_prune_cut_off_at_any_write_keeps_current_facts_and_a_retry_finishes_it(monkeypatch):

@@ -13,6 +13,11 @@ Inc", "Acme Corp", and "ACME" into one `company:acme`, with no merge record.
 Set the mode on the graph, or override it on one insert:
 
 ```python
+from selfgraph import SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
+facts = {"entities": [{"type": "Company", "name": "Acme Inc"}]}
+text = "Jane Doe joined Acme."
 graph = SelfGraph(store, resolver="default")
 result = await graph.insert.facts(facts)
 await graph.insert.text(text, resolver="exact")
@@ -21,7 +26,7 @@ await graph.insert.text(text, resolver="exact")
 | Mode | What merges |
 |------|-------------|
 | `exact` | Nothing beyond derived ids. Runs no extra queries. The mode at `level="light"`. |
-| `default` (default) | An id match, a shared external id, or a name or alias match. LLM-free and deterministic. Same as `DefaultResolver()`. |
+| `default` (default) | An id match, a shared external id, or a name or eligible alias match. LLM-free and deterministic. Same as `DefaultResolver()`. |
 | `fuzzy` | Everything `default` merges, plus same-type names whose lexical similarity reaches 0.92, also within one insert. LLM-free. Same as `DefaultResolver(fuzzy=True)`. |
 | `llm` | Everything `fuzzy` merges, plus pairs in a similarity band that the configured LLM confirms. Needs `llm=`. |
 
@@ -47,8 +52,8 @@ candidate:
 2. Then the compatible entities earlier in the same insert, unless the resolver
    sets `within_batch` to false.
 3. For a candidate of type `Thing` (the extraction fallback), also entities of
-   other types, stored or in the same insert, whose name or an alias matches its
-   name or an alias, ignoring case. So `thing:robert-johnson` folds into
+   other types, stored or in the same insert, whose name or eligible alias matches its
+   name or an eligible alias, ignoring case. So `thing:robert-johnson` folds into
    `person:robert-johnson`. A typed candidate is never offered a `Thing`.
 
 It never sees the rest of the namespace.
@@ -83,8 +88,14 @@ the first signal that fires:
 |--------|------------|--------|
 | The candidate's id equals the entity's id. | 1.0 | `id` |
 | The candidate and the entity share an external id key with the same value. Keys and values are never blank: inserts, `create`, and `update` reject them. | 1.0 | `external_id` |
-| Any of the candidate's name and aliases matches the entity's name or one of its aliases, after NFC normalization and case folding. | 0.95 | `alias` |
-| Same type, and the lexical similarity of a candidate name or alias and an entity name or alias reaches `threshold`. Only with `fuzzy=True`. | the best score | `similarity` |
+| The candidate's name or an eligible alias matches the entity's name or an eligible alias, after NFC normalization and case folding. | 0.95 | `alias` |
+| Same type, and the lexical similarity of a candidate name or eligible alias and an entity name or eligible alias reaches `threshold`. Only with `fuzzy=True`. | the best score | `similarity` |
+
+An alias that starts with `the`, `a`, `an`, `this`, `that`, `these`, or
+`those` (ignoring case), or whose cased letters are all lowercase, cannot
+trigger an alias or similarity merge on its own. Modern Georgian is treated as
+uncased for this check. These aliases are still stored and searchable with
+`entities.find`.
 
 The highest confidence wins. A tie goes to the lexicographically smallest id. A
 name match and an alias match score the same. So a candidate with alias `Jane`,
@@ -388,8 +399,10 @@ The options and fields keep their Python names. Both SDKs score names and make
 decisions identically, and a parity fixture checks it.
 
 ```ts
-import { DefaultResolver, SelfGraph } from "@hydradb/selfgraph";
+import { DefaultResolver, SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
 
+const store = new SQLiteStore("graph.sqlite");
+const facts = { entities: [{ type: "Company", name: "International Business Machines" }] };
 const graph = new SelfGraph(store, { resolver: "default" });
 await graph.insert.facts(facts, { resolver: new DefaultResolver({ fuzzy: true }) });
 const page = await graph.entities.merges("company:international-business-machines");

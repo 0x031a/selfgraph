@@ -15,6 +15,7 @@ import {
   checkRunLimits,
   cypherRowsError,
 } from "./internal/cypherGuard.js";
+import { EmbeddingCache } from "./internal/embeddingCache.js";
 import { isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, now } from "./internal/time.js";
 import {
@@ -32,6 +33,7 @@ import {
   PASSES,
   resolvedPasses,
   taskCap,
+  taskClient,
   taskDefault,
   taskLlm,
   taskModel,
@@ -46,7 +48,7 @@ import {
   type DateTimeInput,
   type DropNamespaceResult,
   type Evidence,
-  type Extraction,
+  type ExportFacts,
   ExtractionInstructions,
   ExtractionPrompts,
   type GraphDiff,
@@ -72,7 +74,7 @@ import {
 import { type Redact, redactor } from "./redact.js";
 import { type EntityResolver, type ResolverMode, resolverFor } from "./resolution.js";
 import { pageLimit } from "./resources/common.js";
-import { Decisions, Entities, Maintenance, Preferences, Relations } from "./resources/index.js";
+import { Decisions, Entities, Maintenance, Preferences, Relations, Sources } from "./resources/index.js";
 import {
   checkAnswerable,
   type FindPathOptions,
@@ -105,7 +107,14 @@ import {
   suggestFromGraph,
 } from "./schema.js";
 import { decodeEvidence } from "./serde.js";
-import { checkSnapshot, dropRows, restoreRows, type SnapshotRow, snapshotRows } from "./snapshot.js";
+import {
+  checkSnapshot,
+  dropRows,
+  restoreRows,
+  type SnapshotImport,
+  type SnapshotRow,
+  snapshotRows,
+} from "./snapshot.js";
 import {
   clamp,
   type ExtractionTier,
@@ -229,6 +238,7 @@ export class SelfGraph {
   readonly relations: Relations;
   readonly preferences: Preferences;
   readonly decisions: Decisions;
+  readonly sources: Sources;
   readonly maintenance: Maintenance;
   readonly insert: Insert;
   readonly content: Insert;
@@ -286,8 +296,18 @@ export class SelfGraph {
     const sharedEmbedder = embedderArg != null && maxTier === "max" ? buildEmbedder(embedderArg) : null;
     const embedder = taskModel(tasks.seeds, maxTier, buildEmbedder, sharedEmbedder);
     const rerankEmbedder = taskModel(tasks.rerank, maxTier, buildEmbedder, sharedEmbedder);
-    const judgeLlm = taskModel(tasks.contradiction, maxTier, (model) => taskLlm(model, options.llm), llm);
-    const resolverLlm = taskModel(tasks.resolution, maxTier, (model) => taskLlm(model, options.llm), llm);
+    const judgeLlm = taskClient(
+      tasks,
+      "contradiction",
+      taskModel(tasks.contradiction, maxTier, (model) => taskLlm(model, options.llm), llm),
+      llm,
+    );
+    const resolverLlm = taskClient(
+      tasks,
+      "resolution",
+      taskModel(tasks.resolution, maxTier, (model) => taskLlm(model, options.llm), llm),
+      llm,
+    );
     const reranker = options.reranker ?? null;
     if (reranker !== null && typeof (reranker as { score?: unknown }).score !== "function") {
       throw new ValidationError(`reranker must have a score method, got ${typeName(reranker)}`);
@@ -350,7 +370,7 @@ export class SelfGraph {
       strategy: preset.traversal,
       embedder,
       rerank_embedder: rerankEmbedder,
-      embeddings: new Map(),
+      embeddings: new EmbeddingCache(),
       rerank,
       reranker: reranker ?? (provider === null ? null : { score: provider.rerank.bind(provider) }),
     });
@@ -358,6 +378,7 @@ export class SelfGraph {
     this.relations = new Relations(this.graph, redact);
     this.preferences = new Preferences(this.graph);
     this.decisions = new Decisions(this.graph);
+    this.sources = new Sources(this.graph);
     this.maintenance = new Maintenance(this.graph);
     this.insert = new Insert(this.graph, {
       llm,
@@ -695,9 +716,9 @@ export class SelfGraph {
    *
    * Entities come with aliases, external ids, and properties; current relations with properties, evidence, and certifications; then current preferences, and decisions with their steps. Ids are kept, and retired versions and source history are left out, so inserting the export into an empty namespace and exporting again gives the same JSON.
    *
-   * @return (Extraction): the facts, as JSON-ready data.
+   * @return (ExportFacts): the facts, as JSON-ready data.
    */
-  async exportFacts(): Promise<Extraction> {
+  async exportFacts(): Promise<ExportFacts> {
     return this.graph.read(async (store, ns) => {
       const evidence = new Map<string, Evidence[]>();
       for (const row of await ops.scan(ops.nodeListing(store, ns, L_EVIDENCE, {}))) {
@@ -731,10 +752,10 @@ export class SelfGraph {
    *
    * Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or validated against the schema. The namespace may differ from the one the snapshot was exported from. The snapshot's stored schema is restored and adopted only when this graph has none. Rows cut off before the end row, whose end row counts differ, or that a read would reject as malformed throw ValidationError before anything is written.
    *
-   * @param rows (SnapshotRow[]): the rows exportSnapshot returned.
-   * @return ({ nodes: number; edges: number }): the nodes and edges written.
+   * @param rows (readonly (SnapshotRow | Record<string, unknown>)[]): the rows exportSnapshot returned, or their JSON objects.
+   * @return (SnapshotImport): the nodes and edges written.
    */
-  async importSnapshot(rows: SnapshotRow[]): Promise<{ nodes: number; edges: number }> {
+  async importSnapshot(rows: readonly (SnapshotRow | Record<string, unknown>)[]): Promise<SnapshotImport> {
     const checked = checkSnapshot(rows);
     const written = await this.graph.write((tx, ns) => restoreRows(tx, ns, checked));
     if (this.schema === null) await this.graph.loadSchema();

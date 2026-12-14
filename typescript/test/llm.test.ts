@@ -1416,3 +1416,45 @@ it("issue 363 discards out of range extracted time", async () => {
     expect((await g.relations.get(result.relations[0]!.id))!.event_time).toBeNull();
   }
 });
+
+it("sends max_tokens on every LLM call and a cut off reply names it", async () => {
+  const sent: unknown[] = [];
+  vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { model: string; max_tokens?: number };
+    sent.push(body.max_tokens);
+    const message = { role: "assistant", content: '{"relations": [{"from_entity": "Ann"' };
+    return Response.json({
+      id: "c1",
+      object: "chat.completion",
+      created: 0,
+      model: body.model,
+      choices: [{ index: 0, message, finish_reason: "length" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    });
+  });
+  try {
+    for (const [limit, shown] of [
+      [null, 8192],
+      [50, 50],
+    ] as const) {
+      const llm = buildLlmClient({
+        provider: "openai",
+        model: "gpt-4o-mini",
+        base_url: "https://gateway.example/v1",
+        api_key: "sk-test",
+        max_retries: 2,
+        max_tokens: limit,
+      });
+      const caught = await llm.generate({ system: "s", user: "u", output: RelationsOut }).catch((exc: unknown) => exc);
+      expect(caught).toBeInstanceOf(ExtractionError);
+      expect((caught as ExtractionError).code).toBe("invalid_llm_output");
+      expect((caught as ExtractionError).message).toBe(
+        `LLM model 'gpt-4o-mini' stopped at max_tokens ${shown} before finishing its reply; raise max_tokens ` +
+          "in the LLM config or llm_tasks, or pass the llm_max_tokens option (or SELFGRAPH_LLM_MAX_TOKENS)",
+      );
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(sent).toEqual([8192, 50]);
+});

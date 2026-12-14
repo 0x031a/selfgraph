@@ -22,13 +22,14 @@ from pydantic import ValidationError as PydanticValidationError
 
 from .errors import ValidationError
 from .ids import (
-    _has_surrogate,
+    MAX_SAFE_INTEGER,
     _is_blank,
     _reject_proto_keys,
     _require_clean_json,
     _require_json_depth,
     _require_no_control,
     _require_unit,
+    _unstorable,
     canonical_entity_id,
     entity_id,
     normalize_rel_type,
@@ -40,7 +41,10 @@ __all__ = [
     "Evidence",
     "Entity",
     "Certification",
+    "Correction",
     "Relation",
+    "CorrectedRelation",
+    "CorrectedPreference",
     "GraphDiff",
     "Preference",
     "DecisionStep",
@@ -93,6 +97,7 @@ __all__ = [
     "PathResult",
     "Stance",
     "Status",
+    "Outcome",
     "MergeRewrite",
     "MergeRecord",
     "UnmergeResult",
@@ -107,6 +112,8 @@ __all__ = [
     "CodeNotice",
     "CodeIndexResult",
     "SourceVersion",
+    "SourceInfo",
+    "SourceRetireResult",
     "Tombstone",
     "TermCoverage",
     "AnswerabilityReport",
@@ -449,6 +456,7 @@ T = TypeVar("T")
 
 Stance = Literal["preference", "disinterest"]
 Status = Literal["active", "completed", "reversed"]
+Outcome = Literal["created", "updated", "unchanged"]
 
 
 class Evidence(BaseModel):
@@ -477,6 +485,9 @@ class Entity(BaseModel):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
     )
+    outcome: Outcome | None = Field(
+        default=None, description="What this write did to the record; null when the record is read back."
+    )
     id: str = Field(description="The deterministic id, type:name in slug form.")
     type: str = Field(description="The entity type, the schema's name when one matches.")
     name: str = Field(description="The display name.")
@@ -499,9 +510,17 @@ class Certification(BaseModel):
     until: datetime | None = Field(default=None, description="When the certification ended; null while it is in force.")
 
 
+class Correction(BaseModel):
+    event_time: datetime | None = Field(default=None, description="The event time the version had before.")
+    at: datetime = Field(description="When the correction was written.")
+
+
 class Relation(BaseModel):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
+    )
+    outcome: Outcome | None = Field(
+        default=None, description="What this write did to the record; null when the record is read back."
     )
     id: str = Field(description="The deterministic id, the same for every version.")
     revision: int = Field(description="The version number, from 1.")
@@ -527,11 +546,24 @@ class Relation(BaseModel):
     certifications: list[Certification] = Field(
         default_factory=list, description="Every certification of this version, oldest first."
     )
+    corrections: list[Correction] = Field(
+        default_factory=list, description="Earlier event times this version had, oldest first."
+    )
+
+
+class CorrectedRelation(BaseModel):
+    relation: Relation = Field(description="The corrected version.")
+    changed: list[str] = Field(
+        default_factory=list, description="The ids of relations whose validity the correction changed."
+    )
 
 
 class Preference(BaseModel):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
+    )
+    outcome: Outcome | None = Field(
+        default=None, description="What this write did to the record; null when the record is read back."
     )
     id: str = Field(description="The deterministic id, the same for every version.")
     revision: int = Field(description="The version number, from 1.")
@@ -555,6 +587,16 @@ class Preference(BaseModel):
     )
     invalidated_by: str | None = Field(default=None, description="The version id that replaced this one.")
     invalidated_known_at: datetime | None = Field(default=None, description="When the retirement was written.")
+    corrections: list[Correction] = Field(
+        default_factory=list, description="Earlier event times this version had, oldest first."
+    )
+
+
+class CorrectedPreference(BaseModel):
+    preference: Preference = Field(description="The corrected version.")
+    changed: list[str] = Field(
+        default_factory=list, description="The ids of preferences whose validity the correction changed."
+    )
 
 
 class DecisionStep(BaseModel):
@@ -567,6 +609,9 @@ class DecisionStep(BaseModel):
 class DecisionTrace(BaseModel):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
+    )
+    outcome: Outcome | None = Field(
+        default=None, description="What this write did to the record; null when the record is read back."
     )
     id: str = Field(description="The deterministic id, from the actor and title.")
     actor_entity: str | None = Field(default=None, description="The id of the entity that made the decision.")
@@ -644,6 +689,19 @@ class SourceVersion(BaseModel):
     created_at: datetime
 
 
+class SourceInfo(BaseModel):
+    id: str
+    source_id: str
+    source_version: str | None = None
+    versions: list[SourceVersion] = Field(default_factory=list)
+    created_at: datetime | None = None
+    retired_at: datetime | None = None
+    entities: int = 0
+    relations: int = 0
+    preferences: int = 0
+    decisions: int = 0
+
+
 class Tombstone(BaseModel):
     id: str
     kind: Literal["entity", "relation"]
@@ -700,7 +758,9 @@ class GraphDiff(BaseModel):
     source_versions_added: list[SourceVersion] = Field(default_factory=list)
     entities_deleted: list[Tombstone] = Field(default_factory=list)
     relations_deleted: list[Tombstone] = Field(default_factory=list)
-    limitations: list[str] = Field(default_factory=lambda: ["Entity edits are not visible."])
+    limitations: list[str] = Field(
+        default_factory=lambda: ["Entity edits are not visible.", "Event time corrections are not visible."]
+    )
     next_cursor: str | None = None
 
     def timeline(self) -> list[TimelineEvent]:
@@ -711,6 +771,17 @@ class GraphDiff(BaseModel):
         from ._diff import timeline
 
         return timeline(self)
+
+
+def no_outcomes() -> dict[str, dict[str, int]]:
+    """Count no record of any kind as created, updated, or unchanged.
+
+    @return (dict[str, dict[str, int]]): zero of each outcome for entities, relations, preferences, and decisions.
+    """
+    return {
+        kind: {"created": 0, "updated": 0, "unchanged": 0}
+        for kind in ("entities", "relations", "preferences", "decisions")
+    }
 
 
 class InsertResult(BaseModel):
@@ -731,6 +802,13 @@ class InsertResult(BaseModel):
     source_diff: SourceDiff | None = Field(
         default=None, description="With replace_source, the relations kept, added, and retired."
     )
+    status: Outcome = Field(
+        default="unchanged", description="Whether the insert created, updated, or left unchanged the source."
+    )
+    outcomes: dict[str, dict[str, int]] = Field(
+        default_factory=no_outcomes,
+        description="Per record kind, how many records were created, updated, or unchanged.",
+    )
 
 
 SyncStatus = Literal["unchanged", "added", "updated", "removed", "failed"]
@@ -742,6 +820,12 @@ class SyncedSource(BaseModel):
     source_version: str | None = None
     source_diff: SourceDiff | None = None
     result: InsertResult | None = None
+
+
+class SourceRetireResult(BaseModel):
+    source_id: str
+    source_diff: SourceDiff = Field(default_factory=SourceDiff)
+    warnings: list[InsertWarning] = Field(default_factory=list)
 
 
 class SyncResult(BaseModel):
@@ -1026,8 +1110,8 @@ class EvidenceInput(InputModel):
     @field_validator("quote")
     @classmethod
     def _clean_quote(cls, value: str | None) -> str | None:
-        if value is not None and _has_surrogate(value):
-            raise ValidationError("evidence quote cannot contain unpaired surrogate characters")
+        if value is not None and _unstorable(value):
+            raise ValidationError("evidence quote cannot contain NUL or unpaired surrogate characters")
         return value
 
     @field_validator("confidence")
@@ -1163,8 +1247,63 @@ class Extraction(TopInputModel):
     decisions: list[DecisionTraceInput] = Field(default_factory=list)
 
 
+class ExportFacts(Extraction):
+    def model_dump(self, **kwargs: Any) -> dict[str, Any]:
+        """Dump only the fields the export set, the facts JSON insert.facts reads.
+
+        @param kwargs (Any): model_dump options.
+        @return (dict[str, Any]): the facts.
+        """
+        return super().model_dump(**{"exclude_unset": True, **kwargs})
+
+    def model_dump_json(self, **kwargs: Any) -> str:
+        """Dump only the fields the export set, as JSON text.
+
+        @param kwargs (Any): model_dump_json options.
+        @return (str): the facts JSON.
+        """
+        return super().model_dump_json(**{"exclude_unset": True, **kwargs})
+
+
+class SnapshotHeader(BaseModel):
+    kind: Literal["snapshot"] = "snapshot"
+    version: int
+    namespace: str
+
+
+class SnapshotNode(BaseModel):
+    kind: Literal["node"] = "node"
+    label: str
+    props: dict[str, Any]
+
+
+class SnapshotEdge(BaseModel):
+    kind: Literal["edge"] = "edge"
+    type: str
+    from_label: str
+    from_id: str
+    to_label: str
+    to_id: str
+    props: dict[str, Any]
+
+
+class SnapshotEnd(BaseModel):
+    kind: Literal["end"] = "end"
+    nodes: int
+    edges: int
+
+
+SnapshotRow = Annotated[SnapshotHeader | SnapshotNode | SnapshotEdge | SnapshotEnd, Field(discriminator="kind")]
+
+
+class SnapshotImport(BaseModel):
+    nodes: int = 0
+    edges: int = 0
+
+
 LLM_TIMEOUT = 120.0
 LLM_CONCURRENCY = 4
+LLM_MAX_TOKENS = 8192
 _DIRECT_PROVIDERS = frozenset(
     ("anthropic", "openai", "gemini", "google", "mistral", "xai", "deepseek", "cohere", "perplexity")
 )
@@ -1217,6 +1356,7 @@ class LLMConfig(TopInputModel):
     max_retries: int = Field(default=3, ge=0)
     timeout: float | None = Field(default=LLM_TIMEOUT, gt=0)
     concurrency: int = Field(default=LLM_CONCURRENCY, ge=1)
+    max_tokens: int | None = Field(default=None, ge=1, le=MAX_SAFE_INTEGER, strict=True)
 
     @field_validator("api_key")
     @classmethod

@@ -159,6 +159,29 @@ REFUSED = [
 ]
 
 
+SHADOWED = {
+    "a.py": "def load(*args):\n    return args\n\n\ndef used():\n    return load()\n\n\n"
+    "def inner_import():\n    from json import load\n\n    return load()\n\n\n"
+    "def comprehension(xs):\n    return [load() for load in xs], {load: load(v) for load, v in xs}\n\n\n"
+    "def variadic(*load):\n    return load()\n\n\ndef keywords(**load):\n    return load()\n\n\n"
+    "def lambdas():\n    return lambda load: load()\n\n\n"
+    "def matched(v):\n    match v:\n        case [load, *_]:\n            return load()\n\n\n"
+    "def walrus(xs):\n    ys = [(load := x) for x in xs]\n    return load()\n\n\n"
+    "def nested(xs):\n    ys = [{(load := x) for x in row} for row in xs]\n    return load()\n\n\n"
+    "def in_lambda(xs):\n    pick = lambda: [(load := x) for x in xs]\n    return load()\n",
+    "b.ts": "export function save() {}\nexport function used() {\n  save();\n}\n"
+    "export function props({ save }: any) {\n  save();\n}\nexport function rest(...save: any[]) {\n  save();\n}\n"
+    "export const single = save => save();\nexport function* yielded(save: any) {\n  save();\n}\n"
+    "export function caught() {\n  try {\n  } catch (save) {\n    save();\n  }\n  save();\n}\n",
+    "c.go": "package c\n\nfunc load() {}\n\nfunc used() { load() }\n\n"
+    "func picked(v any) {\n\tswitch load := v.(type) {\n\tcase func():\n\t\tload()\n\t}\n}\n\nfunc received(c chan func()) {\n\tselect {\n\tcase load := <-c:\n\t\tload()\n\t}\n}\n"
+    "\ntype Worker struct{}\n\nfunc (w Worker) Run() {}\n\nfunc assigned(c chan Worker) {\n\tvar w Worker\n\tselect {\n\tcase w = <-c:\n\t\tw.Run()\n\t}\n}\n",
+    "d.rs": "fn load() {}\nfn used() { load(); }\nfn some(f: X) { if let Some(load) = f { load(); } }\n"
+    "fn each(f: X) { while let Some(load) = f { load(); } }\nfn arm(f: X) { match f { Some(load) => load(), _ => {} } }\n"
+    "fn closure() { let z = |load| load(); }\n",
+}
+
+
 def relations(g) -> list:
     """List a graph's current relations.
 
@@ -460,6 +483,30 @@ def test_an_overload_implementation_keeps_the_plain_id_and_takes_the_calls(tmp_p
     assert reached == {"function:m.py:call", "function:b.py:far"}
 
 
+def test_star_import_cycles_and_a_field_set_from_its_own_method_still_index(tmp_path):
+    files = {
+        "app.py": "from pkg import helper\n\n\ndef run():\n    return helper()\n",
+        "client.py": "class Client:\n    def __init__(self):\n        self.token = self.token()\n\n"
+        "    def login(self):\n        return self.token()\n",
+        "pkg/__init__.py": "from .api import *\nfrom .util import *\n",
+        "pkg/api.py": "from . import helper, util\n\n\ndef get():\n    return helper(), util.helper()\n",
+        "pkg/util.py": "def helper():\n    return 1\n",
+        "a.ts": 'export * from "./b";\nexport function one() {}\n',
+        "b.ts": 'export * from "./a";\nexport function two() {}\n',
+        "c.ts": 'import { missing, one } from "./b";\nexport function use() {\n  missing();\n  one();\n}\n',
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("code-cycles")
+    run(g.code.index(str(tmp_path)))
+    assert {edge for edge in resolved(g) if edge.startswith("CALLS")} == {
+        "CALLS function:app.py:run function:pkg/util.py:helper import",
+        "CALLS function:c.ts:use function:a.ts:one import",
+        "CALLS function:pkg/api.py:get function:pkg/util.py:helper import",
+    }
+
+
 def test_a_variable_whose_bindings_disagree_stays_a_call_site(tmp_path):
     (tmp_path / "m.py").write_text(AMBIGUOUS, encoding="utf-8")
     g = fresh_graph("code-flow-ambiguous")
@@ -483,6 +530,31 @@ def test_a_self_copy_preserves_a_variables_known_binding(tmp_path):
     g = fresh_graph("code-self-copy")
     run(g.code.index(str(tmp_path)))
     assert resolved(g) == {"CALLS function:m.ts:use function:m.ts:helper scope"}
+
+
+def test_a_default_import_follows_a_re_exported_default(tmp_path):
+    files = {
+        "Button.ts": "export default function Button() {}\nexport class Panel {}\n",
+        "index.ts": 'export { default } from "./Button";\n',
+        "star.ts": 'export * from "./Button";\n',
+        "named.ts": 'export { Panel as default } from "./Button";\n',
+        "local.ts": "function make() {}\nexport { make as default };\n",
+        "use.ts": 'import Button from "./index";\nimport Panel from "./named";\nimport make from "./local";\n'
+        'import Missing from "./star";\n'
+        "export function use() {\n  Button();\n  make();\n  Missing();\n  return new Panel();\n}\n",
+        "enc.py": "def default(value):\n    return value\n",
+        "use.py": "from enc import default\n\n\ndef dump():\n    return default(1)\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("code-default-exports")
+    run(g.code.index(str(tmp_path)))
+    assert {edge for edge in resolved(g) if edge.startswith("C")} == {
+        "CALLS function:use.ts:use function:button.ts:button import",
+        "CALLS function:use.ts:use function:local.ts:make import",
+        "CONSTRUCTS function:use.ts:use class:button.ts:panel import",
+        "CALLS function:use.py:dump function:enc.py:default import",
+    }
 
 
 def test_super_calls_follow_class_bases_and_never_the_interfaces_a_class_implements(tmp_path):
@@ -583,6 +655,28 @@ def test_calls_and_imports_resolve_across_files_through_imports():
     assert {p["resolution"] for p in by_key.values() if "resolution" in p} == {"scope", "import", "path", "member"}
     sites = {r.to_entity for r in rows if r.type == "CALL_SITE"}
     assert {"callsite:py/basic/a.py:helper", "callsite:py/basic/main.py:thing.run"} <= sites
+
+
+def test_a_local_name_that_hides_a_function_keeps_its_calls_as_call_sites(tmp_path):
+    from selfgraph.code._model import SourceFile
+    from selfgraph.code._parse import parse_file
+
+    for name, text in SHADOWED.items():
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("code-shadowed")
+    run(g.code.index(str(tmp_path)))
+    assert resolved(g) == {
+        "CALLS function:a.py:used function:a.py:load scope",
+        "CALLS function:a.py:in_lambda function:a.py:load scope",
+        "CALLS function:b.ts:used function:b.ts:save scope",
+        "CALLS function:b.ts:caught function:b.ts:save scope",
+        "CALLS function:c.go:used function:c.go:load scope",
+        "CALLS function:c.go:assigned method:c.go:worker.run member",
+        "CALLS function:d.rs:used function:d.rs:load scope",
+    }
+    for rebound in ("if router := make():", "if [(router := r) for r in made]:"):
+        text = f'router = APIRouter(prefix="/a")\n{rebound}\n    @router.get("/b")\n    def b(): ...\n'
+        assert [r.path for r in parse_file(SourceFile(0, "r.py", "r.py", "python", text)).routes] == ["/b"]
 
 
 def test_nested_names_win_and_variables_or_receivers_stay_call_sites(tmp_path):

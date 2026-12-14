@@ -101,6 +101,8 @@ asyncio.run(main())
 These entities derive the ids `person:jane-doe` and `company:acme` from their
 `type` and `name`. See [Ids](https://github.com/hydra-db/selfgraph/blob/main/docs/resources.md#ids) for the id contract and explicit ids.
 
+Shorter snippets after the quickstart assume `graph`, an open `SelfGraph` as in the quickstart, and an async context such as `python -m asyncio`, so top-level `await` works. Every other name is imported or defined in the snippet or in an earlier one on the same page.
+
 With an LLM and a server:
 
 ```python
@@ -130,6 +132,10 @@ Every capability is a ladder of tiers, and `level` sets them all. The default, `
 | Traversal | BFS | BFS | PageRank |
 
 ```python
+from selfgraph import LLMConfig, SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
+llm = LLMConfig(provider="anthropic", model="claude-sonnet-5-5")
 graph = SelfGraph(store=store, llm=llm, level="max")  # everything on
 graph = SelfGraph(store=store, llm=llm, contradiction="llm")  # one capability
 graph = SelfGraph(store=store, llm=llm, level="max", max_tier="balanced")  # cap: no LLM calls

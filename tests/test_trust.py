@@ -33,7 +33,7 @@ from selfgraph import (
 )
 from selfgraph._export import obsidian_vault
 from selfgraph.retrieval import HUB_DEGREE, _ppr_rank, answerability
-from selfgraph.runtime import checked_cypher, cypher_names
+from selfgraph.runtime import checked_cypher, cypher_etypes, cypher_names
 from selfgraph.stores.cypher import Neo4jStore
 
 T0 = utc(2026)
@@ -84,7 +84,7 @@ def _merged_graph(prefix):
     @return (tuple[SelfGraph, InsertResult]): the graph and the merging insert.
     """
     g = fresh_graph(prefix, extractor=LineExtractor())
-    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["acmecorp"]}]}))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["AcmeCorp"]}]}))
     return g, run(g.insert.text("ann WORKS_AT acmecorp", source_id="hr", event_time=utc(2024)))
 
 
@@ -625,6 +625,46 @@ def test_cypher_names_reads_labels_types_and_name_literals():
     assert cypher_names("MATCH (n {ns: $ns}) RETURN [x IN [1] | x]") == ([], [], [])
 
 
+def test_cypher_etypes_reads_the_strings_an_etype_filter_compares():
+    query = (
+        "MATCH (a)-[r:R {etype: 'A'}]->(b), (b)-[s:R]->(c) WHERE s.etype = \"B\" AND r.etype in ['C', \"D\", 'G]H'] "
+        "AND a.name = 'E' AND r.etype <> 'F' RETURN a"
+    )
+    assert cypher_etypes(query) == ["A", "B", "C", "D", "G]H"]
+    assert cypher_etypes("MATCH (a)-[r:R]->(b) WHERE r.etype IN $types RETURN a") == []
+
+
+def test_checked_cypher_explains_an_etype_filter_on_a_relation_the_namespace_never_stored():
+    edge = "R" if KUZU else "RELATES" if HYDRADB else None
+    if edge is None:
+        pytest.skip("the store keeps each relation type as its own edge type")
+    g = employment_graph("etype-notes")
+    run(g.insert.facts({"relations": [works_at("acme")]}))
+    note = f"relationship type 'WORKS_FOR' is not stored in namespace {g.namespace!r}; stored: WORKS_AT"
+    filters = (
+        "WHERE r.etype = 'WORKS_FOR'",
+        "WHERE r.etype IN ['WORKS_AT', 'WORKS_FOR']",
+        "WHERE r.etype IN ['WORKS_FOR'] AND r.etype = 'WORKS_FOR'",
+    )
+    for where in filters:
+        query = f"MATCH (p)-[r:{edge}]->(c) {where} AND p.id = 'none' RETURN p.id AS who"
+        text = " ".join(run(checked_cypher(g, query, None)).warnings)
+        assert text.count(note) == 1 and "filter on r.etype" not in text, text
+    mapped = f"MATCH (p)-[r:{edge} {{etype: 'WORKS_FOR'}}]->(c) RETURN p.id AS who"
+    assert run(checked_cypher(g, mapped, None)).warnings == [note]
+    both = "MATCH (p)-[r:WORKS_FOR]->(c) WHERE r.etype = 'WORKS_FOR' AND p.id = 'none' RETURN p"
+    try:
+        notes = run(checked_cypher(g, both, None)).warnings
+    except StoreError as exc:
+        notes = [str(exc)]
+    assert " ".join(notes).count("relationship type 'WORKS_FOR' is not stored") == 1
+    stored = f"MATCH (p)-[r:{edge}]->(c) WHERE r.etype = 'WORKS_AT' AND p.id = 'none' RETURN p.id AS who"
+    assert run(checked_cypher(g, stored, None)).warnings == []
+    for internal in ("= 'HAS_VERSION'", "IN ['PREFERS', 'HAS_CHUNK']"):
+        query = f"MATCH (p)-[r:{edge}]->(c) WHERE r.etype {internal} AND p.id = 'none' RETURN p.id AS who"
+        assert run(checked_cypher(g, query, None)).warnings == []
+
+
 def test_checked_cypher_explains_an_empty_or_failed_query():
     g = employment_graph("notes")
     run(g.insert.facts({"relations": [works_at("acme")]}))
@@ -656,7 +696,7 @@ def test_checked_cypher_points_a_typed_edge_at_the_store_relation_edge():
         edge: None,
     }
     for rtype, note in expected.items():
-        query = f"MATCH (p)-[r:{rtype}]->(c) WHERE r.etype = 'NONE' RETURN p.id AS who"
+        query = f"MATCH (p)-[r:{rtype}]->(c) WHERE p.id = 'none' RETURN p.id AS who"
         try:
             notes = run(checked_cypher(g, query, None)).warnings
         except StoreError as exc:
@@ -944,7 +984,7 @@ def _before_apply(monkeypatch, g, write):
 
 def test_prune_lists_a_merge_made_after_its_plan(monkeypatch):
     g = fresh_graph("prune-race-merge")
-    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["acmecorp"]}]}))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["AcmeCorp"]}]}))
     made = []
 
     async def merge():
@@ -997,7 +1037,7 @@ def test_dedupe_reports_only_the_duplicates_it_folded(monkeypatch):
 
 def test_lint_keeps_a_merge_survivor_off_the_orphan_list():
     g = fresh_graph("lint-merge")
-    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["acmecorp"]}]}))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["AcmeCorp"]}]}))
     assert run(g.insert.facts({"entities": [{"type": "Thing", "name": "acmecorp"}]})).merges
     assert "orphan_entity" not in {i.code for i in run(g.readiness()).lint}
 

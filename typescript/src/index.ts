@@ -77,6 +77,9 @@ export {
   type ContextEvidence,
   type ContextLabel,
   type ContextRecord,
+  type CorrectedPreference,
+  type CorrectedRelation,
+  type Correction,
   type CypherResult,
   type CypherRow,
   DateTimeInput,
@@ -94,6 +97,7 @@ export {
   type EntityMatch,
   type Evidence,
   EvidenceInput,
+  type ExportFacts,
   Extraction,
   ExtractionInstructions,
   ExtractionPrompts,
@@ -113,6 +117,7 @@ export {
   type NamespaceInfo,
   type Neighbor,
   type NeighborsResult,
+  type Outcome,
   type Page,
   type ParsedDecisionTraceInput,
   type ParsedDocument,
@@ -142,6 +147,8 @@ export {
   type SearchResult,
   SecretStr,
   type SourceDiff,
+  type SourceInfo,
+  type SourceRetireResult,
   type SourceVersion,
   Stance,
   Status,
@@ -189,6 +196,7 @@ export {
   SameEntity,
 } from "./resolution.js";
 export type {
+  CorrectOptions,
   DecayOptions,
   DecisionCreateOptions,
   DecisionListOptions,
@@ -199,6 +207,7 @@ export type {
   EntityFindOptions,
   EntityListOptions,
   EntityUpdateFields,
+  GetOptions,
   PreferenceCreateOptions,
   PreferenceListOptions,
   PreferenceUpdateOptions,
@@ -206,6 +215,8 @@ export type {
   RelationCreateOptions,
   RelationListOptions,
   RelationUpdateOptions,
+  SourceListOptions,
+  SourceRetireOptions,
 } from "./resources/index.js";
 export type {
   CodeImpactOptions,
@@ -233,6 +244,14 @@ export {
   TermMapping,
 } from "./schema.js";
 export { checkGeneratedProperties, generateSchemaTypes } from "./schemaCodegen.js";
+export type {
+  SnapshotEdge,
+  SnapshotEnd,
+  SnapshotHeader,
+  SnapshotImport,
+  SnapshotNode,
+  SnapshotRow,
+} from "./snapshot.js";
 export { CypherStore, type CypherStoreOptions, Neo4jStore } from "./stores/cypher.js";
 export { CypherPrimitives } from "./stores/cypherPrimitives.js";
 export { type FalkorDBSocketOptions, FalkorDBStore, type FalkorDBStoreOptions } from "./stores/falkordb.js";
