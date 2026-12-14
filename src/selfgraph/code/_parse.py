@@ -4,7 +4,8 @@ import importlib
 import posixpath
 import re
 from bisect import bisect_left
-from functools import cache
+from collections.abc import Callable
+from functools import cache, partial
 from importlib import resources
 from typing import Any
 
@@ -645,6 +646,54 @@ def _line(text: _Text, node: Any) -> tuple[Span, str]:
     return Span(begin, begin + len(quote), row + 1, lead + 1, row + 1, lead + len(quote) + 1), quote
 
 
+def _mounted(
+    router: Any,
+    mounts: dict[int, tuple[str, Any]],
+    bindings: list[Binding],
+    scopes: set[tuple[int, int]],
+    classes: set[tuple[int, int]],
+    text: _Text,
+) -> str | None:
+    """Read the prefix of the router a route is registered on, from the call the nearest assignment before it makes.
+
+    @param router (Any): the node of the route's receiver.
+    @param mounts (dict[int, tuple[str, Any]]): the prefix keyword and arguments of each router call, by the start of
+        the name it is assigned to.
+    @param bindings (list[Binding]): the names the file binds.
+    @param scopes (set[tuple[int, int]]): the file's scopes.
+    @param classes (set[tuple[int, int]]): the scopes that are class bodies, whose names only the body itself sees.
+    @param text (_Text): the file text.
+    @return (str | None): the prefix, "" when the router has none or is not created in the file, or None when it is
+        not a literal.
+    """
+    name, at = text.node(router), text.span(router).start
+
+    def innermost(offset: int) -> tuple[int, int]:
+        """Find the smallest scope around an offset.
+
+        @param offset (int): the offset.
+        @return (tuple[int, int]): the scope's start and end.
+        """
+        return max((s for s in scopes if s[0] <= offset < s[1]), key=lambda s: (s[0], -s[1]))
+
+    here = innermost(at)
+    starts = []
+    for b in bindings:
+        if b.kind == "var" and b.name == name and b.span.start < at:
+            scope = innermost(b.span.start)
+            if scope == here or (scope[0] <= at < scope[1] and scope not in classes):
+                starts.append(b.span.start)
+    if not starts or max(starts) not in mounts:
+        return ""
+    keyword, arguments = mounts[max(starts)]
+    for argument in arguments.named_children:
+        if argument.type == "keyword_argument" and text.node(argument.child_by_field_name("name")) == keyword:
+            value = text.node(argument.child_by_field_name("value"))
+            return "" if value == "None" else _literal(value)
+    spread = any(argument.type in ("list_splat", "dictionary_splat") for argument in arguments.named_children)
+    return None if spread else ""
+
+
 def _routes(
     language: str,
     found: dict[int, dict[str, Any]],
@@ -652,6 +701,7 @@ def _routes(
     text: _Text,
     decls: dict[tuple[int, int], int],
     receivers: set[str],
+    mounted: Callable[[Any], str | None],
 ) -> list[Route]:
     """Turn the route captures of a file into routes, one per method, skipping any whose path or methods are not
     literal or whose receiver is not a known app or router.
@@ -662,6 +712,7 @@ def _routes(
     @param text (_Text): the file text.
     @param decls (dict[tuple[int, int], int]): the declarations, by span.
     @param receivers (set[str]): the names the file binds to an app or router.
+    @param mounted (Callable[[Any], str | None]): reads the prefix of the router a route is registered on.
     @return (list[Route]): the routes, in document order.
     """
     out: list[Route] = []
@@ -679,8 +730,10 @@ def _routes(
         if explicit and explicit[1] in _HTTP["methods"] and verb == "ANY":
             methods, path = [explicit[1]], explicit[2]
         held = [o for o in owners if o["route.owner"].start_byte <= handler.start_byte < o["route.owner"].end_byte]
+        prefix: str | None = mounted(caps["route.router"]) if "route.router" in caps else ""
         if held:
             prefix = _literal(text.node(held[-1]["route.prefix"])) if "route.prefix" in held[-1] else None
+        if held or prefix != "":
             if prefix is None or path is None:
                 continue
             path = prefix.rstrip("/") + "/" + path.lstrip("/") if path else prefix
@@ -850,6 +903,8 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
     owners: dict[int, dict[str, Any]] = {}
     requests: dict[int, dict[str, Any]] = {}
     apps: list[tuple[str, str]] = []
+    mounts: dict[int, tuple[str, Any]] = {}
+    classes: set[tuple[int, int]] = set()
     for _, caps in tree_sitter.QueryCursor(query).matches(root):
 
         def one(name: str, caps: dict[str, list[Any]] = caps) -> Any:
@@ -865,9 +920,18 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
         for node in caps.get("local.scope", []):
             span = text.span(node)
             scopes.add((span.start, span.end))
+        body = one("route.class")
+        if body is not None:
+            classes.add((text.span(body).start, text.span(body).end))
+            continue
         app = one("route.app")
         if app is not None:
             apps.append((text.node(app), text.node(one("route.factory"))))
+            continue
+        mount = one("route.mount")
+        if mount is not None:
+            keyword = _HTTP["prefixes"][text.node(one("route.factory"))]
+            mounts[text.span(mount).start] = (keyword, one("route.arguments"))
             continue
         anchor = one("route.owner") or one("route.verb")
         if anchor is not None:
@@ -993,7 +1057,8 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
         if b.kind == "import" and b.value.partition("#")[0] == "express"
     }
     receivers = {name for name, factory in apps if factory in express}
-    model.routes = _routes(language, routes, [owners[k] for k in sorted(owners)], text, decls, receivers)
+    mounted = partial(_mounted, mounts=mounts, bindings=out, scopes=scopes, classes=classes, text=text)
+    model.routes = _routes(language, routes, [owners[k] for k in sorted(owners)], text, decls, receivers, mounted)
     model.requests = _requests(requests, text)
     model.bindings = sorted([*model.bindings, *out], key=lambda b: (b.span.start, b.span.end, b.kind, b.name, b.value))
 

@@ -52,10 +52,15 @@
   name: (aliased_import name: (dotted_name) @import.name alias: (identifier) @local.definition.import))
 (import_from_statement module_name: (_) @import.module (wildcard_import) @import.star)
 
+(class_definition) @route.class
 ((decorated_definition
-  (decorator (call function: (attribute attribute: (identifier) @route.verb) arguments: (argument_list . (string) @route.path)))
+  (decorator (call function: (attribute object: (_) @route.router attribute: (identifier) @route.verb)
+    arguments: (argument_list . (string) @route.path)))
   definition: (function_definition) @route.handler)
   (#any-of? @route.verb "get" "post" "put" "patch" "delete" "route"))
+((assignment left: (identifier) @route.mount right: (call
+  function: [(identifier) @route.factory (attribute attribute: (identifier) @route.factory)] arguments: (_) @route.arguments))
+  (#any-of? @route.factory "APIRouter" "Blueprint"))
 ((decorator (call function: (attribute attribute: (identifier) @route.verb)
   arguments: (argument_list (keyword_argument name: (identifier) @_methods value: (_) @route.methods))))
   (#eq? @route.verb "route")
