@@ -1,7 +1,7 @@
 import { ValidationError } from "./errors.js";
 import { normalizeText, wordRuns } from "./ids.js";
 import { PY_WS_CLASS, pyStrip } from "./internal/py.js";
-import { DECIMAL_CLASS } from "./internal/unicode.js";
+import { DECIMAL_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import type { CitationReport, RetrievalResult, UnsupportedSentence } from "./models.js";
 import { CLITIC, FILLER, fold, IRREGULAR, STOPWORDS } from "./retrieval.js";
 import { stem } from "./terms.js";
@@ -10,7 +10,12 @@ import { typeName } from "./validate.js";
 const WS = `[${PY_WS_CLASS}]`;
 const MARKER = `\\[${WS}*[0-9]+(?:${WS}*,${WS}*[0-9]+)*${WS}*\\]`;
 const MARKERS = new RegExp(MARKER, "gu");
-const SENTENCE_END = new RegExp(`[.!?]+(?:${WS}*${MARKER})*(?=${WS}|$)`, "gu");
+const SENTENCE_END = new RegExp(`[.!?]+(?:${WS}*${MARKER})*(?=${WS}+([^${PY_WS_CLASS}])|$)`, "gu");
+const ABBREV = new RegExp(
+  `(?:^|[^${WORD_CLASS}.])(?:(?:[A-Z]\\.){2,}|(?:e\\.g|i\\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\\.D|et${WS}+al)\\.)$`,
+  "u",
+);
+const CONTINUATION = /[\p{Lowercase}\p{Nd}]/u;
 const DIGIT = new RegExp(`[${DECIMAL_CLASS}]`, "u");
 const ENDING = new RegExp(CLITIC.source, "giu");
 const SPLIT = new RegExp(IRREGULAR.source, "giu");
@@ -61,10 +66,12 @@ function evidenceTexts(evidence: unknown): Map<number, [boolean, string]> {
  */
 function sentences(answer: string): string[] {
   const out: string[] = [];
-  for (const line of answer.split(/\r\n|[\n\r]/)) {
+  for (const raw of answer.split(/\r\n|[\n\r]/)) {
+    const line = pyStrip(raw);
     let start = 0;
     for (const end of line.matchAll(SENTENCE_END)) {
       const stop = end.index + end[0].length;
+      if (end[0] === "." && CONTINUATION.test(end[1] ?? "") && ABBREV.test(line.slice(start, stop))) continue;
       out.push(pyStrip(line.slice(start, stop)));
       start = stop;
     }

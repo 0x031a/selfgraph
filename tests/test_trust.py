@@ -84,7 +84,7 @@ def _merged_graph(prefix):
     @return (tuple[SelfGraph, InsertResult]): the graph and the merging insert.
     """
     g = fresh_graph(prefix, extractor=LineExtractor())
-    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["acmecorp"]}]}))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["AcmeCorp"]}]}))
     return g, run(g.insert.text("ann WORKS_AT acmecorp", source_id="hr", event_time=utc(2024)))
 
 
@@ -984,7 +984,7 @@ def _before_apply(monkeypatch, g, write):
 
 def test_prune_lists_a_merge_made_after_its_plan(monkeypatch):
     g = fresh_graph("prune-race-merge")
-    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["acmecorp"]}]}))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["AcmeCorp"]}]}))
     made = []
 
     async def merge():
@@ -1037,7 +1037,7 @@ def test_dedupe_reports_only_the_duplicates_it_folded(monkeypatch):
 
 def test_lint_keeps_a_merge_survivor_off_the_orphan_list():
     g = fresh_graph("lint-merge")
-    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["acmecorp"]}]}))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["AcmeCorp"]}]}))
     assert run(g.insert.facts({"entities": [{"type": "Thing", "name": "acmecorp"}]})).merges
     assert "orphan_entity" not in {i.code for i in run(g.readiness()).lint}
 

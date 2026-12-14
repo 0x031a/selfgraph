@@ -357,7 +357,14 @@ class CypherStore(CypherPrimitives):
                     if not isinstance(exc, TransientError) or attempt == _INIT_RETRIES - 1:
                         raise
                     await asyncio.sleep(_INIT_BASE_DELAY * 2**attempt)
-        await self._backfill_edge_keys()
+        for attempt in range(_INIT_RETRIES):
+            try:
+                await self._backfill_edge_keys()
+                break
+            except TransientError:
+                if attempt == _INIT_RETRIES - 1:
+                    raise
+                await asyncio.sleep(_INIT_BASE_DELAY * 2**attempt)
 
     async def _initialize_indexes(self) -> None:
         """Create missing Memgraph lookup indexes, retrying exclusive-access conflicts.

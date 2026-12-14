@@ -752,7 +752,7 @@ function suite(spec: StoreSpec): void {
 
   const merged = async () => {
     const g = open({ extractor: lineExtractor });
-    await g.insert.facts({ entities: [{ type: "Thing", name: "acme", aliases: ["acmecorp"] }] });
+    await g.insert.facts({ entities: [{ type: "Thing", name: "acme", aliases: ["AcmeCorp"] }] });
     return [g, await g.insert.text("ann WORKS_AT acmecorp", { source_id: "hr", event_time: utc(2024) })] as const;
   };
 
@@ -974,7 +974,7 @@ function suite(spec: StoreSpec): void {
 
   it("lists a merge made after the prune plan", async () => {
     const g = open();
-    await g.insert.facts({ entities: [{ type: "Thing", name: "acme", aliases: ["acmecorp"] }] });
+    await g.insert.facts({ entities: [{ type: "Thing", name: "acme", aliases: ["AcmeCorp"] }] });
     const made: string[] = [];
     beforeApply(g, async () => {
       made.push(...(await g.insert.facts({ entities: [{ type: "Thing", name: "acmecorp" }] })).merges.map((m) => m.id));
@@ -1026,7 +1026,7 @@ function suite(spec: StoreSpec): void {
 
   it("keeps a merge survivor off the orphan list", async () => {
     const g = open();
-    await g.insert.facts({ entities: [{ type: "Thing", name: "acme", aliases: ["acmecorp"] }] });
+    await g.insert.facts({ entities: [{ type: "Thing", name: "acme", aliases: ["AcmeCorp"] }] });
     expect((await g.insert.facts({ entities: [{ type: "Thing", name: "acmecorp" }] })).merges).toHaveLength(1);
     expect((await g.readiness()).lint.map((i) => i.code)).not.toContain("orphan_entity");
   });
