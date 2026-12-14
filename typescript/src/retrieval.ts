@@ -48,7 +48,7 @@ import type {
   TermCoverage,
 } from "./models.js";
 import * as ops from "./ops.js";
-import type { Embedder, GraphPrimitives, Props } from "./protocols.js";
+import type { EdgeRow, Embedder, GraphPrimitives, Props } from "./protocols.js";
 import { canonicalEntityType, type ParsedSchema, relationTypeForms } from "./schema.js";
 import { decodeEntity } from "./serde.js";
 import { definitionIndex, expandTokens, groundedTerms, relationPhrases, schemaForms, spells, stem } from "./terms.js";
@@ -1252,6 +1252,7 @@ const distanceIn = (dist: Map<string, number>): ((id: string) => number) => {
  * @param prefetchLimit (number): the most entities whose adjacency to load up front; DFS needs more than it keeps.
  * @param asOf (AsOf | null): walk the relations valid at this time instead of the current ones.
  * @param skipHubs (boolean): do not expand hubs other than the seeds.
+ * @param detectHubs (boolean): probe the degree of boundary entities whose adjacency was never loaded.
  * @return ([Map<string, number>, Relation[], Set<string>]): visited entity ids with distance, the relations among them, and the visited hubs.
  */
 async function traverse(
@@ -1264,6 +1265,7 @@ async function traverse(
   prefetchLimit: number,
   asOf: ops.AsOf | null = null,
   skipHubs = false,
+  detectHubs = true,
 ): Promise<[Map<string, number>, Relation[], Set<string>]> {
   const bfs = strategy === "bfs";
   const adjacency = await prefetch(store, ns, seedIds, depth, prefetchLimit, asOf);
@@ -1294,12 +1296,326 @@ async function traverse(
     }
   }
   const missing = [...dist.keys()].filter((n) => !adjacency.has(n));
-  for (const [n, rels] of await neighbors(store, ns, missing, asOf)) adjacency.set(n, rels);
   for (const node of dist.keys()) {
     for (const rel of adjacency.get(node) ?? []) relations.set(rel.id, rel);
   }
-  const hubs = new Set([...dist.keys()].filter((n) => (adjacency.get(n)?.length ?? 0) >= HUB_DEGREE));
+  if (missing.length) {
+    for (const rel of await inducedEdges(store, ns, missing, asOf)) relations.set(rel.id, rel);
+  }
+  const hubs = new Set(
+    [...dist.keys()].filter((n) => adjacency.has(n) && (adjacency.get(n)?.length ?? 0) >= HUB_DEGREE),
+  );
+  if (detectHubs && missing.length) {
+    for (const n of await probeHubs(store, ns, missing, relations, asOf)) hubs.add(n);
+  }
   return [dist, within(relations.values(), dist), hubs];
+}
+
+/**
+ * Yield consecutive slices of a list, each at most size items long.
+ *
+ * @param items (readonly T[]): the items to slice.
+ * @param size (number): the most items per slice.
+ * @return (T[][]): the slices, in order.
+ */
+function waves<T>(items: readonly T[], size = NEIGHBOR_PARTS): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+/**
+ * Collect the relations whose endpoints both lie among some entities, pairwise paged reads.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param nodes (string[]): the entity ids to match on both ends.
+ * @param asOf (AsOf | null): read the relations valid at this time instead of the current ones.
+ * @return (Promise<Relation[]>): the induced relations, deduplicated by id.
+ */
+async function inducedEdges(
+  store: GraphPrimitives,
+  ns: string,
+  nodes: string[],
+  asOf: ops.AsOf | null = null,
+): Promise<Relation[]> {
+  const found = new Map<string, Relation>();
+  for (const src of waves(nodes, PAGE)) {
+    for (const dst of waves(nodes, PAGE)) {
+      const rows =
+        asOf === null
+          ? await ops.scan((skip, limit) => ops.listRelations(store, ns, { skip, limit, from_in: src, to_in: dst }))
+          : await ops.relationsAsOf(store, ns, asOf, { from_in: src, to_in: dst }, true);
+      for (const rel of rows) found.set(rel.id, rel);
+    }
+  }
+  return [...found.values()];
+}
+
+/**
+ * Mark depth-boundary entities that are hubs without reading every relation they have.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param nodes (string[]): the boundary entity ids whose adjacency was never loaded.
+ * @param known (ReadonlyMap<string, Relation>): the relations already collected among the visited entities.
+ * @param asOf (AsOf | null): count the relations valid at this time instead of the current ones.
+ * @return (Promise<Set<string>>): the boundary entities with at least HUB_DEGREE incident relations.
+ */
+async function probeHubs(
+  store: GraphPrimitives,
+  ns: string,
+  nodes: string[],
+  known: ReadonlyMap<string, Relation>,
+  asOf: ops.AsOf | null,
+): Promise<Set<string>> {
+  const knownDeg = new Map<string, number>();
+  for (const rel of known.values()) {
+    knownDeg.set(rel.from_entity, (knownDeg.get(rel.from_entity) ?? 0) + 1);
+    if (rel.to_entity !== rel.from_entity) {
+      knownDeg.set(rel.to_entity, (knownDeg.get(rel.to_entity) ?? 0) + 1);
+    }
+  }
+  const found = new Set(nodes.filter((n) => (knownDeg.get(n) ?? 0) >= HUB_DEGREE));
+  const remaining = nodes.filter((n) => !found.has(n));
+  if (!remaining.length) return found;
+  if (asOf === null) {
+    for (const n of await probeHubsCurrent(store, ns, remaining)) found.add(n);
+  } else if (!asOf.scheduled) {
+    for (const n of await probeHubsAsOf(store, ns, remaining, asOf)) found.add(n);
+  } else {
+    const adjacency = await neighbors(store, ns, remaining, asOf);
+    for (const n of remaining) if ((adjacency.get(n)?.length ?? 0) >= HUB_DEGREE) found.add(n);
+  }
+  return found;
+}
+
+/**
+ * Probe current outgoing adjacency in HUB_DEGREE-bounded reads to tell which nodes are hubs.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param nodes (string[]): the entity ids to probe.
+ * @return (Promise<Set<string>>): the nodes with at least HUB_DEGREE incident current relations.
+ */
+async function probeHubsCurrent(store: GraphPrimitives, ns: string, nodes: string[]): Promise<Set<string>> {
+  const found = new Set<string>();
+  const out = new Map<string, Relation[]>(nodes.map((n) => [n, []]));
+  for (const chunk of waves(nodes, HUB_DEGREE)) {
+    if (chunk.length === 1) {
+      out.set(chunk[0]!, await ops.listRelations(store, ns, { from_entity: chunk[0], skip: 0, limit: HUB_DEGREE }));
+      continue;
+    }
+    const rows = await ops.listRelations(store, ns, { skip: 0, limit: HUB_DEGREE, from_in: chunk });
+    const grouped = new Map<string, Relation[]>(chunk.map((n) => [n, []]));
+    for (const rel of rows) grouped.get(rel.from_entity)?.push(rel);
+    if (rows.length < HUB_DEGREE) {
+      for (const [n, rels] of grouped) out.set(n, rels);
+      continue;
+    }
+    const uncertain: string[] = [];
+    for (const n of chunk) {
+      const rels = grouped.get(n) ?? [];
+      if (rels.length >= HUB_DEGREE) {
+        found.add(n);
+        out.set(n, rels);
+      } else {
+        uncertain.push(n);
+      }
+    }
+    for (const wave of waves(uncertain)) {
+      const probed = await Promise.all(
+        wave.map((n) => ops.listRelations(store, ns, { from_entity: n, skip: 0, limit: HUB_DEGREE })),
+      );
+      wave.forEach((n, i) => {
+        out.set(n, probed[i] ?? []);
+      });
+    }
+  }
+  for (const n of nodes) if ((out.get(n)?.length ?? 0) >= HUB_DEGREE) found.add(n);
+  for (const n of await probeIncomingCurrent(
+    store,
+    ns,
+    nodes.filter((n) => !found.has(n)),
+    out,
+  ))
+    found.add(n);
+  return found;
+}
+
+/**
+ * The most incoming relations to read for a node, counting its self-loops already seen outgoing once.
+ *
+ * @param out (readonly Relation[]): the node's outgoing relations, complete up to HUB_DEGREE.
+ * @param node (string): the entity id.
+ * @return (number): the page limit for its incoming probe, never over HUB_DEGREE.
+ */
+function incomingLimit(out: readonly Relation[], node: string): number {
+  const loops = out.filter((r) => r.to_entity === node).length;
+  return Math.max(1, HUB_DEGREE - out.length + loops);
+}
+
+/**
+ * Count a node's non-self-loop relations in an incoming page.
+ *
+ * @param node (string): the entity id.
+ * @param inc (readonly Relation[]): the incoming relations.
+ * @return (number): how many are not self-loops.
+ */
+function incomingExtra(node: string, inc: readonly Relation[]): number {
+  return inc.filter((r) => r.from_entity !== node).length;
+}
+
+/**
+ * Probe incoming current relations for the nodes the outgoing probe left under the hub bar.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param nodes (string[]): the entity ids still under the bar.
+ * @param out (ReadonlyMap<string, Relation[]>): each node's outgoing relations, complete up to HUB_DEGREE.
+ * @return (Promise<Set<string>>): the nodes whose incoming side lifts them to HUB_DEGREE distinct incident relations.
+ */
+async function probeIncomingCurrent(
+  store: GraphPrimitives,
+  ns: string,
+  nodes: string[],
+  out: ReadonlyMap<string, Relation[]>,
+): Promise<Set<string>> {
+  const found = new Set<string>();
+  const degree = (n: string, inc: readonly Relation[]) => (out.get(n)?.length ?? 0) + incomingExtra(n, inc);
+  for (const chunk of waves(nodes, HUB_DEGREE)) {
+    if (chunk.length === 1) {
+      const n = chunk[0]!;
+      const inc = await ops.listRelations(store, ns, {
+        to_entity: n,
+        skip: 0,
+        limit: incomingLimit(out.get(n) ?? [], n),
+      });
+      if (degree(n, inc) >= HUB_DEGREE) found.add(n);
+      continue;
+    }
+    const rows = await ops.listRelations(store, ns, { skip: 0, limit: HUB_DEGREE, to_in: chunk });
+    const grouped = new Map<string, Relation[]>(chunk.map((n) => [n, []]));
+    for (const rel of rows) grouped.get(rel.to_entity)?.push(rel);
+    const uncertain: string[] = [];
+    for (const n of chunk) {
+      if (degree(n, grouped.get(n) ?? []) >= HUB_DEGREE) found.add(n);
+      else if (rows.length === HUB_DEGREE) uncertain.push(n);
+    }
+    for (const wave of waves(uncertain)) {
+      const probed = await Promise.all(
+        wave.map((n) =>
+          ops.listRelations(store, ns, { to_entity: n, skip: 0, limit: incomingLimit(out.get(n) ?? [], n) }),
+        ),
+      );
+      wave.forEach((n, i) => {
+        if (degree(n, probed[i] ?? []) >= HUB_DEGREE) found.add(n);
+      });
+    }
+  }
+  return found;
+}
+
+/**
+ * Probe the nodes under the hub bar, each in bounded pages of versions valid at asOf.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param nodes (string[]): the entity ids to probe.
+ * @param asOf (AsOf): the time the counted versions must be valid at.
+ * @return (Promise<Set<string>>): the nodes with at least HUB_DEGREE incident relations valid at asOf.
+ */
+async function probeHubsAsOf(
+  store: GraphPrimitives,
+  ns: string,
+  nodes: string[],
+  asOf: ops.AsOf,
+): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (const wave of waves(nodes)) {
+    const flags = await Promise.all(wave.map((n) => degreeAsOf(store, ns, n, asOf)));
+    wave.forEach((n, i) => {
+      if (flags[i]) found.add(n);
+    });
+  }
+  return found;
+}
+
+/**
+ * Stream one boundary node's incident relation versions in bounded pages until HUB_DEGREE distinct ids.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param node (string): the entity id to probe.
+ * @param asOf (AsOf): the time the counted versions must be valid at.
+ * @return (Promise<boolean>): true when the node reaches HUB_DEGREE distinct incident relation ids at asOf.
+ */
+async function degreeAsOf(store: GraphPrimitives, ns: string, node: string, asOf: ops.AsOf): Promise<boolean> {
+  const seen = new Set<string>();
+  for (const side of ["from_id", "to_id"] as const) {
+    let skip = 0;
+    let carry: EdgeRow[] = [];
+    for (;;) {
+      const raw = await store.matchEdges(ns, {
+        from_label: L_ENTITY,
+        to_label: L_ENTITY,
+        skip,
+        limit: HUB_DEGREE,
+        [side]: node,
+      });
+      skip += raw.length;
+      let rows = [...carry, ...raw];
+      carry = [];
+      if (raw.length === HUB_DEGREE && rows.length) {
+        const last = rows.at(-1)!.props.id as string;
+        let cut = rows.length;
+        while (cut > 0 && (rows[cut - 1]!.props.id as string) === last) cut--;
+        carry = rows.slice(cut);
+        rows = rows.slice(0, cut);
+      }
+      if (!(await countAsOf(store, ns, side, rows, asOf, seen))) return true;
+      if (raw.length < HUB_DEGREE) break;
+    }
+  }
+  return seen.size >= HUB_DEGREE;
+}
+
+/**
+ * Add one page's relation ids valid at asOf and alive to a degree set, short of HUB_DEGREE.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param side (string): "from_id" or "to_id", the end the node is on.
+ * @param rows (readonly EdgeRow[]): the completed edge version rows of one page.
+ * @param asOf (AsOf): the time the counted versions must be valid at.
+ * @param seen (Set<string>): the distinct relation ids counted so far.
+ * @return (Promise<boolean>): false when seen reached HUB_DEGREE ids, true to keep reading.
+ */
+async function countAsOf(
+  store: GraphPrimitives,
+  ns: string,
+  side: string,
+  rows: readonly EdgeRow[],
+  asOf: ops.AsOf,
+  seen: Set<string>,
+): Promise<boolean> {
+  const picked = ops.pickAsOf(
+    rows.filter((e) => ops.isRelationType(e.type)),
+    ops.relationOf,
+    asOf,
+  );
+  if (ops.explicit(asOf) === null) {
+    for (const rel of picked) seen.add(rel.id);
+    return seen.size < HUB_DEGREE;
+  }
+  const others = picked.map((r) => (side === "from_id" ? r.to_entity : r.from_entity));
+  const alive = others.length
+    ? new Set((await ops.nodesById(store, ns, L_ENTITY, [...new Set(others)])).keys())
+    : new Set<string>();
+  picked.forEach((rel, i) => {
+    if (alive.has(others[i]!)) seen.add(rel.id);
+  });
+  return seen.size < HUB_DEGREE;
 }
 
 /**
@@ -3553,7 +3869,7 @@ export async function checkAnswerable(
   if (seeded) {
     const [found] = await seed(graph, store, ns, [question, ...(terms ?? [])].join(" "), MAX_POOL, "bm25", null, null);
     const seedIds = found.map(([e]) => e.id);
-    const [dist, walked] = await traverse(store, ns, seedIds, "bfs", depth, MAX_POOL, MAX_POOL, asOf);
+    const [dist, walked] = await traverse(store, ns, seedIds, "bfs", depth, MAX_POOL, MAX_POOL, asOf, false, false);
     relations = walked;
     const known = new Map(found.map(([e]) => [e.id, e]));
     await load(store, ns, known, dist.keys());

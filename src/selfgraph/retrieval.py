@@ -1007,6 +1007,7 @@ async def _traverse(
     prefetch: int,
     as_of: AsOf | None = None,
     skip_hubs: bool = False,
+    detect_hubs: bool = True,
 ) -> tuple[dict[str, int], list[Relation], set[str]]:
     """Walk the current-relation graph out from the seeds in BFS or DFS order over prefetched adjacency.
 
@@ -1022,6 +1023,7 @@ async def _traverse(
     @param prefetch (int): the most entities whose adjacency to load up front; DFS needs more than it keeps.
     @param as_of (AsOf | None): walk the relations valid at this time instead of the current ones.
     @param skip_hubs (bool): do not expand hubs other than the seeds.
+    @param detect_hubs (bool): probe the degree of boundary entities whose adjacency was never loaded.
     @return (tuple[dict[str, int], list[Relation], set[str]]): visited entity ids with distance, the relations among
         them, and the visited hubs.
     """
@@ -1049,11 +1051,300 @@ async def _traverse(
             if dist.get(other, depth + 1) > d + 1:
                 frontier.append((other, d + 1))
     missing = [n for n in dist if n not in adjacency]
-    adjacency.update(await _neighbors(graph, ns, missing, as_of))
     for node in dist:
-        relations.update((rel.id, rel) for rel in adjacency[node])
-    hubs = {n for n in dist if len(adjacency[n]) >= HUB_DEGREE}
+        if node in adjacency:
+            relations.update((rel.id, rel) for rel in adjacency[node])
+    if missing:
+        for rel in await _induced(graph, ns, missing, as_of):
+            relations[rel.id] = rel
+    hubs = {n for n in dist if n in adjacency and len(adjacency[n]) >= HUB_DEGREE}
+    if detect_hubs and missing:
+        hubs.update(await _probe_hubs(graph, ns, missing, relations, as_of))
     return dist, _within(relations.values(), dist), hubs
+
+
+def _waves(nodes: list[str], size: int = _NEIGHBOR_PARTS) -> Iterable[list[str]]:
+    """Yield consecutive slices of a list, each at most size items long.
+
+    @param nodes (list[str]): the items to slice.
+    @param size (int): the most items per slice.
+    @return (Iterable[list[str]]): the slices, in order.
+    """
+    for start in range(0, len(nodes), size):
+        yield nodes[start : start + size]
+
+
+async def _induced(graph: SelfGraph, ns: str, nodes: list[str], as_of: AsOf | None = None) -> list[Relation]:
+    """Collect the relations whose endpoints both lie among some entities, pairwise paged reads.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param nodes (list[str]): the entity ids to match on both ends.
+    @param as_of (AsOf | None): read the relations valid at this time instead of the current ones.
+    @return (list[Relation]): the induced relations, deduplicated by id.
+    """
+    found: dict[str, Relation] = {}
+    chunks = [nodes[i : i + _PAGE] for i in range(0, len(nodes), _PAGE)]
+    for src in chunks:
+        for dst in chunks:
+            if as_of is None:
+                fetch = partial(
+                    _ops.list_relations,
+                    graph.store,
+                    ns,
+                    from_entity=None,
+                    type=None,
+                    to_entity=None,
+                    from_in=src,
+                    to_in=dst,
+                )
+                rows = await _paged(fetch)
+            else:
+                rows = await _ops.relations_as_of(graph.store, ns, as_of, from_in=src, to_in=dst, count_sources=True)
+            for rel in rows:
+                found[rel.id] = rel
+    return list(found.values())
+
+
+async def _probe_hubs(
+    graph: SelfGraph, ns: str, nodes: list[str], known: Mapping[str, Relation], as_of: AsOf | None
+) -> set[str]:
+    """Mark depth-boundary entities that are hubs without reading every relation they have.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param nodes (list[str]): the boundary entity ids whose adjacency was never loaded.
+    @param known (Mapping[str, Relation]): the relations already collected among the visited entities.
+    @param as_of (AsOf | None): count the relations valid at this time instead of the current ones.
+    @return (set[str]): the boundary entities with at least HUB_DEGREE incident relations.
+    """
+    known_deg: dict[str, int] = {}
+    for rel in known.values():
+        known_deg[rel.from_entity] = known_deg.get(rel.from_entity, 0) + 1
+        if rel.to_entity != rel.from_entity:
+            known_deg[rel.to_entity] = known_deg.get(rel.to_entity, 0) + 1
+    found = {n for n in nodes if known_deg.get(n, 0) >= HUB_DEGREE}
+    remaining = [n for n in nodes if n not in found]
+    if not remaining:
+        return found
+    if as_of is None:
+        found.update(await _probe_hubs_current(graph, ns, remaining))
+    elif as_of.scheduled is None:
+        found.update(await _probe_hubs_as_of(graph, ns, remaining, as_of))
+    else:
+        adjacency = await _neighbors(graph, ns, remaining, as_of)
+        found.update(n for n in remaining if len(adjacency[n]) >= HUB_DEGREE)
+    return found
+
+
+async def _probe_hubs_current(graph: SelfGraph, ns: str, nodes: list[str]) -> set[str]:
+    """Probe current outgoing adjacency in HUB_DEGREE-bounded reads to tell which nodes are hubs.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param nodes (list[str]): the entity ids to probe.
+    @return (set[str]): the nodes with at least HUB_DEGREE incident current relations.
+    """
+    found: set[str] = set()
+    out: dict[str, list[Relation]] = {n: [] for n in nodes}
+    for chunk in _waves(nodes, HUB_DEGREE):
+        if len(chunk) == 1:
+            out[chunk[0]] = await _ops.list_relations(
+                graph.store, ns, from_entity=chunk[0], type=None, to_entity=None, skip=0, limit=HUB_DEGREE
+            )
+            continue
+        rows = await _ops.list_relations(
+            graph.store, ns, from_entity=None, type=None, to_entity=None, skip=0, limit=HUB_DEGREE, from_in=chunk
+        )
+        grouped = {n: [rel for rel in rows if rel.from_entity == n] for n in chunk}
+        if len(rows) < HUB_DEGREE:
+            out.update(grouped)
+            continue
+        uncertain = []
+        for n in chunk:
+            if len(grouped[n]) >= HUB_DEGREE:
+                found.add(n)
+                out[n] = grouped[n]
+            else:
+                uncertain.append(n)
+        for wave in _waves(uncertain):
+            probed = await asyncio.gather(
+                *(
+                    _ops.list_relations(
+                        graph.store, ns, from_entity=n, type=None, to_entity=None, skip=0, limit=HUB_DEGREE
+                    )
+                    for n in wave
+                )
+            )
+            out.update(zip(wave, probed, strict=False))
+    found.update(n for n in nodes if len(out[n]) >= HUB_DEGREE)
+    found.update(await _probe_incoming_current(graph, ns, [n for n in nodes if n not in found], out))
+    return found
+
+
+def _incoming_limit(out: list[Relation], node: str) -> int:
+    """The most incoming relations to read for a node, counting its self-loops already seen outgoing once.
+
+    @param out (list[Relation]): the node's outgoing relations, complete up to HUB_DEGREE.
+    @param node (str): the entity id.
+    @return (int): the page limit for its incoming probe, never over HUB_DEGREE.
+    """
+    loops = sum(1 for r in out if r.to_entity == node)
+    return max(1, HUB_DEGREE - len(out) + loops)
+
+
+async def _probe_incoming_current(
+    graph: SelfGraph, ns: str, nodes: list[str], out: Mapping[str, list[Relation]]
+) -> set[str]:
+    """Probe incoming current relations for the nodes the outgoing probe left under the hub bar.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param nodes (list[str]): the entity ids still under the bar.
+    @param out (Mapping[str, list[Relation]]): each node's outgoing relations, complete up to HUB_DEGREE.
+    @return (set[str]): the nodes whose incoming side lifts them to HUB_DEGREE distinct incident relations.
+    """
+    found: set[str] = set()
+
+    def extra(node: str, inc: list[Relation]) -> int:
+        """Count a node's non-self-loop relations in an incoming page.
+
+        @param node (str): the entity id.
+        @param inc (list[Relation]): the incoming relations.
+        @return (int): how many are not self-loops.
+        """
+        return sum(1 for r in inc if r.from_entity != node)
+
+    for chunk in _waves(nodes, HUB_DEGREE):
+        if len(chunk) == 1:
+            n = chunk[0]
+            inc = await _ops.list_relations(
+                graph.store, ns, from_entity=None, type=None, to_entity=n, skip=0, limit=_incoming_limit(out[n], n)
+            )
+            if len(out[n]) + extra(n, inc) >= HUB_DEGREE:
+                found.add(n)
+            continue
+        rows = await _ops.list_relations(
+            graph.store, ns, from_entity=None, type=None, to_entity=None, skip=0, limit=HUB_DEGREE, to_in=chunk
+        )
+        grouped = {n: [rel for rel in rows if rel.to_entity == n] for n in chunk}
+        uncertain = []
+        for n in chunk:
+            if len(out[n]) + extra(n, grouped[n]) >= HUB_DEGREE:
+                found.add(n)
+            elif len(rows) == HUB_DEGREE:
+                uncertain.append(n)
+        for wave in _waves(uncertain):
+            probed = await asyncio.gather(
+                *(
+                    _ops.list_relations(
+                        graph.store,
+                        ns,
+                        from_entity=None,
+                        type=None,
+                        to_entity=n,
+                        skip=0,
+                        limit=_incoming_limit(out[n], n),
+                    )
+                    for n in wave
+                )
+            )
+            for n, inc in zip(wave, probed, strict=False):
+                if len(out[n]) + extra(n, inc) >= HUB_DEGREE:
+                    found.add(n)
+    return found
+
+
+async def _probe_hubs_as_of(graph: SelfGraph, ns: str, nodes: list[str], as_of: AsOf) -> set[str]:
+    """Probe the nodes under the hub bar, each in bounded pages of versions valid at as_of.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param nodes (list[str]): the entity ids to probe.
+    @param as_of (AsOf): the time the counted versions must be valid at.
+    @return (set[str]): the nodes with at least HUB_DEGREE incident relations valid at as_of.
+    """
+    found: set[str] = set()
+    for wave in _waves(nodes):
+        flags = await asyncio.gather(*(_degree_as_of(graph, ns, n, as_of) for n in wave))
+        found.update(n for n, hit in zip(wave, flags, strict=False) if hit)
+    return found
+
+
+async def _degree_as_of(graph: SelfGraph, ns: str, node: str, as_of: AsOf) -> bool:
+    """Stream one boundary node's incident relation versions in bounded pages until HUB_DEGREE distinct ids.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param node (str): the entity id to probe.
+    @param as_of (AsOf): the time the counted versions must be valid at.
+    @return (bool): True when the node reaches HUB_DEGREE distinct incident relation ids at as_of.
+    """
+    seen: set[str] = set()
+    for side in ("from_id", "to_id"):
+        skip = 0
+        carry: list[dict] = []
+        while True:
+            if side == "from_id":
+                raw = await graph.store.match_edges(
+                    ns,
+                    from_label=L_ENTITY,
+                    to_label=L_ENTITY,
+                    from_id=node,
+                    order_by="id",
+                    skip=skip,
+                    limit=HUB_DEGREE,
+                )
+            else:
+                raw = await graph.store.match_edges(
+                    ns,
+                    from_label=L_ENTITY,
+                    to_label=L_ENTITY,
+                    to_id=node,
+                    order_by="id",
+                    skip=skip,
+                    limit=HUB_DEGREE,
+                )
+            skip += len(raw)
+            rows = carry + raw
+            carry = []
+            if len(raw) == HUB_DEGREE and rows:
+                last = rows[-1]["props"]["id"]
+                cut = len(rows)
+                while cut > 0 and rows[cut - 1]["props"]["id"] == last:
+                    cut -= 1
+                carry = rows[cut:]
+                rows = rows[:cut]
+            if not await _count_as_of(graph, ns, side, rows, as_of, seen):
+                return True
+            if len(raw) < HUB_DEGREE:
+                break
+    return len(seen) >= HUB_DEGREE
+
+
+async def _count_as_of(graph: SelfGraph, ns: str, side: str, rows: list[dict], as_of: AsOf, seen: set[str]) -> bool:
+    """Add one page's relation ids valid at as_of and alive to a degree set, short of HUB_DEGREE.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param side (str): "from_id" or "to_id", the end the node is on.
+    @param rows (list[dict]): the completed edge version rows of one page.
+    @param as_of (AsOf): the time the counted versions must be valid at.
+    @param seen (set[str]): the distinct relation ids counted so far.
+    @return (bool): False when seen reached HUB_DEGREE ids, True to keep reading.
+    """
+    completed = [e for e in rows if _ops._is_relation_type(e["type"])]
+    picked = _ops._pick_as_of(completed, _ops._relation_of, as_of)
+    if _ops.explicit(as_of) is None:
+        for rel in picked:
+            seen.add(rel.id)
+        return len(seen) < HUB_DEGREE
+    others = [r.to_entity if side == "from_id" else r.from_entity for r in picked]
+    alive = set(await _ops._nodes_by_id(graph.store, ns, L_ENTITY, list(dict.fromkeys(others)))) if others else set()
+    for rel, other in zip(picked, others, strict=False):
+        if other in alive:
+            seen.add(rel.id)
+    return len(seen) < HUB_DEGREE
 
 
 async def _prefetch(
@@ -2909,7 +3200,9 @@ async def check_answerable(
     if seeded:
         found, _, _ = await _seed(graph, ns, " ".join([question, *(terms or [])]), _MAX_POOL, "bm25", None, None)
         seed_ids = [e.id for e, _ in found]
-        dist, relations, _ = await _traverse(graph, ns, seed_ids, "bfs", depth, _MAX_POOL, _MAX_POOL, as_of)
+        dist, relations, _ = await _traverse(
+            graph, ns, seed_ids, "bfs", depth, _MAX_POOL, _MAX_POOL, as_of, detect_hubs=False
+        )
         known = {e.id: e for e, _ in found}
         await _load(graph, ns, known, dist)
         entities = [known[eid] for eid in dist if eid in known]
