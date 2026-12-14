@@ -287,6 +287,8 @@ TABLES = [
             {"name": "slots", "type": "int4range"},
             {"name": "tags", "type": "integer[]"},
             {"name": "untyped"},
+            {"name": "state", "type": "enum('created','updated')"},
+            {"name": "shape", "type": "set('point','int')"},
         ],
     },
     {"name": "sales.invoices", "columns": [{"name": "invoice_date", "type": "date"}, {"name": "id", "type": "uuid"}]},
