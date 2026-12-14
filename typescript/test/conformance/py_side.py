@@ -4642,6 +4642,7 @@ async def markdown_chunking(graph):
                     "# List\n" + "- item with detail\n" * 200,
                     "# Table\n" + ("| A | B |\n| --- | --- |\n" + "| row | value |\n" * 10 + "\n") * 4,
                     "| Region | FY2024 | FY2023 |\n|---|---|---|\n" + "| Aurora | 917 | 608 |\n" * 24,
+                    "# Setup\n```npm install``` installs it.\n- ```a`\n# Pricing\nbody",
                 ]
             ],
             "arabic_list": [
