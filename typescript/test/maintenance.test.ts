@@ -352,38 +352,25 @@ function suite(spec: StoreSpec) {
           return [p.id, p.revision, p.is_current] as const;
         })
         .sort((a, b) => (a[0] === b[0] ? a[1] - b[1] : a[0] < b[0] ? -1 : 1));
-    const cutoff = later(0.0005);
     const clean = await build();
     const current = (await history(clean)).filter((e) => e[2]);
     const writes = await countStoreWrites(clean, null, async () => {
-      await clean.maintenance.prune({ retired_before: cutoff, dry_run: false });
+      await clean.maintenance.prune({ retired_before: later(0.0005), dry_run: false });
     });
     const whole = await history(clean);
     expect(whole).toEqual(current);
     for (let cut = 0; cut < writes.length; cut++) {
       const g = await build();
-      if (spec.name !== "hydradb") {
-        await countStoreWrites(g, cut, async () => {
-          await expect(g.maintenance.prune({ retired_before: cutoff, dry_run: false })).rejects.toThrow(
-            "connection lost",
-          );
-        });
-      } else {
-        const made = await countStoreWrites(g, cut, async () => {
-          await g.maintenance.prune({ retired_before: cutoff, dry_run: false }).catch((exc: unknown) => {
-            expect((exc as Error).message).toContain("connection lost");
-          });
-        });
-        if (made.length <= cut) {
-          expect(await history(g), `uncut run ${cut}: ${writes[cut]}`).toEqual(whole);
-          continue;
-        }
-      }
+      await countStoreWrites(g, cut, async () => {
+        await expect(g.maintenance.prune({ retired_before: later(0.0005), dry_run: false })).rejects.toThrow(
+          "connection lost",
+        );
+      });
       expect(
         (await history(g)).filter((e) => e[2]),
         `cut at write ${cut}: ${writes[cut]}`,
       ).toEqual(current);
-      await g.maintenance.prune({ retired_before: cutoff, dry_run: false });
+      await g.maintenance.prune({ retired_before: later(0.0005), dry_run: false });
       expect(await history(g), `cut at write ${cut}: ${writes[cut]}`).toEqual(whole);
     }
   });
