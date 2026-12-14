@@ -125,6 +125,7 @@ from selfgraph.runtime import (
 )
 from selfgraph.schema import PropertySpec, require_schema_not_older, validate_against_schema
 from selfgraph.schema_codegen import check_generated_properties
+from selfgraph.stores.hydradb import _scoped_database
 from selfgraph.stores.kuzu import _check_kuzu_version, _kuzu_error
 from selfgraph.stores.pg_hydradb import PgHydraDBStore
 from selfgraph.terms import expand_tokens, schema_forms
@@ -462,6 +463,32 @@ FALKOR_CREDENTIAL_CASES = [
     ["h:6379", None],
     ["redis://u:bad%@h:1", "v:ok"],
 ]
+
+
+HYDRADB_SCOPE_CASES = [
+    ["tenant-a", None, None],
+    ["acme", "team-1", "hydradb"],
+    ["acme", "", None],
+    ["café/ü?", "日本", "default"],
+    ["", None, None],
+    ["a\x7fb", None, None],
+    ["a", "b\x00", None],
+    ["é" * 90, None, None],
+]
+
+
+def hydradb_scopes():
+    """Build HydraDB tenant scope database names from valid and refused tenant ids.
+
+    @return (list): each case's database name, or the error code, field, and message.
+    """
+    out = []
+    for tenant, sub_tenant, base in HYDRADB_SCOPE_CASES:
+        try:
+            out.append(_scoped_database(tenant, sub_tenant, base))
+        except ValidationError as exc:
+            out.append([exc.code, exc.field, str(exc)])
+    return out
 
 
 def falkor_credentials():
@@ -1299,6 +1326,7 @@ def schema_warnings():
         ],
         "datetime_errors": datetime_errors(),
         "falkor_credentials": falkor_credentials(),
+        "hydradb_scopes": hydradb_scopes(),
         "llm_prefix_errors": llm_prefix_errors(),
         "llm_config_errors": llm_config_errors(),
         "llm_endpoint_aliases": llm_endpoint_aliases(),

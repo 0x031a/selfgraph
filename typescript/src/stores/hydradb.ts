@@ -4,7 +4,15 @@ import { randomBytes } from "node:crypto";
 import { blake2b } from "@noble/hashes/blake2.js";
 import type { Driver, Session } from "neo4j-driver";
 
-import { errorMessage, OTHER_ENGINE_HINT, SelfGraphError, StoreError, TOKEN_HINT, TransientError } from "../errors.js";
+import {
+  errorMessage,
+  OTHER_ENGINE_HINT,
+  SelfGraphError,
+  StoreError,
+  TOKEN_HINT,
+  TransientError,
+  ValidationError,
+} from "../errors.js";
 import { comparePy, pyJsonDumps, pyRepr, pyStr, utf8 } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
 import { L_ENTITY, L_EVIDENCE, L_MERGE } from "../labels.js";
@@ -494,7 +502,48 @@ interface Lease {
   holder: string;
 }
 
-export type HydraDBStoreOptions = BoltStoreOptions;
+export type HydraDBStoreOptions = BoltStoreOptions & { tenant?: string | null; sub_tenant?: string | null };
+
+const MAX_DATABASE_BYTES = 255;
+
+/**
+ * Encode one tenant id as HydraDB spells it in a scoped database name.
+ *
+ * @param value (string): the tenant or sub-tenant id.
+ * @param field (string): the option that holds it, named in the error.
+ * @return (string): the id as URL-safe base64 without padding.
+ */
+function scopeSegment(value: string, field: string): string {
+  const control = (ch: string): boolean => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+  };
+  if (!value || [...value].some(control)) {
+    throw new ValidationError(`HydraDB ${field} must be a nonempty string with no control characters`, { field });
+  }
+  return Buffer.from(value, "utf8").toString("base64url");
+}
+
+/**
+ * Build the Bolt database name of a HydraDB tenant scope, `{base}.scope1.{tenant}.{sub_tenant}`.
+ *
+ * @param tenant (string): the tenant id.
+ * @param sub_tenant (string | null): the sub-tenant id; null or empty for none.
+ * @param base (string | null): the base database; null for "default".
+ * @return (string): the scoped database name.
+ */
+export function scopedDatabase(tenant: string, sub_tenant?: string | null, base?: string | null): string {
+  const sub = sub_tenant ? scopeSegment(sub_tenant, "sub_tenant") : "_";
+  const name = `${base || "default"}.scope1.${scopeSegment(tenant, "tenant")}.${sub}`;
+  const size = utf8(name).length;
+  if (size > MAX_DATABASE_BYTES) {
+    throw new ValidationError(
+      `HydraDB scoped database name is ${size} bytes, over the ${MAX_DATABASE_BYTES}-byte limit; use a shorter tenant or sub_tenant`,
+      { field: "tenant" },
+    );
+  }
+  return name;
+}
 
 /**
  * Whether a match_edges list filter can match nothing, so the call skips its query.
@@ -532,14 +581,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    * A store for HydraDB over Bolt, using integer surrogate keys and auto-commit writes.
    *
    * @param uri (string): the Bolt URI of the server.
-   * @param options (HydraDBStoreOptions): auth as [user, token] or a driver token, the database (default "default"), and driver config.
+   * @param options (HydraDBStoreOptions): auth as [user, token] or a driver token, the database (default "default"), a tenant and sub_tenant that scope it, and driver config.
    */
   constructor(uri: string, options: HydraDBStoreOptions = {}) {
     super();
-    const { auth, database, ...config } = options;
+    const { auth, database, tenant, sub_tenant, ...config } = options;
+    if (sub_tenant && !tenant) throw new ValidationError("HydraDB sub_tenant needs a tenant", { field: "sub_tenant" });
+    this.database = tenant != null ? scopedDatabase(tenant, sub_tenant, database) : database || "default";
     this.driver = hiddenDriver(this, uri, auth, config);
     this.uri = new SecretStr(uri);
-    this.database = database || "default";
     this.hasAuth = Boolean(auth);
   }
 
