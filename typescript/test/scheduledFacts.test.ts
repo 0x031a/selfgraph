@@ -42,7 +42,7 @@ function suite(spec: StoreSpec) {
     expect(await g.preferences.get(avoid)).toBeNull();
   });
 
-  it("reads no scheduled versions on a repeated default read, however many facts are scheduled", async () => {
+  it("reads no scheduled versions on a repeated default read and returns copies of the kept ones", async () => {
     const g = open();
     await g.insert.facts(ANN_AT_ACME);
     for (const n of [5, 40]) {
@@ -68,15 +68,12 @@ function suite(spec: StoreSpec) {
       spy.mockRestore();
       expect([listed.items.map((r) => r.to_entity), read]).toEqual([["company:acme"], 0]);
     }
-  });
-
-  it("does not let an edit to a record a default read returned change the next read", async () => {
-    const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
-    await scheduled(g, ahead());
-    const first = (await g.relations.list({ from_entity: "person:ann" })).items[0]!;
+    const g2 = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+    await scheduled(g2, ahead());
+    const first = (await g2.relations.list({ from_entity: "person:ann" })).items[0]!;
     first.properties.note = "edited";
     first.to_entity = "company:edited";
-    const again = (await g.relations.list({ from_entity: "person:ann" })).items[0]!;
+    const again = (await g2.relations.list({ from_entity: "person:ann" })).items[0]!;
     expect([again.to_entity, again.properties.note]).toEqual(["company:acme", undefined]);
   });
 

@@ -40,7 +40,7 @@ def test_default_reads_match_as_of_now_before_and_after_a_scheduled_relation_tak
     assert found == reads(g, later)[2]
 
 
-def test_a_repeated_default_read_reads_no_scheduled_versions_however_many_facts_are_scheduled(monkeypatch):
+def test_a_repeated_default_read_reads_no_scheduled_versions_and_returns_copies_of_the_kept_ones(monkeypatch):
     g = fresh_graph("schedfact")
     people = [
         {"id": "person:ann", "type": "Person", "name": "Ann"},
@@ -67,9 +67,6 @@ def test_a_repeated_default_read_reads_no_scheduled_versions_however_many_facts_
         listed = [r.to_entity for r in run(g.relations.list(from_entity="person:ann")).items]
         monkeypatch.setattr(g.store, "edge_versions", real)
         assert (listed, read) == (["company:acme"], [])
-
-
-def test_editing_a_record_a_default_read_returned_does_not_change_the_next_read():
     g = scheduled()
     first = run(g.relations.list(from_entity="person:ann")).items[0]
     first.properties["note"] = "edited"
