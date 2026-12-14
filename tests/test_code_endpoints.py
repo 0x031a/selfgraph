@@ -96,6 +96,23 @@ def test_route_evidence_quotes_the_registration_line_and_slices_back_out_of_the_
     assert exposes["properties"] == {"lines": [4]}
 
 
+def test_express_routes_accept_static_template_paths_only():
+    text = (
+        'import express, { Router } from "express";\n'
+        "const api = Router();\n"
+        "app.get(`/tpl`, show);\n"
+        "api.post(`/items/:id`, save);\n"
+        "router.get(`/users/${id}`, show);\n"
+        'app.get("/plain", show);\n'
+    )
+    model = parse_file(SourceFile(0, "r.ts", "r.ts", "typescript", text))
+    assert [(r.method, r.path, r.handler) for r in model.routes] == [
+        ("GET", "/tpl", "show"),
+        ("POST", "/items/{id}", "save"),
+        ("GET", "/plain", "show"),
+    ]
+
+
 def test_express_routes_register_on_any_receiver_the_file_binds_to_an_app_or_router():
     text = (
         'import express, { Router } from "express";\n'
