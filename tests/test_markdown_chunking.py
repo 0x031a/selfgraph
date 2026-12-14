@@ -45,6 +45,18 @@ def test_chunk_markdown_splits_on_headings_outside_fences_and_keeps_each_section
         chunk_markdown("", max_tokens=0)
 
 
+def test_markdown_backtick_fence_line_with_a_later_backtick_is_text():
+    cases = [
+        ("```npm install``` installs it.", ["Setup", "Pricing"]),
+        ("  ````a``b````", ["Setup", "Pricing"]),
+        ("``` a`", ["Setup", "Pricing"]),
+        ("```sh title", ["Setup"]),
+        ("~~~ a`b", ["Setup"]),
+    ]
+    text = "# Setup\nRun this:\n{}\n\n# Pricing\nThe plan costs $5.\n"
+    assert [(line, [c.section for c in chunk_markdown(text.format(line))]) for line, _ in cases] == cases
+
+
 def test_markdown_chunking_stores_sections_and_shows_them_above_passages():
     g = fresh_graph("md")
     plain = run(g.insert.text(DOC, source_id="plain"))
