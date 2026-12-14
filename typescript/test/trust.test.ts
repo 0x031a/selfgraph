@@ -940,6 +940,50 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("does not read every entity to build cypher notes", async () => {
+    const g = await employment();
+    if (!("catalog" in g.store)) return;
+    await g.insert.facts({
+      entities: Array.from({ length: 200 }, (_, i) => ({ type: "Person", name: `filler${i}` })),
+      relations: [worksAt("person:ann", "company:acme")],
+    });
+    const counted = { rows: 0 };
+    const mutable = g.store as unknown as Record<string, unknown>;
+    for (const name of ["matchNodes", "matchEdges"]) {
+      const original = mutable[name] as ((...args: never[]) => Promise<unknown[]>) | undefined;
+      if (!original) continue;
+      mutable[name] = async (...args: never[]) => {
+        const rows = await original(...args);
+        counted.rows += rows.length;
+        return rows;
+      };
+    }
+    for (const name of ["iterNodes", "iterEdges"]) {
+      const original = mutable[name] as ((...args: never[]) => AsyncIterable<unknown[]>) | undefined;
+      if (!original) continue;
+      mutable[name] = async function* (...args: never[]) {
+        for await (const rows of original(...args)) {
+          counted.rows += rows.length;
+          yield rows;
+        }
+      };
+    }
+    const query = "MATCH (p:Persn {name: 'ann'})-[:WORKZ_AT]->(c) RETURN p";
+    let notes: string[];
+    try {
+      notes = (await checkedCypher(g, query)).warnings;
+    } catch (exc) {
+      if (!(exc instanceof StoreError)) throw exc;
+      notes = [exc.message];
+    }
+    const text = notes.join(" ");
+    expect(text).toContain("label 'Persn' is not stored");
+    expect(text).toContain("stored: Company, Person");
+    expect(text).toContain("relationship type 'WORKZ_AT' is not stored");
+    expect(text).toContain("is named 'ann', but one is named 'Ann'");
+    expect(counted.rows).toBeLessThan(50);
+  });
+
   it("reads the strings an etype filter compares", () => {
     const query =
       "MATCH (a)-[r:R {etype: 'A'}]->(b), (b)-[s:R]->(c) WHERE s.etype = \"B\" AND r.etype in ['C', \"D\", 'G]H'] " +

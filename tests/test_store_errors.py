@@ -26,7 +26,8 @@ def test_malformed_stored_document_is_coded(doc, edge):
     if doc == "missing_fields":
         doc = json.dumps({"id": id, "ns": g.namespace})
     run(g.run_cypher(query, {"ns": g.namespace, "id": id, "doc": doc}))
-    reads.append(lambda: checked_cypher(g, "MATCH (n:N) WHERE false RETURN n", None))
+    if getattr(g.store, "catalog", None) is None:
+        reads.append(lambda: checked_cypher(g, "MATCH (n:N) WHERE false RETURN n", None))
     for read in reads:
         with pytest.raises(StoreError) as raised:
             run(read())

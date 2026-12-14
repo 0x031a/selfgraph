@@ -96,6 +96,7 @@ from .models import (
 )
 from .protocols import GraphStore
 from .resolution import require_resolver
+from .retrieval import _fold
 from .schema import Schema, as_schema, require_contradiction_mode, require_schema_mode
 from .stores._cypher import parse_auth
 from .tiers import PRESETS, clamp, require_level
@@ -406,6 +407,21 @@ def _squash(text: str) -> str:
     return casefold(" ".join(text.split()))
 
 
+async def _candidate_names(store: Any, ns: str, literals: list[str]) -> set[str]:
+    """Read only the entity names a name literal could squash-match, through the match-key index.
+
+    @param store (Any): the graph store.
+    @param ns (str): namespace.
+    @param literals (list[str]): the name literals a query compares against.
+    @return (set[str]): the candidate entity names.
+    """
+    lookup = getattr(store, "entities_matching", None)
+    if lookup is None:
+        return {e.name for e in await scan_entities(store, ns)}
+    keys = sorted({f"form:{_fold(' '.join(literal.split()))}" for literal in literals})
+    return {row["name"] for row in await lookup(ns, keys) if row.get("name") is not None}
+
+
 async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
     """Explain likely mistakes in a Cypher query that found nothing; see checked_cypher.
 
@@ -419,18 +435,25 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
     if not (labels or types or literals or etypes):
         return []
     ns = graph.namespace
-    entities = await scan_entities(graph.store, ns)
-    relations = await scan_relations(graph.store, ns, await read_at(graph.store, ns))
+    at = await read_at(graph.store, ns)
+    catalog = getattr(graph.store, "catalog", None)
+    entities = None
+    if catalog is not None and at is None:
+        found_types, found_relations = await catalog(ns)
+        entity_types, stored_types = sorted(found_types), sorted(found_relations)
+    else:
+        entities = await scan_entities(graph.store, ns)
+        relations = await scan_relations(graph.store, ns, at)
+        entity_types = sorted({e.type for e in entities})
+        stored_types = sorted({r.type for r in relations})
     advice = f"match [r:{edge}] and filter on r.etype"
     physical = {*LABELS, *EDGE_TYPES, *PREFERENCE_EDGE_TYPES, *getattr(graph.store, "query_labels", ())}
     type_match = getattr(graph.store, "type_match", None) or ""
     type_label = getattr(graph.store, "type_label", None)
-    entity_types = sorted({e.type for e in entities})
     unlabeled = {
         t for t in entity_types if type_match and t not in physical and not (type_label and type_label.fullmatch(t))
     }
     notes = []
-    stored_types = sorted({r.type for r in relations})
     for kind, used, stored in (
         ("label", labels, entity_types),
         ("relationship type", types, stored_types),
@@ -453,7 +476,7 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
     for name in etypes:
         if name not in physical and name not in stored_types and name not in types:
             notes.append(f"relationship type {name!r} is not stored in namespace {ns!r}; stored: {listed}")
-    names = {e.name for e in entities}
+    names = {e.name for e in entities} if entities is not None else await _candidate_names(graph.store, ns, literals)
     squashed: dict[str, str] = {}
     for name in sorted(names):
         squashed.setdefault(_squash(name), name)
@@ -472,8 +495,9 @@ async def checked_cypher(graph: SelfGraph, query: str, params: Mapping[str, Any]
     case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to
     match that type and filter on r.etype, and on a store that keeps an entity type out of labels, such as Kuzu, a
     note says how to match that type. A note also names each r.etype value in a filter that the namespace never
-    stored. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read
-    every entity and relation, so they run only then.
+    stored. Notes go in the result's warnings, or are appended to the StoreError of a failed query. On a store with
+    a catalog read the type sets come from it, and name literals are looked up through the match-key index, so the
+    checks stay cheap on a large graph.
 
     @param graph (SelfGraph): the open graph.
     @param query (str): the Cypher query.

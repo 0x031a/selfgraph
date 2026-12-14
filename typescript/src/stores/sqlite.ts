@@ -719,6 +719,26 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     return rows.map((row) => [String(row.fl), String(row.tl), Number(row.active) === 1, Number(row.n)]);
   }
 
+  /**
+   * Read the distinct entity types and current relation types of a namespace, in the database.
+   *
+   * @param ns (string): namespace.
+   * @return ([string[], string[]]): the entity types, and the current relation types between entities.
+   */
+  async catalog(ns: string): Promise<[string[], string[]]> {
+    const entities = await this.read(
+      "SELECT DISTINCT json_extract(doc, '$.type') AS t FROM nodes WHERE ns = ? AND label = ?",
+      [ns, L_ENTITY],
+    );
+    const relations = await this.read(
+      `SELECT DISTINCT r.etype AS t FROM ${JOIN} WHERE r.ns = ? AND a.label = ? AND b.label = ? AND r.is_current = 1`,
+      [ns, L_ENTITY, L_ENTITY],
+    );
+    const values = (rows: Array<Record<string, unknown>>) =>
+      rows.flatMap((r) => (typeof r.t === "string" ? [r.t] : []));
+    return [values(entities), values(relations)];
+  }
+
   async countNodesByNs(label: string): Promise<Map<string, number>> {
     const rows = await this.read("SELECT ns, count(*) AS n FROM nodes WHERE label = ? GROUP BY ns", [label]);
     return new Map(rows.map((r) => [r.ns as string, Number(r.n)]));

@@ -1243,6 +1243,30 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     return res.rows.map((row) => [String(row.fl), String(row.tl), row.active === true, Number(row.n)]);
   }
 
+  /**
+   * Read the distinct entity types and current relation types of a namespace, in the database.
+   *
+   * @param ns (string): namespace.
+   * @return ([string[], string[]]): the entity types, and the current relation types between entities.
+   */
+  async catalog(ns: string): Promise<[string[], string[]]> {
+    const entities = await this._run(
+      "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label RETURN DISTINCT json_extract(n.doc, 'type') AS t",
+      { ns, label: L_ENTITY },
+    );
+    const relations = await this._run(
+      "MATCH (a:N)-[r:R]->(b:N) WHERE a.ns = $ns AND b.ns = $ns AND a.label = $label AND b.label = $label " +
+        "AND r.is_current = true RETURN DISTINCT r.etype AS t",
+      { ns, label: L_ENTITY },
+    );
+    const types = entities.rows.flatMap((row) => {
+      const value = row.t;
+      if (typeof value !== "string") return [];
+      return [value.startsWith('"') ? value.slice(1, -1) : value];
+    });
+    return [types, relations.rows.flatMap((row) => (typeof row.t === "string" ? [row.t] : []))];
+  }
+
   async countNodesByNs(label: string): Promise<Map<string, number>> {
     const res = await this._run("MATCH (n:N) WHERE n.label = $label RETURN n.ns AS ns, count(*) AS n", { label });
     return countsByNs(res.rows);

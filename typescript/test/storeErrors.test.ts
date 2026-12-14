@@ -25,7 +25,7 @@ await forEachStore("store errors", (spec) => {
         const reads = edge
           ? [() => g.relations.get(id), () => g.relations.list(), () => g.relations.versions(id)]
           : [() => g.entities.get(id), () => g.entities.list()];
-        reads.push(() => checkedCypher(g, "MATCH (n:N) WHERE false RETURN n") as never);
+        if (!("catalog" in g.store)) reads.push(() => checkedCypher(g, "MATCH (n:N) WHERE false RETURN n") as never);
         for (const read of reads) {
           await expect(read()).rejects.toBeInstanceOf(StoreError);
           await expect(read()).rejects.toMatchObject({

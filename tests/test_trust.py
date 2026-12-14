@@ -682,6 +682,46 @@ def test_checked_cypher_explains_an_empty_or_failed_query():
         assert found.rows and found.warnings == []
 
 
+def test_checked_cypher_notes_do_not_read_every_entity():
+    g = employment_graph("notes-rows")
+    if getattr(g.store, "catalog", None) is None:
+        pytest.skip("the store has no catalog read")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": f"filler{i}"} for i in range(200)]}))
+    run(g.insert.facts({"relations": [works_at("acme")]}))
+    counted = {"rows": 0}
+    store = g.store
+    for name in ("match_nodes", "match_edges"):
+        original = getattr(store, name)
+
+        async def counting(*args, _original=original, **kwargs):
+            rows = await _original(*args, **kwargs)
+            counted["rows"] += len(rows)
+            return rows
+
+        setattr(store, name, counting)
+    for name in ("iter_nodes", "iter_edges"):
+        stream = getattr(store, name, None)
+        if stream is None:
+            continue
+
+        async def counting_stream(*args, _stream=stream, **kwargs):
+            async for rows in _stream(*args, **kwargs):
+                counted["rows"] += len(rows)
+                yield rows
+
+        setattr(store, name, counting_stream)
+    query = "MATCH (p:Persn {name: 'ann'})-[:WORKZ_AT]->(c) RETURN p"
+    try:
+        notes = run(checked_cypher(g, query, None)).warnings
+    except StoreError as exc:
+        notes = [str(exc)]
+    text = " ".join(notes)
+    assert "label 'Persn' is not stored" in text and "stored: Company, Person" in text
+    assert "relationship type 'WORKZ_AT' is not stored" in text
+    assert "is named 'ann', but one is named 'Ann'" in text
+    assert counted["rows"] < 50
+
+
 def test_checked_cypher_points_a_typed_edge_at_the_store_relation_edge():
     edge = "R" if KUZU else "RELATES" if HYDRADB else None
     if edge is None:

@@ -1208,6 +1208,30 @@ class KuzuStore(AutoCommitStore):
         )
         return {(r["fl"], r["tl"], r["active"] is True): r["n"] for r in res.rows}
 
+    async def catalog(self, ns: str) -> tuple[list[str], list[str]]:
+        """Read the distinct entity types and current relation types of a namespace, in the database.
+
+        @param ns (str): namespace.
+        @return (tuple[list[str], list[str]]): the entity types, and the current relation types between entities.
+        """
+        entities = await self._run(
+            "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label RETURN DISTINCT json_extract(n.doc, 'type') AS t",
+            {"ns": ns, "label": L_ENTITY},
+        )
+        relations = await self._run(
+            "MATCH (a:N)-[r:R]->(b:N) WHERE a.ns = $ns AND b.ns = $ns AND a.label = $label AND b.label = $label "
+            "AND r.is_current = true RETURN DISTINCT r.etype AS t",
+            {"ns": ns, "label": L_ENTITY},
+        )
+        types: list[str] = []
+        for row in entities.rows:
+            value = row["t"]
+            if isinstance(value, str) and value.startswith('"'):
+                value = json.loads(value)
+            if value is not None:
+                types.append(value)
+        return types, [r["t"] for r in relations.rows if r["t"] is not None]
+
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace.
 

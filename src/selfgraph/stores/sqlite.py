@@ -746,6 +746,26 @@ class SQLiteStore(AutoCommitStore):
         )
         return {(r["fl"], r["tl"], bool(r["active"])): r["n"] for r in rows}
 
+    async def catalog(self, ns: str) -> tuple[list[str], list[str]]:
+        """Read the distinct entity types and current relation types of a namespace, in the database.
+
+        @param ns (str): namespace.
+        @return (tuple[list[str], list[str]]): the entity types, and the current relation types between entities.
+        """
+        entities = await self._rows(
+            "SELECT DISTINCT json_extract(doc, '$.type') AS t FROM nodes WHERE ns = ? AND label = ?",
+            (ns, L_ENTITY),
+        )
+        relations = await self._rows(
+            f"SELECT DISTINCT r.etype AS t FROM {_JOIN} WHERE r.ns = ? AND a.label = ? AND b.label = ? "
+            "AND r.is_current = 1",
+            (ns, L_ENTITY, L_ENTITY),
+        )
+        return (
+            [r["t"] for r in entities if r["t"] is not None],
+            [r["t"] for r in relations if r["t"] is not None],
+        )
+
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace.
 
