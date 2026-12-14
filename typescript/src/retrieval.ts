@@ -12,7 +12,7 @@ import { loads } from "./internal/json.js";
 import { MARK_CLASS } from "./internal/marks.js";
 import { comparePy, cpLen, NON_ASCII, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, fromIso } from "./internal/time.js";
-import { WORD_CLASS } from "./internal/unicode.js";
+import { DECIMAL_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import {
   L_CHUNK,
   L_ENTITY,
@@ -3650,7 +3650,8 @@ function termParts(term: string, explicit: boolean): [string[], boolean, string]
 function namesMatch(entity: Entity, words: string[], exact: boolean, folded: string): boolean {
   const names = [entity.name, ...entity.aliases];
   if (exact) return names.some((n) => pyStrip(plain(n)) === folded);
-  return words.length > 0 && names.some((n) => covers(words, n, false));
+  const groups = digitGroups(folded);
+  return words.length > 0 && names.some((n) => covers(words, n, false, groups));
 }
 
 /**
@@ -3730,18 +3731,46 @@ function dateWords(question: string): Set<string> {
   return new Set(words.filter((_, i) => dated[i]));
 }
 
+const DIGIT_GROUP = new RegExp(`[${DECIMAL_CLASS}]+(?:[-/:][${DECIMAL_CLASS}]+)+`, "gu");
+const DIGIT_PART = new RegExp(`[${DECIMAL_CLASS}]+|[-/:]`, "gu");
+
+/**
+ * Find the digit groups joined by -, / or : in folded text, such as a date, a time, or a phone number.
+ *
+ * @param text (string): the folded text.
+ * @param parts (boolean): also list every shorter stretch of a group, so 10:30 is found inside 10:30-11:30.
+ * @return (string[]): the groups as written, in order.
+ */
+export function digitGroups(text: string, parts = false): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(DIGIT_GROUP)) {
+    if (!parts) {
+      out.push(m[0]);
+      continue;
+    }
+    const pieces = m[0].match(DIGIT_PART)!;
+    const count = Math.floor(pieces.length / 2) + 1;
+    for (let i = 0; i < count - 1; i++) {
+      for (let j = i + 1; j < count; j++) out.push(pieces.slice(2 * i, 2 * j + 1).join(""));
+    }
+  }
+  return out;
+}
+
 /**
  * Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long enough and substring is set, as a substring.
  *
  * @param words (string[]): the term's content tokens.
  * @param text (string): the name, type, or key to match.
  * @param substring (boolean): also accept a token found inside a longer word.
+ * @param groups (string[]): the term's digit groups, each of which the text must also hold as written.
  * @return (boolean): true when the text covers the term.
  */
-function covers(words: string[], text: string, substring = true): boolean {
+function covers(words: string[], text: string, substring = true, groups: string[] = []): boolean {
   const folded = plain(text);
   const stems = new Set(plainRuns(fold(text)).map(stem));
-  return words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0));
+  const held = new Set(digitGroups(folded, true));
+  return groups.every((g) => held.has(g)) && words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0));
 }
 
 /** Split text into its accent-free words in order, each without a plain plural ending, stopwords kept. */
@@ -3894,6 +3923,7 @@ export function answerability(
   const quoted: Array<Set<string>> = [];
   for (const term of asked) {
     const [words, exact, entityIds] = matches.get(term)!;
+    const groups = digitGroups(plain(term));
     let matched = entityIds;
     let status: TermCoverage["status"] = matched.length ? "entity" : "missing";
     let certified = false;
@@ -3906,8 +3936,8 @@ export function answerability(
         kind === "passage"
           ? holds(need, said.get(form)!, form)
           : kind !== "type" || typeNames.has(form)
-            ? covers(words, form) && (kind !== "relation" || says(form, phrases, heard))
-            : covers(words, form, false) && spells(form, stems, tokens);
+            ? covers(words, form, true, groups) && (kind !== "relation" || says(form, phrases, heard))
+            : covers(words, form, false, groups) && spells(form, stems, tokens);
       for (const [kind, named] of kinds) {
         const covered = words.length ? [...named.keys()].filter((form) => names(kind, form)) : [];
         const hits = covered.flatMap((form) => named.get(form)!);

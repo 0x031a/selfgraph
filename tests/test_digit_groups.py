@@ -1,0 +1,51 @@
+import pytest
+from helpers import utc
+
+from selfgraph import check_citations
+from selfgraph.models import Entity
+from selfgraph.retrieval import answerability
+
+SEPARATE = [
+    ("The deal closed on 2021-03-05 [1].", "The deal closed on 2021-05-03."),
+    ("The deal closed on 3/5/2021 [1].", "The deal closed on 5/3/2021."),
+    ("Call 555-1234 [1].", "Call 1234-555."),
+    ("The meeting starts at 10:30 [1].", "The meeting starts at 30:10."),
+    ("The deal closed on 2021-03-05 [1].", "The deal closed on 2021/03/05."),
+]
+MERGE = [
+    ("The deal closed on 2021-03-05 [1].", "The deal closed on 2021-03-05."),
+    ("Call 555-1234 [1].", "Call 555-1234 after noon."),
+    ("The meeting starts at 10:30 [1].", "The meeting starts at 10:30-11:30 on Friday."),
+    ("The deal closed on 2021-03-05 [1].", "The deal closed on 2021-03-05-14."),
+]
+
+
+@pytest.mark.parametrize(("answer", "record"), SEPARATE)
+def test_1528_check_citations_rejects_digit_groups_in_another_order_or_separator(answer, record):
+    report = check_citations(answer, [{"n": 1, "text": record}])
+    assert report.ok is False and len(report.unsupported) == 1
+
+
+def test_1528_check_citations_accepts_the_same_digit_groups():
+    verdicts = [check_citations(answer, [{"n": 1, "text": record}]).ok for answer, record in MERGE]
+    assert verdicts == [True] * len(MERGE)
+    assert [check_citations(a, [{"n": 1, "text": r}]).ok for a, r in SEPARATE] == [False] * len(SEPARATE)
+
+
+def _entity(eid, name):
+    return Entity(id=eid, type="Event", name=name, properties={}, created_at=utc(2026), updated_at=utc(2026))
+
+
+def test_1528_check_answerable_keeps_a_digit_group_in_order():
+    rows = [
+        ("Closing 2021-05-03", "2021-03-05", "missing"),
+        ("Closing 2021-05-03", "2021-05-03", "entity"),
+        ("Hearing 10:30-11:30", "30:10", "missing"),
+        ("Hearing 10:30-11:30", "10:30", "entity"),
+        ("Call 1234-555", "555-1234", "missing"),
+    ]
+    statuses = [
+        answerability("when", [term], [_entity("event:one", name)], [], [], None, 3).terms[0].status
+        for name, term, _ in rows
+    ]
+    assert statuses == [status for _, _, status in rows]

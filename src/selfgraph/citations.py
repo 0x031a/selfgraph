@@ -10,7 +10,7 @@ from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern
 from .errors import ValidationError
 from .ids import _word_runs, normalize_text, type_name
 from .models import CitationReport, ContextEvidence, RetrievalResult, UnsupportedSentence
-from .retrieval import _CLITIC, _FILLER, _IRREGULAR, _STOPWORDS, _fold
+from .retrieval import _CLITIC, _FILLER, _IRREGULAR, _STOPWORDS, _digit_groups, _fold
 from .terms import stem
 
 __all__ = ["CitationEvidence", "check_citations"]
@@ -95,12 +95,15 @@ def _terms(sentence: str) -> list[str]:
     """The words of a sentence a citation must support: every word that is not a common word, and every number.
 
     @param sentence (str): the sentence, markers included.
-    @return (list[str]): the distinct terms as written, in order.
+    @return (list[str]): the distinct terms as written, in order, then each digit group such as a date or a time.
     """
     found: dict[str, None] = {}
-    for word in _word_runs(_ENDING.sub("", _SPLIT.sub(" ", normalize_text(_MARKERS.sub(" ", sentence))))):
+    text = normalize_text(_MARKERS.sub(" ", sentence))
+    for word in _word_runs(_ENDING.sub("", _SPLIT.sub(" ", text))):
         if _DIGIT.search(word) or _fold(word) not in _COMMON:
             found.setdefault(word, None)
+    for group in _digit_groups(text):
+        found.setdefault(group, None)
     return list(found)
 
 
@@ -136,7 +139,16 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
         if all(n not in texts for n in cited):
             continue
         records = [
-            (texts[n][0], {stem(word) for word in _word_runs(_CLITIC.sub("", _fold(texts[n][1])))})
+            (
+                texts[n][0],
+                {
+                    stem(word)
+                    for word in (
+                        *_word_runs(_CLITIC.sub("", _fold(texts[n][1]))),
+                        *_digit_groups(_fold(texts[n][1]), True),
+                    )
+                },
+            )
             for n in cited
             if n in texts
         ]

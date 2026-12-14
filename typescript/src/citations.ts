@@ -3,7 +3,7 @@ import { normalizeText, wordRuns } from "./ids.js";
 import { PY_WS_CLASS, pyStrip } from "./internal/py.js";
 import { DECIMAL_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import type { CitationReport, RetrievalResult, UnsupportedSentence } from "./models.js";
-import { CLITIC, FILLER, fold, IRREGULAR, STOPWORDS } from "./retrieval.js";
+import { CLITIC, digitGroups, FILLER, fold, IRREGULAR, STOPWORDS } from "./retrieval.js";
 import { stem } from "./terms.js";
 import { typeName } from "./validate.js";
 
@@ -84,13 +84,15 @@ function sentences(answer: string): string[] {
  * The words of a sentence a citation must support: every word that is not a common word, and every number.
  *
  * @param sentence (string): the sentence, markers included.
- * @return (string[]): the distinct terms as written, in order.
+ * @return (string[]): the distinct terms as written, in order, then each digit group such as a date or a time.
  */
 function terms(sentence: string): string[] {
   const found = new Set<string>();
-  for (const word of wordRuns(normalizeText(sentence.replace(MARKERS, " ")).replace(SPLIT, " ").replace(ENDING, ""))) {
+  const text = normalizeText(sentence.replace(MARKERS, " "));
+  for (const word of wordRuns(text.replace(SPLIT, " ").replace(ENDING, ""))) {
     if (DIGIT.test(word) || !COMMON.has(fold(word))) found.add(word);
   }
+  for (const group of digitGroups(text)) found.add(group);
   return [...found];
 }
 
@@ -124,7 +126,14 @@ export function checkCitations(answer: string, evidence: RetrievalResult | unkno
     const records = cited.flatMap((n) => {
       const record = texts.get(n);
       return record
-        ? [{ entity: record[0], words: new Set(wordRuns(fold(record[1]).replace(CLITIC, "")).map(stem)) }]
+        ? [
+            {
+              entity: record[0],
+              words: new Set(
+                [...wordRuns(fold(record[1]).replace(CLITIC, "")), ...digitGroups(fold(record[1]), true)].map(stem),
+              ),
+            },
+          ]
         : [];
     });
     const keyed = terms(sentence).map((term) => ({ term, key: stem(fold(term)) }));

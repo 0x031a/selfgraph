@@ -32,7 +32,7 @@ from ._serde import (
     from_iso,
     preference_edge_type,
 )
-from ._unicode import WORD_CLASS, LazyPattern, casefold
+from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern, casefold
 from .errors import ValidationError
 from .extraction.chunking import count_tokens
 from .ids import _word_runs, content_hash, embedding_key, normalize_text, profile_id
@@ -156,6 +156,8 @@ _IRREGULAR = LazyPattern(rf"(?<![{WORD_CLASS}])(?:won|can)['’ʼ]t(?![{WORD_CLA
 _CLITIC = LazyPattern(
     rf"n(?<=[{WORD_CLASS}]n)['’ʼ]t(?![{WORD_CLASS}])|['’ʼ](?<=[{WORD_CLASS}]['’ʼ])(?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
 )
+_DIGIT_GROUP = LazyPattern(rf"[{DECIMAL_CLASS}]+(?:[-/:][{DECIMAL_CLASS}]+)+")
+_DIGIT_PART = LazyPattern(rf"[{DECIMAL_CLASS}]+|[-/:]")
 _ACCENT = re.compile("([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+")
 _CJK = (
     "\u1100-\u11ff\u3005\u3007\u3021-\u3029\u3038-\u303b\u3041-\u30ff\u3131-\u318e\u31f0-\u31ff"
@@ -3008,7 +3010,8 @@ def _names_match(entity: Entity, words: list[str], exact: bool, folded: str) -> 
     names = (entity.name, *entity.aliases)
     if exact:
         return any(_plain(n).strip() == folded for n in names)
-    return bool(words) and any(_covers(words, n, False) for n in names)
+    groups = _digit_groups(folded)
+    return bool(words) and any(_covers(words, n, False, groups) for n in names)
 
 
 def _term_keys(words: list[str], exact: bool, folded: str) -> list[str]:
@@ -3079,18 +3082,40 @@ def _date_words(question: str) -> set[str]:
     return {w for w, d in zip(words, dated, strict=True) if d}
 
 
-def _covers(words: list[str], text: str, substring: bool = True) -> bool:
+def _digit_groups(text: str, parts: bool = False) -> list[str]:
+    """Find the digit groups joined by -, / or : in folded text, such as a date, a time, or a phone number.
+
+    @param text (str): the folded text.
+    @param parts (bool): also list every shorter stretch of a group, so 10:30 is found inside 10:30-11:30.
+    @return (list[str]): the groups as written, in order.
+    """
+    out: list[str] = []
+    for m in _DIGIT_GROUP.finditer(text):
+        if not parts:
+            out.append(m[0])
+            continue
+        pieces = _DIGIT_PART.findall(m[0])
+        count = len(pieces) // 2 + 1
+        out += ["".join(pieces[2 * i : 2 * j + 1]) for i in range(count - 1) for j in range(i + 1, count)]
+    return out
+
+
+def _covers(words: list[str], text: str, substring: bool = True, groups: Sequence[str] = ()) -> bool:
     """Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long
     enough and substring is set, as a substring.
 
     @param words (list[str]): the term's content tokens.
     @param text (str): the name, type, or key to match.
     @param substring (bool): also accept a token found inside a longer word.
+    @param groups (Sequence[str]): the term's digit groups, each of which the text must also hold as written.
     @return (bool): True when the text covers the term.
     """
     folded = _plain(text)
     stems = {stem(t) for t in _plain_runs(_fold(text))}
-    return all(stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words)
+    held = set(_digit_groups(folded, True))
+    return all(g in held for g in groups) and all(
+        stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words
+    )
 
 
 def _phrase(text: str) -> list[str]:
@@ -3230,6 +3255,7 @@ def answerability(
     quoted: list[set[str]] = []
     for term in terms:
         words, exact, found = matched[term]
+        groups = _digit_groups(_plain(term))
         status, certified = "entity" if found else "missing", False
         if not found and not exact:
             declared: list[tuple[str, bool]] = []
@@ -3244,9 +3270,9 @@ def answerability(
                     and (
                         _holds(need, said[form], form)
                         if kind == "passage"
-                        else _covers(words, form) and (kind != "relation" or _says(form, phrases, heard))
+                        else _covers(words, form, True, groups) and (kind != "relation" or _says(form, phrases, heard))
                         if kind != "type" or form in type_names
-                        else _covers(words, form, False) and spells(form, stems, _tokens)
+                        else _covers(words, form, False, groups) and spells(form, stems, _tokens)
                     )
                 ]
                 hits = [hit for form in covered for hit in named[form]]
