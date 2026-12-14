@@ -720,6 +720,20 @@ function suite(spec: StoreSpec): void {
     expect((await g.readiness()).lint.map((i) => i.code)).toContain("unsupported_fact");
   });
 
+  it("excludes scheduled decisions from readiness counts before their event time", async () => {
+    const g = open();
+    const alice = await g.entities.create("Alice", "Person");
+    await g.decisions.create("Use SQLite", { actor_entity: alice.id, event_time: "2099-01-01" });
+    expect((await g.readiness()).counts.decisions).toBe(0);
+    expect((await g.decisions.list()).items.map((d) => d.title)).toEqual(["Use SQLite"]);
+    expect((await g.retrieve(null, { entity_ids: [alice.id] })).subgraph.decisions.map((d) => d.title)).toEqual([]);
+    expect(
+      (await g.retrieve(null, { entity_ids: [alice.id], as_of: "2099-01-01" })).subgraph.decisions.map((d) => d.title),
+    ).toEqual(["Use SQLite"]);
+    await g.decisions.create("Ship now", { actor_entity: alice.id, event_time: "2020-01-01" });
+    expect((await g.readiness()).counts.decisions).toBe(1);
+  });
+
   it("renders an Obsidian vault", async () => {
     const g = open();
     await g.insert.facts({

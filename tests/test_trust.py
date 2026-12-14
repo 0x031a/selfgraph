@@ -1229,3 +1229,17 @@ def test_check_answerable_quotes_a_passage_only_when_it_names_a_matched_entity()
         "answerable",
         [("smith", "entity"), ("live", "passage")],
     )
+
+
+def test_readiness_excludes_scheduled_decisions_before_event_time():
+    g = fresh_graph("readiness-scheduled")
+    alice = run(g.entities.create("Alice", "Person"))
+    run(g.decisions.create("Use SQLite", actor_entity=alice.id, event_time="2099-01-01"))
+    assert run(g.readiness()).counts["decisions"] == 0
+    assert [d.title for d in run(g.decisions.list()).items] == ["Use SQLite"]
+    assert [d.title for d in run(g.retrieve(entity_ids=[alice.id])).subgraph.decisions] == []
+    assert [d.title for d in run(g.retrieve(entity_ids=[alice.id], as_of="2099-01-01")).subgraph.decisions] == [
+        "Use SQLite"
+    ]
+    run(g.decisions.create("Ship now", actor_entity=alice.id, event_time="2020-01-01"))
+    assert run(g.readiness()).counts["decisions"] == 1
