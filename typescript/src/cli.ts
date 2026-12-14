@@ -234,6 +234,7 @@ type GlobalOptions = {
   llmBaseUrl?: string;
   llmTimeout?: string;
   llmConcurrency?: string;
+  llmMaxTokens?: string;
   schema?: string;
   instructions?: string;
   prompts?: string;
@@ -1859,6 +1860,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--llm-base-url <url>")
     .option("--llm-timeout <seconds>", "seconds to wait for each LLM call (default 120)")
     .option("--llm-concurrency <n>", "chunks to extract at once, each running the enabled LLM passes (default 4)")
+    .option("--llm-max-tokens <n>", "most output tokens per LLM call (default 8192)")
     .option(
       "--schema <path>",
       "schema JSON file applied to every insert and stored for the namespace, or inline JSON when it starts with '{'",

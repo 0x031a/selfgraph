@@ -460,6 +460,30 @@ def test_an_overload_implementation_keeps_the_plain_id_and_takes_the_calls(tmp_p
     assert reached == {"function:m.py:call", "function:b.py:far"}
 
 
+def test_star_import_cycles_and_a_field_set_from_its_own_method_still_index(tmp_path):
+    files = {
+        "app.py": "from pkg import helper\n\n\ndef run():\n    return helper()\n",
+        "client.py": "class Client:\n    def __init__(self):\n        self.token = self.token()\n\n"
+        "    def login(self):\n        return self.token()\n",
+        "pkg/__init__.py": "from .api import *\nfrom .util import *\n",
+        "pkg/api.py": "from . import helper, util\n\n\ndef get():\n    return helper(), util.helper()\n",
+        "pkg/util.py": "def helper():\n    return 1\n",
+        "a.ts": 'export * from "./b";\nexport function one() {}\n',
+        "b.ts": 'export * from "./a";\nexport function two() {}\n',
+        "c.ts": 'import { missing, one } from "./b";\nexport function use() {\n  missing();\n  one();\n}\n',
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("code-cycles")
+    run(g.code.index(str(tmp_path)))
+    assert {edge for edge in resolved(g) if edge.startswith("CALLS")} == {
+        "CALLS function:app.py:run function:pkg/util.py:helper import",
+        "CALLS function:c.ts:use function:a.ts:one import",
+        "CALLS function:pkg/api.py:get function:pkg/util.py:helper import",
+    }
+
+
 def test_a_variable_whose_bindings_disagree_stays_a_call_site(tmp_path):
     (tmp_path / "m.py").write_text(AMBIGUOUS, encoding="utf-8")
     g = fresh_graph("code-flow-ambiguous")
@@ -483,6 +507,31 @@ def test_a_self_copy_preserves_a_variables_known_binding(tmp_path):
     g = fresh_graph("code-self-copy")
     run(g.code.index(str(tmp_path)))
     assert resolved(g) == {"CALLS function:m.ts:use function:m.ts:helper scope"}
+
+
+def test_a_default_import_follows_a_re_exported_default(tmp_path):
+    files = {
+        "Button.ts": "export default function Button() {}\nexport class Panel {}\n",
+        "index.ts": 'export { default } from "./Button";\n',
+        "star.ts": 'export * from "./Button";\n',
+        "named.ts": 'export { Panel as default } from "./Button";\n',
+        "local.ts": "function make() {}\nexport { make as default };\n",
+        "use.ts": 'import Button from "./index";\nimport Panel from "./named";\nimport make from "./local";\n'
+        'import Missing from "./star";\n'
+        "export function use() {\n  Button();\n  make();\n  Missing();\n  return new Panel();\n}\n",
+        "enc.py": "def default(value):\n    return value\n",
+        "use.py": "from enc import default\n\n\ndef dump():\n    return default(1)\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("code-default-exports")
+    run(g.code.index(str(tmp_path)))
+    assert {edge for edge in resolved(g) if edge.startswith("C")} == {
+        "CALLS function:use.ts:use function:button.ts:button import",
+        "CALLS function:use.ts:use function:local.ts:make import",
+        "CONSTRUCTS function:use.ts:use class:button.ts:panel import",
+        "CALLS function:use.py:dump function:enc.py:default import",
+    }
 
 
 def test_super_calls_follow_class_bases_and_never_the_interfaces_a_class_implements(tmp_path):

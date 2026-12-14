@@ -34,9 +34,9 @@ optional feature is a peer package:
 
 An app that imports the SDK bundles with webpack or esbuild, as ESM or CommonJS.
 The bundle loads these peers from `node_modules` at run time rather than
-including them, so install the ones you use where the bundle runs. An esbuild ESM
-bundle also needs a `require` for the `neo4j-driver` dependency, for example
-`--banner:js="import { createRequire as topLevelCreateRequire } from 'node:module'; const require = topLevelCreateRequire(import.meta.url);"`.
+including them, so install the ones you use where the bundle runs. The same goes
+for the `neo4j-driver` dependency, which loads only when a Neo4j, Memgraph, or
+HydraDB store opens.
 
 LLM extraction needs `ai` plus the package for your `provider`:
 

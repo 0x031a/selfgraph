@@ -97,6 +97,7 @@ import {
   hasControl,
   hasSurrogate,
   isRelativeTime,
+  isUnstorable,
   keysOf,
   parseTime,
   requireBool,
@@ -369,8 +370,8 @@ function requireCleanEvidence(ev: unknown): void {
   if (ev.quote != null) {
     if (typeof ev.quote !== "string")
       throw new ValidationError(`evidence quote must be a string, got ${typeName(ev.quote)}`);
-    if (hasSurrogate(ev.quote))
-      throw new ValidationError("evidence quote cannot contain unpaired surrogate characters");
+    if (isUnstorable(ev.quote))
+      throw new ValidationError("evidence quote cannot contain NUL or unpaired surrogate characters");
   }
   if (ev.confidence != null) requireUnit("evidence confidence", ev.confidence, true);
   for (const [name, offset] of [
@@ -2441,7 +2442,8 @@ export async function deleteEntities(
   counts.deleted_entities = eids.length;
   counts.warnings = certifiedDeleted(newest.values());
   const at = now();
-  await bury(runner, ns, cause, stored.values(), newest.values(), at);
+  const history = [...outgoing, ...incoming].filter((edge) => isRelationType(edge.type));
+  await bury(runner, ns, cause, stored.values(), newest.values(), at, history);
   counts.restored_relations = await resettleEndpoints(runner, ns, newest.values(), caps, at);
   return counts;
 }
@@ -2455,6 +2457,7 @@ export async function deleteEntities(
  * @param entities (Iterable<Props>): the deleted entity nodes.
  * @param relations (Iterable<EdgeRow>): one edge row of each deleted relation.
  * @param deletedAt (Date): the delete time, shared with the restores it causes.
+ * @param history (Iterable<EdgeRow>): every deleted version of those relations, in any order and possibly repeated.
  */
 export async function bury(
   runner: Runner,
@@ -2463,11 +2466,28 @@ export async function bury(
   entities: Iterable<Props>,
   relations: Iterable<EdgeRow>,
   deletedAt: Date = now(),
+  history: Iterable<EdgeRow> = [],
 ): Promise<void> {
   const at = toIso(deletedAt)!;
+  const versions = new Map<string, Map<number, Props>>();
+  for (const edge of history) {
+    const { ns: _, ...props } = edge.props;
+    const byRevision = versions.get(idOf(props)) ?? new Map<number, Props>();
+    byRevision.set(revisionOf(edge), props);
+    versions.set(idOf(props), byRevision);
+  }
   const rows: Props[] = [...entities].map((e) => ({ kind: "entity", target_id: e.id, type: e.type }));
   for (const e of relations) {
-    rows.push({ kind: "relation", target_id: idOf(e.props), type: e.type, from_entity: e.from_id, to_entity: e.to_id });
+    const row: Props = {
+      kind: "relation",
+      target_id: idOf(e.props),
+      type: e.type,
+      from_entity: e.from_id,
+      to_entity: e.to_id,
+    };
+    const kept = versions.get(idOf(e.props));
+    if (kept) row.versions_json = dumps([...kept].sort(([a], [b]) => a - b).map(([, v]) => v));
+    rows.push(row);
   }
   const nodes = rows.map((row): NodeRow => {
     const tid = ids.tombstoneId(row.kind as string, row.target_id as string, at);
@@ -2527,7 +2547,7 @@ export async function deleteRelations(
   const newest = [...versions.values()].map((edges) => newestEdge(edges)!);
   counts.warnings = certifiedDeleted(newest);
   const at = now();
-  await bury(runner, ns, cause, [], newest, at);
+  await bury(runner, ns, cause, [], newest, at, [...versions.values()].flat());
   counts.restored_relations = await resettleEndpoints(runner, ns, newest, caps, at);
   return counts;
 }
@@ -4820,7 +4840,7 @@ export async function listRelations(
   if (args.from_in != null) requireList("from_in filter", args.from_in);
   if (args.to_in != null) requireList("to_in filter", args.to_in);
   const all = args.include_invalidated === true;
-  const rtype = args.type ? ids.normalizeRelType(args.type) : null;
+  const rtype = args.type == null ? null : ids.normalizeRelType(args.type);
   const types = new Set(rtype === null ? [] : [rtype, ...[...(args.aliases ?? [])].map(ids.normalizeRelType)]);
   const filter = {
     from_label: L_ENTITY,
@@ -5116,7 +5136,7 @@ export function versionAsOf<T extends Relation | Preference>(versions: Iterable<
  * @param retired (boolean): keep the newest version of one invalidated by then instead of leaving it out.
  * @return (T[]): the valid versions, one per id at most.
  */
-function pickAsOf<T extends Relation | Preference>(
+export function pickAsOf<T extends Relation | Preference>(
   edges: readonly EdgeRow[],
   decode: (e: EdgeRow) => T,
   asOf: AsOf,

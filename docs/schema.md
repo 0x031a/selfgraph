@@ -183,6 +183,8 @@ Constructing `Schema(...)` or `Extraction(...)` directly raises the same
 ## Modes
 
 ```python
+schema = {"entities": [{"name": "Person"}, {"name": "Company"}]}
+facts = {"entities": [{"type": "Person", "name": "Ann"}, {"type": "Robot", "name": "R2"}]}
 result = await graph.insert.facts(facts, schema=schema)
 for w in result.warnings:
     print(w.code, w.message)
@@ -327,6 +329,9 @@ retired as they were: its earlier revision stays valid until the new time (see
 them from the same time. The other modes leave the endpoint as it is.
 
 ```python
+from selfgraph import SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
 graph = SelfGraph(store, schema=schema, contradiction="supersede")
 await graph.insert.facts(facts, contradiction="warn")    # per insert
 await graph.relations.create("person:ann", "WORKS_AT", "company:globex", contradiction="off")
@@ -342,6 +347,9 @@ true. Those are retired exactly as `supersede` retires a relation, with a
 `certified_kept` warning instead.
 
 ```python
+from selfgraph import LLMConfig
+
+llm = LLMConfig(provider="anthropic", model="claude-sonnet-5-5")
 graph = SelfGraph(store, llm=llm, contradiction="llm")
 await graph.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01")
 await graph.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2022-01-01")
@@ -493,6 +501,10 @@ SelfGraph reads and writes the Neo4j graph schema JSON used by
 `SchemaBuilder` and `GraphSchema`.
 
 ```python
+import json
+
+from selfgraph import Schema
+
 schema = Schema.from_neo4j_ontology(json.load(open("graph_schema.json")))
 neo4j_json = schema.to_neo4j_ontology()
 ```
@@ -603,6 +615,8 @@ const schema = {
   relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 }, to: { types: ["Company"] } }],
 } satisfies Schema;
 
+const facts = { entities: [{ type: "user", name: "Ann", properties: { age: 42 } }] };
+const text = "Ann works at Acme.";
 const graph = new SelfGraph(new SQLiteStore("graph.sqlite"), { schema, schema_mode: "warn" });
 await graph.insert.facts(facts, { schema, schema_mode: "strict" });
 await graph.insert.text(text, { schema });

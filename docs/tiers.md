@@ -7,6 +7,11 @@ The default level is `balanced`. Its default tiers are free and deterministic.
 See the [naming glossary](naming.md) for level and tier names.
 
 ```python
+from selfgraph import LLMConfig, SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
+llm = LLMConfig(provider="anthropic", model="claude-sonnet-5-5")
+text = "Jane Doe works at Acme."
 graph = SelfGraph(store=store)                                # level="balanced"
 graph = SelfGraph(store=store, level="light")
 graph = SelfGraph(store=store, llm=llm, level="max")
@@ -90,12 +95,14 @@ tiers. A custom `extractor=`, resolver, or `reranker=` object is yours and is no
 ## Model-backed tasks
 
 Set `llm_tasks` on `SelfGraph` in either SDK. Every task accepts an object with
-optional `enabled` and `model` fields. The same JSON works with `--llm-tasks`
+optional `enabled` and `model` fields. The LLM tasks also take `max_tokens`, the
+most output tokens per call; a task without it uses the graph `llm` value, and
+then the default of 8192. The same JSON works with `--llm-tasks`
 (inline or a JSON file) and `SELFGRAPH_LLM_TASKS` for CLI and MCP startup.
 
 ```json
 {
-  "entities": {"model": "provider/extraction-model"},
+  "entities": {"model": "provider/extraction-model", "max_tokens": 4000},
   "preferences": {"enabled": false},
   "decisions": {"enabled": false},
   "resolution": {"enabled": true, "model": "provider/resolution-model"},

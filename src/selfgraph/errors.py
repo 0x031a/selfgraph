@@ -220,8 +220,8 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "llm_model_not_found": "The provider does not know the model. Check the model name and the provider.",
     "invalid_llm_output": (
-        "The model, or a custom LLM client, returned output that does not match the pass's schema. Use "
-        "another model, or fix the client."
+        "The model, or a custom LLM client, returned output that does not match the pass's schema, or a reply "
+        "cut off at `max_tokens`. Raise `max_tokens`, use another model, or fix the client."
     ),
     "invalid_prompt_template": (
         "A prompt template is malformed. Keep `{text}` in the user template and use no placeholder other than "
@@ -763,7 +763,7 @@ _SURFACE_HINTS = (
     (KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"),
     *(
         (setting_hint(key), f"--{key.replace('_', '-')} (or SELFGRAPH_{key.upper()})")
-        for key in ("uri", "llm_provider", "llm_model", "llm_api_key_env", "start_local")
+        for key in ("uri", "llm_provider", "llm_model", "llm_api_key_env", "llm_max_tokens", "start_local")
     ),
 )
 _MCP_HINTS = (

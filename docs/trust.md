@@ -75,7 +75,26 @@ March" are left out, while "Where does June work?" still reports `june`, "Sun in
 `sun`, and "Boeing 747", "Windows 95 and 98" and "Apollo 11 in 1969" keep their
 numbers. Numeric dates written with `-` or `/` (such as `2024-03-03`), quarter
 names such as `Q3`, and lists of days joined by "and" are not recognised as
-dates. An agent can pass its own `terms` instead, and each one is checked.
+dates. A word written without spaces in Chinese, Japanese, Thai, Lao, Khmer, or
+Burmese is split at the stored names it holds, written with or without spaces,
+and at question words such as `哪里`, `どこ`, and `ที่ไหน`; the rest between them
+stays one term, with the particles `在是的了吗呢哪谁誰` trimmed from its ends, a lone
+`几` or `何` dropped, a lone hiragana character dropped and, in a word that is not
+all hiragana, its hiragana dropped.
+A word is never cut before a combining mark, and Thai, Lao, Khmer, and Burmese
+question words are dropped only at the end of a word, so `ผ้าไหม` (silk) and
+`ဘာသာ` (language) stay whole. So "张伟在哪里工作？" is the terms `张伟` and `工作`,
+and "田中太郎はどこで働いていますか？" is `田中太郎` and `働`. Such a term is covered by a
+passage when the passage holds its character pairs, as search matches them. A
+one-character term in these scripts, such as `働`, is covered by any pair that holds
+it, except that a lone kanji in a passage with kana must stand alone between
+non-kanji characters: `働` is covered by `働いています`, but `行` is not covered by
+`銀行` (bank). In Chinese text, which has no kana to mark word ends, `住` is still
+covered by `住址` (address). Korean words are compared by character pairs too, so
+`회사에` is covered by a passage that says `회사에서`, but a one-syllable Korean term
+needs that syllable as a word of its own, so `집` (house) is not covered by `집중`
+(focus).
+An agent can pass its own `terms` instead, and each one is checked.
 
 Each term is matched, in order, against entity names and aliases, then entity
 types, then [definitions](ontology.md#terms), then relation types, then property
@@ -159,6 +178,7 @@ or a generic `Person`. Two entities linked only through a hub are weakly related
 ## Certification
 
 ```python
+rid = (await graph.relations.list(type="WORKS_AT")).items[0].id
 await graph.relations.certify(rid, by="ops-team")
 await graph.relations.uncertify(rid)
 ```
@@ -216,7 +236,9 @@ returns no rows. `warnings` names:
   case or spacing;
 - on Kuzu and HydraDB, which keep every relation under one edge type (`R` and
   `RELATES`), each relationship type used in a pattern, with a note to match that
-  edge type and filter on `r.etype`;
+  edge type and filter on `r.etype`. On those stores, each relation type that
+  an `r.etype` filter compares to (`=`, `IN [...]`, or `{etype: '...'}`) and the
+  namespace never stored gets the same "not stored" note;
 - each stored entity type used as a label on a store that keeps it out of
   labels, with the pattern that matches it. Kuzu keeps every entity in table
   `N`, so `MATCH (n:Person)` gets

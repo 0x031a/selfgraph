@@ -126,7 +126,7 @@ def test_sqlite_check_answerable_reads_the_index_for_the_full_scan_report(tmp_pa
         del g.store.answer_candidates
         run(g.close())
         with sqlite3.connect(str(tmp_path / f"{trial}.sqlite")) as conn:
-            conn.execute("DROP TABLE entity_terms")
+            conn.execute("DROP TABLE entity_terms_v2")
         reopened = SelfGraph(store=SQLiteStore(str(tmp_path / f"{trial}.sqlite")), namespace="ans", schema=g.schema)
         assert _reports(reopened, random.Random(trial)) == indexed
         run(reopened.close())
@@ -203,9 +203,47 @@ def test_sqlite_check_answerable_sees_entities_an_older_sdk_wrote(tmp_path):
     assert _same_as_full_scan(path, read_only=True)[:3] == ["answerable"] * 3
     assert _same_as_full_scan(path)[:3] == ["answerable"] * 3
     with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT count(*) FROM entity_terms_dirty").fetchone() == (0,)
-        assert conn.execute("SELECT count(*) FROM entity_terms WHERE id = 'person:zorblax'").fetchone()[0] > 0
+        assert conn.execute("SELECT count(*) FROM entity_terms_v2_dirty").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM entity_terms_v2 WHERE id = 'person:zorblax'").fetchone()[0] > 0
     _old_writer(
-        path, "Plimby", drop=("entity_terms_insert", "entity_terms_update", "entity_terms_delete", "entity_terms_dirty")
+        path,
+        "Plimby",
+        drop=("entity_terms_v2_insert", "entity_terms_v2_update", "entity_terms_v2_delete", "entity_terms_v2_dirty"),
     )
     assert _same_as_full_scan(path)[3:] == ["answerable", "answerable", "not_answerable", "not_answerable"]
+
+
+_UNSPACED_CASES = [
+    (["张三", "东京大学"], "张三在东京大学工作吗", ["张三", "东京大学", "工作"]),
+    (["山田", "東京"], "山田先生は東京タワーにいますか", ["山田", "先生", "東京", "タワー"]),
+    (["สมชาย", "กรุงเทพ"], "สมชายทำงานที่กรุงเทพไหม", ["สมชาย", "ทำงานที่", "กรุงเทพ"]),
+]
+
+
+def _unspaced_reports(path):
+    g = SelfGraph(store=SQLiteStore(path), namespace="ans")
+    reports = []
+    for names, question, _ in _UNSPACED_CASES:
+        run(g.insert.facts({"entities": [{"name": n, "type": "Person"} for n in names]}))
+        indexed = run(g.check_answerable(question)).model_dump()
+        g.store.answer_candidates = None
+        assert indexed == run(g.check_answerable(question)).model_dump()
+        del g.store.answer_candidates
+        reports.append(indexed)
+    run(g.close())
+    return reports
+
+
+def test_sqlite_check_answerable_splits_unspaced_questions_at_names_like_a_full_scan(tmp_path):
+    path = str(tmp_path / "unspaced.sqlite")
+    for report, (_, _, terms) in zip(_unspaced_reports(path), _UNSPACED_CASES, strict=True):
+        assert [t["term"] for t in report["terms"]] == terms
+        assert report["verdict"] == "partial"
+    with sqlite3.connect(path) as conn:
+        conn.execute("DELETE FROM entity_terms_v2 WHERE key LIKE 'head:%'")
+        conn.execute("ALTER TABLE entity_terms_v2 RENAME TO entity_terms")
+        conn.execute("ALTER TABLE entity_terms_v2_dirty RENAME TO entity_terms_dirty")
+    assert [[t["term"] for t in r["terms"]] for r in _unspaced_reports(path)] == [c[2] for c in _UNSPACED_CASES]
+    with sqlite3.connect(path) as conn:
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'entity_terms%'")}
+    assert names == {f"entity_terms_v2{part}" for part in ("", "_id", "_dirty", "_insert", "_update", "_delete")}

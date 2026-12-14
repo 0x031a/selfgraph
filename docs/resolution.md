@@ -13,6 +13,11 @@ Inc", "Acme Corp", and "ACME" into one `company:acme`, with no merge record.
 Set the mode on the graph, or override it on one insert:
 
 ```python
+from selfgraph import SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
+facts = {"entities": [{"type": "Company", "name": "Acme Inc"}]}
+text = "Jane Doe joined Acme."
 graph = SelfGraph(store, resolver="default")
 result = await graph.insert.facts(facts)
 await graph.insert.text(text, resolver="exact")
@@ -388,8 +393,10 @@ The options and fields keep their Python names. Both SDKs score names and make
 decisions identically, and a parity fixture checks it.
 
 ```ts
-import { DefaultResolver, SelfGraph } from "@hydradb/selfgraph";
+import { DefaultResolver, SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
 
+const store = new SQLiteStore("graph.sqlite");
+const facts = { entities: [{ type: "Company", name: "International Business Machines" }] };
 const graph = new SelfGraph(store, { resolver: "default" });
 await graph.insert.facts(facts, { resolver: new DefaultResolver({ fuzzy: true }) });
 const page = await graph.entities.merges("company:international-business-machines");
