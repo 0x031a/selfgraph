@@ -31,7 +31,7 @@ from ._serde import (
 from .errors import StoreError, ValidationError
 from .ids import type_name
 from .models import SnapshotEdge, SnapshotEnd, SnapshotHeader, SnapshotImport, SnapshotNode, SnapshotRow
-from .protocols import NamespaceCounts
+from .protocols import GraphPrimitives, NamespaceCounts
 
 SNAPSHOT_VERSION = 1
 _SNAPSHOT_LABELS = tuple(label for label in LABELS if label not in (L_EDGE_KEY, L_WRITE_GENERATION))
@@ -255,10 +255,10 @@ async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> Snap
     return SnapshotImport(nodes=sum(map(len, nodes.values())), edges=sum(map(len, edges.values())))
 
 
-async def drop_rows(runner: Any, ns: str, *, dry_run: bool = False) -> dict[str, Any]:
+async def drop_rows(runner: GraphPrimitives, ns: str, *, dry_run: bool = False) -> dict[str, Any]:
     """Delete every stored node of a namespace with its edges, history, tombstones, and stored schema included.
 
-    @param runner (Any): graph runner, inside a transaction unless dry_run.
+    @param runner (GraphPrimitives): graph runner, inside a transaction unless dry_run.
     @param ns (str): the namespace to drop.
     @param dry_run (bool): count what a drop would delete and write nothing.
     @return (dict[str, Any]): the nodes deleted, the counts by kind, and whether a stored schema was deleted.
