@@ -6,7 +6,7 @@ from typing import TypedDict
 
 from typing_extensions import NotRequired
 
-from ._unicode import DECIMAL_CLASS, LazyPattern
+from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern
 from .errors import ValidationError
 from .ids import _word_runs, normalize_text, type_name
 from .models import CitationReport, ContextEvidence, RetrievalResult, UnsupportedSentence
@@ -18,6 +18,10 @@ __all__ = ["CitationEvidence", "check_citations"]
 _MARKER = r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]"
 _MARKERS = re.compile(_MARKER)
 _SENTENCE_END = re.compile(rf"[.!?]+(?:\s*{_MARKER})*(?=\s|$)")
+_ABBREV = LazyPattern(
+    rf"(?i)(?:^|[^{WORD_CLASS}.])"
+    rf"(?:(?:[A-Za-z]\.){{2,}}|(?:Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\.D|et\s+al)\.$)"
+)
 _DIGIT = LazyPattern(f"[{DECIMAL_CLASS}]")
 _ENDING = LazyPattern(f"(?i){_CLITIC._source}")
 _SPLIT = LazyPattern(f"(?i){_IRREGULAR._source}")
@@ -74,6 +78,8 @@ def _sentences(answer: str) -> Iterator[str]:
     for line in re.split(r"\r\n|[\n\r]", answer):
         start = 0
         for end in _SENTENCE_END.finditer(line):
+            if end.group(0) == "." and line[end.end() :].strip() and _ABBREV.search(line[: end.end()]):
+                continue
             yield line[start : end.end()].strip()
             start = end.end()
         yield line[start:].strip()

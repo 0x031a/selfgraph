@@ -192,6 +192,29 @@ it("checks lowercase words, and one entity record per claim", () => {
   }
 });
 
+it("keeps abbreviations inside cited sentences while splitting real sentence ends", () => {
+  const evidence = [
+    {
+      n: 1,
+      kind: "passage",
+      id: "p1",
+      text: "Duke Energy Corp. and NextEra Energy, Inc. and Chevron Corp. operate U.S. GAAP utilities.",
+    },
+    { n: 2, kind: "passage", id: "p2", text: "European grid assets expanded." },
+  ];
+  for (const answer of [
+    "Duke Energy Corp. operates utilities [1].",
+    "NextEra Energy, Inc. and Chevron Corp. operate U.S. GAAP utilities [1].",
+    "NextEra Energy, Inc. operates in the U.S. [1] European grid assets expanded [2].",
+  ]) {
+    expect(checkCitations(answer, evidence).ok).toBe(true);
+  }
+  const splitQ = checkCitations("Did it operate in the U.S.? European grid assets expanded [2].", evidence);
+  expect([splitQ.ok, splitQ.uncited, splitQ.unsupported]).toEqual([false, ["Did it operate in the U.S.?"], []]);
+  const uncited = checkCitations("Duke Energy Corp. operates in the U.S.", evidence);
+  expect([uncited.ok, uncited.uncited]).toEqual([false, ["Duke Energy Corp. operates in the U.S."]]);
+});
+
 it("supports with the best entity record in any order, and keeps clitics whole", () => {
   const team = { n: 1, kind: "entity", id: "team:platform-team", text: "Platform Team (Team)" };
   const head = {

@@ -172,3 +172,25 @@ def test_check_citations_supports_with_the_best_entity_record_in_any_order_and_k
         "Can't Ann run Acme [1].",
     ):
         assert [u.missing for u in check_citations(answer, relation).unsupported] == [["run"]]
+
+
+def test_check_citations_keeps_abbreviations_inside_cited_sentences():
+    evidence = [
+        {
+            "n": 1,
+            "kind": "passage",
+            "id": "p1",
+            "text": "Duke Energy Corp. and NextEra Energy, Inc. and Chevron Corp. operate U.S. GAAP utilities.",
+        },
+        {"n": 2, "kind": "passage", "id": "p2", "text": "European grid assets expanded."},
+    ]
+    for answer in (
+        "Duke Energy Corp. operates utilities [1].",
+        "NextEra Energy, Inc. and Chevron Corp. operate U.S. GAAP utilities [1].",
+        "NextEra Energy, Inc. operates in the U.S. [1] European grid assets expanded [2].",
+    ):
+        assert check_citations(answer, evidence).ok
+    split_q = check_citations("Did it operate in the U.S.? European grid assets expanded [2].", evidence)
+    assert (split_q.ok, split_q.uncited, split_q.unsupported) == (False, ["Did it operate in the U.S.?"], [])
+    uncited = check_citations("Duke Energy Corp. operates in the U.S.", evidence)
+    assert (uncited.ok, uncited.uncited) == (False, ["Duke Energy Corp. operates in the U.S."])
