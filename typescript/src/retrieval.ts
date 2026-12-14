@@ -173,7 +173,6 @@ const PPR_DAMPING = 0.5;
 const PPR_MAX_ITERATIONS = 50;
 const PPR_TOLERANCE = 1e-6;
 const EMBED_BATCH = 64;
-const EMBED_CACHE = 50_000;
 const PASSAGE_CACHE = 20_000;
 type CountedDoc = [length: number, counts: Map<string, number>];
 export type SeedDoc = [entity: Entity, folded: string, length: number, counts: Map<string, number>, name: string];
@@ -907,13 +906,13 @@ async function* decodedPages(pages: AsyncIterable<Props[]>): AsyncGenerator<Enti
 /**
  * The cosine similarity of two vectors, 0 when either has no length.
  *
- * @param a (readonly number[]): one vector.
- * @param b (readonly number[]): the other vector.
+ * @param a (ArrayLike<number>): one vector.
+ * @param b (ArrayLike<number>): the other vector.
  * @return (number): the similarity.
  */
-function cosine(a: readonly number[], b: readonly number[]): number {
+function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
   if (a.length !== b.length) throw new ValidationError("embedding vectors must have the same dimensions");
-  const dot = (x: readonly number[], y: readonly number[]): number => {
+  const dot = (x: ArrayLike<number>, y: ArrayLike<number>): number => {
     let sum = 0;
     for (let i = 0; i < x.length; i++) sum += x[i]! * y[i]!;
     return sum;
@@ -941,8 +940,7 @@ async function embed(embedder: Embedder, texts: string[]): Promise<number[][]> {
 /**
  * Rank every entity by the embedder's similarity between its text and the query, best first.
  *
- * An entity's vector is stored in the graph and kept in memory, keyed by the embedder model and the entity's text,
- * so an entity is embedded again only when either changes.
+ * Reuse stored or cached vectors that match the entity's text, model and query vector width.
  *
  * @param graph (GraphAccess): the graph, with an embedder.
  * @param store (GraphPrimitives): the graph reader.
@@ -973,15 +971,16 @@ async function embeddingSeeds(
   for await (const page of entityPages(store, ns, asOf, valid, keep, terms)) {
     const texts = new Map(page.map((e) => [e.id, entityText(e)]));
     const keys = new Map(page.map((e) => [e.id, embeddingKey(model, texts.get(e.id)!)]));
-    const found = new Map<string, number[]>();
+    const found = new Map<string, ArrayLike<number>>();
     const missing = new Map<string, string>();
     for (const [eid, key] of keys) {
-      const kept = cache.get(cacheKey(eid));
-      if (kept !== undefined && kept[0] === key) found.set(eid, kept[1]);
+      const kept = cache.get(cacheKey(eid), key, target!.length);
+      if (kept !== undefined) found.set(eid, kept);
       else missing.set(eid, key);
     }
     for (const [eid, vector] of await ops.storedEmbeddings(store, ns, missing, target!.length)) found.set(eid, vector);
     const stale = [...missing.keys()].filter((eid) => !found.has(eid));
+    const fresh = new Map<string, number[]>();
     for (let start = 0; start < stale.length; start += EMBED_BATCH) {
       const chunk = stale.slice(start, start + EMBED_BATCH);
       const vectors = await embed(
@@ -989,17 +988,17 @@ async function embeddingSeeds(
         chunk.map((eid) => texts.get(eid)!),
       );
       chunk.forEach((eid, i) => {
-        found.set(eid, [...vectors[i]!]);
+        fresh.set(eid, [...vectors[i]!]);
       });
     }
+    for (const [eid, vector] of fresh) found.set(eid, vector);
     const scored: Array<[Entity, number]> = [];
     for (const e of page) {
       const score = cosine(target!, found.get(e.id)!);
       if (score > 0) scored.push([e, score]);
     }
-    await ops.storeEmbeddings(store, ns, new Map(stale.map((eid) => [eid, [keys.get(eid)!, found.get(eid)!]])));
-    if (cache.size + missing.size > EMBED_CACHE) cache.clear();
-    for (const [eid, key] of missing) cache.set(cacheKey(eid), [key, found.get(eid)!]);
+    await ops.storeEmbeddings(store, ns, new Map([...fresh].map(([eid, vector]) => [eid, [keys.get(eid)!, vector]])));
+    for (const [eid, key] of missing) cache.put(cacheKey(eid), key, found.get(eid)!, fresh.has(eid));
     best = bestSeeds([...best, ...(await live(store, ns, scored, asOf, k))], k);
   }
   return best;

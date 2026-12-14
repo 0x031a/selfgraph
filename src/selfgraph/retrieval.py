@@ -217,7 +217,6 @@ _PPR_DAMPING = 0.5
 _PPR_MAX_ITERATIONS = 50
 _PPR_TOLERANCE = 1e-6
 _EMBED_BATCH = 64
-_EMBED_CACHE = 50_000
 _PASSAGE_CACHE = 20_000
 _passage_docs: dict[str, tuple[int, dict[str, int]]] = {}
 _passage_stems: dict[str, set[str]] = {}
@@ -897,11 +896,11 @@ async def _one_page(page: list[Entity]):
         yield page
 
 
-def _cosine(a: list[float], b: list[float]) -> float:
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
     """The cosine similarity of two vectors, 0 when either has no length.
 
-    @param a (list[float]): one vector.
-    @param b (list[float]): the other vector.
+    @param a (Sequence[float]): one vector.
+    @param b (Sequence[float]): the other vector.
     @return (float): the similarity.
     """
     if len(a) != len(b):
@@ -928,8 +927,7 @@ async def _embedding_seeds(
 ) -> list[tuple[Entity, float]]:
     """Rank every entity by the embedder's similarity between its text and the query, best first.
 
-    An entity's vector is stored in the graph and kept in memory, keyed by the embedder model and the entity's text,
-    so an entity is embedded again only when either changes.
+    Reuse stored or cached vectors that match the entity's text, model and query vector width.
 
     @param graph (SelfGraph): the open graph, with an embedder.
     @param ns (str): the namespace to read.
@@ -950,21 +948,24 @@ async def _embedding_seeds(
     ):
         texts = {e.id: _entity_text(e) for e in page}
         keys = {eid: embedding_key(model, text) for eid, text in texts.items()}
-        found = {e.id: cache[(ns, e.id)][1] for e in page if cache.get((ns, e.id), ("", []))[0] == keys[e.id]}
+        found = {
+            eid: vector for eid, key in keys.items() if (vector := cache.get((ns, eid), key, len(target))) is not None
+        }
         missing = {eid: key for eid, key in keys.items() if eid not in found}
         found.update(await _ops.stored_embeddings(graph.store, ns, missing, len(target)))
         stale = [eid for eid in missing if eid not in found]
+        fresh: dict[str, list[float]] = {}
         for start in range(0, len(stale), _EMBED_BATCH):
             chunk = stale[start : start + _EMBED_BATCH]
             vectors = await _embed(embedder, [texts[eid] for eid in chunk])
-            found.update((eid, list(vector)) for eid, vector in zip(chunk, vectors, strict=True))
+            fresh.update((eid, list(vector)) for eid, vector in zip(chunk, vectors, strict=True))
+        found.update(fresh)
         scored = [(e, _cosine(target, found[e.id])) for e in page]
-        await _ops.store_embeddings(graph.store, ns, {eid: (keys[eid], found[eid]) for eid in stale})
-        if len(cache) + len(missing) > _EMBED_CACHE:
-            cache.clear()
-        cache.update(((ns, eid), (key, found[eid])) for eid, key in missing.items())
-        found = await _live(graph, ns, [(e, s) for e, s in scored if s > 0], as_of, k)
-        best = heapq.nsmallest(k, [*best, *found], key=_seed_rank)
+        await _ops.store_embeddings(graph.store, ns, {eid: (keys[eid], vector) for eid, vector in fresh.items()})
+        for eid, key in missing.items():
+            cache.put((ns, eid), key, found[eid], evict=eid in fresh)
+        live = await _live(graph, ns, [(e, s) for e, s in scored if s > 0], as_of, k)
+        best = heapq.nsmallest(k, [*best, *live], key=_seed_rank)
     return best
 
 
