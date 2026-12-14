@@ -5336,7 +5336,9 @@ export async function scheduledVersions(
     for (const edge of rows) {
       if (!isPreferenceType(edge.type)) continue;
       const pid = idOf(edge.props);
-      found.set(pid, [...(found.get(pid) ?? []), preferenceOf(edge)]);
+      const group = found.get(pid) ?? [];
+      if (!found.has(pid)) found.set(pid, group);
+      group.push(preferenceOf(edge));
     }
   }
   return found;
