@@ -21,7 +21,7 @@ import {
   R_CONSIDERED,
 } from "./labels.js";
 import { type LLMArg, resolveLlm } from "./llm/index.js";
-import { moveEvidence, scanLiveMerges } from "./maintenance.js";
+import { moveEvidence, moveRelations, relationIds, scanLiveMerges } from "./maintenance.js";
 import {
   DEFAULT_STATUS,
   type DecisionTrace,
@@ -1940,6 +1940,7 @@ async function rewriteRefs(
       dropped: loop,
       evidence: [],
       evidence_via: [],
+      retired: false,
     };
     note(rewrite, refs);
     if (loop) {
@@ -1989,6 +1990,7 @@ async function rewriteRefs(
         dropped: false,
         evidence: [],
         evidence_via: [],
+        retired: false,
       },
       refs,
     );
@@ -2031,6 +2033,7 @@ async function rewriteRefs(
         dropped: false,
         evidence: [],
         evidence_via: [],
+        retired: false,
       },
       refs,
     );
@@ -2144,6 +2147,7 @@ function decodeMerge(props: Props, entries: readonly Props[] = []): MergeRecord 
       dropped: rw.dropped ?? false,
       evidence: (rw.evidence ?? []).map((ev) => decodeEvidence(ev as unknown as Props)),
       evidence_via: rw.evidence_via ?? [],
+      retired: rw.retired ?? false,
     })),
     created_at: fromIso(props.created_at)!,
     reverted_at: fromIso(props.reverted_at),
@@ -2339,6 +2343,94 @@ const pick = <T, K extends keyof T>(obj: T, keys: readonly K[]): Pick<T, K> =>
  * @param sourceId (string | null): the insert that made the merge, which its record and warnings name.
  * @return (InsertResult): the survivor, what moved onto it, the merge record, and its warnings.
  */
+/**
+ * Plan the move of each relation of the absorbed entity with no current version onto the survivor, as retype does.
+ *
+ * A relation keeps its own id where its derived id is taken, and one that would join the two entities stays behind.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param edges (readonly EdgeRow[]): every version of the absorbed entity's relations.
+ * @param live (ReadonlySet<string>): the ids of the relations with a current version, which the merge rewrites.
+ * @param absorbedId (string): the absorbed entity.
+ * @param survivorId (string): the surviving entity.
+ * @return (Promise<Array<[MergeRewrite, EdgeRow[]]>>): each move as the merge records it, with the versions it moves.
+ */
+async function retiredMoves(
+  runner: Runner,
+  ns: string,
+  edges: readonly EdgeRow[],
+  live: ReadonlySet<string>,
+  absorbedId: string,
+  survivorId: string,
+): Promise<Array<[MergeRewrite, EdgeRow[]]>> {
+  const ends = new Map([[absorbedId, survivorId]]);
+  const end = (id: string) => ends.get(id) ?? id;
+  const versions = new Map<string, Map<number, EdgeRow>>();
+  for (const e of edges) {
+    const rid = e.props.id as string;
+    if (live.has(rid) || end(e.from_id) === end(e.to_id)) continue;
+    if (!versions.has(rid)) versions.set(rid, new Map());
+    versions.get(rid)!.set(Number(e.props.revision), e);
+  }
+  const newIds = relationIds(
+    [...versions.values()].flatMap((group) => [...group.values()]),
+    ends,
+    null,
+  );
+  const taken = new Set(live);
+  const moves: Array<[MergeRewrite, EdgeRow[]]> = [];
+  for (const rid of [...versions.keys()].sort(comparePy)) {
+    const group = [...versions.get(rid)!.values()].sort((a, b) => Number(a.props.revision) - Number(b.props.revision));
+    let next = newIds.get(rid)!;
+    if (next !== rid && (taken.has(next) || (await ops.relationExists(runner, ns, next)))) next = rid;
+    taken.add(next);
+    const e = group[group.length - 1]!;
+    const original = { id: rid, from_entity: e.from_id, type: e.type, to_entity: e.to_id };
+    const rewritten = { ...original, id: next, from_entity: end(e.from_id), to_entity: end(e.to_id) };
+    moves.push([
+      {
+        kind: "relation",
+        id: next,
+        original,
+        rewritten,
+        existed: false,
+        dropped: false,
+        evidence: [],
+        evidence_via: [],
+        retired: true,
+      },
+      group,
+    ]);
+  }
+  return moves;
+}
+
+/**
+ * Write every version of some retired relations onto new endpoints, with their evidence, and delete the old ones.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param moves (ReadonlyArray<readonly [MergeRewrite, readonly EdgeRow[]]>): each recorded move with the versions it moves.
+ * @param ends (ReadonlyMap<string, string>): each entity id that changes to its new id.
+ * @param back (boolean): true to move each relation from its rewritten id back to its original id.
+ * @return (Promise<void>): nothing.
+ */
+async function moveRetired(
+  runner: Runner,
+  ns: string,
+  moves: ReadonlyArray<readonly [MergeRewrite, readonly EdgeRow[]]>,
+  ends: ReadonlyMap<string, string>,
+  back = false,
+): Promise<void> {
+  const idMap = new Map(
+    moves.map(([rw]) => (back ? [rw.id, rw.original.id as string] : [rw.original.id as string, rw.id])),
+  );
+  const rows = moves.flatMap(([, group]) => group);
+  for (const rid of idMap.keys()) await runner.deleteEdges(ns, rid);
+  if (rows.length > 0) await moveRelations(runner, ns, rows, ends, null, idMap);
+}
+
 export async function mergeEntities(
   runner: Runner,
   ns: string,
@@ -2471,6 +2563,7 @@ export async function mergeEntities(
     rewrites: [],
   };
   noteAdded(merge, absorbInto(survivor, candidate, absorbed.name));
+  const retired = await retiredMoves(runner, ns, edges, new Set(current.map((r) => r.id)), absorbedId, survivorId);
   const resolution: Resolution = { facts, merges: [merge], warnings: [], via: new Map() };
   const held: Array<[MergeRewrite, ParsedRelationInput["evidence"]]> = [];
   const mapping = new Map([[absorbedId, survivorId]]);
@@ -2494,7 +2587,9 @@ export async function mergeEntities(
     evidence.delete(rid);
     raw.delete(rid);
   }
+  merge.rewrites.push(...retired.map(([rw]) => rw));
   const merges = await saveMerges(runner, ns, resolution, sourceId, null, [], at);
+  await moveRetired(runner, ns, retired, new Map([[absorbedId, survivorId]]));
   const [entity] = await ops.upsertEntities(
     runner,
     ns,
@@ -2540,7 +2635,7 @@ export async function mergeEntities(
   for (const tid of [...tids].sort(comparePy))
     if (moved.get(tid) !== tid) await ops.deleteMovedTrace(runner, ns, tid, touching.get(tid));
   for (const pid of oldPids) if (moved.get(pid) !== pid) await runner.deleteEdges(ns, pid);
-  const targets = new Set(rewritten.relations.map(ridOf));
+  const targets = new Set([...rewritten.relations.map(ridOf), ...retired.map(([rw]) => rw.original.id as string)]);
   for (const rid of rids.filter((r) => !targets.has(r))) {
     await ops.deleteEvidence(runner, ns, rid);
     await runner.deleteEdges(ns, rid);
@@ -3104,17 +3199,19 @@ export async function unmerge(
       code: "merge_reverted",
     });
   }
+  const movedBack = stored.rewrites.filter((rw) => rw.retired);
+  const live = stored.rewrites.filter((rw) => !rw.retired);
   const created = new Set(
-    stored.rewrites.filter((rw) => !(rw.existed || rw.dropped)).map((rw) => JSON.stringify([rw.kind, rw.id])),
+    live.filter((rw) => !(rw.existed || rw.dropped)).map((rw) => JSON.stringify([rw.kind, rw.id])),
   );
   const rec: MergeRecord = {
     ...stored,
-    rewrites: stored.rewrites.map((rw) =>
+    rewrites: live.map((rw) =>
       rw.existed && created.has(JSON.stringify([rw.kind, rw.id])) ? { ...rw, existed: false } : rw,
     ),
   };
   const [siblings, liveMerges, liveEntries] = await siblingRewrites(runner, ns, rec.id);
-  const [later] = laterMerges(rec, liveMerges, liveEntries);
+  const [later] = laterMerges(stored, liveMerges, liveEntries);
   if (later !== undefined) {
     throw new ValidationError(
       `merge ${pyRepr(mergeId)} cannot be undone yet: the later merge ${pyRepr(later.id)} ` +
@@ -3167,6 +3264,19 @@ export async function unmerge(
     new Map([[absorbedId, owned.carried.map(([, statements]) => statements)]]),
   );
   await leaveEntityEvidence(runner, ns, rec.survivor_id, owned);
+  const relationsBack = movedBack.filter((rw) => rw.kind === "relation");
+  const found = await ops.relationVersions(
+    runner,
+    ns,
+    relationsBack.map((rw) => rw.id),
+  );
+  await moveRetired(
+    runner,
+    ns,
+    relationsBack.map((rw) => [rw, found.get(rw.id) ?? []]),
+    new Map([[rec.survivor_id, absorbedId]]),
+    true,
+  );
 
   const end = async <T extends string | null>(original: T, rewritten: T): Promise<T> => {
     if (original === null || original === absorbedId || original === rewritten) return original;

@@ -16,7 +16,7 @@ from pydantic import BaseModel
 
 from . import _ops
 from . import ids as _ids
-from ._maintenance import _move_evidence, scan_live_merges
+from ._maintenance import _move_evidence, _relation_ids, move_relations, scan_live_merges
 from ._marks import UPPERCASE_CLASS
 from ._payload import context_payload
 from ._serde import (
@@ -2211,6 +2211,7 @@ async def merge_entities(
         ResolutionDecision(target_id=survivor_id, confidence=decision[0], reason=decision[1]),
     )
     merge.note(_absorb_into(survivor, candidate, absorbed.name))
+    retired = await _retired_moves(runner, ns, edges, {r.id for r in current}, absorbed_id, survivor_id)
     resolution, held = Resolution(facts, [merge]), []
     mapping = {absorbed_id: survivor_id}
     rewritten = await _rewrite_refs(
@@ -2229,9 +2230,11 @@ async def merge_entities(
         rid = _rid_of(RelationInput.model_validate(rw.original))
         rw.evidence, vias = evidence.pop(rid), [_ops.evidence_via(row) for row in raw.pop(rid)]
         rw.evidence_via = vias if any(v != [_ops.DIRECT] for v in vias) else []
+    merge.rewrites.extend(rw for rw, _ in retired)
     records = await save_merges(
         runner, ns, resolution, source_id=source_id, source_version=None, evidence=[], created_at=at
     )
+    await _move_retired(runner, ns, retired, {absorbed_id: survivor_id})
     [entity] = await _ops.upsert_entities(
         runner,
         ns,
@@ -2288,7 +2291,8 @@ async def merge_entities(
     for pid in sorted(prefs):
         if moved[pid] != pid:
             await runner.delete_edges(ns, pid)
-    for rid in (rid for rid in rids if rid not in {_rid_of(rel) for rel in rewritten.relations}):
+    kept = {_rid_of(rel) for rel in rewritten.relations} | {str(rw.original["id"]) for rw, _ in retired}
+    for rid in (rid for rid in rids if rid not in kept):
         await _ops._delete_evidence(runner, ns, rid)
         await runner.delete_edges(ns, rid)
     await runner.delete_nodes(ns, L_PROFILE, [profile])
@@ -2306,6 +2310,66 @@ async def merge_entities(
         ],
         merges=records,
     )
+
+
+async def _retired_moves(
+    runner: Any, ns: str, edges: list[dict], live: set[str], absorbed_id: str, survivor_id: str
+) -> list[tuple[MergeRewrite, list[dict]]]:
+    """Plan the move of each relation of the absorbed entity with no current version onto the survivor, as retype does.
+
+    A relation keeps its own id where its derived id is taken, and one that would join the two entities stays behind.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param edges (list[dict]): every version of the absorbed entity's relations.
+    @param live (set[str]): the ids of the relations with a current version, which the merge rewrites.
+    @param absorbed_id (str): the absorbed entity.
+    @param survivor_id (str): the surviving entity.
+    @return (list[tuple[MergeRewrite, list[dict]]]): each move as the merge records it, with the versions it moves.
+    """
+    ends = {absorbed_id: survivor_id}
+    versions: dict[str, dict[int, dict]] = {}
+    for e in edges:
+        rid = e["props"]["id"]
+        if rid not in live and ends.get(e["from_id"], e["from_id"]) != ends.get(e["to_id"], e["to_id"]):
+            versions.setdefault(rid, {})[_ops._revision(e)] = e
+    ids = _relation_ids([e for group in versions.values() for e in group.values()], ends, None)
+    taken = set(live)
+    moves = []
+    for rid in sorted(versions):
+        group = sorted(versions[rid].values(), key=_ops._revision)
+        new = ids[rid]
+        if new != rid and (new in taken or await _ops.relation_exists(runner, ns, new)):
+            new = rid
+        taken.add(new)
+        e = group[-1]
+        original = {"id": rid, "from_entity": e["from_id"], "type": e["type"], "to_entity": e["to_id"]}
+        rewritten = {**original, "id": new, "from_entity": ends.get(e["from_id"], e["from_id"])}
+        rewritten["to_entity"] = ends.get(e["to_id"], e["to_id"])
+        moves.append(
+            (MergeRewrite(kind="relation", id=new, original=original, rewritten=rewritten, retired=True), group)
+        )
+    return moves
+
+
+async def _move_retired(
+    runner: Any, ns: str, moves: Sequence[tuple[MergeRewrite, list[dict]]], ends: Mapping[str, str], back: bool = False
+) -> None:
+    """Write every version of some retired relations onto new endpoints, with their evidence, and delete the old ones.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param moves (Sequence[tuple[MergeRewrite, list[dict]]]): each recorded move with the versions it moves.
+    @param ends (Mapping[str, str]): each entity id that changes to its new id.
+    @param back (bool): True to move each relation from its rewritten id back to its original id.
+    @return (None): nothing.
+    """
+    ids = {str(rw.id if back else rw.original["id"]): str(rw.original["id"] if back else rw.id) for rw, _ in moves}
+    edges = [e for _, group in moves for e in group]
+    for rid in ids:
+        await runner.delete_edges(ns, rid)
+    if edges:
+        await move_relations(runner, ns, edges, ends, ids=ids)
 
 
 async def _finish_moves(runner: Any, ns: str, survivor_id: str, absorbed: Entity) -> set[str]:
@@ -2854,6 +2918,9 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         raise ValidationError(
             f"merge {merge_id!r} was already reverted at {json_iso(rec.reverted_at)}", code="merge_reverted"
         )
+    full = rec
+    moved_back = [rw for rw in rec.rewrites if rw.retired]
+    rec = rec.model_copy(update={"rewrites": [rw for rw in rec.rewrites if not rw.retired]})
     created = {(rw.kind, rw.id) for rw in rec.rewrites if not (rw.existed or rw.dropped)}
     rewrites = [
         rw.model_copy(update={"existed": False}) if rw.existed and (rw.kind, rw.id) in created else rw
@@ -2861,7 +2928,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
     ]
     rec = rec.model_copy(update={"rewrites": rewrites})
     siblings, live_merges, live_entries = await _sibling_rewrites(runner, ns, rec.id)
-    later = _later_merges(rec, live_merges, live_entries)
+    later = _later_merges(full, live_merges, live_entries)
     if later:
         raise ValidationError(
             f"merge {merge_id!r} cannot be undone yet: the later merge {later[0].id!r} "
@@ -2903,6 +2970,9 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         via={absorbed_id: [statements for _, statements in owned.carried]},
     )
     await _leave_entity_evidence(runner, ns, rec.survivor_id, owned)
+    back = [rw for rw in moved_back if rw.kind == "relation"]
+    found = await _ops._relation_versions(runner, ns, [rw.id for rw in back])
+    await _move_retired(runner, ns, [(rw, found.get(rw.id, [])) for rw in back], {rec.survivor_id: absorbed_id}, True)
 
     async def end(original: str | None, rewritten: str | None) -> str | None:
         """The reference a restored object takes: the absorbed id where the original named it, else the rewritten one.
