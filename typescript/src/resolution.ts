@@ -2924,6 +2924,33 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
 }
 
 /**
+ * Retire again a preference that was retired before entities.merge made it current, when nothing wrote it since.
+ *
+ * Such a merge writes alone, so a version with its created_at is its own. Versions of merges into the same survivor that were already reverted go as well, so the order of the unmerges does not matter. A merge an insert made is left alone, since the same insert may have stated the preference directly and its evidence does not tell.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rec (MergeRecord): the merge being reverted.
+ * @param rw (MergeRewrite): one of its rewrites onto the existing preference.
+ * @return (Promise<void>): nothing.
+ */
+async function undoPreference(runner: Runner, ns: string, rec: MergeRecord, rw: MergeRewrite): Promise<void> {
+  const rows = await ops.nodesWhere(runner, ns, L_MERGE, "survivor_id", [rec.survivor_id]);
+  const merges = (await decodeMerges(runner, ns, rows)).filter((m) => m.reason === "manual");
+  const times = new Set(merges.filter((m) => m.id === rec.id || m.reverted_at != null).map((m) => toIso(m.created_at)));
+  const edges = await ops.preferenceEdges(runner, ns, rw.id);
+  const kept = edges.slice(0, edges.findLastIndex((e) => !times.has(e.props.created_at as string)) + 1);
+  if (kept.length === edges.length || !kept.at(-1)?.props.invalidated_at) return;
+  await runner.deleteEdges(ns, rw.id);
+  await runner.createEdges(
+    ns,
+    L_PROFILE,
+    L_ENTITY,
+    kept.map((e): EdgeWrite => [e.type, e.from_id, e.to_id, e.props]),
+  );
+}
+
+/**
  * The source version that withdrew the last of a relation's evidence, when every record was replaced.
  *
  * Evidence recorded by hand has no stored version and always counts, as in ops.replaceSource.
@@ -3323,7 +3350,7 @@ export async function unmerge(
         removed.push((await runner.getCurrentEdge(ns, rw.id))!);
         await runner.deleteEdges(ns, rw.id);
       }
-    }
+    } else if (rw.existed && !backedElsewhere(rw, rec, siblings)) await undoPreference(runner, ns, rec, rw);
     const back: ParsedPreferenceInput = {
       ...original,
       subject_entity: subject,

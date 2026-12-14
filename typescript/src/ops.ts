@@ -2775,6 +2775,18 @@ export async function relationEdges(runner: Runner, ns: string, rid: string): Pr
 }
 
 /**
+ * Every stored version of a preference, as edge rows, oldest revision first.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param pid (string): the preference id.
+ * @return (EdgeRow[]): the edge rows.
+ */
+export async function preferenceEdges(runner: Runner, ns: string, pid: string): Promise<EdgeRow[]> {
+  return (await typedEdgeVersions(runner, ns, pid, isPreferenceType)).sort((a, b) => revisionOf(a) - revisionOf(b));
+}
+
+/**
  * Keep an edge version by id when it has a higher revision than the one kept so far.
  *
  * @param found (Map<string, EdgeRow>): the newest edge row by id, updated in place.

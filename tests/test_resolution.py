@@ -1919,6 +1919,45 @@ def test_1603_unmerge_keeps_a_relation_stated_by_hand_after_its_source_withdrew_
     assert seen == dict(cases)
 
 
+def test_1604_unmerge_retires_again_a_survivor_preference_the_merge_made_current():
+    likes, changed, dislikes = ("preference", "globex"), ("preference", "globex", 0.9), ("disinterest", "globex")
+    initech, acme = ("preference", "initech"), ("preference", "acme")
+    cases = (
+        ((("note", likes), ("note", initech), "initech"), {initech}),
+        ((("note", likes), ("other", dislikes), ("hand", initech), "initech"), {dislikes, initech}),
+        ((("hand", likes), ("other", initech), "initech"), {likes, initech}),
+        ((("note", likes), ("note", initech), "initech", ("hand", changed)), {likes, initech}),
+        ((("note", likes), ("note", initech), ("hand", acme), "initech", "acme"), {initech, acme}),
+    )
+    names = [
+        {"type": "Person", "name": "Ann"},
+        *({"type": "Company", "name": n} for n in ("Globex", "Initech", "Acme")),
+    ]
+    seen = []
+    for steps, _ in cases:
+        for reverse in (False, True):
+            g = fresh_graph("res")
+            merges = []
+            run(g.insert.facts({"entities": names}))
+            for i, step in enumerate(steps):
+                if isinstance(step, str):
+                    merges += run(g.entities.merge("company:globex", f"company:{step}")).merges
+                    continue
+                source, (stance, company, *strength) = step
+                stated = {"subject_entity": "person:ann", "stance": stance, "key": "vendor"}
+                stated |= {"value_entity": f"company:{company}", "strength": next(iter(strength), None)}
+                if source == "hand":
+                    run(g.insert.facts({"preferences": [stated]}))
+                else:
+                    facts = {"preferences": [stated]}
+                    run(g.insert.text(f"text {i}", source_id=source, facts=facts, replace_source=True))
+            for merge in reversed(merges) if reverse else merges:
+                run(g.entities.unmerge(merge.id))
+            current = run(g.preferences.list()).items
+            seen.append({(p.stance, p.value_entity.removeprefix("company:")) for p in current})
+    assert seen == [expected for _, expected in cases for _ in range(2)]
+
+
 def test_unmerge_restores_a_relation_that_existed_unless_it_was_certified():
     seen = {}
     for certified in (False, True):
