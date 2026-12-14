@@ -166,6 +166,8 @@ export interface GraphPrimitives {
    * @param label (string): the node label.
    * @return (Map<string, number>): the count per namespace, for namespaces holding any.
    */
+  countNodesInNs?(ns: string, label: string): Promise<number>;
+  countEdgeVersionsInNs?(ns: string): Promise<[string, string, boolean, number][]>;
   countNodesByNs(label: string): Promise<Map<string, number>>;
   deleteNode(ns: string, label: string, id: string): Promise<void>;
   /**

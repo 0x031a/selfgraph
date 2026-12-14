@@ -31,6 +31,7 @@ from ._serde import (
 from .errors import StoreError, ValidationError
 from .ids import type_name
 from .models import SnapshotEdge, SnapshotEnd, SnapshotHeader, SnapshotImport, SnapshotNode, SnapshotRow
+from .protocols import NamespaceCounts
 
 SNAPSHOT_VERSION = 1
 _SNAPSHOT_LABELS = tuple(label for label in LABELS if label not in (L_EDGE_KEY, L_WRITE_GENERATION))
@@ -263,15 +264,23 @@ async def drop_rows(runner: Any, ns: str, *, dry_run: bool = False) -> dict[str,
     @return (dict[str, Any]): the nodes deleted, the counts by kind, and whether a stored schema was deleted.
     """
     counts: dict[str, Any] = {"dry_run": dry_run}
+    scoped = runner if isinstance(runner, NamespaceCounts) else None
+    versions = await scoped.count_edge_versions_in_ns(ns) if scoped is not None else None
     for name, from_label in (("relation", L_ENTITY), ("preference", L_PROFILE)):
-        current = (await runner.count_edges_by_ns(from_label, L_ENTITY, current_only=True)).get(ns, 0)
-        counts[f"{name}s"] = current
-        counts[f"{name}_history"] = (await runner.count_edges_by_ns(from_label, L_ENTITY)).get(ns, 0) - current
+        if versions is not None:
+            counts[f"{name}s"] = versions.get((from_label, L_ENTITY, True), 0)
+            counts[f"{name}_history"] = versions.get((from_label, L_ENTITY, False), 0)
+        else:
+            current = (await runner.count_edges_by_ns(from_label, L_ENTITY, current_only=True)).get(ns, 0)
+            counts[f"{name}s"] = current
+            counts[f"{name}_history"] = (await runner.count_edges_by_ns(from_label, L_ENTITY)).get(ns, 0) - current
     if not dry_run:
         await runner.delete_nodes_by(ns, L_WRITE_GENERATION, equals={})
     held = {}
     for label in _SNAPSHOT_LABELS:
-        if dry_run:
+        if dry_run and scoped is not None:
+            held[label] = await scoped.count_nodes_in_ns(ns, label)
+        elif dry_run:
             held[label] = (await runner.count_nodes_by_ns(label)).get(ns, 0)
         else:
             held[label] = await runner.delete_nodes_by(ns, label, equals={})
