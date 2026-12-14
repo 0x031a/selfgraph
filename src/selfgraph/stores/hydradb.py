@@ -55,6 +55,7 @@ _LEASE_WRITE = (
     "UNWIND $rows AS row MERGE (n {id: row.id}) SET n:_SgWriteLock, n.fence = row.fence, n.holder = row.holder, "
     "n.__hydradb_update_if_newer_by = row.fence"
 )
+_INIT_WRITE = "UNWIND $rows AS row MERGE (n {id: row.id}) SET n:_SgInit"
 _WRITES = re.compile(r"\b(?:CREATE|MERGE|SET|DELETE|REMOVE)\b")
 _SERVER_VERSION = re.compile(
     r"(?:^| )SlateDBGraph/(([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?$"
@@ -317,6 +318,7 @@ def _engine_label(label: str | None) -> str | None:
 
 
 _LEASE_ID = _sk("", "selfgraph:write-lock")
+_INIT_ID = _sk("", "selfgraph:init")
 
 
 class HydraDBStore(AutoCommitStore):
@@ -500,6 +502,13 @@ class HydraDBStore(AutoCommitStore):
         await self._exec(_LEASE_WRITE, {"rows": [{"id": _LEASE_ID, "fence": fence, "holder": holder}]})
         lease = await self._lease()
         return lease is not None and lease["fence"] == fence and lease["holder"] == holder
+
+    async def _probe_write(self) -> None:
+        """Run one idempotent internal write to check that the node accepts writes.
+
+        @return (None): nothing; raises StoreError when the node refuses writes.
+        """
+        await self._exec(_INIT_WRITE, {"rows": [{"id": _INIT_ID}]})
 
     async def _pass_lease(self, token: str, holder: str) -> bool:
         """Renew or free the lease this write holds, unless another writer has taken it over.
