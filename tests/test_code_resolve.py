@@ -165,7 +165,10 @@ SHADOWED = {
     "def comprehension(xs):\n    return [load() for load in xs], {load: load(v) for load, v in xs}\n\n\n"
     "def variadic(*load):\n    return load()\n\n\ndef keywords(**load):\n    return load()\n\n\n"
     "def lambdas():\n    return lambda load: load()\n\n\n"
-    "def matched(v):\n    match v:\n        case [load, *_]:\n            return load()\n",
+    "def matched(v):\n    match v:\n        case [load, *_]:\n            return load()\n\n\n"
+    "def walrus(xs):\n    ys = [(load := x) for x in xs]\n    return load()\n\n\n"
+    "def nested(xs):\n    ys = [{(load := x) for x in row} for row in xs]\n    return load()\n\n\n"
+    "def in_lambda(xs):\n    pick = lambda: [(load := x) for x in xs]\n    return load()\n",
     "b.ts": "export function save() {}\nexport function used() {\n  save();\n}\n"
     "export function props({ save }: any) {\n  save();\n}\nexport function rest(...save: any[]) {\n  save();\n}\n"
     "export const single = save => save();\nexport function* yielded(save: any) {\n  save();\n}\n"
@@ -661,6 +664,7 @@ def test_a_local_name_that_hides_a_function_keeps_its_calls_as_call_sites(tmp_pa
     run(g.code.index(str(tmp_path)))
     assert resolved(g) == {
         "CALLS function:a.py:used function:a.py:load scope",
+        "CALLS function:a.py:in_lambda function:a.py:load scope",
         "CALLS function:b.ts:used function:b.ts:save scope",
         "CALLS function:b.ts:caught function:b.ts:save scope",
         "CALLS function:c.go:used function:c.go:load scope",

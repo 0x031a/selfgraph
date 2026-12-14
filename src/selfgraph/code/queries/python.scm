@@ -1,8 +1,8 @@
 (class_definition body: (block
   (decorated_definition definition: (function_definition name: (identifier) @local.definition.field))))
 
-[(module) (function_definition) (class_definition) (lambda) (list_comprehension) (set_comprehension)
-  (dictionary_comprehension) (generator_expression)] @local.scope
+[(module) (function_definition) (class_definition) (lambda)] @local.scope
+[(list_comprehension) (set_comprehension) (dictionary_comprehension) (generator_expression)] @local.scope.comprehension
 
 (parameters (identifier) @local.definition)
 (lambda_parameters (identifier) @local.definition)
@@ -16,7 +16,7 @@
 (default_parameter name: (identifier) @local.definition value: (_) @local.value)
 (assignment left: (identifier) @local.definition type: (type)? @local.type right: (_)? @local.value)
 (assignment left: (identifier) @local.definition right: (await (_) @local.value))
-(named_expression name: (identifier) @local.definition value: (_) @local.value)
+(named_expression name: (identifier) @local.definition.walrus value: (_) @local.value)
 ((assignment left: (identifier) @local.definition right: (call function: [(identifier) (attribute)] @_cast
   arguments: (argument_list . [(identifier) (attribute) (string)] @local.type)))
   (#match? @_cast "^(typing[.])?cast$"))

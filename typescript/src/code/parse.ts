@@ -1066,6 +1066,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
   if (query === null) return;
   const decls = new Map(model.declarations.map((d, i) => [`${d.span.start}:${d.span.end}`, i]));
   const scopes = new Map<string, [number, number]>();
+  const comprehensions = new Map<string, [number, number]>();
   const out: Binding[] = [];
   const routes = new Map<number, Map<string, Node>>();
   const owners = new Map<number, Map<string, Node>>();
@@ -1082,6 +1083,10 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     for (const node of caps.get("local.scope") ?? []) {
       const span = text.span(node);
       scopes.set(`${span.start}:${span.end}`, [span.start, span.end]);
+    }
+    for (const node of caps.get("local.scope.comprehension") ?? []) {
+      const span = text.span(node);
+      comprehensions.set(`${span.start}:${span.end}`, [span.start, span.end]);
     }
     const body = one("route.class");
     if (body !== null) {
@@ -1143,7 +1148,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     for (const [key, nodes] of caps) {
       if (!key.startsWith("local.definition") || key === "local.definition.import") continue;
       const suffix = key === "local.definition" ? "var" : key.slice("local.definition.".length);
-      const kind = ["field", "loop", "enter", "write"].includes(suffix) ? suffix : "var";
+      const kind = ["field", "loop", "enter", "write", "walrus"].includes(suffix) ? suffix : "var";
       const declared = one("local.type") ?? one("local.elems");
       const value = one("local.value");
       let desc = declared !== null ? cleanType(text.node(declared)) : "";
@@ -1221,7 +1226,10 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
       if (node !== null) bind(key.slice(7), text.node(node), "", text.span(node));
     }
   }
-  model.scopes = [...scopes.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const ordered = (spans: Map<string, [number, number]>) =>
+    [...spans.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  model.scopes = ordered(new Map([...scopes, ...comprehensions]));
+  model.comprehensions = ordered(comprehensions);
   const express = new Set(
     out
       .filter((b) => b.kind === "import" && b.value.split("#")[0] === "express")
@@ -1405,6 +1413,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
       calls: [],
       bindings: [],
       scopes: [],
+      comprehensions: [],
       routes: [],
       requests: [],
       notices: [],

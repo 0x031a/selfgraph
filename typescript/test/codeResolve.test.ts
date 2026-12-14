@@ -29,7 +29,7 @@ const TYPED =
   "  const inner = () => helper();\n  run();\n  inner();\n  return new Box();\n}\n";
 const SHADOWED = {
   "a.py":
-    "def load(*args):\n    return args\n\n\ndef used():\n    return load()\n\n\ndef inner_import():\n    from json import load\n\n    return load()\n\n\ndef comprehension(xs):\n    return [load() for load in xs], {load: load(v) for load, v in xs}\n\n\ndef variadic(*load):\n    return load()\n\n\ndef keywords(**load):\n    return load()\n\n\ndef lambdas():\n    return lambda load: load()\n\n\ndef matched(v):\n    match v:\n        case [load, *_]:\n            return load()\n",
+    "def load(*args):\n    return args\n\n\ndef used():\n    return load()\n\n\ndef inner_import():\n    from json import load\n\n    return load()\n\n\ndef comprehension(xs):\n    return [load() for load in xs], {load: load(v) for load, v in xs}\n\n\ndef variadic(*load):\n    return load()\n\n\ndef keywords(**load):\n    return load()\n\n\ndef lambdas():\n    return lambda load: load()\n\n\ndef matched(v):\n    match v:\n        case [load, *_]:\n            return load()\n\n\ndef walrus(xs):\n    ys = [(load := x) for x in xs]\n    return load()\n\n\ndef nested(xs):\n    ys = [{(load := x) for x in row} for row in xs]\n    return load()\n\n\ndef in_lambda(xs):\n    pick = lambda: [(load := x) for x in xs]\n    return load()\n",
   "b.ts":
     "export function save() {}\nexport function used() {\n  save();\n}\nexport function props({ save }: any) {\n  save();\n}\nexport function rest(...save: any[]) {\n  save();\n}\nexport const single = save => save();\nexport function* yielded(save: any) {\n  save();\n}\nexport function caught() {\n  try {\n  } catch (save) {\n    save();\n  }\n  save();\n}\n",
   "c.go":
@@ -846,6 +846,7 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
     const g = open();
     await g.code.index(shadowed);
     expect((await resolved(g)).sort()).toEqual([
+      "CALLS function:a.py:in_lambda function:a.py:load scope",
       "CALLS function:a.py:used function:a.py:load scope",
       "CALLS function:b.ts:caught function:b.ts:save scope",
       "CALLS function:b.ts:used function:b.ts:save scope",

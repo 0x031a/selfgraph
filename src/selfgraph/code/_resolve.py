@@ -416,6 +416,7 @@ class _File:
         spans = sorted({(0, len(source.text) + 1), *inner}, key=lambda s: (s[0], -s[1]))
         self.scopes = [_Scope(a, b) for a, b in spans]
         self.scope_starts = [s.start for s in self.scopes]
+        self.comprehensions = set(model.comprehensions)
         stack: list[_Scope] = []
         for scope in self.scopes:
             while stack and stack[-1].end < scope.end:
@@ -559,7 +560,10 @@ class _Resolver:
             if b.kind == "write":
                 while scope.parent is not None and b.name not in scope.names:
                     scope = scope.parent
-            if b.kind in ("var", "loop", "enter", "write"):
+            elif b.kind == "walrus":
+                while scope.parent is not None and (scope.start, scope.end) in f.comprehensions:
+                    scope = scope.parent
+            if b.kind in ("var", "loop", "enter", "write", "walrus"):
                 scope.names.setdefault(b.name, []).append(("var", b))
             elif b.kind in ("using", "bound"):
                 scope.names.setdefault(b.name, []).append((b.kind, b))
