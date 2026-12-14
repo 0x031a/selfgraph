@@ -5116,7 +5116,7 @@ export function versionAsOf<T extends Relation | Preference>(versions: Iterable<
  * @param retired (boolean): keep the newest version of one invalidated by then instead of leaving it out.
  * @return (T[]): the valid versions, one per id at most.
  */
-function pickAsOf<T extends Relation | Preference>(
+export function pickAsOf<T extends Relation | Preference>(
   edges: readonly EdgeRow[],
   decode: (e: EdgeRow) => T,
   asOf: AsOf,
