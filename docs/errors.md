@@ -697,6 +697,13 @@ apart, or merge the rows yourself.
 a warning. A relation's derived id comes from its endpoints and type, so two
 stints at one company need their own ids.
 
+`insert.text` adds one per relation id whose extracted rows give it two
+different `event_time` values or two values for one property. The relation
+keeps the last of each. The id uses the schema's names, so rows written with
+a type alias fold with rows that use the type name. Rows that repeat a
+relation, leave out its `event_time`, or add other properties fold without
+one, since nothing is lost.
+
 #### `extraction_partial_failure`
 
 Some extraction calls or items failed, and the rest was inserted. The message
