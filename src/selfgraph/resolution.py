@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import re
 import threading
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
@@ -89,6 +90,7 @@ _PREFIX_LIMIT = 4
 _PREFIX_SCALE = 0.1
 _SCORE_SLACK = 1e-9
 _GENERATIONAL = frozenset({"jr", "sr"})
+_DETERMINERS = frozenset({"the", "a", "an", "this", "that", "these", "those"})
 _ROMAN = LazyPattern("x{0,3}(?:ix|iv|v?i{0,3})")
 _DUPLICATE_REASONS = ("external_id", "alias", "similarity")
 _DIGITS = LazyPattern(f"[{DECIMAL_CLASS}]+")
@@ -340,17 +342,42 @@ def _folded_forms(name: str, aliases: tuple[str, ...], collapse: bool = True) ->
     return frozenset(_fold(" ".join(f.split()) if collapse else f.strip()) for f in (name, *aliases))
 
 
+def _mergeable_alias(alias: str) -> bool:
+    """Report whether an alias may merge two entities on its own in the default resolver.
+
+    An alias that starts with a determiner or is written all in lowercase is kept on the entity for display and
+    lookups, but does not trigger an alias or fuzzy merge by itself.
+
+    @param alias (str): the raw alias.
+    @return (bool): True when the alias may participate in default resolution.
+    """
+    parts = alias.split()
+    if not parts or _fold(parts[0]) in _DETERMINERS:
+        return False
+    cased = re.sub(r"[\u10d0-\u10ff]", "", alias)
+    return cased != cased.lower() or cased == cased.upper()
+
+
+def _mergeable_aliases(aliases: Sequence[str]) -> tuple[str, ...]:
+    """Filter aliases to those allowed to trigger a default-resolver merge.
+
+    @param aliases (Sequence[str]): the entity's aliases.
+    @return (tuple[str, ...]): the mergeable aliases, in order.
+    """
+    return tuple(a for a in aliases if _mergeable_alias(a))
+
+
 def _forms(ent: EntityInput | Entity) -> frozenset[str]:
-    """The folded name and aliases of a candidate or an existing entity.
+    """The folded name and mergeable aliases of a candidate or an existing entity.
 
     @param ent (EntityInput | Entity): the entity.
     @return (frozenset[str]): the stripped, folded forms.
     """
-    return _folded_forms(ent.name, tuple(ent.aliases))
+    return _folded_forms(ent.name, _mergeable_aliases(ent.aliases))
 
 
 def match_keys(name: str, aliases: Sequence[str], external_ids: Mapping[str, str]) -> frozenset[str]:
-    """The keys an entity is indexed under for the default resolver: its folded name and aliases, and its external ids.
+    """The keys an entity is indexed under for the default resolver: name, mergeable aliases, and external ids.
 
     Two entities share a key exactly when the default resolver's alias or external id signal can fire between them.
 
@@ -359,12 +386,13 @@ def match_keys(name: str, aliases: Sequence[str], external_ids: Mapping[str, str
     @param external_ids (Mapping[str, str]): the external ids.
     @return (frozenset[str]): the keys.
     """
-    forms = (f"form:{f}" for f in (_folded_forms(name, tuple(aliases)) | _folded_forms(name, tuple(aliases), False)))
+    mergeable = _mergeable_aliases(aliases)
+    forms = (f"form:{f}" for f in (_folded_forms(name, mergeable) | _folded_forms(name, mergeable, False)))
     return frozenset((*forms, *(f"xid:{_dumps([k, v])}" for k, v in external_ids.items())))
 
 
 def lookup_keys(eid: str, name: str, aliases: Sequence[str], external_ids: Mapping[str, str]) -> frozenset[str]:
-    """The keys a store indexes an entity under: its match keys, and its accent-free forms and id name for lookups.
+    """The keys a store indexes an entity under: match keys, all folded forms, and accent-free forms for lookups.
 
     @param eid (str): the entity id.
     @param name (str): the name.
@@ -372,9 +400,10 @@ def lookup_keys(eid: str, name: str, aliases: Sequence[str], external_ids: Mappi
     @param external_ids (Mapping[str, str]): the external ids.
     @return (frozenset[str]): the keys.
     """
-    forms = _folded_forms(name, tuple(aliases)) | _folded_forms(name, tuple(aliases), False)
-    plain = {f"plain:{_plain(f)}" for f in (*forms, eid.partition(":")[2])}
-    return match_keys(name, aliases, external_ids) | plain
+    all_forms = _folded_forms(name, tuple(aliases)) | _folded_forms(name, tuple(aliases), False)
+    forms = {f"form:{f}" for f in all_forms}
+    plain = {f"plain:{_plain(f)}" for f in (*all_forms, eid.partition(":")[2])}
+    return match_keys(name, aliases, external_ids) | forms | plain
 
 
 def _surface_match(candidate: EntityInput, ent: Entity) -> bool:
@@ -431,7 +460,7 @@ class DefaultResolver:
         ctype = _ops._clean_text(candidate.type)
         ckey = _type_key(ctype)
         forms = _forms(candidate)
-        names = (candidate.name, *candidate.aliases)
+        names = (candidate.name, *_mergeable_aliases(candidate.aliases))
         derived: list[str] = []
 
         def cid() -> str:
@@ -455,7 +484,7 @@ class DefaultResolver:
             if not forms.isdisjoint(_forms(ent)):
                 return _ALIAS_CONFIDENCE, "alias"
             if self.fuzzy and ekey == ckey:
-                similarity = self._similarity(names, (ent.name, *ent.aliases))
+                similarity = self._similarity(names, (ent.name, *_mergeable_aliases(ent.aliases)))
                 if similarity >= self.threshold:
                     return similarity, "similarity"
             return None
@@ -745,7 +774,7 @@ def _similar_later(bucket: list[Entity], floor: float) -> Iterator[set[int]]:
     forms = []
     for ent in bucket:
         tagged = []
-        for name in (ent.name, *ent.aliases):
+        for name in (ent.name, *_mergeable_aliases(ent.aliases)):
             digits, _, suffixes = _distinguishers(name)
             tagged.append(((tuple(digits), tuple(suffixes)), _surface(name)))
         forms.append(tagged)
@@ -1423,7 +1452,9 @@ async def plan_resolution(
             return False
         if key(props["type"]) in wanted:
             return True
-        return not fallback_forms.isdisjoint(_folded_forms(props["name"], tuple(props.get("aliases") or ())))
+        return not fallback_forms.isdisjoint(
+            _folded_forms(props["name"], _mergeable_aliases(props.get("aliases") or ()))
+        )
 
     async def candidates() -> AsyncIterator[list[dict[str, Any]]]:
         lookup = getattr(runner, "entities_matching", None)

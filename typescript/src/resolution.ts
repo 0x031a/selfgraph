@@ -74,6 +74,7 @@ const SCORE_SLACK = 1e-9;
 const DUPLICATE_REASONS = ["external_id", "alias", "similarity"];
 const SCORE_SLICE_MS = 10;
 const GENERATIONAL = new Set(["jr", "sr"]);
+const DETERMINERS = new Set(["the", "a", "an", "this", "that", "these", "those"]);
 const ROMAN = /^x{0,3}(?:ix|iv|v?i{0,3})$/;
 const SYMBOL_WORDS = new Set([...ids.SYMBOL_WORDS.map(([, word]) => word.trim()), ids.DOT_WORD.trim()]);
 const LLM_SYSTEM =
@@ -322,15 +323,38 @@ const candidateId = (candidate: ParsedEntityInput): string =>
   candidate.id || ids.entityId(ops.cleanText(candidate.type), ops.cleanText(candidate.name));
 
 /**
- * Report whether any of the candidate's name and aliases matches the entity's name or one of its aliases.
+ * Report whether an alias may merge two entities on its own in the default resolver. An alias that starts with a determiner or is written all in lowercase is kept on the entity for display and lookups, but does not trigger an alias or fuzzy merge by itself.
+ *
+ * @param alias (string): the raw alias.
+ * @return (boolean): true when the alias may participate in default resolution.
+ */
+function mergeableAlias(alias: string): boolean {
+  const parts = pySplit(alias);
+  if (!parts.length || DETERMINERS.has(fold(parts[0]!))) return false;
+  const cased = alias.replace(/[\u10d0-\u10ff]/gu, "");
+  return cased !== cased.toLowerCase() || cased === cased.toUpperCase();
+}
+
+/**
+ * Filter aliases to those allowed to trigger a default-resolver merge.
+ *
+ * @param aliases (readonly string[]): the entity's aliases.
+ * @return (string[]): the mergeable aliases, in order.
+ */
+function mergeableAliases(aliases: readonly string[]): string[] {
+  return aliases.filter(mergeableAlias);
+}
+
+/**
+ * Report whether any of the candidate's name and mergeable aliases matches the entity's name or one of its mergeable aliases.
  *
  * @param candidate (ParsedEntityInput): the candidate entity.
  * @param ent (Entity): the existing entity.
  * @return (boolean): true on a folded match.
  */
 function surfaceMatch(candidate: ParsedEntityInput, ent: Entity): boolean {
-  const forms = formsOf(ent.name, ent.aliases);
-  return [...formsOf(candidate.name, candidate.aliases)].some((f) => forms.has(f));
+  const forms = formsOf(ent.name, mergeableAliases(ent.aliases));
+  return [...formsOf(candidate.name, mergeableAliases(candidate.aliases))].some((f) => forms.has(f));
 }
 
 const FORMS_CACHE_LIMIT = 1 << 16;
@@ -358,7 +382,7 @@ function formsOf(name: string, aliases: readonly string[], collapse = true): Rea
 const overlaps = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => [...a].some((f) => b.has(f));
 
 /**
- * The keys an entity is indexed under for the default resolver: its folded name and aliases, and its external ids. Two entities share a key exactly when the default resolver's alias or external id signal can fire between them.
+ * The keys an entity is indexed under for the default resolver: its folded name, mergeable aliases, and external ids. Two entities share a key exactly when the default resolver's alias or external id signal can fire between them.
  *
  * @param name (string): the name.
  * @param aliases (readonly string[]): the aliases.
@@ -366,12 +390,13 @@ const overlaps = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => [.
  * @return (Set<string>): the keys.
  */
 export function matchKeys(name: string, aliases: readonly string[], externalIds: Record<string, string>): Set<string> {
-  const forms = [...new Set([...formsOf(name, aliases), ...formsOf(name, aliases, false)])].map((f) => `form:${f}`);
+  const mergeable = mergeableAliases(aliases);
+  const forms = [...new Set([...formsOf(name, mergeable), ...formsOf(name, mergeable, false)])].map((f) => `form:${f}`);
   return new Set([...forms, ...Object.entries(externalIds).map(([k, v]) => `xid:${dumps([k, v])}`)]);
 }
 
 /**
- * The keys a store indexes an entity under: its match keys, and its accent-free forms and id name for lookups.
+ * The keys a store indexes an entity under: its match keys, all folded forms, and its accent-free forms and id name for lookups.
  *
  * @param eid (string): the entity id.
  * @param name (string): the name.
@@ -386,8 +411,13 @@ export function lookupKeys(
   externalIds: Record<string, string>,
 ): Set<string> {
   const at = eid.indexOf(":");
-  const forms = [...formsOf(name, aliases), ...formsOf(name, aliases, false), at < 0 ? "" : eid.slice(at + 1)];
-  return new Set([...matchKeys(name, aliases, externalIds), ...forms.map((f) => `plain:${plain(f)}`)]);
+  const allForms = [...new Set([...formsOf(name, aliases), ...formsOf(name, aliases, false)])];
+  const forms = [...allForms, at < 0 ? "" : eid.slice(at + 1)];
+  return new Set([
+    ...matchKeys(name, aliases, externalIds),
+    ...allForms.map((f) => `form:${f}`),
+    ...forms.map((f) => `plain:${plain(f)}`),
+  ]);
 }
 
 const noMatch = (): ResolutionDecision => ({ target_id: null, confidence: 0, reason: "no_match" });
@@ -458,8 +488,8 @@ export class DefaultResolver implements EntityResolver {
   private scorer(candidate: ParsedEntityInput): (ent: Entity) => [number, string] | null {
     const ctype = ops.cleanText(candidate.type);
     const ckey = ops.entityTypeKey(ctype);
-    const forms = formsOf(candidate.name, candidate.aliases);
-    const names = [candidate.name, ...candidate.aliases];
+    const forms = formsOf(candidate.name, mergeableAliases(candidate.aliases));
+    const names = [candidate.name, ...mergeableAliases(candidate.aliases)];
     let derived: string | undefined;
     const cid = (): string => {
       derived ??= candidateId(candidate);
@@ -475,14 +505,14 @@ export class DefaultResolver implements EntityResolver {
       )
         return null;
       if (ckey === FALLBACK_KEY && ekey !== ckey) {
-        return overlaps(forms, formsOf(ent.name, ent.aliases)) ? [ALIAS_CONFIDENCE, "alias"] : null;
+        return overlaps(forms, formsOf(ent.name, mergeableAliases(ent.aliases))) ? [ALIAS_CONFIDENCE, "alias"] : null;
       }
       if (Object.entries(ent.external_ids).some(([key, value]) => candidate.external_ids[key] === value)) {
         return [1, "external_id"];
       }
-      if (overlaps(forms, formsOf(ent.name, ent.aliases))) return [ALIAS_CONFIDENCE, "alias"];
+      if (overlaps(forms, formsOf(ent.name, mergeableAliases(ent.aliases)))) return [ALIAS_CONFIDENCE, "alias"];
       if (this.fuzzy && ekey === ckey) {
-        const similarity = this.similarity(names, [ent.name, ...ent.aliases]);
+        const similarity = this.similarity(names, [ent.name, ...mergeableAliases(ent.aliases)]);
         if (similarity >= this.threshold) return [similarity, "similarity"];
       }
       return null;
@@ -689,7 +719,7 @@ function root(parent: Map<string, string>, eid: string): string {
  */
 function* similarLater(bucket: Entity[], floor: number): Generator<Set<number>> {
   const forms = bucket.map((ent) =>
-    [ent.name, ...ent.aliases].map((name) => {
+    [ent.name, ...mergeableAliases(ent.aliases)].map((name) => {
       const [digits, , suffixes] = distinguishers(name);
       return [JSON.stringify([digits, suffixes]), surfaceOf(name)] as const;
     }),
@@ -1556,14 +1586,17 @@ export async function planResolution(
   const fallbackForms = new Set(
     keyed
       .filter((k) => key(k.etype) === FALLBACK_KEY && !k.ent.id)
-      .flatMap((k) => [...formsOf(k.ent.name, k.ent.aliases)]),
+      .flatMap((k) => [...formsOf(k.ent.name, mergeableAliases(k.ent.aliases))]),
   );
   const named = new Set(keyed.map((k) => k.eid));
   const keep = (props: Props): boolean =>
     named.has(props.id as string) ||
     (!props.placeholder &&
       (wanted.has(key(props.type as string)) ||
-        overlaps(formsOf(props.name as string, (props.aliases as string[] | null) ?? []), fallbackForms)));
+        overlaps(
+          formsOf(props.name as string, mergeableAliases((props.aliases as string[] | null) ?? [])),
+          fallbackForms,
+        )));
   async function* candidates(): AsyncGenerator<Props[]> {
     if (
       runner.entitiesMatching &&
