@@ -2056,6 +2056,66 @@ async def term_folding():
     }
 
 
+UNSPACED_TEXTS = [
+    "สมชายทำงานที่ธนาคารกรุงเทพ",
+    "ສົມພອນເຮັດວຽກຢູ່ທະນາຄານ",
+    "សុខដារាធ្វើការនៅធនាគារ",
+    "အောင်ကျော်သည်ဘဏ်တွင်အလုပ်လုပ်သည်",
+    "张伟在阿里巴巴工作",
+    "ผ้าฝ้ายราคาสองร้อยบาท",
+    "田中太郎は東京の会社で働いています",
+    "张伟住在北京",
+    "민수는 회사에서 일해요",
+    "田中太郎は銀行で働いています",
+    "田中太郎の祖父は医者です",
+    "田中太郎は住所を変えた",
+    "민수는 집중을 좋아해요",
+    "ひろしは学生です",
+]
+UNSPACED_QUERIES = ["ธนาคาร", "ທະນາຄານ", "ធនាគារ", "ဘဏ်", "阿里巴巴"]
+UNSPACED_QUESTIONS = [
+    "张伟在哪里工作？",
+    "田中太郎はどこで働いていますか？",
+    "สมชายทำงานที่ไหน",
+    "ສົມພອນເຮັດວຽກຢູ່ໃສ",
+    "Where does Ann Lee work?",
+    "ผ้าไหมราคาเท่าไหร่",
+    "อาคารไหม้เมื่อไหร่",
+    "အောင်ကျော်ဘာသာဘာသင်သလဲ",
+    "张伟教几何吗",
+    "张伟喜欢几何",
+    "张伟住哪里？",
+    "田中太郎は東京で働いていますか？",
+    "สมชายทำงานที่ไหนครับ",
+    "민수는 어느 회사에 다녀요?",
+    "田中太郎はどこへ行きましたか？",
+    "田中太郎の父は誰ですか？",
+    "田中太郎はどこに住んでいますか？",
+    "민수 집 좋아해요?",
+    "ひろしはどこ？",
+]
+
+
+async def unspaced_scripts():
+    """Tokenize, search, and check questions in Thai, Lao, Khmer, Burmese, Chinese, and Japanese.
+
+    @return (dict): the tokens of each text, the hits of each query, and the answerability of each question.
+    """
+    async with SelfGraph(KuzuStore(":memory:")) as g:
+        none = {"entities": [], "relations": []}
+        for i, text in enumerate(UNSPACED_TEXTS):
+            await g.insert.text(text, source_id=f"u{i}", facts=none)
+        names = ["张伟", "田中太郎", "สมชาย", "ສົມພອນ", "Ann Lee", "အောင်ကျော်", "ひろし"]
+        await g.insert.facts({"entities": [{"type": "Person", "name": n} for n in names]})
+        hits = [(await g.search(q)).hits for q in UNSPACED_QUERIES]
+        answerable = [await g.check_answerable(q) for q in UNSPACED_QUESTIONS]
+    return {
+        "tokens": [_token_list(text) for text in UNSPACED_TEXTS],
+        "hits": [[[h.kind, h.id, h.score, h.matched] for h in found] for found in hits],
+        "answerable": to_jsonable(answerable),
+    }
+
+
 ANSWERABLE_PASSAGE_QUESTIONS = [
     "When do backups run?",
     "When do backups fail?",
@@ -7049,6 +7109,9 @@ async def main():
         return
     if cmd == "pinned_unicode":
         json.dump(pinned_unicode(), sys.stdout, ensure_ascii=False)
+        return
+    if cmd == "unspaced_scripts":
+        json.dump(await unspaced_scripts(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "answerable_passages":
         json.dump(await answerable_passages(), sys.stdout, ensure_ascii=False)

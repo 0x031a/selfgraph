@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from . import _ops
 from ._context import ContextFormat, ContextRenderer, fit_context, prompt_line
 from ._maintenance import scan_entities, scan_relations
+from ._marks import MARK_CLASS
 from ._ops import AsOf, _paged
 from ._serde import (
     L_CHUNK,
@@ -160,7 +161,32 @@ _CJK = (
     "\u1100-\u11ff\u3005\u3007\u3021-\u3029\u3038-\u303b\u3041-\u30ff\u3131-\u318e\u31f0-\u31ff"
     "\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af"
 )
-_CJK_PART = LazyPattern(f"([{_CJK}]+)|[^{_CJK}]+")
+_SEA = (
+    "\u0e01-\u0e4e\u0e81-\u0ece\u0edc-\u0edf\u1000-\u103f\u1050-\u108f\u109a-\u109d\u1780-\u17d3\u17d7"
+    "\u17dc-\u17dd\ua9e0-\ua9ef\ua9fa-\ua9fe\uaa60-\uaa7f"
+)
+_PAIRED_PART = LazyPattern(f"([{_CJK}{_SEA}]+)|[^{_CJK}{_SEA}]+")
+_SEA_CHAR = LazyPattern(f"[{_SEA}]")
+_MARK = LazyPattern(f"[{MARK_CLASS}]")
+_UNSPACED = LazyPattern(
+    "[\u3005\u3007\u3021-\u3029\u3038-\u303b\u3041-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    f"\uff66-\uff9f\U00020000-\U000323af{_SEA}]"
+)
+_HIRAGANA = LazyPattern("[\u3041-\u309f]+")
+_HAN_RUN = LazyPattern("[\u3005\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]+")
+_UNSPACED_FILLER = frozenset(
+    {
+        *("哪里", "哪儿", "什么", "什么时候", "为什么", "怎么", "怎样", "怎么样", "多少"),
+        *("どこ", "だれ", "なに", "いつ"),
+        *("ที่ไหน", "ไหน", "อะไร", "ใคร", "เมื่อไร", "เมื่อไหร่", "อย่างไร", "ยังไง", "ทำไม", "เท่าไร", "เท่าไหร่", "ไหม"),
+        *("ครับ", "ค่ะ", "ຢູ່ໃສ", "ໃສ", "ຫຍັງ", "ໃຜ", "ເມື່ອໃດ", "ແນວໃດ", "ເປັນຫຍັງ", "ບໍ"),
+        *("នៅណា", "ណា", "អ្វី", "នរណា", "ពេលណា", "យ៉ាងម៉េច", "ហេតុអ្វី", "ប៉ុន្មាន", "ទេ"),
+        *("ဘယ်မှာ", "ဘယ်သူ", "ဘယ်တော့", "ဘယ်လို", "ဘာကြောင့်", "ဘယ်လောက်", "ဘယ်", "ဘာ", "သလဲ", "လဲ"),
+    }
+)
+_EDGE_FILLER = "在是的了吗呢哪谁誰"
+_LONE_FILLER = frozenset("几何")
+_FILLER_LONGEST = max(map(len, _UNSPACED_FILLER))
 _YEAR = re.compile("[12][0-9]{3}")
 _ORDINAL = re.compile("[0-9]{1,2}(?:st|nd|rd|th)")
 _SHORT = re.compile("[0-9]{1,2}")
@@ -278,22 +304,22 @@ def _plain_runs(folded: str) -> list[str]:
 
 
 def _grams(run: str) -> list[str]:
-    """Split a run so each stretch of CJK characters becomes its overlapping character pairs, a lone one kept whole.
+    """Split a run so each stretch of CJK, Thai, Lao, Khmer, or Burmese becomes its overlapping character pairs.
 
     @param run (str): one content run.
-    @return (list[str]): the run's tokens, in order.
+    @return (list[str]): the run's tokens, in order, a lone character of those scripts kept whole.
     """
     if run.isascii():
         return [run]
     out: list[str] = []
-    for m in _CJK_PART.finditer(run):
+    for m in _PAIRED_PART.finditer(run):
         part = m[0]
         out.extend([part] if m[1] is None or len(part) == 1 else [part[i : i + 2] for i in range(len(part) - 1)])
     return out
 
 
 def _token_list(text: str) -> list[str]:
-    """Split text into accent-free casefolded letter and digit tokens in order, CJK as character pairs, no stopwords.
+    """Split text into accent-free casefolded letter and digit tokens in order, unspaced scripts as pairs, no stopwords.
 
     @param text (str): the text to tokenize.
     @return (list[str]): the content tokens, repeats kept.
@@ -1794,11 +1820,11 @@ def _quoted_stems(passage: str) -> set[str]:
     """Stem the content runs of a quoted passage once per process, kept by its text, so a later check reuses them.
 
     @param passage (str): the passage as _quoted renders it.
-    @return (set[str]): the stems of its accent-free content runs.
+    @return (set[str]): the stems of its search tokens.
     """
     stems = _passage_stems.get(passage)
     if stems is None:
-        stems = _stems(_plain_runs(_fold(passage)))
+        stems = _stems(_token_list(passage))
         if len(_passage_stems) >= _PASSAGE_CACHE:
             _passage_stems.clear()
         _passage_stems[passage] = stems
@@ -2315,7 +2341,7 @@ def _matched(tokens: set[str], folded: str, stems: Collection[str]) -> list[str]
 
 
 async def _passage_hits(
-    graph: SelfGraph, ns: str, query_tokens: set[str], k: int, as_of: AsOf | None
+    graph: SelfGraph, ns: str, query_tokens: set[str], k: int, as_of: AsOf | None, lone: bool = False
 ) -> list[SearchHit]:
     """Score every quotable chunk in the namespace by BM25 against the query, one hit per text at its lowest chunk id.
 
@@ -2324,6 +2350,7 @@ async def _passage_hits(
     @param query_tokens (set[str]): the query tokens.
     @param k (int): the most passages to keep.
     @param as_of (AsOf | None): read only the source versions quotable at this time, as retrieve does.
+    @param lone (bool): also keep a chunk when it holds a lone unspaced-script query character.
     @return (list[SearchHit]): the best k passage hits, ties by chunk id.
     """
     terms, stats = _stems(query_tokens), None
@@ -2339,7 +2366,9 @@ async def _passage_hits(
                 if identity not in seen_texts:
                     docs.append(doc)
                     seen_texts.add(identity)
-                if (text not in found or cid < found[text][0]) and not terms.isdisjoint(doc[1]):
+                if (text not in found or cid < found[text][0]) and (
+                    not terms.isdisjoint(doc[1]) or (lone and any(_holds((t,), doc[1], text) for t in terms))
+                ):
                     passage = SearchPassage(
                         source_id=versions[sv]["source_id"], source_version=sv, section=section, text=text
                     )
@@ -2786,6 +2815,117 @@ def _term_words(text: str) -> list[str]:
     return words + _plain_runs(_CLITIC.sub("", folded[last:]))
 
 
+def _segments(word: str, inside: set[str], longest: int) -> list[str]:
+    """Split an unspaced CJK, Thai, Lao, Khmer, or Burmese word at the names it holds and at its question words.
+
+    @param word (str): one accent-free content word.
+    @param inside (set[str]): the names to find in it, each written without spaces.
+    @param longest (int): the length of the longest name or question word.
+    @return (list[str]): the names and the stretches between them, without question words, edge particles, or kana.
+    """
+    if word.isascii() or not _UNSPACED.search(word):
+        return [word]
+    known = inside | _UNSPACED_FILLER
+    tail = _trailing(word)
+    out: list[str] = []
+    start = i = 0
+    while i < len(word):
+        size = next(
+            (
+                n
+                for n in range(min(longest, len(word) - i), 1, -1)
+                if word[i : i + n] in known
+                and not _MARK.match(word, i)
+                and not _MARK.match(word, i + n)
+                and (word[i : i + n] in inside or tail[i + n] or not _SEA_CHAR.match(word, i))
+            ),
+            0,
+        )
+        if not size:
+            i += 1
+            continue
+        out += _leftover(word[start:i], word)
+        if word[i : i + size] in inside:
+            out.append(word[i : i + size])
+        start = i = i + size
+    return out + _leftover(word[start:], word)
+
+
+def _trailing(word: str) -> list[bool]:
+    """Mark each position of a word that only question words follow, none of them cut before a combining mark.
+
+    @param word (str): one accent-free content word.
+    @return (list[bool]): for each position up to the word's length, whether the rest is question words.
+    """
+    ends = [False] * len(word) + [True]
+    for j in range(len(word) - 1, -1, -1):
+        ends[j] = any(
+            ends[j + n] and word[j : j + n] in _UNSPACED_FILLER and not _MARK.match(word, j + n)
+            for n in range(2, min(_FILLER_LONGEST, len(word) - j) + 1)
+        )
+    return ends
+
+
+def _leftover(piece: str, word: str) -> list[str]:
+    """Split a stretch between names at its kana, unless the whole word is kana, and trim particles from its ends.
+
+    @param piece (str): the stretch.
+    @param word (str): the word holding it.
+    @return (list[str]): its content parts.
+    """
+    parts = [piece] if _HIRAGANA.fullmatch(word) else _HIRAGANA.split(piece)
+    trimmed = [part.strip(_EDGE_FILLER) for part in parts]
+    return [
+        cut if len(cut) > 1 else part
+        for part, cut in zip(parts, trimmed, strict=True)
+        if cut and part not in _LONE_FILLER and not (len(part) == 1 and _HIRAGANA.fullmatch(part))
+    ]
+
+
+def _holds(need: Iterable[str], said: Collection[str], text: str) -> bool:
+    """Tell whether a passage's stems hold every needed stem, a lone unspaced-script character in any pair, but a lone
+    kanji in a passage with kana only where it stands alone between non-kanji characters.
+
+    @param need (Iterable[str]): the stems to find.
+    @param said (Collection[str]): the passage's stems.
+    @param text (str): the passage.
+    @return (bool): whether each one is there.
+    """
+    kana = _HIRAGANA.search(text) is not None
+    return all(
+        s in said
+        or (
+            len(s) == 1
+            and _UNSPACED.match(s) is not None
+            and any(s in p for p in said)
+            and not (kana and _HAN_RUN.fullmatch(s) and s not in _HAN_RUN.findall(text))
+        )
+        for s in need
+    )
+
+
+def _question_words(question: str, names: Iterable[str]) -> list[str]:
+    """Split a question into its content words, each unspaced-script word split at the names it holds, filler left out.
+
+    @param question (str): the question.
+    @param names (Iterable[str]): the entity names, aliases, and schema term forms to split unspaced words at.
+    @return (list[str]): the words, in question order.
+    """
+    inside = {joined for joined in ("".join(_term_words(n)) for n in names) if _UNSPACED.search(joined)}
+    reach = max([_FILLER_LONGEST, *map(len, inside)])
+    return [s for w in _term_words(question) for s in _segments(w, inside, reach) if s not in _FILLER]
+
+
+def _heads(word: str) -> list[str]:
+    """List the character pairs an unspaced-script name inside a word can start with, the start of every name of two or
+    more characters that _segments can find there.
+
+    @param word (str): one accent-free word, or a name's words joined.
+    @return (list[str]): the word's character pairs, none when it has no unspaced-script character.
+    """
+    return [word[i : i + 2] for i in range(len(word) - 1)] if _UNSPACED.search(word) else []
+
+
 def _question_terms(question: str, names: Iterable[str]) -> list[str]:
     """Split a question into terms: each longest run of its content tokens that spells a multi-word name or alias,
     and every other content token on its own, except filler words such as "where", "tell", and "me".
@@ -2795,7 +2935,8 @@ def _question_terms(question: str, names: Iterable[str]) -> list[str]:
         plural ending.
     @return (list[str]): the distinct terms, in question order.
     """
-    words = [w for w in _term_words(question) if w not in _FILLER]
+    names = list(names)
+    words = _question_words(question, names)
     stems = [stem(w) for w in words]
     spelled = {phrase for phrase in (tuple(map(stem, _term_words(n))) for n in names) if len(phrase) > 1}
     longest = max(map(len, spelled), default=1)
@@ -2818,8 +2959,18 @@ def _graph_terms(question: str, entities: Iterable[Entity], forms: Mapping[str, 
     @param forms (Mapping[str, Mapping[str, object]]): the schema term forms by kind.
     @return (list[str]): the distinct terms, in question order.
     """
+    return _question_terms(question, _graph_names(entities, forms))
+
+
+def _graph_names(entities: Iterable[Entity], forms: Mapping[str, Mapping[str, object]]) -> list[str]:
+    """List the names and aliases of some entities, placeholders left out, and the schema term forms.
+
+    @param entities (Iterable[Entity]): the entities.
+    @param forms (Mapping[str, Mapping[str, object]]): the schema term forms by kind.
+    @return (list[str]): the names, then the forms.
+    """
     names = [n for e in entities if not e.placeholder for n in (e.name, *e.aliases)]
-    return _question_terms(question, [*names, *(f for named in forms.values() for f in named)])
+    return [*names, *(f for named in forms.values() for f in named)]
 
 
 def _term_parts(term: str, explicit: bool) -> tuple[list[str], bool, str]:
@@ -2867,13 +3018,16 @@ def answer_keys(names: Iterable[str]) -> set[str]:
     """The index keys of an entity's names, which find every entity a check_answerable term or phrase can match.
 
     @param names (Iterable[str]): the entity's name and aliases.
-    @return (set[str]): its folded names, the stems of their words, and their multi-word phrases.
+    @return (set[str]): its folded names, the stems of their words, their multi-word phrases, and the first character
+        pair of each name in an unspaced script.
     """
     keys: set[str] = set()
     for n in names:
-        phrase = [stem(w) for w in _term_words(n)]
+        words = _term_words(n)
+        phrase = [stem(w) for w in words]
         keys.add(f"name:{_plain(n).strip()}")
         keys.update(f"word:{stem(t)}" for t in _plain_runs(_fold(n)))
+        keys.update(f"head:{pair}" for pair in _heads("".join(words))[:1])
         if len(phrase) > 1:
             keys.add(f"phrase:{' '.join(phrase)}")
     return keys
@@ -3045,9 +3199,9 @@ def answerability(
         if found:
             linked[term] = found
     passages = passages or {}
-    anchors = [_stems(matched[t][0]) for t in linked]
+    anchors = [_stems(g for w in matched[t][0] for g in _grams(w)) for t in linked]
     said = {text: _quoted_stems(text) for text in passages}
-    said = {text: stems for text, stems in said.items() if not anchors or any(a <= stems for a in anchors)}
+    said = {text: stems for text, stems in said.items() if not anchors or any(_holds(a, stems, text) for a in anchors)}
     kinds = (*kinds, ("passage", {text: [(passages[text], False)] for text in said}))
     adjacency: dict[str, set[str]] = {}
     degree: dict[str, int] = {}
@@ -3070,7 +3224,7 @@ def answerability(
         if not found and not exact:
             declared: list[tuple[str, bool]] = []
             stems = _stems(_tokens(question) | _tokens(term))
-            need = _stems(words)
+            need = _stems(g for w in words for g in _grams(w))
             heard = (spoken, _phrase(term))
             for kind, named in kinds:
                 covered = [
@@ -3078,7 +3232,7 @@ def answerability(
                     for form in named
                     if words
                     and (
-                        need <= said[form]
+                        _holds(need, said[form], form)
                         if kind == "passage"
                         else _covers(words, form) and (kind != "relation" or _says(form, phrases, heard))
                         if kind != "type" or form in type_names
@@ -3154,10 +3308,14 @@ async def _answer_reads(
 
     explicit = terms is not None
     if terms is None:
-        stems = [stem(w) for w in _term_words(question) if w not in _FILLER]
+        forms = schema_forms(graph.schema, definition_index(graph.schema))
+        heads = {f"head:{pair}" for w in _term_words(question) for pair in _heads(w)}
+        if heads:
+            await fetch(sorted(heads), False)
+        stems = [stem(w) for w in _question_words(question, _graph_names(found.values(), forms))]
         runs = {f"phrase:{' '.join(stems[i:j])}" for i in range(len(stems)) for j in range(i + 2, len(stems) + 1)}
         await fetch(sorted(runs), False)
-        terms = _graph_terms(question, found.values(), schema_forms(graph.schema, definition_index(graph.schema)))
+        terms = _graph_terms(question, found.values(), forms)
     parts = [_term_parts(t, explicit) for t in terms]
     for keys in dict.fromkeys(tuple(_term_keys(*part)) for part in parts):
         if keys:
@@ -3223,7 +3381,7 @@ async def check_answerable(
     keys = [*keys, *(p.key for p in preferences)]
     report = answerability(question, terms, entities, relations, keys, graph.schema, depth, types=types)
     if report.missing:
-        hits = await _passage_hits(graph, ns, _tokens(" ".join(report.missing)), sys.maxsize, as_of)
+        hits = await _passage_hits(graph, ns, _tokens(" ".join(report.missing)), sys.maxsize, as_of, lone=True)
         passages = {_quoted(h.passage.section, h.passage.text): h.id for h in hits if h.passage is not None}
         report = answerability(question, terms, entities, relations, keys, graph.schema, depth, passages, types)
     report.truncated = seeded

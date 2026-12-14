@@ -438,8 +438,10 @@ found.hits[0].id  # "function:billing.chargecard"
   `source_version`, and `text`.
 - Matching ignores letter case and accents on Latin letters, so `cafe` finds
   `Café`; other scripts keep their marks, so Cyrillic `мой` and `мои` differ. Chinese,
-  Japanese, and Korean text is matched by overlapping character pairs, so `火箭`
-  finds a passage that holds it inside a longer run.
+  Japanese, Korean, Thai, Lao, Khmer, and Burmese text is matched by overlapping
+  character pairs, combining marks counted as characters, so `火箭` and `ธนาคาร`
+  find a passage that holds them inside a longer run. Tokens are computed when a
+  query runs and never stored, so nothing needs reindexing.
 - Matching is code aware: a query word with an inner case change also counts
   as its parts, so `chargeCard` finds `charge_card`, and `charge card` finds
   `chargeCard` as a substring. Passages and the `lexical` rerank split both

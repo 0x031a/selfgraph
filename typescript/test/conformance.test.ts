@@ -36,6 +36,7 @@ import {
   termFolding,
   tokenChunks,
   unmerge,
+  unspacedScripts,
 } from "./conformance/ts_side.js";
 import { tempDir, tempKuzu, uniqueNs } from "./helpers.js";
 
@@ -295,6 +296,41 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         ["2025"],
       ]);
       expect(result).toEqual(py("term_folding", "-", "-"));
+    },
+  );
+
+  it.skipIf(!live.get("kuzu"))(
+    "pairs Southeast Asian scripts and splits unspaced questions at names the same way in both languages",
+    async () => {
+      const result = await unspacedScripts();
+      expect(result.tokens[3]!.slice(0, 3)).toEqual(["အေ", "ော", "ာင"]);
+      expect(result.hits.map((found) => found.map((hit) => hit[0]))).toEqual([
+        ["passage", "passage"],
+        ...Array(4).fill(["passage"]),
+      ]);
+      const reports = result.answerable as Array<{ verdict: string; terms: Array<{ term: string; status: string }> }>;
+      expect(reports.map((r) => [r.verdict, ...r.terms.map((t) => `${t.term}:${t.status}`)])).toEqual([
+        ["answerable", "张伟:entity", "工作:passage"],
+        ["answerable", "田中太郎:entity", "働:passage"],
+        ["answerable", "สมชาย:entity", "ทำงาน:passage"],
+        ["answerable", "ສົມພອນ:entity", "ເຮັດວຽກ:passage"],
+        ["partial", "ann lee:entity", "work:missing"],
+        ["not_answerable", "ผ้าไหมราคา:missing"],
+        ["not_answerable", "อาคารไหม้:missing"],
+        ["partial", "အောင်ကျော်:entity", "ဘာသာဘာသင်:missing"],
+        ["partial", "张伟:entity", "教几何:missing"],
+        ["partial", "张伟:entity", "喜欢几何:missing"],
+        ["answerable", "张伟:entity", "住:passage"],
+        ["answerable", "田中太郎:entity", "東京:passage", "働:passage"],
+        ["answerable", "สมชาย:entity", "ทำงาน:passage"],
+        ["partial", "민수는:passage", "어느:missing", "회사에:passage", "다녀요:missing"],
+        ["partial", "田中太郎:entity", "行:missing"],
+        ["partial", "田中太郎:entity", "父:missing"],
+        ["partial", "田中太郎:entity", "住:missing"],
+        ["partial", "민수:passage", "집:missing", "좋아해요:passage"],
+        ["answerable", "ひろし:entity"],
+      ]);
+      expect(result).toEqual(py("unspaced_scripts", "-", "-"));
     },
   );
 
