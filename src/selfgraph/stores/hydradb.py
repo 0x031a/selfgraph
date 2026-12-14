@@ -158,6 +158,25 @@ def _same(alias: str, key: str, param: str) -> str:
     return f"NOT {alias}.`{require_identifier(key)}` <> ${param}"
 
 
+def _edge_seek(from_label: str, type: str | None, equals: dict | None) -> tuple[str, Any] | None:
+    """Pick the edge column an unanchored match seeds its source vertices on.
+
+    @param from_label (str): the source node label.
+    @param type (str | None): the requested edge type.
+    @param equals (dict | None): the equality filters.
+    @return (tuple[str, Any] | None): the column and value to seek, preferring a scalar equals entry, then the edge
+        type, then a non-Entity source label; None falls back to a namespace scan.
+    """
+    for key, value in sorted((equals or {}).items()):
+        if key != "ns" and isinstance(value, _SCALARS):
+            return (key, value)
+    if type is not None:
+        return ("etype", type)
+    if from_label != "Entity":
+        return ("fl", from_label)
+    return None
+
+
 _BY_SID = f"MATCH ()-[r:{_EDGE} {{sid: $sid}}]->() WHERE {_same('r', 'ns', 'ns')}"
 _DELETE_BY_ID = "UNWIND $rows AS row MATCH (n {id: row.id}) DETACH DELETE n"
 _SET_BY_SID = f"UNWIND $rows AS row MATCH ()-[r:{_EDGE} {{sid: row.sid}}]->() WHERE {_same('r', 'ns', 'ns')}"
@@ -1235,9 +1254,7 @@ class HydraDBStore(AutoCommitStore):
         ob = "sid" if order_by == "id" else require_identifier(order_by, "order_by")
         tie_break, order = (", r.revision AS __rev", "__ob, __rev") if order_by == "id" else ("", "__ob")
         if not from_anchored and not to_anchored:
-            seek = next(
-                ((k, v) for k, v in sorted((equals or {}).items()) if k != "ns" and isinstance(v, _SCALARS)), None
-            )
+            seek = _edge_seek(from_label, type, equals)
             if seek is not None:
                 key, value = seek
                 seeds = await self._run(

@@ -9,7 +9,7 @@ from selfgraph.models import CypherResult
 def test_hydradb_version_reads_filter_after_selecting_sources(monkeypatch):
     async def go():
         store = HydraDBStore("bolt://127.0.0.1:1", auth=("neo4j", "unused"))
-        execute = AsyncMock(return_value=CypherResult())
+        execute = AsyncMock(side_effect=[CypherResult(rows=[{"source": 1}] * 257), *[CypherResult()] * 6])
         monkeypatch.setattr(store, "_exec", execute)
         try:
             await store.match_edges("versions", from_label="Entity", to_label="Entity", type="KNOWS", current_only=True)
@@ -19,7 +19,10 @@ def test_hydradb_version_reads_filter_after_selecting_sources(monkeypatch):
             assert await store.edge_versions("versions", "Entity", "Entity", ["relation:b", "relation:a"]) == []
         finally:
             await store.close()
-        current, history, by_id, version_seed, versions, batch = (call.args[0] for call in execute.await_args_list)
+        current_seed, current, history, by_id, version_seed, versions, batch = (
+            call.args[0] for call in execute.await_args_list
+        )
+        assert "{`etype`: $seek}" in current_seed
         assert "(a:Entity {ns: $ns})" in current
         assert "NOT r.`ns` <> $eq0" in current and "NOT r.`etype` <> $eq1" in current
         assert "NOT r.is_current <> true" in current
@@ -132,9 +135,16 @@ def test_filtered_source_seek_caps_history_rows_and_falls_back(monkeypatch):
             execute.reset_mock()
             execute.side_effect = None
             execute.return_value = CypherResult()
-            assert await store.match_edges("versions", from_label="Profile", equals={"value": ["a"]}, limit=1) == []
+            assert await store.match_edges("versions", from_label="Entity", equals={"value": ["a"]}, limit=1) == []
             execute.assert_awaited_once()
             assert "seek_limit" not in execute.call_args.args[1]
+            execute.reset_mock()
+            execute.side_effect = None
+            execute.return_value = CypherResult()
+            assert await store.match_edges("versions", from_label="Profile", equals={"value": ["a"]}, limit=1) == []
+            execute.assert_awaited_once()
+            assert "{`fl`: $seek}" in execute.call_args.args[0]
+            assert execute.call_args.args[1]["seek"] == "Profile"
         finally:
             await store.close()
 
@@ -188,5 +198,102 @@ def test_empty_list_filters_return_without_running_a_query(monkeypatch):
         finally:
             await store.close()
         execute.assert_not_awaited()
+
+    asyncio.run(go())
+
+
+def test_unanchored_match_edges_seeks_the_edge_type_then_label_then_scan(monkeypatch):
+    async def go():
+        store = HydraDBStore("bolt://127.0.0.1:1", auth=("neo4j", "unused"))
+        execute = AsyncMock(return_value=CypherResult())
+        monkeypatch.setattr(store, "_exec", execute)
+        try:
+            assert (
+                await store.match_edges(
+                    "versions", from_label="Entity", to_label="Entity", type="OWNS", current_only=True
+                )
+                == []
+            )
+            query, params = execute.call_args.args
+            assert "LIMIT $seek_limit" in query and "{`etype`: $seek}" in query
+            assert params["seek"] == "OWNS" and params["seek_limit"] == 257
+
+            execute.reset_mock()
+            execute.side_effect = [
+                CypherResult(rows=[{"source": 1}, {"source": 1}, {"source": 2}]),
+                CypherResult(rows=[]),
+            ]
+            assert (
+                await store.match_edges(
+                    "versions", from_label="Entity", to_label="Entity", type="OWNS", current_only=True
+                )
+                == []
+            )
+            seeded = execute.await_args_list[1].args
+            assert "MATCH (a:Entity)" in seeded[0] and "a.id IN $sources" in seeded[0]
+            assert seeded[1]["sources"] == [1, 2]
+            assert "NOT r.`etype` <> $eq1" in seeded[0] and "NOT r.is_current <> true" in seeded[0]
+
+            execute.reset_mock()
+            execute.side_effect = [CypherResult(rows=[{"source": i} for i in range(257)]), CypherResult(rows=[])]
+            assert (
+                await store.match_edges(
+                    "versions", from_label="Entity", to_label="Entity", type="OWNS", current_only=True
+                )
+                == []
+            )
+            fallback = execute.await_args_list[1].args
+            assert "(a:Entity {ns: $ns})" in fallback[0] and "sources" not in fallback[1]
+            assert "NOT r.`etype` <> $eq1" in fallback[0]
+
+            for equals in (None, {"value": ["a"]}):
+                execute.reset_mock()
+                execute.side_effect = [CypherResult(rows=[{"source": 7}]), CypherResult(rows=[])]
+                assert await store.match_edges("versions", from_label="Profile", current_only=True, equals=equals) == []
+                probe, seeded = (call.args for call in execute.await_args_list)
+                assert "{`fl`: $seek}" in probe[0] and probe[1]["seek"] == "Profile" and probe[1]["seek_limit"] == 257
+                assert "MATCH (a:Profile)" in seeded[0] and "a.id IN $sources" in seeded[0]
+                assert seeded[1]["sources"] == [7]
+
+            execute.reset_mock()
+            execute.side_effect = None
+            execute.return_value = CypherResult()
+            assert await store.match_edges("versions", from_label="Profile", current_only=True) == []
+            execute.assert_awaited_once()
+            query, params = execute.call_args.args
+            assert "{`fl`: $seek}" in query and params["seek"] == "Profile" and params["seek_limit"] == 257
+
+            execute.reset_mock()
+            execute.side_effect = [CypherResult(rows=[{"source": i} for i in range(257)]), CypherResult(rows=[])]
+            assert await store.match_edges("versions", from_label="Profile", current_only=True) == []
+            fallback = execute.await_args_list[1].args
+            assert "(a:Profile {ns: $ns})" in fallback[0] and "sources" not in fallback[1]
+
+            execute.reset_mock()
+            execute.side_effect = None
+            execute.return_value = CypherResult()
+            assert (
+                await store.match_edges("versions", from_label="DecisionTrace", to_label="Entity", type="CONSIDERED")
+                == []
+            )
+            query, params = execute.call_args.args
+            assert "{`etype`: $seek}" in query and params["seek"] == "CONSIDERED"
+
+            execute.reset_mock()
+            assert (
+                await store.match_edges(
+                    "versions", from_label="Profile", to_label="Entity", type="PREF", equals={"about_entity": "x:a"}
+                )
+                == []
+            )
+            query, params = execute.call_args.args
+            assert "{`about_entity`: $seek}" in query and params["seek"] == "x:a"
+
+            execute.reset_mock()
+            assert await store.match_edges("versions", from_label="Entity", to_label="Entity") == []
+            query, params = execute.call_args.args
+            assert "(a:Entity {ns: $ns})" in query and "seek_limit" not in params
+        finally:
+            await store.close()
 
     asyncio.run(go())
