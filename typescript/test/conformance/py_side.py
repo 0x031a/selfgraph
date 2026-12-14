@@ -5986,10 +5986,20 @@ async def citations(graph):
         "She teaches 3 robots in oslo [1].",
         "Zoë is in Århus [4, 5].",
     ]
+    figures = [
+        {"n": 1, "kind": "passage", "id": "p1", "text": "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%."}
+    ]
+    figure_answers = [
+        "Sales rose 3.5% to $1.2 billion with 1,250 staff [1].",
+        "Sales rose 5.3% to $2.1 billion [1].",
+        "Sales had 250,1 staff and fell -0.4. [1]",
+        "Sales rose 3. [1]",
+    ]
     return to_jsonable(
         {
             "numbered": [[r.context, r.evidence] for r in (first, later)],
             "reports": [check_citations(a, first) for a in answers],
+            "figures": [check_citations(a, figures) for a in figure_answers],
             "errors": [
                 await error_of(g.retrieve("Zoë", numbered=0)),
                 await error_of(g.retrieve("Zoë", numbered="1")),

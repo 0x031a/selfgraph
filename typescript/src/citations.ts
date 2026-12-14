@@ -3,7 +3,7 @@ import { normalizeText, wordRuns } from "./ids.js";
 import { PY_WS_CLASS, pyStrip } from "./internal/py.js";
 import { DECIMAL_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import type { CitationReport, RetrievalResult, UnsupportedSentence } from "./models.js";
-import { CLITIC, FILLER, fold, IRREGULAR, STOPWORDS } from "./retrieval.js";
+import { CLITIC, FILLER, figureRuns, fold, IRREGULAR, STOPWORDS } from "./retrieval.js";
 import { stem } from "./terms.js";
 import { typeName } from "./validate.js";
 
@@ -88,7 +88,9 @@ function sentences(answer: string): string[] {
  */
 function terms(sentence: string): string[] {
   const found = new Set<string>();
-  for (const word of wordRuns(normalizeText(sentence.replace(MARKERS, " ")).replace(SPLIT, " ").replace(ENDING, ""))) {
+  for (const word of figureRuns(
+    normalizeText(sentence.replace(MARKERS, " ")).replace(SPLIT, " ").replace(ENDING, ""),
+  )) {
     if (DIGIT.test(word) || !COMMON.has(fold(word))) found.add(word);
   }
   return [...found];
@@ -124,7 +126,7 @@ export function checkCitations(answer: string, evidence: RetrievalResult | unkno
     const records = cited.flatMap((n) => {
       const record = texts.get(n);
       return record
-        ? [{ entity: record[0], words: new Set(wordRuns(fold(record[1]).replace(CLITIC, "")).map(stem)) }]
+        ? [{ entity: record[0], words: new Set(figureRuns(fold(record[1]).replace(CLITIC, "")).map(stem)) }]
         : [];
     });
     const keyed = terms(sentence).map((term) => ({ term, key: stem(fold(term)) }));

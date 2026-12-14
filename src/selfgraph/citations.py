@@ -10,7 +10,7 @@ from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern
 from .errors import ValidationError
 from .ids import _word_runs, normalize_text, type_name
 from .models import CitationReport, ContextEvidence, RetrievalResult, UnsupportedSentence
-from .retrieval import _CLITIC, _FILLER, _IRREGULAR, _STOPWORDS, _fold
+from .retrieval import _CLITIC, _FILLER, _IRREGULAR, _STOPWORDS, _figure_runs, _fold
 from .terms import stem
 
 __all__ = ["CitationEvidence", "check_citations"]
@@ -98,7 +98,7 @@ def _terms(sentence: str) -> list[str]:
     @return (list[str]): the distinct terms as written, in order.
     """
     found: dict[str, None] = {}
-    for word in _word_runs(_ENDING.sub("", _SPLIT.sub(" ", normalize_text(_MARKERS.sub(" ", sentence))))):
+    for word in _figure_runs(_ENDING.sub("", _SPLIT.sub(" ", normalize_text(_MARKERS.sub(" ", sentence))))):
         if _DIGIT.search(word) or _fold(word) not in _COMMON:
             found.setdefault(word, None)
     return list(found)
@@ -136,7 +136,7 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
         if all(n not in texts for n in cited):
             continue
         records = [
-            (texts[n][0], {stem(word) for word in _word_runs(_CLITIC.sub("", _fold(texts[n][1])))})
+            (texts[n][0], {stem(word) for word in _figure_runs(_CLITIC.sub("", _fold(texts[n][1])))})
             for n in cited
             if n in texts
         ]

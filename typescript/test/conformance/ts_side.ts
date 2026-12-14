@@ -5839,9 +5839,19 @@ async function citations(graph: SelfGraph): Promise<unknown> {
     "She teaches 3 robots in oslo [1].",
     "Zoë is in Århus [4, 5].",
   ];
+  const figures = [
+    { n: 1, kind: "passage", id: "p1", text: "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%." },
+  ];
+  const figureAnswers = [
+    "Sales rose 3.5% to $1.2 billion with 1,250 staff [1].",
+    "Sales rose 5.3% to $2.1 billion [1].",
+    "Sales had 250,1 staff and fell -0.4. [1]",
+    "Sales rose 3. [1]",
+  ];
   return toJsonable({
     numbered: [first, later].map((r) => [r.context, r.evidence]),
     reports: answers.map((a) => checkCitations(a, first)),
+    figures: figureAnswers.map((a) => checkCitations(a, figures)),
     errors: [
       await errorOf(() => g.retrieve("Zoë", { numbered: 0 })),
       await errorOf(() => g.retrieve("Zoë", { numbered: "1" as never })),

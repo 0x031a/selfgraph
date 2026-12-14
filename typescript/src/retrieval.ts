@@ -12,7 +12,7 @@ import { loads } from "./internal/json.js";
 import { MARK_CLASS } from "./internal/marks.js";
 import { comparePy, cpLen, NON_ASCII, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, fromIso } from "./internal/time.js";
-import { WORD_CLASS } from "./internal/unicode.js";
+import { DECIMAL_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import {
   L_CHUNK,
   L_ENTITY,
@@ -123,6 +123,12 @@ const UNSPACED = new RegExp(
     `\\u{ff66}-\\u{ff9f}\\u{20000}-\\u{323af}${SEA}]`,
   "u",
 );
+const FIGURE = new RegExp(
+  `(?:(?<![${WORD_CLASS}${MARK_CLASS}])|(?<=${UNSPACED.source}))` +
+    `[${DECIMAL_CLASS}]+(?:[.,][${DECIMAL_CLASS}]+)+` +
+    `(?:(?![${WORD_CLASS}${MARK_CLASS}])|(?=${UNSPACED.source}))`,
+  "gu",
+);
 const HIRAGANA = /[\u{3041}-\u{309f}]+/u;
 const ALL_HIRAGANA = /^[\u{3041}-\u{309f}]+$/u;
 const HAN = "\\u{3005}\\u{3400}-\\u{4dbf}\\u{4e00}-\\u{9fff}\\u{f900}-\\u{faff}\\u{20000}-\\u{323af}";
@@ -229,6 +235,35 @@ function runs(folded: string): string[] {
 function plainRuns(folded: string): string[] {
   return runs(folded).map((t) => (NON_ASCII.test(t) ? plain(t) : t));
 }
+
+/**
+ * Split text into its runs of letters and digits like wordRuns, but keep a number with . or , between digits whole.
+ *
+ * @param text (string): the text to split.
+ * @return (string[]): the runs, in order.
+ */
+export function figureRuns(text: string): string[] {
+  const runs: string[] = [];
+  let last = 0;
+  for (const m of text.matchAll(FIGURE)) {
+    runs.push(...wordRuns(text.slice(last, m.index)));
+    runs.push(m[0]);
+    last = m.index + m[0].length;
+  }
+  return runs.concat(wordRuns(text.slice(last)));
+}
+
+/**
+ * The numbers of a text that have . or , between digits, each as written.
+ *
+ * @param text (string): the text to read.
+ * @return (Set<string>): the distinct numbers.
+ */
+function figures(text: string): Set<string> {
+  return new Set(text.match(FIGURE) ?? []);
+}
+
+const NO_FIGURES: ReadonlySet<string> = new Set();
 
 /**
  * Split a run so each stretch of CJK, Thai, Lao, Khmer, or Burmese becomes its overlapping character pairs.
@@ -3644,7 +3679,7 @@ function termParts(term: string, explicit: boolean): [string[], boolean, string]
 function namesMatch(entity: Entity, words: string[], exact: boolean, folded: string): boolean {
   const names = [entity.name, ...entity.aliases];
   if (exact) return names.some((n) => pyStrip(plain(n)) === folded);
-  return words.length > 0 && names.some((n) => covers(words, n, false));
+  return words.length > 0 && names.some((n) => covers(words, n, false, figures(folded)));
 }
 
 /**
@@ -3730,12 +3765,17 @@ function dateWords(question: string): Set<string> {
  * @param words (string[]): the term's content tokens.
  * @param text (string): the name, type, or key to match.
  * @param substring (boolean): also accept a token found inside a longer word.
+ * @param figs (ReadonlySet<string>): the term's numbers with . or , between digits.
  * @return (boolean): true when the text covers the term.
  */
-function covers(words: string[], text: string, substring = true): boolean {
+function covers(words: string[], text: string, substring = true, figs: ReadonlySet<string> = NO_FIGURES): boolean {
   const folded = plain(text);
   const stems = new Set(plainRuns(fold(text)).map(stem));
-  return words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0));
+  const written = figures(folded);
+  return (
+    [...figs].every((f) => written.has(f)) &&
+    words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0))
+  );
 }
 
 /** Split text into its accent-free words in order, each without a plain plural ending, stopwords kept. */
@@ -3893,15 +3933,16 @@ export function answerability(
     let certified = false;
     if (!matched.length && !exact) {
       let declared: Array<readonly [string, boolean]> = [];
+      const figs = figures(plain(term));
       const stems = stemSet([...tokens(question), ...tokens(term)]);
       const need = stemSet(words.flatMap(grams));
       const heard = [spoken, phrase(term)];
       const names = (kind: TermCoverage["status"], form: string): boolean =>
         kind === "passage"
-          ? holds(need, said.get(form)!, form)
+          ? holds(need, said.get(form)!, form) && [...figs].every((f) => figures(plain(form)).has(f))
           : kind !== "type" || typeNames.has(form)
-            ? covers(words, form) && (kind !== "relation" || says(form, phrases, heard))
-            : covers(words, form, false) && spells(form, stems, tokens);
+            ? covers(words, form, true, figs) && (kind !== "relation" || says(form, phrases, heard))
+            : covers(words, form, false, figs) && spells(form, stems, tokens);
       for (const [kind, named] of kinds) {
         const covered = words.length ? [...named.keys()].filter((form) => names(kind, form)) : [];
         const hits = covered.flatMap((form) => named.get(form)!);

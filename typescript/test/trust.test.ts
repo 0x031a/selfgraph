@@ -185,6 +185,30 @@ function suite(spec: StoreSpec): void {
     expect((await g.checkAnswerable("When are restores tested?")).verdict).toBe("answerable");
   });
 
+  it("keeps a number with a decimal or group separator whole", async () => {
+    const g = open();
+    const none = { entities: [], relations: [] };
+    await g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", {
+      source_id: "ar",
+      facts: none,
+    });
+    for (const [term, missing] of [
+      ["$1.2 billion", []],
+      ["3.5%", []],
+      ["1,250 employees", []],
+      ["$2.1 billion", ["$2.1 billion"]],
+      ["5.3%", ["5.3%"]],
+      ["250,1 employees", ["250,1 employees"]],
+      ["$12 billion", ["$12 billion"]],
+    ] as const) {
+      expect((await g.checkAnswerable("x", { terms: ["Acme", term] })).missing).toEqual(missing);
+    }
+    const named = open();
+    await named.insert.facts({ entities: [{ type: "Product", name: "Windows 3.1" }] });
+    expect((await named.checkAnswerable("x", { terms: ["Windows 3.1"] })).verdict).toBe("answerable");
+    expect((await named.checkAnswerable("x", { terms: ["Windows 1.3"] })).missing).toEqual(["Windows 1.3"]);
+  });
+
   it("quotes a passage only when it names a matched entity", async () => {
     const g = open();
     for (const [text, a, type, b] of [

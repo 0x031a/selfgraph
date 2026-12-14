@@ -122,7 +122,9 @@ that type, so "Where does Smith live?" stays `partial` when only Tim has a `LIVE
 A term that no entity, type, definition, relation type, or key covers is then
 looked for in the source passages `retrieve` can quote (the current version of
 each source, or the one in effect at `as_of`). A passage covers the term when it
-holds every word of it as a whole word, ignoring a plain plural ending, so after
+holds every word of it as a whole word, ignoring a plain plural ending, and every
+number in it with `.` or `,` between digits whole (`$2.1 billion` is not covered by
+`$1.2 billion`), so after
 inserting "Backups run nightly at 02:00 UTC." the question "When do backups
 run?" is `answerable` with both terms covered by that passage. When some term
 matches an entity, only a passage that names a matched entity in the words of
