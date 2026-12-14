@@ -132,7 +132,9 @@ it("import snapshot restores the stored schema only into a graph without one", a
   await source.entities.create("Ann", "Person");
   const rows = await source.exportSnapshot();
   const nodes = rows.filter((row) => row.kind === "node").length;
-  expect(rows.filter((row) => row.label === "GraphSchema").map((row) => row.label)).toEqual(["GraphSchema"]);
+  expect(rows.flatMap((row) => (row.kind === "node" && row.label === "GraphSchema" ? [row.label] : []))).toEqual([
+    "GraphSchema",
+  ]);
   await using bare = await open(uniqueNs("stored_schema"));
   expect(await bare.importSnapshot(rows)).toEqual({ nodes, edges: 0 });
   expect(bare.schema).toEqual(source.schema);

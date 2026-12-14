@@ -4,6 +4,8 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any
 
+from pydantic import BaseModel
+
 from . import _ops
 from ._serde import (
     EDGE_TYPES,
@@ -28,6 +30,7 @@ from ._serde import (
 )
 from .errors import StoreError, ValidationError
 from .ids import type_name
+from .models import SnapshotEdge, SnapshotEnd, SnapshotHeader, SnapshotImport, SnapshotNode, SnapshotRow
 
 SNAPSHOT_VERSION = 1
 _SNAPSHOT_LABELS = tuple(label for label in LABELS if label not in (L_EDGE_KEY, L_WRITE_GENERATION))
@@ -57,36 +60,35 @@ def _local(props: dict) -> dict:
     return {key: value for key, value in props.items() if key != "ns"}
 
 
-async def snapshot_rows(reader: Any, ns: str) -> list[dict[str, Any]]:
+async def snapshot_rows(reader: Any, ns: str) -> list[SnapshotRow]:
     """Read every stored node and edge of a namespace, versions and timestamps included, as snapshot rows.
 
     @param reader (Any): graph runner.
     @param ns (str): namespace.
-    @return (list[dict[str, Any]]): the header row, nodes by label and id, edges by label pair, then the end row.
+    @return (list[SnapshotRow]): the header row, nodes by label and id, edges by label pair, then the end row.
     """
-    rows: list[dict[str, Any]] = [{"kind": "snapshot", "version": SNAPSHOT_VERSION, "namespace": ns}]
+    rows: list[SnapshotRow] = [SnapshotHeader(version=SNAPSHOT_VERSION, namespace=ns)]
     held = []
     for label in _SNAPSHOT_LABELS:
         nodes = await _ops._paged(partial(reader.match_nodes, ns, label))
         held += [label] if nodes else []
-        rows += ({"kind": "node", "label": label, "props": _local(props)} for props in nodes)
+        rows += (SnapshotNode(label=label, props=_local(props)) for props in nodes)
     for from_label in held:
         for to_label in held:
             edges = await _ops._paged(partial(reader.match_edges, ns, from_label=from_label, to_label=to_label))
             rows += (
-                {
-                    "kind": "edge",
-                    "type": edge["type"],
-                    "from_label": from_label,
-                    "from_id": edge["from_id"],
-                    "to_label": to_label,
-                    "to_id": edge["to_id"],
-                    "props": _local(edge["props"]),
-                }
+                SnapshotEdge(
+                    type=edge["type"],
+                    from_label=from_label,
+                    from_id=edge["from_id"],
+                    to_label=to_label,
+                    to_id=edge["to_id"],
+                    props=_local(edge["props"]),
+                )
                 for edge in edges
             )
-    kinds = [row["kind"] for row in rows]
-    return [*rows, {"kind": "end", "nodes": kinds.count("node"), "edges": kinds.count("edge")}]
+    kinds = [row.kind for row in rows]
+    return [*rows, SnapshotEnd(nodes=kinds.count("node"), edges=kinds.count("edge"))]
 
 
 def _valid_row(row: Any) -> bool:
@@ -173,11 +175,12 @@ def _check_end(rows: list | tuple) -> None:
 def check_snapshot(rows: Any) -> list[dict[str, Any]]:
     """Validate snapshot rows: a version 1 header, node rows, edge rows between those nodes, and a matching end row.
 
-    @param rows (Any): the rows, as export_snapshot returns them.
+    @param rows (Any): the rows, as export_snapshot returns them or as JSON objects.
     @return (list[dict[str, Any]]): the node and edge rows.
     """
     if not isinstance(rows, list | tuple):
         raise ValidationError(f"snapshot must be a list of rows, got {type_name(rows)}", field="snapshot")
+    rows = [row.model_dump() if isinstance(row, BaseModel) else row for row in rows]
     head = rows[0] if rows and isinstance(rows[0], dict) else {}
     version = head.get("version")
     if head.get("kind") != "snapshot" or isinstance(version, bool) or version != SNAPSHOT_VERSION:
@@ -215,13 +218,13 @@ async def holds_rows(runner: Any, ns: str) -> bool:
     return False
 
 
-async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> dict[str, int]:
+async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> SnapshotImport:
     """Write checked snapshot rows into an empty namespace as stored, keeping a schema the namespace already stores.
 
     @param runner (Any): graph runner, inside a transaction.
     @param ns (str): the namespace to restore into.
     @param rows (list[dict[str, Any]]): node and edge rows from check_snapshot.
-    @return (dict[str, int]): the nodes and edges written.
+    @return (SnapshotImport): the nodes and edges written.
     """
     if await holds_rows(runner, ns):
         raise ValidationError(
@@ -248,7 +251,7 @@ async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> dict
         await runner.upsert_nodes(ns, label, batch, extra_label=extra)
     for (from_label, to_label), batch in edges.items():
         await runner.create_edges(ns, from_label, to_label, batch)
-    return {"nodes": sum(map(len, nodes.values())), "edges": sum(map(len, edges.values()))}
+    return SnapshotImport(nodes=sum(map(len, nodes.values())), edges=sum(map(len, edges.values())))
 
 
 async def drop_rows(runner: Any, ns: str, *, dry_run: bool = False) -> dict[str, Any]:

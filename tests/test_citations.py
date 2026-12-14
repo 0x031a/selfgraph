@@ -55,10 +55,10 @@ def test_check_citations_reports_unknown_uncited_and_unsupported():
         "uncited": ["Yes."],
         "unsupported": [
             {"sentence": "It is in Berlin [1, 9]!", "cited": [1, 9], "missing": ["Berlin"]},
-            {"sentence": "Bob runs it [1].", "cited": [1], "missing": ["Bob"]},
+            {"sentence": "Bob runs it [1].", "cited": [1], "missing": ["Bob", "runs"]},
         ],
     }
-    good = f"Ann leads Acme since 2019 [{ceo}].\n\nAcme has 40 engineers [1]."
+    good = f"Ann is CEO of Acme since 2019 [{ceo}].\n\nAcme has 40 engineers [1]."
     assert check_citations(good, result).ok
     assert check_citations(good, json.loads(result.model_dump_json())).ok
     assert check_citations(good, result.evidence).ok
@@ -93,7 +93,10 @@ def test_mcp_numbering_continues_across_retrieves_and_resets_on_namespace_switch
         assert "evidence" not in run(srv.retrieve("Acme"))
         assert [r["n"] for r in first + second] == list(range(1, len(first) + len(second) + 1))
         last = next(r["n"] for r in second if "CEO_OF" in r["text"])
-        assert run(srv.check_citations(f"Ann leads Acme [{last}]."))["ok"] is True
+        report = run(srv.check_citations(f"Ann is CEO of Acme [{last}]. Ann leads Acme [{last}]."))
+        assert report["unsupported"] == [
+            {"sentence": f"Ann leads Acme [{last}].", "cited": [last], "missing": ["leads"]}
+        ]
         run(srv.use_namespace(unique_ns("cite-other")))
         with pytest.raises(ValidationError, match="no numbered retrieve in this session") as caught:
             run(srv.check_citations(f"Ann leads Acme [{last}]."))
@@ -110,7 +113,8 @@ def test_concurrent_mcp_retrieves_in_one_session_never_share_a_number():
         first, second = (r["evidence"] for r in run(both()))
         assert sorted(r["n"] for r in first + second) == list(range(1, len(first) + len(second) + 1))
         cited = [next(r["n"] for r in held if "CEO_OF" in r["text"]) for held in (first, second)]
-        assert run(srv.check_citations(f"Ann leads Acme [{cited[0]}]. Ann runs Acme [{cited[1]}]."))["ok"] is True
+        report = run(srv.check_citations(f"Ann is CEO of Acme [{cited[0]}]. Ann runs Acme [{cited[1]}]."))
+        assert (report["unknown"], [u["missing"] for u in report["unsupported"]]) == ([], [["runs"]])
 
 
 def test_check_citations_exits_1_when_not_ok_and_an_empty_answer_is_not_ok(capsys, tmp_path):
@@ -124,3 +128,47 @@ def test_check_citations_exits_1_when_not_ok_and_an_empty_answer_is_not_ok(capsy
         answer.write_text(text)
         assert main(["check-citations", str(answer), "--evidence", str(path)]) == code
         assert json.loads(capsys.readouterr().out)["ok"] is (code == 0)
+
+
+def test_check_citations_checks_lowercase_words_and_one_entity_record_per_claim():
+    evidence = [
+        {"n": 1, "kind": "entity", "id": "person:priya-raman", "text": "Priya Raman (Person)"},
+        {"n": 2, "kind": "entity", "id": "team:platform-team", "text": "Platform Team (Team)"},
+        {"n": 3, "kind": "relation", "id": "r1", "text": "Priya Raman WORKS_AT Acme. Acme stores orders in Postgres."},
+    ]
+    answers = {
+        "Priya Raman leads the Platform Team [1, 2].": ["leads", "Platform", "Team"],
+        "Priya Raman is in the Platform Team [1, 2].": ["Platform", "Team"],
+        "Priya Raman owns a robot named zed [1].": ["owns", "robot", "named", "zed"],
+        "Acme stores orders in mysql [3].": ["mysql"],
+        "Acme stores orders in MySQL [3].": ["MySQL"],
+    }
+    for answer, missing in answers.items():
+        report = check_citations(answer, evidence)
+        assert not report.ok and [u.missing for u in report.unsupported] == [missing]
+    for answer in ("Priya Raman works at Acme [3].", "Priya Raman is a person [1].", "Acme stores orders [1, 3]."):
+        assert check_citations(answer, evidence).ok
+
+
+def test_check_citations_supports_with_the_best_entity_record_in_any_order_and_keeps_clitics_whole():
+    team = {"n": 1, "kind": "entity", "id": "team:platform-team", "text": "Platform Team (Team)"}
+    head = {
+        "n": 2,
+        "kind": "entity",
+        "id": "person:priya-raman",
+        "text": "Priya Raman (Person) {role=head of Platform Team}",
+    }
+    for evidence in ([team, head], [{**head, "n": 1}, {**team, "n": 2}]):
+        assert check_citations("Priya Raman is head of Platform Team [1, 2].", evidence).ok
+        report = check_citations("Priya Raman leads Platform Team [1, 2].", evidence)
+        assert [u.missing for u in report.unsupported] == [["leads"]]
+    relation = [{"n": 1, "kind": "relation", "id": "r1", "text": "Ann -[CEO_OF]-> Acme"}]
+    assert check_citations("Ann is Acme's CEO [1].", relation).ok
+    assert check_citations("ANN IS ACME'S CEO [1].", relation).ok
+    for answer in (
+        "Ann doesn't run Acme [1].",
+        "Ann can't run Acme [1].",
+        "Ann won’t run Acme [1].",
+        "Can't Ann run Acme [1].",
+    ):
+        assert [u.missing for u in check_citations(answer, relation).unsupported] == [["run"]]

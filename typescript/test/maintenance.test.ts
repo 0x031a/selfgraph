@@ -346,9 +346,9 @@ function suite(spec: StoreSpec) {
     };
     const history = async (g: SelfGraph) =>
       (await g.exportSnapshot())
-        .filter((r) => r.kind === "edge" && ["KNOWS", "WORKS_AT"].includes(r.type as string))
-        .map((r) => {
-          const p = r.props as { id: string; revision: number; is_current: boolean };
+        .flatMap((r) => (r.kind === "edge" && ["KNOWS", "WORKS_AT"].includes(r.type) ? [r.props] : []))
+        .map((props) => {
+          const p = props as { id: string; revision: number; is_current: boolean };
           return [p.id, p.revision, p.is_current] as const;
         })
         .sort((a, b) => (a[0] === b[0] ? a[1] - b[1] : a[0] < b[0] ? -1 : 1));

@@ -26,6 +26,8 @@ near = await graph.neighbors("file:src/app.py", direction="out", depth=2)
 ```
 
 ```ts
+import { KuzuStore, SelfGraph } from "@hydradb/selfgraph";
+
 const graph = new SelfGraph(new KuzuStore("code.kuzu"), { namespace: "myapp" });
 const result = await graph.code.index("./myapp", { languages: ["typescript"] });
 ```
@@ -333,11 +335,16 @@ instead of an id. It takes unified diff text, such as `git diff` prints, or
 each path's changed `[start, end]` line ranges, and the same options as
 `impact`. Each changed range maps to the innermost declarations whose `line`
 to `end_line` it overlaps, or to the `File` when it falls in none. A hunk that
-only deletes lines maps to the declaration around the place it deleted from.
+only deletes lines maps to the declaration around the place it deleted from. A
+file the diff reports as renamed counts as changed in full, and the declarations
+indexed under its old path as deleted.
 The walk then starts from all of them at once.
 
 ```python
+import subprocess
+
 result = await graph.code.change_impact({"src/stats.py": [(2, 2)]})
+diff_text = subprocess.run(["git", "diff"], capture_output=True, text=True, check=True).stdout
 result = await graph.code.change_impact(diff_text, max_depth=2)
 ```
 

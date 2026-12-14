@@ -228,7 +228,7 @@ describe("built CLI against Kuzu", () => {
       relations_certified: [{ id: rel.id }],
       preferences_added: [{ id: pref.id }],
       decisions_created: [{ id: decision.id }],
-      limitations: ["Entity edits are not visible."],
+      limitations: ["Entity edits are not visible.", "Event time corrections are not visible."],
     });
     const anvil = cli([...args, "--entity", "T:Anvil", "--json"]).out as Record<string, Array<{ id: string }>>;
     expect(anvil.entities_created!.map((e) => e.id)).toEqual(["t:anvil"]);
@@ -242,8 +242,11 @@ describe("built CLI against Kuzu", () => {
       "preference_added",
     ]);
     const lines = (cli([...args, "--entity", "t:anvil", "--timeline"]).out as string).trimEnd().split("\n");
-    expect(lines[1]).toBe("Note: Entity edits are not visible.");
-    expect(lines.slice(2).map((line) => line.split(" ").slice(1).join(" "))).toEqual([
+    expect(lines.slice(1, 3)).toEqual([
+      "Note: Entity edits are not visible.",
+      "Note: Event time corrections are not visible.",
+    ]);
+    expect(lines.slice(3).map((line) => line.split(" ").slice(1).join(" "))).toEqual([
       "entity_created t:anvil",
       `relation_added ${rel.id} revision 1`,
       `relation_certified ${rel.id} revision 1`,
@@ -440,6 +443,8 @@ describe("built CLI against Kuzu", () => {
         "error[invalid_setting]: llm_concurrency must be a positive integer, got '++5'",
       ],
       [[], { SELFGRAPH_LLM_CONCURRENCY: "++5" }, "llm_concurrency must be a positive integer, got '++5'"],
+      [["--llm-max-tokens", "0"], {}, "error[invalid_setting]: llm_max_tokens must be a positive integer, got '0'"],
+      [[], { SELFGRAPH_LLM_MAX_TOKENS: "lots" }, "llm_max_tokens must be a positive integer, got 'lots'"],
       [["--llm-concurrency", "\u0665"], {}, "llm_concurrency must be a positive integer"],
       [[], { SELFGRAPH_LLM_CONCURRENCY: "99999999999999999999" }, "llm_concurrency must be a positive integer"],
       [["--llm-timeout", "1_0"], {}, "llm_timeout must be a positive number"],
@@ -496,6 +501,34 @@ describe("built CLI against Kuzu", () => {
     const settings = { ...DEFAULT_SETTINGS, llm_model: "openai/m", llm_timeout: value };
     expect(() => checkSettings(settings)).not.toThrow();
     expect(buildLlm(settings)?.timeout).toBe(seconds);
+  });
+
+  it("checks max_tokens the same on config, settings and tasks", () => {
+    expect(checkLlmConfig({ provider: "openai", model: "m" }).max_tokens).toBeNull();
+    expect(buildLlm({ ...DEFAULT_SETTINGS, llm_model: "openai/m", llm_max_tokens: " 300 " })?.max_tokens).toBe(300);
+    for (const value of [0, -1, true, "5", 2.5, 2 ** 53]) {
+      expect(() => checkLlmConfig({ provider: "openai", model: "m", max_tokens: value as number })).toThrow(
+        expect.objectContaining({ code: "invalid_argument", field: "max_tokens" }),
+      );
+    }
+    expect(() => checkSettings({ ...DEFAULT_SETTINGS, llm_max_tokens: "0" })).toThrow(
+      "llm_max_tokens must be a positive integer, got '0'",
+    );
+    expect(checkSettings({ ...DEFAULT_SETTINGS, llm_tasks: '{"entities":{"max_tokens":4000}}' }).llm_tasks).toEqual({
+      entities: { max_tokens: 4000 },
+    });
+    for (const task of [
+      '{"entities":{"max_tokens":0}}',
+      '{"relations":{"max_tokens":true}}',
+      '{"seeds":{"max_tokens":5}}',
+    ]) {
+      expect(() => checkSettings({ ...DEFAULT_SETTINGS, llm_tasks: task })).toThrow(
+        expect.objectContaining({
+          code: "invalid_setting",
+          message: expect.stringContaining("must be an object with optional enabled"),
+        }),
+      );
+    }
   });
 
   it.each([
@@ -731,6 +764,9 @@ describe("built CLI against Kuzu", () => {
     const ns = ["--namespace", "cli_update"];
     seed(ns, "a", "b", "c");
     const rel = (cli([...kuzu, ...ns, "relation", "create", "t:a", "KNOWS", "t:b"]).out as { id: string }).id;
+    const correct = ["relation", "correct", rel, "--event-time", "2022-01-01", "--revision", "1"];
+    const corrected = cli([...kuzu, ...ns, ...correct]);
+    expect(corrected.out).toMatchObject({ relation: { event_time: "2022-01-01T00:00:00Z" }, changed: [] });
     const pref = (cli([...kuzu, ...ns, "preference", "create", "t:a", "likes", "t:b"]).out as { id: string }).id;
     const decision = (...args: string[]) => cli([...kuzu, ...ns, "decision", ...args]);
     const update = (...args: string[]) => decision("update", "decision:d", ...args);

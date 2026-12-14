@@ -20,11 +20,12 @@ import {
 } from "../src/index.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { answerability, HUB_DEGREE, pprRank } from "../src/retrieval.js";
-import { checkedCypher, DEFAULT_SETTINGS } from "../src/runtime.js";
+import { checkedCypher, cypherEtypes, DEFAULT_SETTINGS } from "../src/runtime.js";
 import { asSchema } from "../src/schema.js";
 import { expandTokens, schemaForms } from "../src/terms.js";
 import {
   ANN_AT_ACME,
+  asRead,
   buildCli,
   captureLog,
   forEachStore,
@@ -61,6 +62,7 @@ const flatEmbedder: Embedder = { embed: async (texts: string[]) => texts.map(() 
 
 const entity = (id: string, name: string, type = "Thing"): Entity => ({
   warnings: [],
+  outcome: null,
   id,
   type,
   name,
@@ -77,6 +79,7 @@ const entity = (id: string, name: string, type = "Thing"): Entity => ({
 
 const relation = (id: string, from: string, to: string): Relation => ({
   warnings: [],
+  outcome: null,
   id,
   revision: 1,
   from_entity: from,
@@ -95,6 +98,7 @@ const relation = (id: string, from: string, to: string): Relation => ({
   certified_at: null,
   certified_by: null,
   certifications: [],
+  corrections: [],
 });
 
 function suite(spec: StoreSpec): void {
@@ -550,7 +554,7 @@ function suite(spec: StoreSpec): void {
 
       expect([inserted.revision, inserted.is_current, inserted.properties]).toEqual([2, true, expected]);
       expect(inserted.event_time).toEqual(new Date("2024-01-01T00:00:00Z"));
-      expect(await g.relations.get(rel.id)).toEqual(inserted);
+      expect(await g.relations.get(rel.id)).toEqual(asRead(inserted));
       expect((await g.relations.versions(rel.id)).map((v) => [v.revision, v.is_current])).toEqual([
         [2, true],
         [1, false],
@@ -1049,7 +1053,7 @@ function suite(spec: StoreSpec): void {
       [edge, null],
     ];
     for (const [rtype, note] of expected) {
-      const query = `MATCH (p)-[r:${rtype}]->(c) WHERE r.etype = 'NONE' RETURN p.id AS who`;
+      const query = `MATCH (p)-[r:${rtype}]->(c) WHERE p.id = 'none' RETURN p.id AS who`;
       let notes: string[];
       try {
         notes = (await checkedCypher(g, query)).warnings;
@@ -1092,6 +1096,52 @@ function suite(spec: StoreSpec): void {
       expect((await g.runCypher(query, { ns: g.namespace })).rows).toEqual([{ c: 1 }]);
     }
   });
+
+  it("reads the strings an etype filter compares", () => {
+    const query =
+      "MATCH (a)-[r:R {etype: 'A'}]->(b), (b)-[s:R]->(c) WHERE s.etype = \"B\" AND r.etype in ['C', \"D\", 'G]H'] " +
+      "AND a.name = 'E' AND r.etype <> 'F' RETURN a";
+    expect(cypherEtypes(query)).toEqual(["A", "B", "C", "D", "G]H"]);
+    expect(cypherEtypes("MATCH (a)-[r:R]->(b) WHERE r.etype IN $types RETURN a")).toEqual([]);
+  });
+
+  it.runIf(spec.name === "kuzu" || spec.name === "hydradb")(
+    "explains an etype filter on a relation the namespace never stored",
+    async () => {
+      const edge = spec.name === "kuzu" ? "R" : "RELATES";
+      const g = await employment();
+      await g.insert.facts({ relations: [worksAt("person:ann", "company:acme")] });
+      const note = `relationship type 'WORKS_FOR' is not stored in namespace '${g.namespace}'; stored: WORKS_AT`;
+      const filters = [
+        "WHERE r.etype = 'WORKS_FOR'",
+        "WHERE r.etype IN ['WORKS_AT', 'WORKS_FOR']",
+        "WHERE r.etype IN ['WORKS_FOR'] AND r.etype = 'WORKS_FOR'",
+      ];
+      for (const where of filters) {
+        const query = `MATCH (p)-[r:${edge}]->(c) ${where} AND p.id = 'none' RETURN p.id AS who`;
+        const text = (await checkedCypher(g, query)).warnings.join(" ");
+        expect(text.split(note)).toHaveLength(2);
+        expect(text).not.toContain("filter on r.etype");
+      }
+      const mapped = `MATCH (p)-[r:${edge} {etype: 'WORKS_FOR'}]->(c) RETURN p.id AS who`;
+      expect((await checkedCypher(g, mapped)).warnings).toEqual([note]);
+      const both = "MATCH (p)-[r:WORKS_FOR]->(c) WHERE r.etype = 'WORKS_FOR' AND p.id = 'none' RETURN p";
+      let notes: string[];
+      try {
+        notes = (await checkedCypher(g, both)).warnings;
+      } catch (exc) {
+        if (!(exc instanceof StoreError)) throw exc;
+        notes = [exc.message];
+      }
+      expect(notes.join(" ").split("relationship type 'WORKS_FOR' is not stored")).toHaveLength(2);
+      const stored = `MATCH (p)-[r:${edge}]->(c) WHERE r.etype = 'WORKS_AT' AND p.id = 'none' RETURN p.id AS who`;
+      expect((await checkedCypher(g, stored)).warnings).toEqual([]);
+      for (const internal of ["= 'HAS_VERSION'", "IN ['PREFERS', 'HAS_CHUNK']"]) {
+        const query = `MATCH (p)-[r:${edge}]->(c) WHERE r.etype ${internal} AND p.id = 'none' RETURN p.id AS who`;
+        expect((await checkedCypher(g, query)).warnings).toEqual([]);
+      }
+    },
+  );
 
   it("explains an empty or failed Cypher query", async () => {
     const g = await employment();

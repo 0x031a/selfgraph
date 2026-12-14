@@ -267,7 +267,15 @@ class Entities(Resource):
         """
         check_options("entities.merge", options, [])
         await self._c._ensure_ready()
-        return await self._c._write(resolution.merge_entities, survivor_id, absorbed_id, self._c.schema)
+        schema = self._c.schema
+
+        async def merge(tx: Any, ns: str) -> InsertResult:
+            """Merge, then stamp what the merge wrote. @param tx (Any): transaction. @return (InsertResult): result."""
+            since = _ops.now()
+            result = await resolution.merge_entities(tx, ns, survivor_id, absorbed_id, schema)
+            return _ops.insert_outcomes(result, [], since)
+
+        return await self._c._write(merge)
 
     async def unmerge(self, merge_id: str, **options: Unpack[_NoOptions]) -> UnmergeResult:
         """Reverse one merge: recreate the absorbed entity, drop the aliases it added, and move its references back.

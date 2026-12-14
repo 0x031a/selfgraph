@@ -9,7 +9,17 @@ from typing_extensions import Unpack
 from .. import _ops
 from ..errors import NotFoundError
 from ..ids import _canonical_id, preference_key
-from ..models import DeleteResult, InsertWarning, JsonValue, Page, Preference, Stance, _NoOptions, check_options
+from ..models import (
+    CorrectedPreference,
+    DeleteResult,
+    InsertWarning,
+    JsonValue,
+    Page,
+    Preference,
+    Stance,
+    _NoOptions,
+    check_options,
+)
 from ..schema import log_schema_warnings
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
 
@@ -193,6 +203,25 @@ class Preferences(Resource):
             event_time=event_time,
             clear=clear,
         )
+
+    async def correct(
+        self, id: str, *, event_time: date | str, revision: int | None = None, **options: Unpack[_NoOptions]
+    ) -> CorrectedPreference:
+        """Correct when a revision of a preference took effect, in place, instead of adding a later version.
+
+        Moving the current revision also moves the retirement of the opposite stance it retired, or brings that one
+        back as current when it now took effect later. A read with known_at before the correction still sees the old
+        time. See relations.correct.
+
+        @param id (str): the preference id.
+        @param event_time (date | str): when the revision really took effect.
+        @param revision (int | None): the revision to correct, or None for the current one.
+        @return (CorrectedPreference): the corrected revision, and the ids of the preferences whose validity changed;
+            raises ValidationError for a retired preference or an unknown revision.
+        """
+        check_options("preferences.correct", options, ["event_time", "revision"])
+        _ops._validate_own_id("preference", id)
+        return await self._c._write(_ops.correct_preference, id, event_time, revision)
 
     async def delete(self, id: str, **options: Unpack[_NoOptions]) -> DeleteResult:
         """Delete a preference and every version of it.

@@ -403,7 +403,7 @@ read the graph but not change it.
 
 ## Tools
 
-Both servers register the same 58 tools with `--tools all`. Read-only mode serves 28 of them.
+Both servers register the same 59 tools with `--tools all`. Read-only mode serves 28 of them.
 With `--no-pin-namespace` it also serves `use_namespace` and `run_cypher`.
 Arguments keep the library's names.
 Optional ones are in brackets.
@@ -436,6 +436,7 @@ default 50) and `[cursor]`.
 | `retype_entity` | `id`, `type` ([changing one entity's type](resources.md#changing-an-entitys-type)) |
 | `create_relation` | `from_entity`, `type`, `to_entity`, `[id]`, `[properties]`, `[event_time]`, `[contradiction]`, `[evidence]` |
 | `update_relation` | `id`, `[set_properties]`, `[remove_properties]`, `[event_time]`, `[evidence]` |
+| `correct_relation` | `id`, `event_time`, `[revision]` ([correcting a start time](resources.md#correcting-a-start-time)) |
 | `list_relations` | `[from_entity]`, `[type]`, `[to_entity]`, `[include_invalidated]`, `[valid_from]`, `[valid_to]`, `[valid_mode]` ([event-time range](retrieval.md#over-a-range-of-event-time)) |
 | `get_relation` | `id`, `[as_of]`, `[known_at]` |
 | `delete_relation`, `relation_evidence`, `uncertify_relation` | `id` |
@@ -495,7 +496,8 @@ the most data return a bounded result by default.
   and `retired` their first 50 ids. `warnings` holds the first warning of each
   code, then the earliest others, up to 50. `counts` gives the full length of
   each list (`counts.source_diff` for `source_diff`), and `truncated` is true
-  when a list was cut. `sync_folder` returns each source's insert result the
+  when a list was cut. `status` and `outcomes` are kept as the
+  [insert result](inserting.md) gives them. `sync_folder` returns each source's insert result the
   same way, cuts each source's `source_diff` to its first 50 ids with their
   full lengths in the source's `counts.source_diff`, keeps the first warnings
   as above with their full number in `counts.warnings`, and sets `truncated`
@@ -839,7 +841,7 @@ times such as `7d` for the `(since, until]` known-time window. It returns the sa
 uncertified relations; added and revised preferences; created and updated
 decisions; merges and unmerges; added source versions; and deleted entities and
 relations. `until` defaults to now. It scans stored records, not a full audit
-log. Entity edits are not visible; `limitations` includes that note. `entity` keeps only the changes
+log. Entity edits and event time corrections are not visible; `limitations` includes those notes. `entity` keeps only the changes
 that involve that entity id ([one entity](retrieval.md#one-entity)).
 `timeline: true` returns `since`, `until`, `events`, `limitations` and
 `next_cursor` instead of the lists, each event `{at, change, record}`, oldest

@@ -1024,6 +1024,18 @@ export const TOOLS: Tool[] = [
       ),
   }),
   tool({
+    name: "correct_relation",
+    description:
+      "Correct when a relationship version took effect (event_time, ISO 8601 or relative such as 7d), in place, " +
+      "when the recorded start was wrong. Unlike update_relation with event_time, which says new values start later, the " +
+      "version answers only from the new time, and relationships it retired come back for the time between. revision " +
+      "picks an older version; omit it for the current one. Returns the corrected relation and the ids whose validity " +
+      "changed.",
+    input: { id: str, event_time: str, revision: safeInt().min(1).nullish() },
+    run: (g, a) =>
+      g.relations.correct(a.id, { event_time: time(a.event_time, "event_time")!, revision: a.revision ?? null }),
+  }),
+  tool({
     name: "relation_versions",
     description: "Return every version of a relationship, newest first by default.",
     input: { id: str, newest_first: newestFirst },
@@ -1342,7 +1354,7 @@ export const TOOLS: Tool[] = [
     description:
       "Check an answer's [n] citations against every numbered retrieve of this session, without an LLM. Returns ok, " +
       "unknown (cited numbers no retrieve returned), uncited (sentences with no [n]), and unsupported (cited sentences " +
-      "with numbers or capitalized names none of their cited records hold, with the missing terms).",
+      "with words none of their cited records hold, with the missing terms).",
     input: { answer: str },
     run: async (_g, a) => {
       const held = heldEvidence();

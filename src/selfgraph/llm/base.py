@@ -27,7 +27,7 @@ from ..errors import (
     setting_hint,
 )
 from ..ids import type_name
-from ..models import _KNOWN_PROVIDERS, LLMConfig, as_input, did_you_mean, suggest_key
+from ..models import _KNOWN_PROVIDERS, LLM_MAX_TOKENS, LLMConfig, as_input, did_you_mean, suggest_key
 from ..protocols import Embedder, LLMClient, Provider, Reranker
 
 __all__ = ["build_embedder", "build_llm_client", "build_provider", "resolve_llm", "summarize_error"]
@@ -215,6 +215,13 @@ def _fatal(exc: BaseException, config: LLMConfig, model: str) -> ExtractionError
         name = type(err).__name__
         status = getattr(err, "status_code", None)
         text = str(err)
+        if name == "IncompleteOutputException":
+            return ExtractionError(
+                f"LLM model {config.model!r} stopped at max_tokens {config.max_tokens or LLM_MAX_TOKENS} before "
+                f"finishing its reply; raise max_tokens in the LLM config or llm_tasks, or pass "
+                f"{setting_hint('llm_max_tokens')}",
+                code="invalid_llm_output",
+            )
         if _MISSING_KEY.search(text):
             var = _KEY_ENV.get(provider.lower()) or (found.group(0) if (found := _KEY_VAR.search(text)) else None)
             own = f"the provider's {var} variable" if var else "the provider's own key variable"
@@ -327,6 +334,7 @@ class _UnifiedLLMClient:
         check_llm_config(config)
         self._config = config
         self.concurrency = config.concurrency
+        self.max_tokens = config.max_tokens
         self.base_url = config.base_url
         prefixed = config.model.lower().startswith(f"{config.provider.lower()}/")
         self._model = config.model if prefixed else f"{config.provider}/{config.model}"
@@ -372,7 +380,12 @@ class _UnifiedLLMClient:
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
-        kwargs = {"max_retries": self._config.max_retries, "num_retries": 0, "drop_params": True}
+        kwargs = {
+            "max_retries": self._config.max_retries,
+            "num_retries": 0,
+            "drop_params": True,
+            "max_tokens": self._config.max_tokens or LLM_MAX_TOKENS,
+        }
         if _sends_temperature(self._model):
             kwargs["temperature"] = self._config.temperature
         if self._config.base_url is not None:
@@ -469,6 +482,25 @@ def build_llm_client(config: LLMConfig | str) -> LLMClient:
     @return (LLMClient): the client.
     """
     return _UnifiedLLMClient(model_shorthand(config) if isinstance(config, str) else config)
+
+
+def with_max_tokens(client: LLMClient, limit: int | None, field: str) -> LLMClient:
+    """Give a client built from LLM settings another max_tokens.
+
+    @param client (LLMClient): the client.
+    @param limit (int | None): the output token limit, or None to keep the client's own.
+    @param field (str): the setting that asks for the limit, for the error.
+    @return (LLMClient): the client with that limit; raises ValidationError for a client object SelfGraph did not build.
+    """
+    if limit is None or getattr(client, "max_tokens", None) == limit:
+        return client
+    if not isinstance(client, _UnifiedLLMClient):
+        raise ValidationError(
+            f"{field} needs a model given as provider/model or LLM settings, not a client object",
+            code="invalid_setting",
+            field=field,
+        )
+    return _UnifiedLLMClient(client._config.model_copy(update={"max_tokens": limit}))
 
 
 class _ProviderAdapter:

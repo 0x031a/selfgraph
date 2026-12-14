@@ -632,11 +632,13 @@ class Resolver {
   readonly byPath = new Map<string, File>();
   readonly cache = new Map<string, unknown>();
   readonly active = new Set<string>();
+  readonly starred = new Map<string, [boolean, Value | null]>();
   readonly packages = new Map<string, Map<string, Sym[]>>();
   readonly packageFiles = new Map<string, File[]>();
   readonly extensions = new Map<string, Map<string, Sym[]>>();
   readonly globals = new Map<string, [File, Binding][]>();
   deep = false;
+  cut = false;
 
   constructor(project: ProjectModel) {
     this.roots = project.roots;
@@ -1285,7 +1287,7 @@ class Resolver {
       return null;
     }
     let module = lifted;
-    if (!member && !b.name && f.m.local === "first") module = module.split(sep)[0]!;
+    if (!member && !b.name && b.kind !== "star" && f.m.local === "first") module = module.split(sep)[0]!;
     let result = this.module(f, module);
     if (member) {
       result = this.member(result, member, types) ?? this.module(f, this.join(f, module, member));
@@ -1308,7 +1310,7 @@ class Resolver {
       }
     }
     this.active.delete(key);
-    this.cache.set(key, result);
+    if (!this.cut) this.cache.set(key, result);
     return result;
   }
 
@@ -1403,7 +1405,8 @@ class Resolver {
       let hit: Value | null;
       if (name === "default") {
         const exported = m.model.bindings.filter((b) => b.kind === "default").map((b) => b.name);
-        hit = exported.length ? this.top(m, exported[0]!, types) : null;
+        const held = exported[0] ?? (m.top.names.has(name) ? name : null);
+        hit = held !== null ? this.top(m, held, types) : null;
       } else {
         hit = this.top(m, name, types);
       }
@@ -1435,11 +1438,40 @@ class Resolver {
         if (hit !== null) return ["sym", hit];
       }
     }
+    return m.top.stars.length ? this.throughStars(m, name, types) : null;
+  }
+
+  /**
+   * Look a name up through a file's star imports, reading each file once per search so a cycle of them ends.
+   *
+   * @param m (File): the file.
+   * @param name (string): the name.
+   * @param types (boolean): whether the name is in a type position.
+   * @return (Value | null): the binding, or null.
+   */
+  throughStars(m: File, name: string, types: boolean): Value | null {
+    const key = `${m.sid}\0${name}\0${types}`;
+    const held = this.starred.get(key);
+    if (held !== undefined) {
+      this.cut = this.cut || !held[0];
+      return held[1];
+    }
+    const outermost = !this.starred.size;
+    this.starred.set(key, [false, null]);
+    let found: Value | null = null;
     for (const star of m.top.stars) {
       const hit = this.member(this.importOf(m, star), name, types);
-      if (hit !== null && hit[0] !== "mod") return hit;
+      if (hit !== null && hit[0] !== "mod") {
+        found = hit;
+        break;
+      }
     }
-    return null;
+    this.starred.set(key, [true, found]);
+    if (outermost) {
+      this.starred.clear();
+      this.cut = false;
+    }
+    return found;
   }
 
   /**
@@ -1998,7 +2030,11 @@ class Resolver {
       }
       const held = current.fields.get(name);
       if (held?.length) {
+        const key = `method\0${current.id}\0${name}`;
+        if (this.active.has(key)) return null;
+        this.active.add(key);
         const outcomes = held.map(([f, b]) => this.evaluate(f, b.span.start, b.value, 1));
+        this.active.delete(key);
         const found =
           this.declared(
             held.map(([, b]) => b),

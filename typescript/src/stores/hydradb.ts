@@ -388,14 +388,14 @@ const sidKey = (ns: string, sid: string): bigint => surrogateKey(ns, `\x00sid\x0
 const labelKey = (label: string): bigint => surrogateKey("", `\x00label\x00${label}`);
 
 /**
- * Count the rows of each ns value.
+ * Read the rows of a grouped count into a count per namespace.
  *
- * @param rows (CypherResult["rows"]): rows with an ns column.
- * @return (Map<string, number>): the number of rows per namespace.
+ * @param rows (CypherResult["rows"]): rows with an ns column and a c count.
+ * @return (Map<string, number>): the count per namespace.
  */
-function tally(rows: CypherResult["rows"]): Map<string, number> {
+function perNamespace(rows: CypherResult["rows"]): Map<string, number> {
   const counts = new Map<string, number>();
-  for (const { ns } of rows) if (ns != null) counts.set(ns as string, (counts.get(ns as string) ?? 0) + 1);
+  for (const { ns, c } of rows) if (ns != null) counts.set(ns as string, Number(c));
   return counts;
 }
 
@@ -1133,18 +1133,19 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Count the nodes of a label in each namespace, reading one row per node and tallying them.
+   * Count the nodes of a label in each namespace with one grouped count.
    *
    * @param label (string): the node label.
    * @return (Map<string, number>): the count per namespace, for namespaces holding any.
    */
   async countNodesByNs(label: string): Promise<Map<string, number>> {
-    const res = await this._run(`MATCH (n:${label}) RETURN n.ns AS ns`, null, [labelKey(label)]);
-    return tally(res.rows);
+    const res = await this._run(`MATCH (n:${label}) RETURN n.ns AS ns, count(*) AS c`, null, [labelKey(label)]);
+    return perNamespace(res.rows);
   }
 
   /**
-   * Count the edges between two node labels in each namespace, reading one row per edge and tallying them.
+   * Count the edges between two node labels in each namespace with one grouped count.
+   * The edge rows carry their end labels, so the count needs no join to the end nodes.
    *
    * @param fromLabel (string): the source node label.
    * @param toLabel (string): the destination node label.
@@ -1156,9 +1157,12 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     toLabel: string,
     options: CountEdgesOptions = {},
   ): Promise<Map<string, number>> {
-    const where = options.current_only ? " WHERE r.is_current = true" : "";
-    const res = await this._run(`MATCH (a:${fromLabel})-[r:${EDGE}]->(b:${toLabel})${where} RETURN r.ns AS ns`);
-    return tally(res.rows);
+    const where = ["r.fl = $from_label", "r.tl = $to_label", ...(options.current_only ? ["r.is_current = true"] : [])];
+    const res = await this._run(
+      `MATCH ()-[r:${EDGE}]->() WHERE ${where.join(" AND ")} RETURN r.ns AS ns, count(*) AS c`,
+      { from_label: fromLabel, to_label: toLabel },
+    );
+    return perNamespace(res.rows);
   }
 
   async deleteNode(ns: string, label: string, id: string): Promise<void> {

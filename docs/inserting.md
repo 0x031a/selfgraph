@@ -14,6 +14,28 @@ same input twice gives the same graph. If a later insert names a stored entity
 another way, such as `Acme, Inc.` after `Acme`, the stored name stays and the new
 form becomes an alias.
 
+Each entity, relation, preference, and decision in the result has an `outcome`:
+`"created"`, `"updated"` (a stored record changed, a relation or preference
+got a new revision, or the insert retired it), or `"unchanged"`. `outcomes`
+counts them per kind, with all four kinds present even when zero, and `status`
+sums up the insert the same way: `"created"` for a source with no current
+version before (or, with no `source_id`, an insert that only created records),
+`"unchanged"` when the source's version was already current and no record
+changed, else `"updated"`. An insert counts only what it wrote once it held the
+write lock, so of two writers inserting the same facts at once only the first
+reports them created. `entities.create`, `entities.update`, `entities.merge`
+(which also sets `status` and `outcomes`), `entities.unmerge`, `entities.retype`,
+`relations.create`, `relations.update`, `relations.certify`,
+`relations.uncertify`, and the other resource writes set `outcome` on the
+records they return. Deletes and `sources.retire` return counts and ids, not
+records, so they have no `outcome`.
+
+```python
+facts = {"entities": [{"name": "Acme", "type": "Company"}]}
+result = await graph.insert.facts(facts, source_id="crm")
+print(result.status, result.outcomes["entities"])  # created {'created': 1, 'updated': 0, 'unchanged': 0}
+```
+
 Property and external-id maps reject the key `__proto__` at any nesting depth,
 including inside arrays, with a `ValidationError` in both SDKs. This also applies
 to CLI, MCP, and custom extractor inputs.
@@ -90,6 +112,9 @@ is the same version, and chunk offsets count into the LF text. When the new
 text replaces the old one, say so:
 
 ```python
+from pathlib import Path
+
+handbook_v2 = Path("handbook.md").read_text(encoding="utf-8")
 result = await graph.insert.text(handbook_v2, source_id="handbook", replace_source=True)
 print(result.source_diff)  # kept, added, and retired relation ids
 ```
@@ -158,6 +183,10 @@ transcripts you keep as files, and makes the graph follow it. Only the sources
 whose text changed are extracted.
 
 ```python
+from pathlib import Path
+
+acme_text = Path("notes/acme.md").read_text(encoding="utf-8")
+globex_text = Path("notes/globex.md").read_text(encoding="utf-8")
 result = await graph.insert.sync(
     {"notes/acme.md": acme_text, "notes/globex.md": globex_text},
     remove_missing=True,
@@ -264,9 +293,11 @@ MCP [`sync_folder`](mcp.md#syncing-a-folder) tool.
 ### With an LLM
 
 ```python
-from selfgraph import LLMConfig, SelfGraph
+from selfgraph import LLMConfig, SelfGraph, SQLiteStore
 
-graph = SelfGraph(store=store, llm=LLMConfig(provider="openai", model="gpt-4o-mini"))
+store = SQLiteStore("graph.sqlite")
+llm = LLMConfig(provider="openai", model="gpt-4o-mini")
+graph = SelfGraph(store=store, llm=llm)
 ```
 
 This needs the `llm` extra. Any litellm provider works. For an OpenAI-compatible
@@ -293,6 +324,7 @@ including its chained cause.
 | `max_retries` | 3 retries of a reply that does not parse or lacks the pass's array (such as `entities`), and of a 408, 409, 429 or 5xx response for every provider. A 408 is retried only when the server sent it; reaching `timeout` is not retried. A retry waits for the provider's `retry-after-ms` or `Retry-After` when it asks for under 60 seconds, else backs off 2, 4, 8 seconds and so on. | |
 | `timeout` | 120 seconds per LLM call. `None` waits indefinitely. | `--llm-timeout` |
 | `concurrency` | 4 chunks at once, each running four calls. | `--llm-concurrency` |
+| `max_tokens` | 8192 output tokens per LLM call. Both SDKs send it on every provider call, so a reply is cut at the same length in either. A reply that stops at the limit raises `ExtractionError` with `invalid_llm_output`, naming `max_tokens`. | `--llm-max-tokens` |
 
 The CLI options also read their `SELFGRAPH_*` variables. Gemini models extract in
 JSON mode and are sent no `temperature`. Anthropic models that reject a forced tool call, such
@@ -304,7 +336,7 @@ The config is checked when it is built. These raise `ValidationError`:
 - an unknown provider, or an unknown key such as `apikey` (with a did-you-mean
   suggestion);
 - a missing model;
-- a `timeout` or `concurrency` that is not positive;
+- a `timeout` or `concurrency` that is not positive, or a `max_tokens` that is not a positive integer;
 - a first-party provider with another provider's model prefix
   (`provider="anthropic", model="gemini/x"`).
 
@@ -561,6 +593,7 @@ patterns), `False` (no masking), or a list of extra regular expressions masked
 as `[redacted]` along with the defaults:
 
 ```python
+note = "Ticket ACME-123456 was escalated by Jane."
 graph = SelfGraph(store, redact=[r"\bACME-[0-9]{6}\b"])
 await graph.insert.text(note, source_id="note", redact=False)  # this call keeps the text as is
 ```
@@ -649,6 +682,11 @@ An agent with no `llm` configured can extract the facts itself. Pass them with
 the text in one call:
 
 ```python
+text = "Jane Doe works at Acme."
+facts = {
+    "entities": [{"type": "Person", "name": "Jane Doe"}, {"type": "Company", "name": "Acme"}],
+    "relations": [{"from_entity": "person:jane-doe", "type": "WORKS_AT", "to_entity": "company:acme"}],
+}
 result = await graph.insert.text(text, source_id="note", facts=facts)
 ```
 

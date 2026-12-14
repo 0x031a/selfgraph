@@ -10,7 +10,17 @@ from .. import _ops
 from .._serde import now, to_iso
 from ..errors import NotFoundError
 from ..ids import _canonical_id, normalize_rel_type
-from ..models import DeleteResult, Evidence, EvidenceInput, JsonValue, Page, Relation, _NoOptions, check_options
+from ..models import (
+    CorrectedRelation,
+    DeleteResult,
+    Evidence,
+    EvidenceInput,
+    JsonValue,
+    Page,
+    Relation,
+    _NoOptions,
+    check_options,
+)
 from ..schema import ContradictionMode, alias_refs, canonical_relation_type, relation_type_forms
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
 
@@ -226,6 +236,35 @@ class Relations(Resource):
             event_time=event_time,
             evidence=None if evidence is None else self._evidence(evidence),
             schema_check=self._c._schema_check,
+            contradiction="supersede" if self._c._contradiction in ("supersede", "llm") else "off",
+            caps=self._c._caps(),
+        )
+
+    async def correct(
+        self, id: str, *, event_time: date | str, revision: int | None = None, **options: Unpack[_NoOptions]
+    ) -> CorrectedRelation:
+        """Correct when a revision of a relation took effect, in place, instead of adding a later version.
+
+        update(event_time=...) says the new values start later, so the old version still answers until then. correct
+        says the old start was wrong: the revision answers only from the new time, and under supersede the relations
+        it retired are retired from the new time instead, so reads as_of between the two times return them again.
+        Moving the start earlier retires what the revision now overlaps at a max_count endpoint, as an insert at that
+        time would. A read with known_at before the correction still sees the old time.
+
+        @param id (str): the relation id.
+        @param event_time (date | str): when the revision really took effect.
+        @param revision (int | None): the revision to correct, or None for the current one.
+        @return (CorrectedRelation): the corrected revision, and the ids of the relations whose validity changed;
+            raises ValidationError for a retired relation or an unknown revision.
+        """
+        check_options("relations.correct", options, ["event_time", "revision"])
+        _ops._validate_own_id("relation", id)
+        await self._c._ensure_ready()
+        return await self._c._write(
+            _ops.correct_relation,
+            id,
+            event_time,
+            revision,
             contradiction="supersede" if self._c._contradiction in ("supersede", "llm") else "off",
             caps=self._c._caps(),
         )

@@ -29,6 +29,7 @@ import { uniqueLabels } from "../src/stores/cypher.js";
 import { kuzuError } from "../src/stores/kuzu.js";
 import {
   ANN_AT_ACME,
+  asRead,
   forEachStore,
   freshGraphs,
   interruptWrite,
@@ -285,7 +286,7 @@ function suite(spec: StoreSpec) {
     };
     await g.insert.facts({ decisions: [full] }, { source_id: "design" });
     const [kept] = (await g.insert.facts({ decisions: [title] }, { source_id: "notes" })).decisions;
-    expect(await g.decisions.get(kept!.id)).toEqual(kept);
+    expect(await g.decisions.get(kept!.id)).toEqual(asRead(kept));
     expect(kept).toMatchObject({
       summary: "embedded wins",
       rationale: "needs temporal history",
@@ -1050,7 +1051,7 @@ function suite(spec: StoreSpec) {
       const updated = await g.relations.update(rel.id, { remove_properties: [], ...changes });
 
       expect([updated.revision, updated.is_current, updated.properties]).toEqual([2, true, expected]);
-      expect(await g.relations.get(rel.id)).toEqual(updated);
+      expect(await g.relations.get(rel.id)).toEqual(asRead(updated));
       expect((await g.relations.versions(rel.id)).map((v) => [v.revision, v.is_current, v.properties])).toEqual([
         [2, true, expected],
         [1, false, { role: "eng" }],
@@ -1076,7 +1077,7 @@ function suite(spec: StoreSpec) {
       const updated = await g.preferences.update(pref.id, { remove_properties: [], ...changes });
 
       expect([updated.revision, updated.is_current, updated.strength]).toEqual([2, true, expected]);
-      expect(await g.preferences.get(pref.id)).toEqual(updated);
+      expect(await g.preferences.get(pref.id)).toEqual(asRead(updated));
       expect((await g.preferences.versions(pref.id)).map((v) => [v.revision, v.is_current, v.strength])).toEqual([
         [2, true, expected],
         [1, false, 0.5],
@@ -1098,7 +1099,7 @@ function suite(spec: StoreSpec) {
     const [inserted] = (await g.insert.facts({ preferences: [{ ...facts, properties: { b: 2 } }] })).preferences;
 
     expect([inserted!.revision, inserted!.is_current, inserted!.strength]).toEqual([2, true, 0.5]);
-    expect(await g.preferences.get(pref.id)).toEqual(inserted);
+    expect(await g.preferences.get(pref.id)).toEqual(asRead(inserted));
     expect((await g.preferences.versions(pref.id)).map((v) => [v.revision, v.is_current, v.properties])).toEqual([
       [2, true, { a: 1, b: 2 }],
       [1, false, { a: 1 }],
@@ -1559,6 +1560,148 @@ function suite(spec: StoreSpec) {
       expect(result.subgraph.entities.map((e) => e.id).sort()).toEqual(["thing:ada", "thing:hub"]);
       expect(result.hubs).toEqual(["thing:hub"]);
       expect(result.context.split("\n")).toContain("GRAPH (via hub) | Hub -[HAS]-> Ada");
+    });
+    it(`reads bounded edges for a boundary hub: ${strategy}`, async () => {
+      const g = fresh();
+      const leaves = Array.from({ length: HUB_DEGREE * 4 }, (_, i) => `Leaf${i}`);
+      await g.insert.facts({
+        entities: ["Ada", "Bob", "Hub", ...leaves].map((name) => ({ type: "Thing", name })),
+        relations: [
+          { id: "relation:ah", from_entity: "thing:ada", type: "HAS", to_entity: "thing:hub" },
+          { id: "relation:ab", from_entity: "thing:ada", type: "HAS", to_entity: "thing:bob" },
+          { id: "relation:hb", from_entity: "thing:hub", type: "HAS", to_entity: "thing:bob" },
+          ...leaves.map((n, i) => ({
+            id: `relation:leaf${i}`,
+            from_entity: "thing:hub",
+            type: "HAS",
+            to_entity: `thing:${n.toLowerCase()}`,
+          })),
+        ],
+      });
+      const real = g.store.matchEdges.bind(g.store);
+      let rows = 0;
+      g.store.matchEdges = async (ns: string, options: Parameters<typeof g.store.matchEdges>[1]) => {
+        const batch = await real(ns, options);
+        rows += batch.length;
+        return batch;
+      };
+      const result = await g.retrieve("Ada", { k: 1, depth: 1, skip_hubs: true, strategy });
+      expect(rows).toBeLessThan(HUB_DEGREE * 3);
+      expect(result.hubs).toEqual(["thing:hub"]);
+      expect(result.context.split("\n").some((l) => l.startsWith("GRAPH (via hub) |") && l.includes("Hub"))).toBe(true);
+      expect(result.subgraph.relations.map((r) => r.id)).toContain("relation:hb");
+    });
+    it(`reads bounded edges for a boundary hub at as_of: ${strategy}`, async () => {
+      const g = fresh();
+      const leaves = Array.from({ length: HUB_DEGREE * 4 }, (_, i) => `Leaf${i}`);
+      await g.insert.facts({
+        entities: ["Ada", "Bob", "Hub", ...leaves].map((name) => ({ type: "Thing", name })),
+        relations: [
+          {
+            id: "relation:ah",
+            from_entity: "thing:ada",
+            type: "HAS",
+            to_entity: "thing:hub",
+            event_time: "2022-01-01",
+          },
+          {
+            id: "relation:ab",
+            from_entity: "thing:ada",
+            type: "HAS",
+            to_entity: "thing:bob",
+            event_time: "2022-01-01",
+          },
+          {
+            id: "relation:hb",
+            from_entity: "thing:hub",
+            type: "HAS",
+            to_entity: "thing:bob",
+            event_time: "2030-01-01",
+          },
+          ...leaves.map((n, i) => ({
+            id: `relation:leaf${i}`,
+            from_entity: "thing:hub",
+            type: "HAS",
+            to_entity: `thing:${n.toLowerCase()}`,
+            event_time: "2022-01-01",
+          })),
+        ],
+      });
+      const real = g.store.matchEdges.bind(g.store);
+      const watch = new Set(["thing:hub", "thing:bob"]);
+      let rows = 0;
+      g.store.matchEdges = async (ns: string, options: Parameters<typeof g.store.matchEdges>[1]) => {
+        const batch = await real(ns, options);
+        const o = options ?? {};
+        const subset = (v?: readonly string[] | null) => !!v && v.length > 0 && v.every((x) => watch.has(x));
+        if (
+          watch.has(o.from_id!) ||
+          watch.has(o.to_id!) ||
+          subset(o.from_in) ||
+          subset(o.to_in) ||
+          (o.limit ?? Number.POSITIVE_INFINITY) <= HUB_DEGREE
+        ) {
+          rows += batch.length;
+        }
+        return batch;
+      };
+      const result = await g.retrieve("Ada", { k: 1, depth: 1, skip_hubs: true, strategy, as_of: "2025-01-01" });
+      expect(rows).toBeLessThan(HUB_DEGREE * 3);
+      expect(result.hubs).toEqual(["thing:hub"]);
+      expect(result.subgraph.relations.map((r) => r.id)).not.toContain("relation:hb");
+      rows = 0;
+      const later = await g.retrieve("Ada", { k: 1, depth: 1, skip_hubs: true, strategy, as_of: "2035-01-01" });
+      expect(later.subgraph.relations.map((r) => r.id)).toContain("relation:hb");
+    });
+    it(`probes a boundary self-loop degree exactly: ${strategy}`, async () => {
+      const g = fresh();
+      const leaves = Array.from({ length: HUB_DEGREE * 6 }, (_, i) => `Leaf${i}`);
+      await g.insert.facts({
+        entities: ["Ada", "Mid", "Big", ...leaves].map((name) => ({ type: "Thing", name })),
+        relations: [
+          { id: "relation:am", from_entity: "thing:ada", type: "HAS", to_entity: "thing:mid" },
+          { id: "relation:ab", from_entity: "thing:ada", type: "HAS", to_entity: "thing:big" },
+          { id: "relation:loop", from_entity: "thing:mid", type: "HAS", to_entity: "thing:mid" },
+          ...Array.from({ length: HUB_DEGREE - 3 }, (_, i) => ({
+            id: `relation:in${i}`,
+            from_entity: `thing:leaf${i}`,
+            type: "HAS",
+            to_entity: "thing:mid",
+          })),
+          ...Array.from({ length: HUB_DEGREE * 6 }, (_, i) => ({
+            id: `relation:out${i}`,
+            from_entity: "thing:big",
+            type: "HAS",
+            to_entity: `thing:leaf${i}`,
+          })),
+        ],
+      });
+      const real = g.store.matchEdges.bind(g.store);
+      const watch = new Set(["thing:mid", "thing:big"]);
+      let rows = 0;
+      g.store.matchEdges = async (ns: string, options: Parameters<typeof g.store.matchEdges>[1]) => {
+        const batch = await real(ns, options);
+        const o = options ?? {};
+        const subset = (v?: readonly string[] | null) => !!v && v.length > 0 && v.every((x) => watch.has(x));
+        if (
+          watch.has(o.from_id!) ||
+          watch.has(o.to_id!) ||
+          subset(o.from_in) ||
+          subset(o.to_in) ||
+          (o.limit ?? Number.POSITIVE_INFINITY) <= HUB_DEGREE
+        ) {
+          rows += batch.length;
+        }
+        return batch;
+      };
+      const result = await g.retrieve("Ada", { k: 1, depth: 1, skip_hubs: true, strategy });
+      expect(rows).toBeLessThan(HUB_DEGREE * 4);
+      expect(result.hubs).toEqual(["thing:big"]);
+      await g.relations.create(`thing:leaf${HUB_DEGREE - 3}`, "HAS", "thing:mid", { placeholders: true });
+      rows = 0;
+      const again = await g.retrieve("Ada", { k: 1, depth: 1, skip_hubs: true, strategy });
+      expect(rows).toBeLessThan(HUB_DEGREE * 4);
+      expect(again.hubs).toEqual(["thing:big", "thing:mid"]);
     });
     it(`obeys time filters when completing boundary relations: ${strategy}`, async () => {
       const g = fresh();
@@ -2694,7 +2837,7 @@ describe("store setup errors", () => {
       process.chdir(other);
       await using second = new SelfGraph(new KuzuStore("graph.kuzu"));
       expect(await second.entities.get(entity.id)).toBeNull();
-      expect(await first.entities.get(entity.id)).toEqual(entity);
+      expect(await first.entities.get(entity.id)).toEqual(asRead(entity));
     } finally {
       process.chdir(cwd);
       rmSync(dir, { recursive: true, force: true });
@@ -3181,6 +3324,9 @@ describe("property values", () => {
     expect((await g.relations.update(rel.id, { remove_properties: ["x"] })).revision).toBe(1);
     await expect(g.decisions.list({ status: "zzz" as never })).rejects.toThrow(ValidationError);
     await expect(g.preferences.list({ stance: "zzz" as never })).rejects.toThrow(ValidationError);
+    for (const blank of ["", " "]) {
+      await expect(g.relations.list({ type: blank })).rejects.toThrow(/^relation type cannot be empty$/);
+    }
     const link = (from_entity: string, to_entity: string) =>
       g.insert.facts({ relations: [{ from_entity, type: "R", to_entity }] });
     await expect(link("person:ann", "t:zz")).rejects.toThrow(/^relation endpoint not found \(to='t:zz'\);/);

@@ -82,7 +82,7 @@ def test_sync_graph_methods_block_and_return_the_async_results():
         assert sync.entities.get(ids[0]).id == ids[0]
         assert [r.id for r in sync.relations.iterate()] == ["relation:ab"]
         assert sync.search("A").hits
-        assert sorted(e["id"] for e in sync.export_facts()["entities"]) == ids
+        assert sorted(e.id for e in sync.export_facts().entities) == ids
         with pytest.raises(TypeError):
             sync.entities.get()
     assert str(inspect.signature(sync.search)) == str(inspect.signature(SelfGraph(make_store()).search))

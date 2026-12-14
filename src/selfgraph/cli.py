@@ -11,6 +11,7 @@ import math
 import os
 import re
 import sys
+import time
 from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
 from operator import attrgetter
 from pathlib import Path
@@ -20,6 +21,7 @@ from . import _ops
 from ._context import CONTEXT_FORMATS
 from ._diagram import DIAGRAM_FORMATS, neighbors_dot, neighbors_mermaid
 from ._diff import timeline_view
+from ._human import COLORS, OUTPUTS, color_on, output_mode, paint, summary
 from ._install import (
     _ARG_SETTINGS,
     AGENTS,
@@ -305,6 +307,7 @@ _REQUIRED = "the following arguments are required: "
 _NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
 _ARGUMENT_ERROR = re.compile(r"argument (--[\w-]+):")
 _ARGUMENT_VALUE = re.compile(r"^(?:argument --[\w-]+: )?(?:invalid \w+ value|invalid choice):? ?")
+_SHORT_FLAGS = {"--quiet": "-q", "--verbose": "-v"}
 _SETTING_FLAGS = frozenset({"--store", "--schema-mode", "--resolver", "--contradiction", "--level", "--max-tier"})
 
 
@@ -681,7 +684,7 @@ async def _export_facts(graph, args):
     except OSError as exc:
         kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
         raise ValidationError(f"cannot write the facts to {args.file!r}: {kind}", field="file") from exc
-    return {"file": args.file, **{key: len(items) for key, items in facts.items()}}
+    return {"file": args.file, **{key: len(items) for key, items in facts}}
 
 
 async def _export_snapshot(graph, args):
@@ -692,7 +695,7 @@ async def _export_snapshot(graph, args):
     @return (Any): the JSONL without a file, else the file and the node and edge counts.
     """
     rows = await graph.export_snapshot()
-    text = "\n".join(json.dumps(row, sort_keys=True, ensure_ascii=False) for row in rows)
+    text = "\n".join(json.dumps(row.model_dump(), sort_keys=True, ensure_ascii=False) for row in rows)
     if args.file in (None, "-"):
         return _Text(text)
     try:
@@ -700,7 +703,7 @@ async def _export_snapshot(graph, args):
     except OSError as exc:
         kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
         raise ValidationError(f"cannot write the snapshot to {args.file!r}: {kind}", field="file") from exc
-    kinds = [row["kind"] for row in rows]
+    kinds = [row.kind for row in rows]
     return {"file": args.file, "nodes": kinds.count("node"), "edges": kinds.count("edge")}
 
 
@@ -713,7 +716,7 @@ async def _import_snapshot(graph, args):
     """
     lines = read_text(args.file).split("\n")
     rows = [parse_json(line, f" in {args.file!r} line {i}", "file") for i, line in enumerate(lines, 1) if line.strip()]
-    return {"file": args.file, **await graph.import_snapshot(rows)}
+    return {"file": args.file, **(await graph.import_snapshot(rows)).model_dump()}
 
 
 async def _drop_namespace(graph, args):
@@ -1245,6 +1248,7 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
         ("--llm-base-url", {}),
         ("--llm-timeout", {"help": "seconds to wait for each LLM call (default 120)"}),
         ("--llm-concurrency", {"help": "chunks to extract at once, each running the enabled LLM passes (default 4)"}),
+        ("--llm-max-tokens", {"help": "most output tokens per LLM call (default 8192)"}),
         (
             "--schema",
             {
@@ -1279,14 +1283,25 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
                 "help": "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL)",
             },
         ),
+        (
+            "--output",
+            {"choices": OUTPUTS, "help": "auto: text on a terminal, else JSON (default $SELFGRAPH_OUTPUT, else auto)"},
+        ),
+        (
+            "--color",
+            {"choices": COLORS, "help": "color text and errors (default auto, honouring NO_COLOR, FORCE_COLOR)"},
+        ),
+        ("--quiet", {"action": "store_true", "help": "print only ids, or nothing, on success; keep errors"}),
+        ("--verbose", {"action": "count", "help": "add warnings, tiers, and timings to text; -vv adds debug logs"}),
     ]
     for flag, options in flags:
+        names = (_SHORT_FLAGS[flag], flag) if flag in _SHORT_FLAGS else (flag,)
         if not nested:
-            p.add_argument(flag, default=None, **options)
+            p.add_argument(*names, default=None, **options)
         elif flag not in p._option_string_actions:
             shown = options.get("help") if listed else argparse.SUPPRESS
             kinds = {key: options[key] for key in ("choices", "action") if key in options}
-            p.add_argument(flag, default=argparse.SUPPRESS, help=shown, **kinds)
+            p.add_argument(*names, default=argparse.SUPPRESS, help=shown, **kinds)
 
 
 def _finish(p: argparse.ArgumentParser) -> None:
@@ -1966,7 +1981,7 @@ def build_parser() -> argparse.ArgumentParser:
     _id_command(ent, "entities", "delete", help="delete an entity with its relations, preferences, and decisions")
 
     rel = sub.add_parser(
-        "relation", help="create/get/list/versions/evidence/update/certify/delete relations"
+        "relation", help="create/get/list/versions/evidence/update/correct/certify/delete relations"
     ).add_subparsers(dest="action", required=True)
     rc = rel.add_parser(
         "create", help="create a relation; fail if its current id exists, except a retired relation is reasserted"
@@ -2039,6 +2054,13 @@ def build_parser() -> argparse.ArgumentParser:
             ),
         )
     )
+    rco = rel.add_parser("correct", help="fix when a relation version took effect, in place, instead of adding one")
+    rco.add_argument("id")
+    rco.add_argument(
+        "--event-time", type=_time("event_time"), required=True, help=f"when the version really took effect ({_ISO})"
+    )
+    rco.add_argument("--revision", type=int, help="the revision to correct (default: the current one)")
+    rco.set_defaults(func=lambda g, a: g.relations.correct(a.id, event_time=a.event_time, revision=a.revision))
     rce = rel.add_parser("certify", help="mark a current relation as verified, so nothing retires it automatically")
     rce.add_argument("id")
     rce.add_argument("--by", required=True, help="who verified it")
@@ -2199,10 +2221,25 @@ async def dispatch(graph, args: argparse.Namespace) -> int:
     @param args (argparse.Namespace): the parsed command and its options.
     @return (int): the process exit code, 1 when a check's result reports that it did not pass.
     """
+    started = time.monotonic()
     result = await args.func(graph, args)
-    print(result if isinstance(result, _Text) else dumps(result), flush=True)
+    text = _shown(result, args, time.monotonic() - started)
+    if text:
+        print(text, flush=True)
     passed = getattr(args, "passed", None)
     return 1 if passed is not None and not passed(result) else 0
+
+
+def _shown(result: Any, args: argparse.Namespace, seconds: float) -> str:
+    """The text a command prints: its JSON, or in text mode its summary, falling back to JSON when it has none."""
+    if isinstance(result, _Text):
+        return result
+    if getattr(args, "output", "json") != "text":
+        return dumps(result)
+    verbose, quiet = args.verbose or 0, bool(args.quiet)
+    text = summary(to_jsonable(result), verbose=verbose, quiet=quiet, color=args.color)
+    text = dumps(result) if text is None else text
+    return f"{text}\ntook {seconds:.2f}s" if verbose and not quiet else text
 
 
 class _StderrHandler(logging.Handler):
@@ -2265,14 +2302,15 @@ def _command_path(parser: argparse.ArgumentParser, args: argparse.Namespace | No
     return " ".join(_subcommand(parser, args)[1])
 
 
-def error_text(exc: SelfGraphError, command: str) -> str:
+def error_text(exc: SelfGraphError, command: str, color: bool = False) -> str:
     """Format an error for stderr: the code and message, the command, the field at fault, the hint, and both links.
 
     @param exc (SelfGraphError): the error.
     @param command (str): the command that failed, such as "selfgraph relation certify".
+    @param color (bool): color the first line.
     @return (str): the lines.
     """
-    lines = [f"error[{exc.code}]: {surface_hint(str(exc)).rstrip()}", f"command: {command}"]
+    lines = [f"{paint(f'error[{exc.code}]', 'error', color)}: {surface_hint(str(exc)).rstrip()}", f"command: {command}"]
     if exc.field is not None:
         lines.append(f"field: {exc.field}")
     lines += [f"hint: {exc.hint}", f"docs: {exc.docs}", f"agent guide: {exc.agent_guide}"]
@@ -2498,15 +2536,17 @@ def _code_hook(args: argparse.Namespace, given: dict[str, str], settings: GraphS
 
 
 @contextlib.contextmanager
-def _diagnostics() -> Iterator[None]:
+def _diagnostics(args: argparse.Namespace) -> Iterator[None]:
     """Show the library's warnings and progress (such as 'extracting chunk 3/12') on stderr while the block runs.
 
+    @param args (argparse.Namespace): the parsed command; -q shows only errors and -vv adds debug messages.
     @return (Iterator[None]): the context.
     """
+    shown = logging.ERROR if args.quiet else logging.DEBUG if (args.verbose or 0) > 1 else logging.INFO
     logger = logging.getLogger("selfgraph")
-    handler, level = _StderrHandler(logging.INFO), logger.level
+    handler, level = _StderrHandler(shown), logger.level
     logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
+    logger.setLevel(shown)
     try:
         yield
     finally:
@@ -2521,7 +2561,7 @@ async def _run_with_diagnostics(args: argparse.Namespace, settings: GraphSetting
     @param settings (GraphSettings): the resolved settings.
     @return (int): the process exit code.
     """
-    with _diagnostics():
+    with _diagnostics(args):
         if args.command in ("version", "check-citations", "migrate") or args.func in (
             _schema_from_tables,
             _schema_codegen,
@@ -2545,6 +2585,17 @@ def _utf8_stdio() -> None:
     sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
+def _color_flag(argv: list[str]) -> str | None:
+    """The last valid --color value before any "--", for an error raised while the command line is parsed."""
+    found = None
+    for arg, after in zip(argv, [*argv[1:], None][: len(argv)], strict=True):
+        if arg == "--":
+            break
+        value = arg.removeprefix("--color=") if arg.startswith("--color=") else after if arg == "--color" else None
+        found = value if value in COLORS else found
+    return found
+
+
 def main(argv: list[str] | None = None) -> int:
     _utf8_stdio()
     parser = build_parser()
@@ -2553,8 +2604,11 @@ def main(argv: list[str] | None = None) -> int:
     except ValidationError as exc:
         failed = _FAILED_COMMAND[0]
         _FAILED_COMMAND[0] = None
-        print(error_text(exc, failed or _command_path(parser, None)), file=sys.stderr)
+        colored = color_on(_color_flag(sys.argv[1:] if argv is None else argv), os.environ, sys.stderr.isatty())
+        print(error_text(exc, failed or _command_path(parser, None), colored), file=sys.stderr)
         return 2
+    colored = color_on(args.color, os.environ, sys.stderr.isatty())
+    args.color = color_on(args.color, os.environ, sys.stdout.isatty())
     flags = {key: getattr(args, key, None) for key in SETTING_KEYS}
     settings = settings_from_env(**flags)
     args.settings, args.only_namespace = settings, flags["namespace"] or os.environ.get("SELFGRAPH_NAMESPACE")
@@ -2577,6 +2631,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"warning: {misspelt_env_text(name, meant)}", file=sys.stderr)
         if args.command != "migrate":
             settings = check_settings(settings)
+        args.output = output_mode(args.output, os.environ.get("SELFGRAPH_OUTPUT"), sys.stdout.isatty())
         if args.command == "mcp":
             from .mcp.server import run_http, run_stdio
 
@@ -2596,7 +2651,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         given = {key: "1" if v is True else v for key, v in flags.items() if v is not None and key not in ignored}
         if args.command in ("llm", "install"):
-            with _diagnostics():
+            with _diagnostics(args):
                 return _enable_llm(args, given) if args.command == "llm" else _install(args, given, settings)
         if args.command == "code" and args.action == "hook":
             return _code_hook(args, given, settings)
@@ -2609,13 +2664,13 @@ def main(argv: list[str] | None = None) -> int:
     except (SelfGraphError, FileNotFoundError, RuntimeError) as exc:
         command = _command_path(parser, args)
         if isinstance(exc, SelfGraphError):
-            print(error_text(exc, command), file=sys.stderr)
+            print(error_text(exc, command, colored), file=sys.stderr)
             return 2 if _is_usage_error(exc) else 1
         if isinstance(exc, FileNotFoundError):
             masked = redact_uris(str(exc), settings.uri, settings.llm_base_url)
             print(f"error: {surface_hint(masked).rstrip()}", file=sys.stderr)
             return 2
-        print(error_text(internal_error(exc, settings.uri, settings.llm_base_url), command), file=sys.stderr)
+        print(error_text(internal_error(exc, settings.uri, settings.llm_base_url), command, colored), file=sys.stderr)
         return 1
 
 

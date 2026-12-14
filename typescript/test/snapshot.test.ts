@@ -19,7 +19,7 @@ import {
 } from "../src/labels.js";
 import { toJsonable } from "../src/output.js";
 import { defaultStorePath } from "../src/runtime.js";
-import type { SnapshotRow } from "../src/snapshot.js";
+import type { SnapshotEdge, SnapshotEnd, SnapshotNode, SnapshotRow } from "../src/snapshot.js";
 import {
   buildCli,
   cliError,
@@ -279,10 +279,9 @@ function suite(spec: StoreSpec) {
     const g = employer();
     await g.insert.facts({ entities: [ANN, ACME], relations: [worksAt("person:ann", "company:acme", 2020)] });
     const rows = await g.exportSnapshot();
-    const kept = rows
-      .slice(0, -1)
-      .filter((r) => !(r.kind === "node" && (r.props as { id: string }).id === "company:acme"));
-    kept.push({ ...rows.at(-1), nodes: (rows.at(-1)!.nodes as number) - 1 });
+    const end = rows.at(-1) as SnapshotEnd;
+    const kept = rows.slice(0, -1).filter((r) => !(r.kind === "node" && r.props.id === "company:acme"));
+    kept.push({ ...end, nodes: end.nodes - 1 });
     const edge = kept.findIndex((r) => r.kind === "edge" && r.to_id === "company:acme");
     const thrown = await employer()
       .importSnapshot(kept)
@@ -299,7 +298,7 @@ function suite(spec: StoreSpec) {
     await fill(g);
     const rows = await g.exportSnapshot();
     const back = employer();
-    const [nodes, edges] = [rows.at(-1)!.nodes as number, rows.at(-1)!.edges as number];
+    const { nodes, edges } = rows.at(-1) as SnapshotEnd;
     const cut: [SnapshotRow[], string][] = [
       [rows.slice(0, -1), CUT],
       [rows.slice(0, 5), CUT],
@@ -325,13 +324,13 @@ function suite(spec: StoreSpec) {
     const rows = await g.exportSnapshot();
     const back = employer();
     const picks = [
-      rows.findIndex((r) => r.label === L_ENTITY),
-      rows.findIndex((r) => r.label === L_TRACE),
-      rows.findIndex((r) => r.type === "WORKS_AT"),
-      rows.findIndex((r) => r.type === "PREFERS"),
+      rows.findIndex((r) => r.kind === "node" && r.label === L_ENTITY),
+      rows.findIndex((r) => r.kind === "node" && r.label === L_TRACE),
+      rows.findIndex((r) => r.kind === "edge" && r.type === "WORKS_AT"),
+      rows.findIndex((r) => r.kind === "edge" && r.type === "PREFERS"),
     ];
     for (const i of picks) {
-      const row = rows[i]!;
+      const row = rows[i] as SnapshotNode | SnapshotEdge;
       const props = row.props as { id: string };
       const what = row.kind === "node" ? `${row.label} node` : `${row.type} edge`;
       const bad = rows.with(i, { ...row, props: { ...props, created_at: "yesterday" } });
@@ -344,7 +343,7 @@ function suite(spec: StoreSpec) {
       ]);
     }
     expect((await back.exportSnapshot()).slice(1)).toEqual([END]);
-    expect((await back.importSnapshot(rows)).edges).toBe(rows.at(-1)!.edges);
+    expect((await back.importSnapshot(rows)).edges).toBe((rows.at(-1) as SnapshotEnd).edges);
     expect((await back.exportSnapshot()).slice(1)).toEqual(rows.slice(1));
   });
 }
