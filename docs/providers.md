@@ -31,8 +31,9 @@ Install the `llm` extra for Python.
 ```python
 import os
 
-from selfgraph import LLMConfig, SelfGraph
+from selfgraph import LLMConfig, SelfGraph, SQLiteStore
 
+store = SQLiteStore("graph.sqlite")
 chat = LLMConfig(
     provider=os.environ["GATEWAY_CHAT_ROUTE"],
     base_url="https://gateway.example.test/v1",
@@ -45,8 +46,9 @@ graph = SelfGraph(store, llm=chat)
 Install the optional generation dependencies for the chosen route in TypeScript.
 
 ```typescript
-import { type LLMConfig, SelfGraph } from "@hydradb/selfgraph";
+import { type LLMConfig, SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
 
+const store = new SQLiteStore("graph.sqlite");
 const chat: LLMConfig = {
   provider: process.env.GATEWAY_CHAT_ROUTE!,
   base_url: "https://gateway.example.test/v1",

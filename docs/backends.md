@@ -400,6 +400,8 @@ and the other `SELFGRAPH_*` variables. Every setting is validated when the graph
 is built.
 
 ```python
+from selfgraph import SelfGraph
+
 SelfGraph.connect(store="hydradb", uri="bolt://127.0.0.1:7687", auth="neo4j:<token>")
 SelfGraph.connect(store="kuzu", uri="graph.kuzu")
 SelfGraph.connect(store="neo4j", uri="bolt://localhost:7687", auth="neo4j:password")

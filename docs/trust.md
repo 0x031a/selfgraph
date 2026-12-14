@@ -159,6 +159,7 @@ or a generic `Person`. Two entities linked only through a hub are weakly related
 ## Certification
 
 ```python
+rid = (await graph.relations.list(type="WORKS_AT")).items[0].id
 await graph.relations.certify(rid, by="ops-team")
 await graph.relations.uncertify(rid)
 ```
