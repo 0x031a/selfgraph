@@ -2212,6 +2212,7 @@ async def merge_entities(
     )
     merge.note(_absorb_into(survivor, candidate, absorbed.name))
     retired = await _retired_moves(runner, ns, edges, {r.id for r in current}, absorbed_id, survivor_id)
+    stances_retired = await _retired_preference_moves(runner, ns, stances, set(prefs), absorbed_id, survivor_id)
     resolution, held = Resolution(facts, [merge]), []
     mapping = {absorbed_id: survivor_id}
     rewritten = await _rewrite_refs(
@@ -2230,11 +2231,12 @@ async def merge_entities(
         rid = _rid_of(RelationInput.model_validate(rw.original))
         rw.evidence, vias = evidence.pop(rid), [_ops.evidence_via(row) for row in raw.pop(rid)]
         rw.evidence_via = vias if any(v != [_ops.DIRECT] for v in vias) else []
-    merge.rewrites.extend(rw for rw, _ in retired)
+    merge.rewrites.extend(rw for rw, _ in [*retired, *stances_retired])
     records = await save_merges(
         runner, ns, resolution, source_id=source_id, source_version=None, evidence=[], created_at=at
     )
     await _move_retired(runner, ns, retired, {absorbed_id: survivor_id})
+    await _move_retired_preferences(runner, ns, stances_retired, absorbed_id, survivor_id, at)
     [entity] = await _ops.upsert_entities(
         runner,
         ns,
@@ -2350,6 +2352,104 @@ async def _retired_moves(
             (MergeRewrite(kind="relation", id=new, original=original, rewritten=rewritten, retired=True), group)
         )
     return moves
+
+
+async def _retired_preference_moves(
+    runner: Any, ns: str, stances: list[dict], live: set[str], absorbed_id: str, survivor_id: str
+) -> list[tuple[MergeRewrite, list[dict]]]:
+    """Plan the move of each preference of the absorbed entity with no current version onto the survivor.
+
+    A preference keeps its own id where its derived id is taken, and one whose subject and value would both be the
+    survivor stays behind.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param stances (list[dict]): every version of the preferences the absorbed entity holds or is the value of.
+    @param live (set[str]): the ids of the preferences with a current version, which the merge rewrites.
+    @param absorbed_id (str): the absorbed entity.
+    @param survivor_id (str): the surviving entity.
+    @return (list[tuple[MergeRewrite, list[dict]]]): each move as the merge records it, with the versions it moves.
+    """
+
+    def swap(eid: str | None) -> str | None:
+        return survivor_id if eid == absorbed_id else eid
+
+    about = await _ops._paged(
+        partial(runner.match_edges, ns, from_label=L_PROFILE, equals={"about_entity": absorbed_id}), page=_ops._BATCH
+    )
+    versions: dict[str, dict[int, dict]] = {}
+    for e in [*stances, *about]:
+        pid = e["props"]["id"]
+        if e["type"] in PREFERENCE_EDGE_TYPES and pid not in live:
+            versions.setdefault(pid, {})[_ops._revision(e)] = e
+    taken, moves = set(live), []
+    for pid in sorted(versions):
+        group = sorted(versions[pid].values(), key=_ops._revision)
+        p = _ops._preference_of(group[-1])
+        subject, value = swap(p.subject_entity), swap(p.value_entity)
+        if subject == value == survivor_id:
+            continue
+        held, by = group[-1]["props"]["subject_entity"], group[-1]["to_id"]
+        derived = pid == _ids.preference_id(held, p.stance, p.key, by)
+        new = _ids.preference_id(swap(held) or held, p.stance, p.key, swap(by) or by) if derived else pid
+        if new != pid and (new in taken or await _ops.preference_exists(runner, ns, new)):
+            new = pid
+        taken.add(new)
+        original = PreferenceInput(id=pid, **p.model_dump(include=set(PreferenceInput.model_fields) - {"id"}))
+        update = {"id": new, "subject_entity": subject, "value_entity": value, "about_entity": swap(p.about_entity)}
+        rewritten = original.model_copy(update=update)
+        rw = MergeRewrite(kind="preference", id=new, original=_dump(original), rewritten=_dump(rewritten), retired=True)
+        moves.append((rw, group))
+    return moves
+
+
+async def _move_retired_preferences(
+    runner: Any,
+    ns: str,
+    moves: Sequence[tuple[MergeRewrite, list[dict]]],
+    frm: str,
+    to: str,
+    created_at: datetime,
+    back: bool = False,
+) -> None:
+    """Write every version of some retired preferences from one entity onto another, with their evidence.
+
+    Moving back returns only the ends the merge moved, so an end that was the survivor before the merge stays.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param moves (Sequence[tuple[MergeRewrite, list[dict]]]): each recorded move with the versions it moves.
+    @param frm (str): the entity the preferences leave.
+    @param to (str): the entity they move to.
+    @param created_at (datetime): the creation time of a profile the move has to create.
+    @param back (bool): True to move each preference from its rewritten id back to its original id.
+    @return (None): nothing.
+    """
+    pids = {str(rw.id if back else rw.original["id"]): str(rw.original["id"] if back else rw.id) for rw, _ in moves}
+    rows = []
+    for rw, group in moves:
+
+        def end(eid: str | None, field: str, rw: MergeRewrite = rw) -> str | None:
+            return to if eid == frm and (not back or rw.original.get(field) == to) else eid
+
+        for e in group:
+            p, by = e["props"], e["props"].get("invalidated_by")
+            subject = end(p["subject_entity"], "subject_entity")
+            props: dict[str, Any] = {**p, "id": pids[p["id"]], "subject_entity": subject}
+            props["about_entity"] = end(p.get("about_entity"), "about_entity")
+            if by:
+                props["invalidated_by"] = pids.get(by, by)
+            rows.append((e["type"], _ids.profile_id(props["subject_entity"]), end(e["to_id"], "value_entity"), props))
+    for pid in pids:
+        await runner.delete_edges(ns, pid)
+    if not rows:
+        return
+    for subject in sorted({props["subject_entity"] for *_, props in rows}):
+        await _ops._ensure_profile(runner, ns, subject, created_at)
+    await _ops._precheck_edges(runner, ns, L_PROFILE, L_ENTITY, rows)
+    await _ops.schedule(runner, ns, [props for *_, props in rows])
+    await runner.create_edges(ns, L_PROFILE, L_ENTITY, rows)
+    await _move_evidence(runner, ns, pids)
 
 
 async def _move_retired(
@@ -2973,6 +3073,12 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
     back = [rw for rw in moved_back if rw.kind == "relation"]
     found = await _ops._relation_versions(runner, ns, [rw.id for rw in back])
     await _move_retired(runner, ns, [(rw, found.get(rw.id, [])) for rw in back], {rec.survivor_id: absorbed_id}, True)
+    stances = [
+        (rw, await _ops._typed_edge_versions(runner, ns, rw.id, lambda t: t in PREFERENCE_EDGE_TYPES))
+        for rw in moved_back
+        if rw.kind == "preference"
+    ]
+    await _move_retired_preferences(runner, ns, stances, rec.survivor_id, absorbed_id, rec.created_at, back=True)
 
     async def end(original: str | None, rewritten: str | None) -> str | None:
         """The reference a restored object takes: the absorbed id where the original named it, else the rewritten one.

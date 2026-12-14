@@ -299,6 +299,22 @@ function suite(spec: StoreSpec) {
     expect(await state(g)).toEqual(before);
   });
 
+  it("moves a retired preference with its history and unmerge moves it back", async () => {
+    const g = open({ resolver: "exact" });
+    await g.insert.facts({ entities: ENTITIES });
+    const pref = { subject_entity: ADA, key: "vendor", value_entity: ACME_W, event_time: "2010-01-01" };
+    const [created] = (await g.insert.facts({ preferences: [pref] }, { source_id: "s1" })).preferences;
+    await g.sources.retire("s1");
+    const history = async (pid: string) =>
+      (await g.preferences.versions(pid)).map((p) => [p.value_entity, p.is_current, p.event_time?.toISOString()]);
+    const before = await history(created!.id);
+    const res = await g.entities.merge(ACME, ACME_W);
+    const [moved] = res.merges[0]!.rewrites.filter((rw) => rw.kind === "preference");
+    expect(await history(moved!.id)).toEqual([[ACME, false, before[0]![2]]]);
+    await g.entities.unmerge(res.merges[0]!.id);
+    expect(await history(created!.id)).toEqual(before);
+  });
+
   it("follows schema type compatibility", async () => {
     const schema = { entities: [{ name: "Org" }, { name: "Company", parent: "Org" }, { name: "Person" }] };
     const g = open({ schema });

@@ -4160,6 +4160,9 @@ async def write(graph):
     for tool, year in (("a", 2020), ("b", 2021), ("c", 2022)):
         used = {"from_entity": "person:rob", "type": "USES", "to_entity": f"tool:{tool}", "event_time": f"{year}-01-01"}
         await keeps.insert.facts({"relations": [used]})
+    liked = {"subject_entity": "person:rob", "key": "editor", "value_entity": "tool:a"}
+    await keeps.insert.facts({"preferences": [liked]}, source_id="p1")
+    await keeps.sources.retire("p1")
 
     async def kept_history() -> list[str]:
         listed = (await keeps.relations.list(include_invalidated=True, limit=100)).items
@@ -4167,10 +4170,17 @@ async def write(graph):
 
     kept_merge = (await keeps.entities.merge("person:robert", "person:rob")).merges[0]
     kept_merged = await kept_history()
+    kept_prefs = [
+        f"{p.subject_entity} {p.value_entity} {int(p.is_current)}"
+        for rw in kept_merge.rewrites
+        if rw.kind == "preference"
+        for p in await keeps.preferences.versions(rw.id)
+    ]
     await keeps.entities.unmerge(kept_merge.id)
     out["merge_retired_history"] = {
         "rewrites": sorted(f"{rw.kind} {int(rw.retired)}" for rw in kept_merge.rewrites),
         "merged": kept_merged,
+        "preferences": kept_prefs,
         "unmerged": await kept_history(),
     }
     mixed = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_mixed_case", resolver="fuzzy")

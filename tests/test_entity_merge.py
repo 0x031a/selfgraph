@@ -272,3 +272,22 @@ def test_merge_moves_a_retired_relation_with_its_history_and_unmerge_moves_it_ba
     assert [(e.source_id, e.quote) for e in run(g.relations.evidence(old.id)).items] == [("s1", "q")]
     run(g.entities.unmerge(res.merges[0].id))
     assert _state(g) == before
+
+
+def test_merge_moves_a_retired_preference_with_its_history_and_unmerge_moves_it_back():
+    g = fresh_graph("merge", resolver="exact")
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    pref = {"subject_entity": ADA, "key": "vendor", "value_entity": ACME_INC, "event_time": "2010-01-01"}
+    [created] = run(g.insert.facts({"preferences": [pref]}, source_id="s1")).preferences
+    run(g.sources.retire("s1"))
+
+    def history(pid):
+        return [(p.value_entity, p.is_current, p.event_time) for p in run(g.preferences.versions(pid))]
+
+    before = history(created.id)
+    res = run(g.entities.merge(ACME, ACME_INC))
+    [moved] = [rw.id for rw in res.merges[0].rewrites if rw.kind == "preference"]
+    assert [(v, current) for v, current, _ in history(moved)] == [(ACME, False)]
+    assert history(moved)[0][2] == before[0][2]
+    run(g.entities.unmerge(res.merges[0].id))
+    assert history(created.id) == before
