@@ -566,11 +566,15 @@ history:
 - A provider key (`sk-`, `sk-proj-`, `sk-ant-`, `sk_live_`, `rk_live_`,
   `sk_test_`, `rk_test_`, `whsec_`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`,
   `github_pat_`, `glpat-`, `glrt-`, `gldt-`, `glptt-`, `xoxa-`, `xoxb-`,
-  `xoxe-`, `xoxp-`, `xoxr-`, `AKIA`, `AIza`), a Telegram bot token
+  `xoxe-`, `xoxp-`, `xoxr-`, `xapp-`, `AKIA`, `ASIA`, `AIza`, `hf_`, `npm_`,
+  `pypi-`, `SG.`, `ya29.`, `dop_v1_`, `doo_v1_`, `dor_v1_`, `shpat_`,
+  `shpca_`, `shppa_`, `shpss_`, `dapi`, `gsk_`, `lin_api_`, `lin_oauth_`), a
+  JSON Web Token (`eyJ...` in three dotted parts), a Telegram bot token
   (`123456789:AA...`, also inside an `api.telegram.org/bot...` URL), a PEM
-  private key block, a `Bearer` token, an
-  `Authorization: Basic` credential, and the password of a URI such as
-  `postgres://user:pass@host` (up to the last `@` before the host) become
+  private key block, a `Bearer` token, an `Authorization: Basic` credential,
+  the secret path of a Slack (`hooks.slack.com/services/`) or Discord
+  (`discord.com/api/webhooks/`) webhook URL, and the password of a URI such
+  as `postgres://user:pass@host` (up to the last `@` before the host) become
   `[redacted]`.
 - So does the value of an assignment whose name ends in `key`, `secret`,
   `token`, `password`, `passwd`, or `pwd`, such as `OPENAI_API_KEY=[redacted]`
