@@ -6236,6 +6236,7 @@ export async function bumpWriteGeneration(runner: Runner, ns: string): Promise<v
  * @param restated (boolean): the write restated the whole source, so a candidate it did not produce again is retired
  *   at the insert's effective time even when its evidence is from the version just recorded, as when the text is
  *   unchanged but what it yields is not.
+ * @param wasCurrent (boolean): the kept version was linked and current before recording it again.
  * @return ([string[], InsertWarning[]]): the retired relation ids, and one warning per decision.
  */
 export async function replaceSource(
@@ -6247,12 +6248,24 @@ export async function replaceSource(
   at: Date,
   known: Date,
   restated = false,
+  wasCurrent = false,
 ): Promise<[string[], InsertWarning[]]> {
   const stored = restated ? null : await runner.getNode(ns, L_SOURCE_VERSION, version);
   if (stored !== null && (stored.replaced_by ?? null) === null) {
-    at = fromIso((stored.event_time ?? stored.created_at) as string)!;
+    at = sourceVersionStart(stored);
   }
-  const [retired, warnings] = await supersedeSource(runner, ns, sourceId, version, version, stale, at, known, restated);
+  const [retired, warnings] = await supersedeSource(
+    runner,
+    ns,
+    sourceId,
+    version,
+    version,
+    stale,
+    at,
+    known,
+    restated,
+    wasCurrent,
+  );
   return [retired, warnings];
 }
 
@@ -6640,6 +6653,63 @@ async function restoreStances(
 }
 
 /**
+ * Read the effective start of a source version's most recent activation.
+ * @param row (Props): the stored source version.
+ * @return (Date): its most recent restore time or its first effective time.
+ */
+function sourceVersionStart(row: Props): Date {
+  const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+  let following: Record<string, string | null> | undefined;
+  for (const replacement of history.reverse()) {
+    const restored = fromIso(replacement.valid_until);
+    const shortened =
+      restored !== null &&
+      following !== undefined &&
+      following.known_at === replacement.until &&
+      epochMicros(restored) === epochMicros(fromIso(replacement.at)!) &&
+      epochMicros(fromIso(following.at)!) <= epochMicros(restored);
+    if (restored !== null && !shortened) return restored;
+    following = replacement;
+  }
+  return fromIso(row.event_time ?? row.created_at)!;
+}
+
+/**
+ * Close a backfilled source version at the next version's effective start.
+ * @param rows (Props[]): every stored version of the source.
+ * @param keep (string): the version being added or restored.
+ * @param at (Date): when the version takes effect.
+ * @param known (Date): when the graph learned about the write.
+ * @return (NodeRow[] | null): the changed rows, or null for a write at the end of the timeline.
+ */
+function sourceBackfillMarks(rows: Props[], keep: string, at: Date, known: Date): NodeRow[] | null {
+  const atMicros = epochMicros(at);
+  const starts = rows.map((row) => ({ row, id: idOf(row), start: sourceVersionStart(row) }));
+  const later = starts
+    .filter(({ id, start }) => id !== keep && epochMicros(start) > atMicros)
+    .sort((a, b) => epochMicros(a.start) - epochMicros(b.start) || comparePy(a.id, b.id))[0];
+  if (later === undefined) return null;
+  const knownAt = toIso(known);
+  const marks: NodeRow[] = [];
+  for (const { row, id, start } of starts) {
+    const end = fromIso(row.replaced_at);
+    if (id !== keep && (epochMicros(start) > atMicros || (end && epochMicros(end) <= atMicros))) continue;
+    const boundary = id === keep ? later.start : at;
+    const successor = id === keep ? later.id : keep;
+    if (end !== null && epochMicros(end) === epochMicros(boundary) && row.replaced_by === successor) continue;
+    const newEnd = toIso(boundary);
+    const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+    if (end !== null) {
+      history.at(-1)!.until = knownAt;
+      history.at(-1)!.valid_until = id === keep ? toIso(at) : (row.replaced_at as string);
+    }
+    history.push({ at: newEnd, by: successor, known_at: knownAt, until: null });
+    marks.push([id, { ...row, replaced_at: newEnd, replaced_by: successor, replacements_json: dumps(history) }]);
+  }
+  return marks;
+}
+
+/**
  * Retire the candidates no current evidence supports, mark every version of the source but one replaced, and
  * recount the sources of each candidate, counting the kept version's evidence even when restated, and, when the kept
  * version was replaced before, of each of its targets. A removed source's version marks are returned unwritten, for
@@ -6657,6 +6727,7 @@ async function restoreStances(
  * @param at (Date): the effective time of the retirements and replacements.
  * @param known (Date): the timestamp of the write.
  * @param restated (boolean): evidence from this source no longer supports a candidate, whatever its version.
+ * @param wasCurrent (boolean): the kept version was linked and current before recording it again.
  * @return ([string[], InsertWarning[], NodeRow[]]): the retired relation ids, one warning per decision, and the version marks still to write, empty unless keep is null.
  */
 async function supersedeSource(
@@ -6669,7 +6740,11 @@ async function supersedeSource(
   at: Date,
   known: Date,
   restated = false,
+  wasCurrent = false,
 ): Promise<[string[], InsertWarning[], NodeRow[]]> {
+  const rows = await versionNodes(runner, ns, sourceId);
+  const knownAt = toIso(known);
+  const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known);
   const candidates = [...new Set(stale)].sort(comparePy);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
@@ -6723,10 +6798,8 @@ async function supersedeSource(
     at,
     known,
   );
-  const knownAt = toIso(known);
-  const marks: NodeRow[] = [];
-  const rows = await versionNodes(runner, ns, sourceId);
-  for (const row of rows) {
+  const marks = historicalMarks ?? [];
+  for (const row of historicalMarks === null ? rows : []) {
     const replacedBy = row.replaced_by ?? null;
     const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
     if (row.id === keep && replacedBy !== null) {

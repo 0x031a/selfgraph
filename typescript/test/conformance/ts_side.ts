@@ -2056,6 +2056,7 @@ const CODE_PARSE_FILES: [string, string][] = [
     "web/api.js",
     'app.get("/a/:id", show);\nfetch("//h.io/a/1?x#y", { method: "PUT" });\nfetch(`/b`, { method: m });\n',
   ],
+  ["web/template-path.js", `app.get(\`/static\`, show);\napp.get(\`/dynamic/\${id}\`, show);\n`],
   ["lib/bad.cpp", "void A\x01::f() {}\nclass EXPORT_API B { int x; };\nvoid g() {}\n"],
 ];
 
@@ -4312,6 +4313,52 @@ async function symbolEntityIds(graph: SelfGraph): Promise<Record<string, unknown
   };
 }
 
+/**
+ * Read repeated and backfilled source restores from the SDK.
+ * @param graph (SelfGraph): the graph under test.
+ * @return (Promise<unknown[]>): the quoted passages at and after each restore.
+ */
+async function sourceRestoreBoundaries(graph: SelfGraph): Promise<unknown[]> {
+  const paris = "Ann lives in Paris.";
+  const rome = "Ann lives in Rome.";
+  const acme = "Ann works at Acme.";
+  const globex = "Ann works at Globex.";
+  const cases = [
+    [
+      [
+        [paris, 2000],
+        [rome, 2004],
+        [paris, 2008],
+        [paris, 2008],
+      ],
+      [2006, 2009, null],
+    ],
+    [
+      [
+        [acme, 2000],
+        [globex, 2004],
+        [acme, 2002],
+      ],
+      [2001, 2003, 2005, null],
+    ],
+  ] as const;
+  const result = [];
+  for (const [i, [writes, years]] of cases.entries()) {
+    const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_restores_${i}`, extraction: "regex" });
+    for (const [text, year] of writes) {
+      await g.insert.text(text, { source_id: "note", event_time: `${year}-01-01T00:00:00Z`, replace_source: true });
+    }
+    const quoted = [];
+    for (const year of years) {
+      const date = year === null ? null : `${year}-01-01T00:00:00Z`;
+      const { hits } = await g.search("Ann", { kinds: ["passage"], as_of: date });
+      quoted.push(hits.map((hit) => hit.passage?.text));
+    }
+    result.push(quoted);
+  }
+  return result;
+}
+
 export async function write(graph: SelfGraph): Promise<Record<string, unknown>> {
   const out: Record<string, unknown> = {};
   const storedErrors: unknown[] = [];
@@ -4976,6 +5023,33 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   if (JSON.stringify(out.restore_source) !== JSON.stringify([[berlin], [paris], [paris], [paris], [berlin]])) {
     throw new Error(`restored source quoted wrongly: ${JSON.stringify(out.restore_source)}`);
   }
+  const backfill = new SelfGraph(graph.store, { namespace: `${graph.namespace}_backfill`, extraction: "regex" });
+  const backfillTexts = ["Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."] as const;
+  for (const [index, year] of [
+    [2, 2004],
+    [0, 2000],
+    [1, 2002],
+    [1, 2002],
+  ] as const) {
+    await backfill.insert.text(backfillTexts[index], {
+      source_id: "note",
+      event_time: `${year}-01-01T00:00:00Z`,
+      replace_source: true,
+    });
+  }
+  const backfilledSource = [];
+  for (const date of ["2001-01-01T00:00:00Z", "2002-01-01T00:00:00Z", "2004-01-01T00:00:00Z", null]) {
+    const result = await backfill.search("Ann lives", { kinds: ["passage"], as_of: date });
+    backfilledSource.push(result.hits.map((hit) => hit.passage?.text));
+  }
+  out.backfilled_source = backfilledSource;
+  if (
+    JSON.stringify(backfilledSource) !==
+    JSON.stringify([[backfillTexts[0]], [backfillTexts[1]], [backfillTexts[2]], [backfillTexts[2]]])
+  ) {
+    throw new Error(`backfilled source quoted wrongly: ${JSON.stringify(backfilledSource)}`);
+  }
+  out.source_restore_boundaries = await sourceRestoreBoundaries(graph);
   const synced = new SelfGraph(graph.store, { namespace: `${graph.namespace}_sync`, extraction: "regex" });
   const folder = { "a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin." };
   const syncFirst = await synced.insert.sync(folder);

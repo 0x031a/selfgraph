@@ -6,6 +6,7 @@ import {
   TransientError,
   ValidationError,
 } from "./errors.js";
+import { EmbeddingCache } from "./internal/embeddingCache.js";
 import { activeStores, activeWrites, activeWriteWarnings, warnSchema } from "./internal/execution.js";
 import { Lazy } from "./internal/lazy.js";
 import { log } from "./internal/log.js";
@@ -84,7 +85,7 @@ export interface TierSetup {
   strategy: string;
   embedder: Embedder | null;
   rerank_embedder: Embedder | null;
-  embeddings: Map<string, readonly [string, number[]]>;
+  embeddings: EmbeddingCache;
   rerank: RerankTier | "custom";
   reranker: Reranker | null;
 }
@@ -176,7 +177,7 @@ export class GraphAccess {
       strategy: "bfs",
       embedder: null,
       rerank_embedder: null,
-      embeddings: new Map(),
+      embeddings: new EmbeddingCache(),
       rerank: "off",
       reranker: null,
     },

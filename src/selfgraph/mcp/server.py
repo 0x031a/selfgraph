@@ -717,9 +717,10 @@ async def insert_text(
 ) -> dict[str, Any]:
     """Extract and upsert facts from text. Uses the
     configured LLM; with none configured, extract the entities and relations yourself and pass them as facts,
-    because the built-in LLM-free extractor is coarse. With facts, nothing is extracted, the text is still stored
-    as the source for passages, citations, and replace_source, and evidence without a source_id cites this one,
-    and instructions and prompts must be left out. event_time (ISO 8601 or relative such as 7d) is
+    because the built-in LLM-free extractor is coarse. The text is always stored as a source for passages and
+    citations; without source_id its id is text:<digest of the text>, so the same text maps to one source. With
+    facts, nothing is extracted, evidence without a source_id cites this source, and instructions and prompts must
+    be left out. event_time (ISO 8601 or relative such as 7d) is
     the default valid time for what is extracted; metadata is stored on the source.
 
     Idempotent: ids are derived deterministically from content, so re-inserting the

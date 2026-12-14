@@ -314,6 +314,55 @@ def test_known_at_keeps_passages_through_reinserts_and_replacement_history():
     assert quoted(instant()) == ["Ann works at Acme in Berlin."]
 
 
+def test_source_backfill_preserves_newer_versions():
+    g = graph()
+    versions = ["Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."]
+    for index, year in ((0, 2000), (2, 2004)):
+        run(g.insert.text(versions[index], source_id="note", event_time=utc(year), replace_source=True))
+    before = instant()
+    run(g.insert.text(versions[1], source_id="note", event_time=utc(2002), replace_source=True))
+
+    def quoted(**options):
+        result = run(g.search("Ann lives", kinds=["passage"], **options))
+        return [hit.passage.text for hit in result.hits]
+
+    assert quoted(as_of=utc(2001)) == [versions[0]]
+    assert quoted(as_of=utc(2002)) == [versions[1]]
+    assert quoted(as_of=utc(2003), known_at=before) == [versions[0]]
+    assert quoted(as_of=utc(2004)) == [versions[2]]
+    assert quoted() == [versions[2]]
+
+    run(g.insert.text(versions[1], source_id="note", event_time=utc(2002), replace_source=True))
+    assert quoted(as_of=utc(2003)) == [versions[1]]
+    assert quoted(as_of=utc(2004)) == [versions[2]]
+    assert quoted() == [versions[2]]
+
+
+def test_restoring_an_older_source_version_does_not_hide_the_newer_version():
+    g = graph()
+    acme, globex = "Ann works at Acme.", "Ann works at Globex."
+    for text, year in ((acme, 2000), (globex, 2004), (acme, 2002)):
+        run(g.insert.text(text, source_id="note", event_time=utc(year), replace_source=True))
+    for year, expected in ((2001, acme), (2003, acme), (2005, globex)):
+        assert "SOURCE | " + expected in run(g.retrieve("Ann Acme Globex", as_of=utc(year))).context.splitlines()
+    assert "SOURCE | " + globex in run(g.retrieve("Ann Acme Globex")).context.splitlines()
+
+
+def test_source_backfill_ends_at_the_next_restored_version_start():
+    g = graph()
+    paris, rome, berlin = "Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."
+    for text, year in ((paris, 2000), (rome, 2004), (paris, 2008), (paris, 2008)):
+        run(g.insert.text(text, source_id="note", event_time=utc(year), replace_source=True))
+    assert "SOURCE | " + paris in run(g.retrieve("Ann Paris Rome")).context.splitlines()
+    before = instant()
+    run(g.insert.text(berlin, source_id="note", event_time=utc(2006), replace_source=True))
+    old = run(g.search("Ann lives", kinds=["passage"], as_of=utc(2007), known_at=before))
+    assert [hit.passage.text for hit in old.hits] == [rome]
+    for year, expected in ((2001, paris), (2005, rome), (2007, berlin), (2009, paris)):
+        result = run(g.search("Ann lives", kinds=["passage"], as_of=utc(year)))
+        assert [hit.passage.text for hit in result.hits] == [expected]
+
+
 def test_a_restored_source_version_stays_replaced_before_its_restore():
     g = graph()
     run(g.insert.text("Ann works at Acme in Berlin.", source_id="note", event_time=utc(2020)))
