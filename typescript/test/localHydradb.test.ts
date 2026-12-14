@@ -13,7 +13,7 @@ import {
   storeKind,
 } from "../src/runtime.js";
 import { HydraDBStore } from "../src/stores/hydradb.js";
-import { ensureNode, LocalHydraDBStore, nodePort, nodeToken } from "../src/stores/localHydradb.js";
+import { DOCKER_LIMITS, ensureNode, LocalHydraDBStore, nodePort, nodeToken } from "../src/stores/localHydradb.js";
 import { SQLiteStore } from "../src/stores/sqlite.js";
 import { tempDir } from "./helpers.js";
 
@@ -105,7 +105,8 @@ it("reports a missing local node in readiness with the command that starts it", 
   const starting = buildGraph({ ...DEFAULT_SETTINGS, store: "hydradb", start_local: "1" });
   expect((await starting.readiness()).error).toBe(
     `no HydraDB node is running for this project at bolt://127.0.0.1:${port}, and neither graph-node nor docker ` +
-      `is on PATH to start one; start it with: ${startCommand(folder, port)}`,
+      "is on PATH to start one; install Docker (https://docs.docker.com/get-docker/) and retry, or use a SQLite file " +
+      'instead: pass store: "sqlite" (or SELFGRAPH_STORE=sqlite)',
   );
   await starting.close();
 });
@@ -199,6 +200,40 @@ it.skipIf(process.platform === "win32")("fails at once with docker's error when 
   ]);
   expect(readFileSync(join(folder, "node.log"), "utf8")).toContain("Cannot connect to the Docker daemon.");
 });
+
+it.skipIf(process.platform === "win32")(
+  "pulls a missing image first with a note on stderr and a time limit",
+  async () => {
+    const calls = join(bin, "calls");
+    writeFileSync(
+      join(bin, "docker"),
+      `#!/bin/sh\necho "$1" >> ${calls}\n[ "$1" = image ] && exit "\${IMAGE_STATUS:-1}"\n` +
+        `[ "$1" = pull ] && exec ${process.execPath} -e "setTimeout(() => {}, 5000)"\nexit 0\n`,
+    );
+    chmodSync(join(bin, "docker"), 0o755);
+    const pull = DOCKER_LIMITS.pull;
+    DOCKER_LIMITS.pull = 1;
+    const note = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    try {
+      const folder = defaultStorePath("hydradb");
+      const port = nodePort(folder);
+      nodeToken(folder);
+      const raised = await ensureNode(folder, port, true).catch((exc: unknown) => exc);
+      expect([(raised as StoreError).code, (raised as StoreError).message]).toEqual([
+        "store_not_started",
+        `\`docker pull\` did not finish within 1 seconds, so the HydraDB node for this project at ` +
+          `bolt://127.0.0.1:${port} did not start; check that Docker runs and can reach ghcr.io, then retry`,
+      ]);
+      expect(note.mock.calls.filter(([text]) => String(text).startsWith("selfgraph:"))).toEqual([
+        ["selfgraph: pulling HydraDB image (~180 MB), first run only\n"],
+      ]);
+      expect(readFileSync(calls, "utf8").split("\n").filter(Boolean)).toEqual(["image", "pull"]);
+    } finally {
+      DOCKER_LIMITS.pull = pull;
+      note.mockRestore();
+    }
+  },
+);
 
 it("drops the write leases a killed node left when no node answers, and keeps its data", async () => {
   const folder = defaultStorePath("hydradb");

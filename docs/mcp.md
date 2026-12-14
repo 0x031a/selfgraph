@@ -11,7 +11,8 @@ library.
 
 The default store is a [local HydraDB node per project](backends.md#the-local-hydradb-node).
 `selfgraph install` writes `SELFGRAPH_START_LOCAL=1` into the entry's `env` for it, so the server starts the node
-on the first tool call with HydraDB's `graph-node` or Docker from `PATH`. An entry you write by hand needs the same
+on the first tool call with HydraDB's `graph-node` or Docker from `PATH`. The first Docker start pulls the HydraDB
+image (about 180 MB) and prints a note on stderr; the pull stops with `store_not_started` after 10 minutes. An entry you write by hand needs the same
 (or `--start-local` before `mcp`); without it the first tool call fails with
 [`store_not_started`](errors.md#store_not_started) until you start the node with the command `check_readiness`
 reports. For a store that needs nothing running, use embedded SQLite with `selfgraph --store sqlite install`
@@ -89,6 +90,10 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   `hydradb` with no URI), install also writes `SELFGRAPH_START_LOCAL=1` into its
   `env`, unless the entry already sets `SELFGRAPH_START_LOCAL`, so a value such
   as `0` you wrote is kept. Moving the entry to another store drops it again.
+  When you name no store and neither `graph-node` nor `docker` is on `PATH`,
+  install writes `SELFGRAPH_STORE=sqlite` instead and prints one note that says
+  so. To move to the node later, install Docker, then run
+  `selfgraph migrate --start-local` and `selfgraph install --store hydradb`.
 - A credential (`--auth`, `--llm-api-key`, or a URI with a user or password) is
   never written to a project file, since those are often committed. Pass
   `--global` to write it to your user config instead.

@@ -16,12 +16,14 @@ import {
 } from "node:fs";
 import { connect } from "node:net";
 import { delimiter, join } from "node:path";
-import { StoreError, settingHint } from "../errors.js";
+import { STORE_SQLITE_HINT, StoreError, settingHint } from "../errors.js";
 import { pyRepr, pySplit, pyStrip, shellQuote } from "../internal/py.js";
 import { HydraDBStore } from "./hydradb.js";
 
 export const IMAGE = "ghcr.io/hydra-db/hydradb:0.5.0";
 const START_SECONDS = 60;
+/** The time limits, in seconds, of docker pull and of every other docker command; tests shorten them. */
+export const DOCKER_LIMITS = { pull: 600, other: 120 };
 const HANDSHAKE = Buffer.from("6060b01700000405000000040000000000000000", "hex");
 const NODE_ENV = {
   CLOUD_PROVIDER: "local",
@@ -165,12 +167,65 @@ function which(name: string): string | null {
 }
 
 /**
+ * Whether graph-node or docker is on PATH, so the MCP server can start the local node.
+ *
+ * @return (boolean): true when either is found.
+ */
+export function canStartNode(): boolean {
+  return which("graph-node") !== null || which("docker") !== null;
+}
+
+/**
+ * Run one docker command with a time limit, its stderr going to the log.
+ *
+ * @param args (string[]): the command and its arguments.
+ * @param out (number | "ignore"): the open log, or "ignore", that takes the command's stdout.
+ * @param seconds (number): the time limit.
+ * @param address (string): the node's Bolt address, for the message.
+ * @param check (boolean): throw StoreError when the command fails.
+ * @return (Promise<number>): the exit status; throws StoreError with code store_not_started when the time limit
+ * passes, or when check is set and the command fails.
+ */
+async function runDocker(args: string[], out: number | "ignore", seconds: number, address: string, check = true) {
+  const child = spawn(args[0]!, args.slice(1), { stdio: ["ignore", out, "pipe"] });
+  const errors: Buffer[] = [];
+  child.stderr!.on("data", (chunk: Buffer) => errors.push(chunk));
+  let late = false;
+  const timer = setTimeout(() => {
+    late = true;
+    child.kill();
+  }, seconds * 1000);
+  const status = await new Promise<number>((done) =>
+    child.once("close", (code) => done(code ?? 1)).once("error", () => done(1)),
+  );
+  clearTimeout(timer);
+  if (late) {
+    throw new StoreError(
+      `\`docker ${args[1]}\` did not finish within ${seconds} seconds, so the HydraDB node for this project at ` +
+        `bolt://${address} did not start; check that Docker runs and can reach ghcr.io, then retry`,
+      { code: "store_not_started", field: "store" },
+    );
+  }
+  const stderr = Buffer.concat(errors);
+  if (out !== "ignore") writeSync(out, stderr);
+  if (check && status !== 0) {
+    const reason = pySplit(stderr.toString("utf8")).join(" ") || `exit status ${status}`;
+    throw new StoreError(`docker could not start the HydraDB node for this project at bolt://${address}: ${reason}`, {
+      code: "store_not_started",
+      field: "store",
+    });
+  }
+  return status;
+}
+
+/**
  * Start the project's node in the background with graph-node from PATH, else with Docker.
  *
  * @param folder (string): the project's HydraDB folder.
  * @param port (number): the node's Bolt port.
  * @param log (string): the file that takes the launcher's output.
- * @return (Promise<boolean>): false when neither graph-node nor docker is on PATH; throws StoreError when docker run fails.
+ * @return (Promise<boolean>): false when neither graph-node nor docker is on PATH; throws StoreError when docker fails or
+ * times out.
  */
 async function launch(folder: string, port: number, log: string): Promise<boolean> {
   const address = `127.0.0.1:${port}`;
@@ -192,21 +247,12 @@ async function launch(folder: string, port: number, log: string): Promise<boolea
     if (node !== null) {
       spawn(node, [], { env: { ...process.env, ...env }, stdio: ["ignore", out, out], detached: true }).unref();
     } else {
-      const run = spawn(docker!, startCommand(folder, port).slice(1), { stdio: ["ignore", out, "pipe"] });
-      const errors: Buffer[] = [];
-      run.stderr!.on("data", (chunk: Buffer) => errors.push(chunk));
-      const status = await new Promise<number>((done) =>
-        run.once("close", (code) => done(code ?? 1)).once("error", () => done(1)),
-      );
-      const stderr = Buffer.concat(errors);
-      writeSync(out, stderr);
-      if (status !== 0) {
-        const reason = pySplit(stderr.toString("utf8")).join(" ") || `exit status ${status}`;
-        throw new StoreError(
-          `docker could not start the HydraDB node for this project at bolt://${address}: ${reason}`,
-          { code: "store_not_started", field: "store" },
-        );
+      // stdout carries the MCP stdio protocol, so progress goes to stderr only.
+      if (await runDocker([docker!, "image", "inspect", IMAGE], "ignore", DOCKER_LIMITS.other, address, false)) {
+        process.stderr.write("selfgraph: pulling HydraDB image (~180 MB), first run only\n");
+        await runDocker([docker!, "pull", IMAGE], out, DOCKER_LIMITS.pull, address);
       }
+      await runDocker([docker!, ...startCommand(folder, port).slice(1)], out, DOCKER_LIMITS.other, address);
     }
   } finally {
     closeSync(out);
@@ -238,7 +284,8 @@ export async function ensureNode(folder: string, port: number, start = false): P
   if (!(await launch(folder, port, log))) {
     throw new StoreError(
       `no HydraDB node is running for this project at ${uri}, and neither graph-node nor docker is on PATH ` +
-        `to start one; start it with: ${command}`,
+        "to start one; install Docker (https://docs.docker.com/get-docker/) and retry, or use a SQLite file " +
+        `instead: ${STORE_SQLITE_HINT}`,
       { code: "store_not_started", field: "store" },
     );
   }

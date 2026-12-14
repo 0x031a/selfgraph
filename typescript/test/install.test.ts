@@ -12,7 +12,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, sep } from "node:path";
+import { delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { beforeAll, describe, expect, it } from "vitest";
@@ -25,6 +25,7 @@ import {
   installLlm,
   llmServerArgs,
   mergeToml,
+  NO_NODE_LAUNCHER,
   planInstall,
   SERVER_ARGS,
   SERVER_COMMAND,
@@ -492,6 +493,9 @@ it("reports a missing final newline and preserves capability arguments in a tabl
 
 const CODEX = 'model = "o3"\n\n[mcp_servers.other]\ncommand = "other"\nargs = []\n';
 const base = tempDir("sg-install-");
+const dockerBin = mkdtempSync(join(base, "bin-"));
+writeFileSync(join(dockerBin, process.platform === "win32" ? "docker.exe" : "docker"), "");
+chmodSync(join(dockerBin, process.platform === "win32" ? "docker.exe" : "docker"), 0o755);
 const NO_SETTINGS = Object.fromEntries(SETTING_KEYS.map((key) => [`SELFGRAPH_${key.toUpperCase()}`, undefined]));
 
 /**
@@ -515,10 +519,14 @@ function dirs(): { project: string; home: string } {
  * @param args (string[]): the arguments after install.
  * @return ({ code: number; out: string[]; err: string[] }): the exit code, stdout lines, and stderr lines.
  */
-function install(where: { project: string; home: string }, args: string[]) {
+function install(
+  where: { project: string; home: string },
+  args: string[],
+  path = `${dockerBin}${delimiter}${process.env.PATH}`,
+) {
   const res = runCli(["install", ...args], {
     cwd: where.project,
-    env: { ...NO_SETTINGS, HOME: where.home, USERPROFILE: where.home },
+    env: { ...NO_SETTINGS, HOME: where.home, USERPROFILE: where.home, PATH: path },
   });
   return { code: res.code, out: String(res.out).split("\n").filter(Boolean), err: res.err.split("\n") };
 }
@@ -916,6 +924,25 @@ describe("selfgraph install", () => {
       mcpServers: { selfgraph: { type: "stdio", ...entry, env: startLocal } },
     });
     expect(readdirSync(where.project)).toEqual([]);
+  });
+
+  it("writes the SQLite store and says why when neither docker nor graph-node is on PATH", () => {
+    const where = dirs();
+    const empty = mkdtempSync(join(base, "empty-"));
+    const env = () =>
+      (json(join(where.project, ".mcp.json")) as { mcpServers: { selfgraph: { env: unknown } } }).mcpServers.selfgraph
+        .env;
+    const res = install(where, ["claude"], empty);
+    expect([res.code, res.err.filter(Boolean)]).toEqual([0, [`note: ${NO_NODE_LAUNCHER}`]]);
+    expect(env()).toEqual({ SELFGRAPH_STORE: "sqlite" });
+    for (const [args, want] of [
+      [["--store", "hydradb"], { SELFGRAPH_STORE: "hydradb", ...startLocal }],
+      [["--store", "sqlite"], { SELFGRAPH_STORE: "sqlite" }],
+    ] as const) {
+      const again = install(where, ["claude", ...args], empty);
+      expect([again.code, again.err.filter(Boolean)]).toEqual([0, []]);
+      expect(env()).toEqual(want);
+    }
   });
 
   it("writes --start-local into the entry as SELFGRAPH_START_LOCAL=1", () => {

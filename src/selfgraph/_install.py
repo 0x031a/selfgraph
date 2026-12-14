@@ -18,7 +18,16 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ValidationError, mask_uri
-from .runtime import _FILE_STORES, SETTING_KEYS, GraphSettings, _switch, _tool_profile, parse_json, store_kind
+from .runtime import (
+    _FILE_STORES,
+    SETTING_KEYS,
+    GraphSettings,
+    _legacy_file,
+    _switch,
+    _tool_profile,
+    parse_json,
+    store_kind,
+)
 
 __all__ = [
     "AGENTS",
@@ -311,6 +320,33 @@ def _opens_local_node(text: str, key: str | None) -> bool:
     found = entry_settings(text, key)
     kind = store_kind(GraphSettings(store=found.get("store") or None))
     return kind == "hydradb" and not found.get("uri") and "start_local" not in found
+
+
+NO_NODE_LAUNCHER = (
+    "no Docker or graph-node on PATH, so the MCP server uses the SQLite store; to move to the local HydraDB node "
+    "later, install Docker, then run `selfgraph migrate --start-local` and `selfgraph install --store hydradb`"
+)
+
+
+def _sqlite_instead_of_node(text: str, key: str | None) -> bool:
+    """Whether an entry that opens the local node by default must use SQLite, as nothing on PATH can start the node.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (bool): True when the entry names no store, no older graph file holds the project's graph, and neither
+        graph-node nor docker is on PATH.
+    """
+    if entry_settings(text, key).get("store") or _legacy_file(GraphSettings()) is not None:
+        return False
+    return not _can_start_node()
+
+
+def _can_start_node() -> bool:
+    """Whether graph-node or docker is on PATH, so the MCP server can start the local node.
+
+    @return (bool): True when either is found.
+    """
+    return bool(shutil.which("graph-node") or shutil.which("docker"))
 
 
 def entry_settings(text: str, key: str | None) -> dict[str, str]:
@@ -1090,6 +1126,7 @@ def plan_install(
     secret = _secret(settings)
     roots = {"project": cwd, "user": home}
     changes: list[Change] = []
+    sqlite = False
     for name in _agents(names, user, roots):
         agent = _AGENTS[name]
         if user and "user" not in agent.files:
@@ -1151,7 +1188,11 @@ def plan_install(
                     entry["env"] = {**dict.fromkeys(_CONNECTION_ENV), **entry.get("env", {})}
                     new = _merge_entry(old, agent.key, entry, shown, drop)
                 if entry is not None and new is not None and not existing_only and _opens_local_node(new, agent.key):
-                    entry["env"] = {**entry.get("env", {}), "SELFGRAPH_START_LOCAL": "1"}
+                    if _sqlite_instead_of_node(new, agent.key):
+                        entry["env"] = {**entry.get("env", {}), "SELFGRAPH_STORE": "sqlite"}
+                        sqlite = True
+                    else:
+                        entry["env"] = {**entry.get("env", {}), "SELFGRAPH_START_LOCAL": "1"}
                     new = _merge_entry(old, agent.key, entry, shown, drop)
                 if entry is not None and new is not None:
                     store = _entry_store(new, agent.key)
@@ -1179,6 +1220,8 @@ def plan_install(
                 changes.append(
                     Change(name, path, shown, new, changed, files, store, private, holds_secret, server, where, kept)
                 )
+    if sqlite:
+        print(f"note: {NO_NODE_LAUNCHER}", file=sys.stderr, flush=True)
     return changes
 
 

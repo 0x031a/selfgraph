@@ -1022,7 +1022,7 @@ export function storeKind(settings: GraphSettings): string {
  * @param settings (GraphSettings): the resolved store configuration.
  * @return (string | null): "sqlite" or "kuzu" for the project's older file, or null when the settings open the node.
  */
-function legacyFile(settings: GraphSettings): string | null {
+export function legacyFile(settings: GraphSettings): string | null {
   if (settings.store || settings.uri || existsSync(join(defaultStorePath("hydradb"), "migrated"))) return null;
   if (existsSync(defaultStorePath("sqlite"))) return "sqlite";
   const kuzu = kuzuFile();

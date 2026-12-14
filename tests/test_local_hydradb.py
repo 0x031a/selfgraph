@@ -106,7 +106,8 @@ def test_readiness_reports_a_missing_local_node_with_the_command_that_starts_it(
     starting = build_graph(GraphSettings(store="hydradb", start_local="1"))
     assert run(starting.readiness()).error == (
         f"no HydraDB node is running for this project at bolt://127.0.0.1:{port}, and neither graph-node nor docker "
-        f"is on PATH to start one; start it with: {_start_command(folder, port)}"
+        "is on PATH to start one; install Docker (https://docs.docker.com/get-docker/) and retry, or use a SQLite file "
+        'instead: pass store="sqlite" (or SELFGRAPH_STORE=sqlite)'
     )
     run(starting.close())
 
@@ -204,6 +205,37 @@ def test_a_failed_docker_run_fails_at_once_with_dockers_error(project):
     )
     with open(os.path.join(folder, "node.log")) as log:
         assert "Cannot connect to the Docker daemon." in log.read()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake docker is a shell script")
+def test_docker_pulls_a_missing_image_first_with_a_note_on_stderr_and_a_time_limit(project, monkeypatch, capfd):
+    from selfgraph.stores import _local
+
+    calls = project / "calls"
+    fake = project / "docker"
+    fake.write_text(
+        f'#!/bin/sh\necho "$1" >> {calls}\n[ "$1" = image ] && exit "${{IMAGE_STATUS:-1}}"\n'
+        f'[ "$1" = pull ] && exec {sys.executable} -c "import time; time.sleep(5)"\nexit 0\n'
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr(_local, "_PULL_SECONDS", 1)
+    folder = runtime._default_store_path("hydradb")
+    port = node_port(folder)
+    node_token(folder)
+    with pytest.raises(StoreError) as raised:
+        ensure_node(folder, port, start=True)
+    assert (raised.value.code, str(raised.value)) == (
+        "store_not_started",
+        f"`docker pull` did not finish within 1 seconds, so the HydraDB node for this project at "
+        f"bolt://127.0.0.1:{port} did not start; check that Docker runs and can reach ghcr.io, then retry",
+    )
+    out, err = capfd.readouterr()
+    assert out == "" and err == "selfgraph: pulling HydraDB image (~180 MB), first run only\n"
+    assert calls.read_text().split() == ["image", "pull"]
+    calls.unlink()
+    monkeypatch.setenv("IMAGE_STATUS", "0")
+    assert _local._launch(folder, port, os.path.join(folder, "node.log"))
+    assert calls.read_text().split() == ["image", "run"] and capfd.readouterr() == ("", "")
 
 
 def test_a_missing_node_drops_the_write_leases_a_killed_node_left_and_keeps_its_data(project):

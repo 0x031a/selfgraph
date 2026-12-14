@@ -16,6 +16,8 @@ from selfgraph.errors import ExtractionError, StoreError, ValidationError, setti
 from selfgraph.runtime import SETTING_KEYS
 from selfgraph.runtime import _default_store_path as default_store_path
 
+CAN_START_NODE = _install._can_start_node
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = (ROOT / ("skill/SKILL.md" if (ROOT / "skill/SKILL.md").is_file() else "SKILL.md")).read_text(encoding="utf-8")
 MEMORY = (ROOT / ("skill/" if (ROOT / "skill").is_dir() else "") / "references/memory.md").read_text(encoding="utf-8")
@@ -186,6 +188,30 @@ def test_query_credentials_stay_out_of_project_files(capsys, dirs):
         assert install(capsys, "claude", "--llm-base-url", url)[0] == 0
         entry = json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]
         assert entry["env"]["SELFGRAPH_LLM_BASE_URL"] == url
+
+
+def test_install_without_docker_or_graph_node_writes_the_sqlite_store_and_says_why(capsys, dirs, monkeypatch):
+    project, _ = dirs
+    monkeypatch.setattr(_install, "_can_start_node", CAN_START_NODE)
+    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    code, _, err = install(capsys, "claude")
+    assert code == 0 and err == [f"note: {_install.NO_NODE_LAUNCHER}"]
+    assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
+        "SELFGRAPH_STORE": "sqlite"
+    }
+    for argv, env in (
+        (("--store", "hydradb"), {"SELFGRAPH_STORE": "hydradb", "SELFGRAPH_START_LOCAL": "1"}),
+        (("--store", "sqlite"), {"SELFGRAPH_STORE": "sqlite"}),
+    ):
+        code, _, err = install(capsys, "claude", *argv)
+        assert code == 0 and err == []
+        assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == env
+    monkeypatch.setattr(_install.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "docker" else None)
+    (project / ".mcp.json").unlink()
+    assert install(capsys, "claude")[2] == []
+    assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
+        "SELFGRAPH_START_LOCAL": "1"
+    }
 
 
 def test_install_writes_start_local_into_the_entry(capsys, dirs):
@@ -505,6 +531,7 @@ def dirs(tmp_path, monkeypatch):
     monkeypatch.setattr("selfgraph.cli.missing_store_package", lambda store: None)
     monkeypatch.setattr("selfgraph.cli.missing_server_packages", lambda stores: None)
     monkeypatch.setattr("selfgraph.cli.check_server_store", lambda settings, cwd=None: None)
+    monkeypatch.setattr(_install, "_can_start_node", lambda: True)
     return project, home
 
 
