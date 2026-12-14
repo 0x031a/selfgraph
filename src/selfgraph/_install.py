@@ -17,7 +17,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from .errors import ValidationError, mask_uri
+from .errors import ValidationError, install_command, mask_uri
 from .runtime import _FILE_STORES, SETTING_KEYS, GraphSettings, _switch, _tool_profile, parse_json, store_kind
 
 __all__ = [
@@ -169,7 +169,7 @@ def missing_store_package(store: str) -> str | None:
         return None
     return (
         f"The {store} store needs the {module} package, and the Python that runs the server does not have it. "
-        f'Run {_pip_text()} "selfgraph[{extra}]".'
+        f"Run {install_command(extra, pip=_pip_text())}."
     )
 
 
@@ -184,10 +184,9 @@ def missing_server_packages(stores: Sequence[str]) -> str | None:
     if not missing:
         return None
     modules = " and ".join(module for module, _ in missing)
-    extras = ",".join(extra for _, extra in missing)
     return (
         f"the Python that runs the MCP server does not have the {modules} package{'s' if len(missing) > 1 else ''}; "
-        f'run {_pip_text()} "selfgraph[{extras}]", then run install again'
+        f"run {install_command(*(extra for _, extra in missing), pip=_pip_text())}, then run install again"
     )
 
 
@@ -544,6 +543,7 @@ def _skill_files() -> dict[str, str]:
         return {
             key: value
             for path in sorted(root.iterdir(), key=lambda p: p.name)
+            if path.name != "__pycache__"
             for key, value in (
                 collect(path, prefix + path.name + "/").items()
                 if path.is_dir()

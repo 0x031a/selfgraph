@@ -1193,10 +1193,12 @@ function localStore(settings: GraphSettings, readOnly: boolean): GraphStore {
     const shared =
       kuzu === defaultStorePath()
         ? ""
-        : `; it is the file every project shared in earlier releases, so ${STORE_HYDRADB_HINT} to start this project empty`;
+        : "; it is the file every project shared in earlier releases, so migrate copies all of it into this project, " +
+          `or ${STORE_HYDRADB_HINT} to start this project empty`;
     throw new StoreError(
       `no store is set, so SelfGraph now uses HydraDB, but this project's graph is in the Kuzu file ` +
-        `${pyRepr(kuzu)}; run selfgraph migrate to copy it into HydraDB, or ${STORE_KUZU_HINT}${shared}`,
+        `${pyRepr(kuzu)}; to copy it into HydraDB run selfgraph migrate, then selfgraph install again for the ` +
+        `agents you set up, such as selfgraph install claude; or ${STORE_KUZU_HINT}${shared}`,
       { code: "store_migration_required", field: "store" },
     );
   }

@@ -813,3 +813,27 @@ def test_a_postgres_password_in_the_uri_query_stays_out_of_errors():
     with pytest.raises(ValidationError, match="unencoded character") as raw:
         PgHydraDBStore("postgresql://reader:sec/ret@db/app", graph="work")
     assert "sec/ret" not in str(raw.value)
+
+
+@pytest.mark.parametrize(
+    ("receipt", "expected"),
+    [
+        (None, 'pip install "selfgraph[kuzu]"'),
+        (
+            ("uv-receipt.toml", '[tool]\nrequirements = [{ name = "selfgraph", extras = ["mcp"] }]\n'),
+            'uv tool install "selfgraph[mcp,kuzu]" --force',
+        ),
+        (
+            ("uv-receipt.toml", '[tool]\nrequirements = [{ name = "selfgraph", specifier = "==0.3.0" }]\n'),
+            'uv tool install "selfgraph[kuzu]" --force',
+        ),
+        (("pipx_metadata.json", "{}"), 'pipx inject selfgraph "kuzu>=0.11.3"'),
+    ],
+)
+def test_the_install_command_goes_through_the_tool_that_installed_selfgraph(monkeypatch, tmp_path, receipt, expected):
+    from selfgraph.errors import install_command
+
+    if receipt:
+        (tmp_path / receipt[0]).write_text(receipt[1])
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    assert install_command("kuzu") == expected

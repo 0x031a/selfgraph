@@ -1519,3 +1519,13 @@ def test_install_never_writes_a_credential_into_the_skill_or_from_the_environmen
     assert "s3cret" in (home / ".claude.json").read_text()
     readiness = (home / ".claude/skills/selfgraph/scripts/readiness.sh").read_text()
     assert "export SELFGRAPH_STORE=neo4j\n" in readiness and "s3cret" not in readiness
+
+
+def test_the_skill_leaves_out_the_bytecode_pip_compiles_next_to_its_examples(monkeypatch, tmp_path):
+    skill = tmp_path / "skill"
+    (skill / "examples" / "__pycache__").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# skill\n")
+    (skill / "examples" / "time.py").write_text("print(1)\n")
+    (skill / "examples" / "__pycache__" / "time.cpython-312.pyc").write_bytes(b"\xcb\x0d\x0d\x0a")
+    monkeypatch.setattr(_install.resources, "files", lambda package: tmp_path)
+    assert sorted(_install._skill_files()) == ["SKILL.md", "examples/time.py"]
