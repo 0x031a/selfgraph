@@ -419,10 +419,16 @@ describe("error codes", () => {
 
   it("retries a uniqueness violation only on SelfGraph's own key", () => {
     const neo4jConstraint = "Neo.ClientError.Schema.ConstraintValidationFailed";
+    const neo4jSchema = "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists";
     const memgraph = "Memgraph.ClientError.MemgraphError.MemgraphError";
     const cases: [string, string, boolean][] = [
       [neo4jConstraint, "Node(7) already exists with label `Employee` and property `name` = 'Jane Doe'", false],
       [neo4jConstraint, "Node(7) already exists with label `Entity` and properties `id` = 'p:j', `ns` = 'x'", true],
+      [
+        neo4jSchema,
+        "An equivalent index already exists, 'Index( id=35, name='selfgraph_evidence_ns_target_id' )'.",
+        true,
+      ],
       [memgraph, "Unable to commit due to unique constraint violation on :Employee(name)", false],
       [memgraph, "Unable to commit due to unique constraint violation on :Entity(id, ns)", true],
     ];

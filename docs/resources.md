@@ -364,6 +364,7 @@ relation answers only from T.
 
 ```python
 # Ann's move to Globex was recorded as 2022, but she joined in 2025
+globex = await graph.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2022-01-01")
 fixed = await graph.relations.correct(globex.id, event_time="2025-01-01")
 fixed.relation   # the corrected version
 fixed.changed    # ids whose validity changed, such as the Acme relation

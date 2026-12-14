@@ -53,7 +53,7 @@ export function cypherTransient(lowered: string): boolean {
   if (SYNTAX_MARKERS.some((k) => lowered.includes(k))) return false;
   if (CONFLICT_MARKERS.some((k) => lowered.includes(k))) return ownKeyConflict(lowered);
   return (
-    (lowered.includes("constraint") && lowered.includes("already exists")) ||
+    ((lowered.includes("constraint") || lowered.includes("index")) && lowered.includes("already exists")) ||
     ["transient", "serializ", "conflicting transactions", "cannot get"].some((k) => lowered.includes(k))
   );
 }

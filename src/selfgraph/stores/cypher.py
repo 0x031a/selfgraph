@@ -67,7 +67,7 @@ def _cypher_transient(lowered: str) -> bool:
         return False
     if any(k in lowered for k in _CONFLICT_MARKERS):
         return _own_key_conflict(lowered)
-    return ("constraint" in lowered and "already exists" in lowered) or any(
+    return (("constraint" in lowered or "index" in lowered) and "already exists" in lowered) or any(
         k in lowered for k in ("transient", "serializ", "conflicting transactions", "cannot get")
     )
 
