@@ -1831,7 +1831,7 @@ class SelfGraph:
                     ([], [])
                     if incomplete and held is None
                     else await _ops.replace_source(
-                        tx, ns, source_id, source_version, stale - kept, at, created_at, restates
+                        tx, ns, source_id, source_version, stale - kept, at, created_at, restates, source_version in had
                     )
                 )
                 found.extend(notes)

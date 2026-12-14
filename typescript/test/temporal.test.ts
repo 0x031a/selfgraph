@@ -775,6 +775,83 @@ function suite(spec: StoreSpec): void {
     expect(await quoted(await instant())).toEqual([berlin]);
   });
 
+  it("source backfill preserves newer versions", async () => {
+    const g = open();
+    const versions = ["Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."] as const;
+    const insert = (text: string, year: number) =>
+      g.insert.text(text, { source_id: "note", event_time: at(year), replace_source: true });
+    await insert(versions[0], 2000);
+    await insert(versions[2], 2004);
+    const before = await instant();
+    await insert(versions[1], 2002);
+
+    const quoted = async (options: { as_of?: Date; known_at?: Date } = {}) =>
+      (await g.search("Ann lives", { kinds: ["passage"], ...options })).hits.map((hit) => hit.passage?.text);
+
+    expect(await quoted({ as_of: at(2001) })).toEqual([versions[0]]);
+    expect(await quoted({ as_of: at(2002) })).toEqual([versions[1]]);
+    expect(await quoted({ as_of: at(2003), known_at: before })).toEqual([versions[0]]);
+    expect(await quoted({ as_of: at(2004) })).toEqual([versions[2]]);
+    expect(await quoted()).toEqual([versions[2]]);
+
+    await insert(versions[1], 2002);
+    expect(await quoted({ as_of: at(2003) })).toEqual([versions[1]]);
+    expect(await quoted({ as_of: at(2004) })).toEqual([versions[2]]);
+    expect(await quoted()).toEqual([versions[2]]);
+  });
+
+  it("restoring an older source version keeps the newer version visible", async () => {
+    const g = open();
+    const acme = "Ann works at Acme.";
+    const globex = "Ann works at Globex.";
+    for (const [text, year] of [
+      [acme, 2000],
+      [globex, 2004],
+      [acme, 2002],
+    ] as const) {
+      await g.insert.text(text, { source_id: "note", event_time: at(year), replace_source: true });
+    }
+    for (const [year, expected] of [
+      [2001, acme],
+      [2003, acme],
+      [2005, globex],
+    ] as const) {
+      expect((await g.retrieve("Ann Acme Globex", { as_of: at(year) })).context.split("\n")).toContain(
+        "SOURCE | " + expected,
+      );
+    }
+    expect((await g.retrieve("Ann Acme Globex")).context.split("\n")).toContain("SOURCE | " + globex);
+  });
+
+  it("source backfill ends at the next restored version start", async () => {
+    const g = open();
+    const paris = "Ann lives in Paris.";
+    const rome = "Ann lives in Rome.";
+    const berlin = "Ann lives in Berlin.";
+    for (const [text, year] of [
+      [paris, 2000],
+      [rome, 2004],
+      [paris, 2008],
+      [paris, 2008],
+    ] as const) {
+      await g.insert.text(text, { source_id: "note", event_time: at(year), replace_source: true });
+    }
+    expect((await g.retrieve("Ann Paris Rome")).context.split("\n")).toContain("SOURCE | " + paris);
+    const before = await instant();
+    await g.insert.text(berlin, { source_id: "note", event_time: at(2006), replace_source: true });
+    const old = await g.search("Ann lives", { kinds: ["passage"], as_of: at(2007), known_at: before });
+    expect(old.hits.map((hit) => hit.passage?.text)).toEqual([rome]);
+    for (const [year, expected] of [
+      [2001, paris],
+      [2005, rome],
+      [2007, berlin],
+      [2009, paris],
+    ] as const) {
+      const result = await g.search("Ann lives", { kinds: ["passage"], as_of: at(year) });
+      expect(result.hits.map((hit) => hit.passage?.text)).toEqual([expected]);
+    }
+  });
+
   it("a restored source version stays replaced before its restore", async () => {
     const g = open();
     await g.insert.facts({ entities: PEOPLE });
