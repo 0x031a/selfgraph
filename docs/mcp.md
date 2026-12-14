@@ -38,7 +38,9 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
 
 - With no agent named, it installs for each agent whose folder (`.claude/`,
   `.cursor/`, and so on) already exists in the project, or in your home folder
-  with `--global`. An agent with one scope uses it, so `windsurf` always writes
+  with `--global`. When the project has no agent folder, it uses the one agent
+  set up in your home folder; when it finds several there, it lists them and
+  stops, so name one. An agent with one scope uses it, so `windsurf` always writes
   the user file, and `vscode --global` fails.
 - For `claude`, it also copies the SelfGraph skill to
   the `.claude/skills/selfgraph/` directory, or under `~/.claude/` with `--global`.

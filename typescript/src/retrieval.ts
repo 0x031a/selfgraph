@@ -173,7 +173,6 @@ const PPR_DAMPING = 0.5;
 const PPR_MAX_ITERATIONS = 50;
 const PPR_TOLERANCE = 1e-6;
 const EMBED_BATCH = 64;
-const EMBED_CACHE = 50_000;
 const PASSAGE_CACHE = 20_000;
 type CountedDoc = [length: number, counts: Map<string, number>];
 export type SeedDoc = [entity: Entity, folded: string, length: number, counts: Map<string, number>, name: string];
@@ -907,13 +906,13 @@ async function* decodedPages(pages: AsyncIterable<Props[]>): AsyncGenerator<Enti
 /**
  * The cosine similarity of two vectors, 0 when either has no length.
  *
- * @param a (readonly number[]): one vector.
- * @param b (readonly number[]): the other vector.
+ * @param a (ArrayLike<number>): one vector.
+ * @param b (ArrayLike<number>): the other vector.
  * @return (number): the similarity.
  */
-function cosine(a: readonly number[], b: readonly number[]): number {
+function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
   if (a.length !== b.length) throw new ValidationError("embedding vectors must have the same dimensions");
-  const dot = (x: readonly number[], y: readonly number[]): number => {
+  const dot = (x: ArrayLike<number>, y: ArrayLike<number>): number => {
     let sum = 0;
     for (let i = 0; i < x.length; i++) sum += x[i]! * y[i]!;
     return sum;
@@ -941,8 +940,7 @@ async function embed(embedder: Embedder, texts: string[]): Promise<number[][]> {
 /**
  * Rank every entity by the embedder's similarity between its text and the query, best first.
  *
- * An entity's vector is stored in the graph and kept in memory, keyed by the embedder model and the entity's text,
- * so an entity is embedded again only when either changes.
+ * Reuse stored or cached vectors that match the entity's text, model and query vector width.
  *
  * @param graph (GraphAccess): the graph, with an embedder.
  * @param store (GraphPrimitives): the graph reader.
@@ -967,21 +965,21 @@ async function embeddingSeeds(
   const embedder = graph.tiers.embedder!;
   const [target] = await embed(embedder, [query]);
   const model = typeof embedder.model === "string" ? embedder.model : null;
-  const cacheKey = (eid: string): string => JSON.stringify([ns, eid]);
   let best: Array<[Entity, number]> = [];
   const terms = new Set([...tokens(query), ...shortTokens(query), ...accentedRuns(query)]);
   for await (const page of entityPages(store, ns, asOf, valid, keep, terms)) {
     const texts = new Map(page.map((e) => [e.id, entityText(e)]));
     const keys = new Map(page.map((e) => [e.id, embeddingKey(model, texts.get(e.id)!)]));
-    const found = new Map<string, number[]>();
+    const found = new Map<string, ArrayLike<number>>();
     const missing = new Map<string, string>();
     for (const [eid, key] of keys) {
-      const kept = cache.get(cacheKey(eid));
-      if (kept !== undefined && kept[0] === key) found.set(eid, kept[1]);
+      const kept = cache.get(ns, eid, key, target!.length);
+      if (kept !== undefined) found.set(eid, kept);
       else missing.set(eid, key);
     }
     for (const [eid, vector] of await ops.storedEmbeddings(store, ns, missing, target!.length)) found.set(eid, vector);
     const stale = [...missing.keys()].filter((eid) => !found.has(eid));
+    const fresh = new Map<string, number[]>();
     for (let start = 0; start < stale.length; start += EMBED_BATCH) {
       const chunk = stale.slice(start, start + EMBED_BATCH);
       const vectors = await embed(
@@ -989,17 +987,17 @@ async function embeddingSeeds(
         chunk.map((eid) => texts.get(eid)!),
       );
       chunk.forEach((eid, i) => {
-        found.set(eid, [...vectors[i]!]);
+        fresh.set(eid, [...vectors[i]!]);
       });
     }
+    for (const [eid, vector] of fresh) found.set(eid, vector);
     const scored: Array<[Entity, number]> = [];
     for (const e of page) {
       const score = cosine(target!, found.get(e.id)!);
       if (score > 0) scored.push([e, score]);
     }
-    await ops.storeEmbeddings(store, ns, new Map(stale.map((eid) => [eid, [keys.get(eid)!, found.get(eid)!]])));
-    if (cache.size + missing.size > EMBED_CACHE) cache.clear();
-    for (const [eid, key] of missing) cache.set(cacheKey(eid), [key, found.get(eid)!]);
+    await ops.storeEmbeddings(store, ns, new Map([...fresh].map(([eid, vector]) => [eid, [keys.get(eid)!, vector]])));
+    for (const [eid, key] of missing) cache.put(ns, eid, key, found.get(eid)!, fresh.has(eid));
     best = bestSeeds([...best, ...(await live(store, ns, scored, asOf, k))], k);
   }
   return best;
@@ -1110,12 +1108,13 @@ async function visibleAt(
 }
 
 /**
- * Fetch the outgoing and incoming relations of some entities, both sides at once. With asOf, each relation is read as the version valid then; its other entity is visible through it, so only one whose other entity is gone is dropped.
+ * Fetch the requested relations, reading both directions concurrently when needed. With asOf, each relation is read as the version valid then; its other entity is visible through it, so only one whose other entity is gone is dropped.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
  * @param nodes (string[]): the entity ids to expand.
  * @param asOf (AsOf | null): read the relations valid at this time instead of the current ones.
+ * @param direction (Direction): read outgoing, incoming or both sides.
  * @return ([Relation[], Relation[]]): the outgoing and the incoming relations.
  */
 async function adjacent(
@@ -1123,15 +1122,18 @@ async function adjacent(
   ns: string,
   nodes: string[],
   asOf: ops.AsOf | null,
+  direction: Direction = "both",
 ): Promise<[Relation[], Relation[]]> {
   if (asOf === null) {
     const page = (filter: { from_in?: string[]; to_in?: string[] }) => (skip: number, limit: number) =>
       ops.listRelations(store, ns, { skip, limit, ...filter });
+    if (direction === "out") return [await ops.scan(page({ from_in: nodes })), []];
+    if (direction === "in") return [[], await ops.scan(page({ to_in: nodes }))];
     return Promise.all([ops.scan(page({ from_in: nodes })), ops.scan(page({ to_in: nodes }))]);
   }
   const [out, inc] = await Promise.all([
-    ops.relationsAsOf(store, ns, asOf, { from_in: nodes }, true),
-    ops.relationsAsOf(store, ns, asOf, { to_in: nodes }, true),
+    direction === "in" ? [] : ops.relationsAsOf(store, ns, asOf, { from_in: nodes }, true),
+    direction === "out" ? [] : ops.relationsAsOf(store, ns, asOf, { to_in: nodes }, true),
   ]);
   if (ops.explicit(asOf) === null) return [out, inc];
   const others = [...new Set([...out.map((r) => r.to_entity), ...inc.map((r) => r.from_entity)])];
@@ -1140,12 +1142,13 @@ async function adjacent(
 }
 
 /**
- * Fetch each entity's outgoing then incoming relations; one-sided queries, as OR scans every edge. Each page of entities is read as a few smaller id batches in parallel, which engines that serve one query per session run on separate cores.
+ * Fetch each entity's requested relations; one-sided queries, as OR scans every edge. Each page of entities is read as a few smaller id batches in parallel, which engines that serve one query per session run on separate cores.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
  * @param nodes (string[]): the entity ids to expand.
  * @param asOf (AsOf | null): read the relations valid at this time instead of the current ones.
+ * @param direction (Direction): read outgoing, incoming or both sides.
  * @return (Map<string, Relation[]>): each entity's adjacent relations.
  */
 export async function neighbors(
@@ -1153,6 +1156,7 @@ export async function neighbors(
   ns: string,
   nodes: string[],
   asOf: ops.AsOf | null = null,
+  direction: Direction = "both",
 ): Promise<Map<string, Relation[]>> {
   const outgoing = new Map<string, Relation[]>(nodes.map((n) => [n, []]));
   const incoming = new Map<string, Relation[]>(nodes.map((n) => [n, []]));
@@ -1161,10 +1165,10 @@ export async function neighbors(
     const parts: string[][] = [];
     const size = Math.ceil(PAGE / NEIGHBOR_PARTS);
     for (let i = 0; i < chunk.length; i += size) parts.push(chunk.slice(i, i + size));
-    for (const [out, inc] of await Promise.all(parts.map((part) => adjacent(store, ns, part, asOf)))) {
+    for (const [out, inc] of await Promise.all(parts.map((part) => adjacent(store, ns, part, asOf, direction)))) {
       for (const rel of out) outgoing.get(rel.from_entity)?.push(rel);
       for (const rel of inc) {
-        if (rel.from_entity !== rel.to_entity) incoming.get(rel.to_entity)?.push(rel);
+        if (direction === "in" || rel.from_entity !== rel.to_entity) incoming.get(rel.to_entity)?.push(rel);
       }
     }
   }
@@ -3005,7 +3009,7 @@ async function walk(
   let level = [...known.keys()];
   let truncated = false;
   for (let hop = 1; (depth === null || hop <= depth) && level.length; hop++) {
-    const adjacency = await neighbors(store, ns, level, asOf);
+    const adjacency = await neighbors(store, ns, level, asOf, direction);
     const first = new Map<string, Relation>();
     for (const node of level) {
       for (const [rel, other] of steps(adjacency.get(node) ?? [], node, direction, types)) {

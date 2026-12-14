@@ -169,3 +169,24 @@ def test_create_edges_writes_retirements_first_in_one_statement_per_column_set(m
         ]
 
     assert asyncio.run(go()) == [{False}, {False}, {True}, {True}]
+
+
+def test_empty_list_filters_return_without_running_a_query(monkeypatch):
+    async def go():
+        store = HydraDBStore("bolt://127.0.0.1:1", auth=("neo4j", "unused"))
+        execute = AsyncMock(return_value=CypherResult())
+        monkeypatch.setattr(store, "_exec", execute)
+        try:
+            assert await store.match_nodes("ns", "Entity", any_of={"id": []}) == []
+            assert await store.match_nodes("ns", "Entity", any_of={"type": []}) == []
+            assert await store.match_nodes("ns", "Entity", any_of={"id": ["x:a"], "type": []}) == []
+            assert await store.match_edges("ns", from_label="Entity", from_in=[]) == []
+            assert await store.match_edges("ns", from_label="Entity", to_in=[]) == []
+            assert await store.match_edges("ns", from_label="Entity", from_id="x:a", to_in=[]) == []
+            assert await store.delete_edges_from("ns", [], ["x:a"]) == 0
+            assert await store.delete_edges_from("ns", ["r:1"], []) == 0
+        finally:
+            await store.close()
+        execute.assert_not_awaited()
+
+    asyncio.run(go())

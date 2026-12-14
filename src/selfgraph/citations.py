@@ -6,7 +6,7 @@ from typing import TypedDict
 
 from typing_extensions import NotRequired
 
-from ._unicode import DECIMAL_CLASS, LazyPattern
+from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern
 from .errors import ValidationError
 from .ids import _word_runs, normalize_text, type_name
 from .models import CitationReport, ContextEvidence, RetrievalResult, UnsupportedSentence
@@ -17,7 +17,11 @@ __all__ = ["CitationEvidence", "check_citations"]
 
 _MARKER = r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]"
 _MARKERS = re.compile(_MARKER)
-_SENTENCE_END = re.compile(rf"[.!?]+(?:\s*{_MARKER})*(?=\s|$)")
+_SENTENCE_END = re.compile(rf"[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)")
+_ABBREV = LazyPattern(
+    rf"(?:^|[^{WORD_CLASS}.])"
+    rf"(?:(?:[A-Z]\.){{2,}}|(?:e\.g|i\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\.D|et\s+al)\.)$"
+)
 _DIGIT = LazyPattern(f"[{DECIMAL_CLASS}]")
 _ENDING = LazyPattern(f"(?i){_CLITIC._source}")
 _SPLIT = LazyPattern(f"(?i){_IRREGULAR._source}")
@@ -72,8 +76,16 @@ def _sentences(answer: str) -> Iterator[str]:
     @return (Iterator[str]): each sentence, stripped, in order; empty ones included.
     """
     for line in re.split(r"\r\n|[\n\r]", answer):
+        line = line.strip()
         start = 0
         for end in _SENTENCE_END.finditer(line):
+            following = end[1] or ""
+            if (
+                end[0] == "."
+                and (following.islower() or following.isdecimal())
+                and _ABBREV.search(line[start : end.end()])
+            ):
+                continue
             yield line[start : end.end()].strip()
             start = end.end()
         yield line[start:].strip()

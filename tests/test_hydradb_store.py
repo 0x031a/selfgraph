@@ -436,3 +436,31 @@ def test_counts_by_namespace_read_one_row_per_namespace_and_only_the_asked_edges
             await store.close()
 
     run(go())
+
+
+def test_empty_list_filters_succeed_against_hydradb():
+    ns = unique_ns("empty")
+    g = SelfGraph(make_store(), namespace=ns)
+
+    async def go():
+        await g.initialize()
+        await g.entities.create("Ann", "Person")
+        rel = await g.relations.create("person:ann", "LINKS", "person:ann")
+        empty = [
+            await g.store.match_nodes(ns, "Entity", any_of={"id": []}),
+            await g.store.match_nodes(ns, "Entity", any_of={"type": []}),
+            await g.store.match_nodes(ns, "Entity", any_of={"id": ["person:ann"], "type": []}),
+            await g.store.match_edges(ns, from_label="Entity", from_in=[]),
+            await g.store.match_edges(ns, from_label="Entity", to_in=[]),
+            await g.store.match_edges(ns, from_label="Entity", from_id="person:ann", to_in=[]),
+        ]
+        zero = [
+            await g.store.delete_edges_from(ns, [], ["person:ann"]),
+            await g.store.delete_edges_from(ns, ["r:1"], []),
+        ]
+        kept = (await g.entities.get("person:ann")).id == "person:ann"
+        edge = (await g.relations.get(rel.id)).id == rel.id
+        await g.close()
+        return empty, zero, kept, edge
+
+    assert run(go()) == ([[], [], [], [], [], []], [0, 0], True, True)
