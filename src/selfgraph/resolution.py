@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import re
 import threading
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
@@ -353,7 +354,8 @@ def _mergeable_alias(alias: str) -> bool:
     parts = alias.split()
     if not parts or _fold(parts[0]) in _DETERMINERS:
         return False
-    return not alias.islower()
+    cased = re.sub(r"[\u10d0-\u10ff]", "", alias)
+    return cased != cased.lower() or cased == cased.upper()
 
 
 def _mergeable_aliases(aliases: Sequence[str]) -> tuple[str, ...]:

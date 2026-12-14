@@ -2026,6 +2026,7 @@ def test_generic_aliases_do_not_merge_in_default_or_fuzzy_resolver():
             "That Case",
             "These",
             "Those",
+            "თბილისი labs",
         ],
     )
     for alias in (
@@ -2040,6 +2041,7 @@ def test_generic_aliases_do_not_merge_in_default_or_fuzzy_resolver():
         "these",
         "those",
         "company",
+        "თბილისი labs",
     ):
         for fuzzy in (False, True):
             res = DefaultResolver(fuzzy=fuzzy).decide(
@@ -2055,8 +2057,10 @@ def test_generic_aliases_do_not_merge_in_default_or_fuzzy_resolver():
         == alameda.id
     )
     assert DefaultResolver().decide(EntityInput(type="Organization", name="alameda"), [alameda]).target_id == alameda.id
-    cased = [_entity("person:t", "Person", "Target", aliases=["Theseus", "北京", "42"])]
-    for alias in ("Theseus", "北京", "42"):
+    cased = [
+        _entity("person:t", "Person", "Target", aliases=["Theseus", "北京", "42", "თბილისი", "ª", "ʰ", "თბილისი Labs"])
+    ]
+    for alias in ("Theseus", "北京", "42", "თბილისი", "ª", "ʰ", "თბილისი Labs"):
         assert (
             DefaultResolver().decide(EntityInput(type="Person", name="Other", aliases=[alias]), cased).target_id
             == "person:t"

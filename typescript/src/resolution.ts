@@ -331,7 +331,8 @@ const candidateId = (candidate: ParsedEntityInput): string =>
 function mergeableAlias(alias: string): boolean {
   const parts = pySplit(alias);
   if (!parts.length || DETERMINERS.has(fold(parts[0]!))) return false;
-  return !(alias === alias.toLowerCase() && alias !== alias.toUpperCase());
+  const cased = alias.replace(/[\u10d0-\u10ff]/gu, "");
+  return cased !== cased.toLowerCase() || cased === cased.toUpperCase();
 }
 
 /**

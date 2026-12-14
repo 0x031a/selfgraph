@@ -2200,7 +2200,18 @@ function suite(spec: StoreSpec) {
       id: "organization:alameda-research",
       type: "Organization",
       name: "Alameda Research",
-      aliases: ["Alameda", "the company", "company", "A Startup", "An Org", "This Firm", "That Case", "These", "Those"],
+      aliases: [
+        "Alameda",
+        "the company",
+        "company",
+        "A Startup",
+        "An Org",
+        "This Firm",
+        "That Case",
+        "These",
+        "Those",
+        "თბილისი labs",
+      ],
     });
     for (const alias of [
       "the company",
@@ -2214,6 +2225,7 @@ function suite(spec: StoreSpec) {
       "these",
       "those",
       "company",
+      "თბილისი labs",
     ]) {
       for (const fuzzy of [false, true]) {
         const decision = new DefaultResolver({ fuzzy }).decide(
@@ -2231,9 +2243,14 @@ function suite(spec: StoreSpec) {
       alameda.id,
     );
     const cased = [
-      storedEntity({ id: "person:t", type: "Person", name: "Target", aliases: ["Theseus", "北京", "42"] }),
+      storedEntity({
+        id: "person:t",
+        type: "Person",
+        name: "Target",
+        aliases: ["Theseus", "北京", "42", "თბილისი", "ª", "ʰ", "თბილისი Labs"],
+      }),
     ];
-    for (const alias of ["Theseus", "北京", "42"]) {
+    for (const alias of ["Theseus", "北京", "42", "თბილისი", "ª", "ʰ", "თბილისი Labs"]) {
       expect(
         new DefaultResolver().decide(input({ type: "Person", name: "Other", aliases: [alias] }), cased).target_id,
       ).toBe("person:t");
