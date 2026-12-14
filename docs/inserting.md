@@ -564,8 +564,11 @@ history:
 - A `<private>...</private>` block becomes `[private]`. One left open runs to
   the end of the text.
 - A provider key (`sk-`, `sk-proj-`, `sk-ant-`, `sk_live_`, `rk_live_`,
-  `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, `github_pat_`, `glpat-`, `xoxb-`,
-  `xoxp-`, `AKIA`, `AIza`), a PEM private key block, a `Bearer` token, an
+  `sk_test_`, `rk_test_`, `whsec_`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`,
+  `github_pat_`, `glpat-`, `glrt-`, `gldt-`, `glptt-`, `xoxa-`, `xoxb-`,
+  `xoxe-`, `xoxp-`, `xoxr-`, `AKIA`, `AIza`), a Telegram bot token
+  (`123456789:AA...`, also inside an `api.telegram.org/bot...` URL), a PEM
+  private key block, a `Bearer` token, an
   `Authorization: Basic` credential, and the password of a URI such as
   `postgres://user:pass@host` (up to the last `@` before the host) become
   `[redacted]`.
