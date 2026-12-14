@@ -7,13 +7,19 @@ import { spaced, stem } from "./terms.js";
 import { checkOptions, typeName } from "./validate.js";
 
 const QUOTED = /'[^']*'?/g;
+const TYPE_NAMES = [
+  [String.raw`bool(?:ean)?`, "boolean"],
+  [String.raw`jsonb?`, "json"],
+  [String.raw`(?:small)?date(?:time)?(?:offset|\d+)?|time(?:stamp)?(?:_?(?:[ln]?tz|[mnu]?s)|\d+)?`, "datetime"],
+  [
+    String.raw`(?:binary_|pls_)?u?(?:tiny|small|medium|big|huge|byte|var)?int(?:eger|\d*)|(?:big|small)?serial\d*`,
+    "integer",
+  ],
+  [String.raw`(?:binary_)?(?:float\d*|double)|real|(?:big)?(?:numeric|decimal)\d*|(?:small)?money|number`, "float"],
+] as const;
 const TYPES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^_|\[|array|range/, "string"],
-  [/bool/, "boolean"],
-  [/json/, "json"],
-  [/date|time/, "datetime"],
-  [/(?<![a-z])u?(?:tiny|small|medium|big|huge|byte|var)?int(?:eger|\d*)(?![a-z])|serial/, "integer"],
-  [/float|double|real|numeric|decimal|money/, "float"],
+  ...TYPE_NAMES.map(([names, mapped]) => [new RegExp(`(?<![a-z0-9_])(?:${names})(?![a-z0-9_])`), mapped] as const),
 ];
 const WORD = new RegExp(`[${ALNUM_CLASS}]+`, "gu");
 
@@ -64,7 +70,7 @@ function typeNameOf(table: string): string {
 }
 
 /**
- * Map a SQL column type to the nearest SelfGraph property type, ignoring quoted values such as those of an enum.
+ * Map a SQL column type to the nearest SelfGraph property type by whole words, ignoring quoted values.
  *
  * @param sqlType (unknown): the column type text, or null.
  * @return (string): the property type, string when nothing closer fits.

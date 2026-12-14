@@ -316,6 +316,10 @@ const TABLES = [
       { name: "untyped" },
       { name: "state", type: "enum('created','updated')" },
       { name: "shape", type: "set('point','int')" },
+      { name: "last_change", type: "update_kind" },
+      { name: "realm", type: "realm_status" },
+      { name: "balance", type: "NUMBER(10,2)" },
+      { name: "seen", type: "TIMESTAMP_NTZ(9)" },
     ],
   },
   {
