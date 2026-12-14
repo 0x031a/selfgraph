@@ -818,7 +818,6 @@ def test_a_postgres_password_in_the_uri_query_stays_out_of_errors():
 @pytest.mark.parametrize(
     ("receipt", "expected"),
     [
-        (None, 'pip install "selfgraph[kuzu]"'),
         (
             ("uv-receipt.toml", '[tool]\nrequirements = [{ name = "selfgraph", extras = ["mcp"] }]\n'),
             'uv tool install "selfgraph[mcp,kuzu]" --force',
@@ -836,4 +835,20 @@ def test_the_install_command_goes_through_the_tool_that_installed_selfgraph(monk
     if receipt:
         (tmp_path / receipt[0]).write_text(receipt[1])
     monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    assert install_command("kuzu") == expected
+
+
+@pytest.mark.parametrize(
+    ("uv", "expected"),
+    [
+        ("/bin/uv", '/bin/uv pip install --python /venv/bin/python "selfgraph[kuzu]"'),
+        (None, '/venv/bin/python -m pip install "selfgraph[kuzu]"'),
+    ],
+)
+def test_the_install_command_outside_a_tool_installs_into_the_running_interpreter(monkeypatch, tmp_path, uv, expected):
+    from selfgraph.errors import install_command
+
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(sys, "executable", "/venv/bin/python")
+    monkeypatch.setattr("shutil.which", lambda name: uv if name == "uv" else None)
     assert install_command("kuzu") == expected

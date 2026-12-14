@@ -42,6 +42,7 @@ import { blankLexicalTokens } from "./internal/cypherGuard.js";
 import { descriptorPath, realPath } from "./internal/filePath.js";
 import { ANY, DIRS, Glob, literal, NAME_STAR, PATH_STAR, type Token } from "./internal/glob.js";
 import { log } from "./internal/log.js";
+import { isMissing, packageRequire } from "./internal/optional.js";
 import { comparePy, PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pySplit, pyStrip } from "./internal/py.js";
 import { EDGE_TYPES, LABELS, PREFERENCE_EDGE_TYPES } from "./labels.js";
 import { checkLlmTasks, type LLMTasks } from "./llm/tasks.js";
@@ -1203,6 +1204,22 @@ export function buildStore(settings: GraphSettings): GraphStore {
 }
 
 /**
+ * Whether a package resolves from the running selfgraph module.
+ *
+ * @param name (string): the package name, such as kuzu.
+ * @return (boolean): true when require.resolve finds it.
+ */
+function resolves(name: string): boolean {
+  try {
+    packageRequire().resolve(name);
+    return true;
+  } catch (exc) {
+    if (isMissing(exc, name)) return false;
+    throw exc;
+  }
+}
+
+/**
  * Open this project's local HydraDB node, or with no store set an older SQLite file not yet migrated into it.
  *
  * @param settings (GraphSettings): the resolved store configuration.
@@ -1226,10 +1243,14 @@ function localStore(settings: GraphSettings, readOnly: boolean): GraphStore {
         ? ""
         : "; it is the file every project shared in earlier releases, so migrate copies all of it into this project, " +
           `or ${STORE_HYDRADB_HINT} to start this project empty`;
+    const steps = [
+      ...(resolves("kuzu") ? [] : ["npm install kuzu"]),
+      "selfgraph migrate",
+      "selfgraph install again for the agents you set up, such as selfgraph install claude",
+    ];
     throw new StoreError(
       `no store is set, so SelfGraph now uses HydraDB, but this project's graph is in the Kuzu file ` +
-        `${pyRepr(kuzu)}; to copy it into HydraDB run selfgraph migrate, then selfgraph install again for the ` +
-        `agents you set up, such as selfgraph install claude; or ${STORE_KUZU_HINT}${shared}`,
+        `${pyRepr(kuzu)}; to copy it into HydraDB run ${steps.join(", then ")}; or ${STORE_KUZU_HINT}${shared}`,
       { code: "store_migration_required", field: "store" },
     );
   }

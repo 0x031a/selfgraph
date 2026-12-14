@@ -545,8 +545,10 @@ Hints name the setting for the surface you use:
 
 MCP names the tool where the library names a call that has one.
 
-A missing optional package names an install command that works in every shell,
-such as `pip install "selfgraph[falkordb]"`. Times in messages are UTC with a `Z`
+A missing optional package names an install command that works in every shell.
+In Python the command installs into the running interpreter, such as
+`/path/to/venv/bin/python -m pip install "selfgraph[falkordb]"`, or goes through
+`uv tool` or `pipx` when one of them installed SelfGraph. Times in messages are UTC with a `Z`
 suffix, as in JSON output.
 
 ## Connections

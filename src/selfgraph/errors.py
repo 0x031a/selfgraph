@@ -4,6 +4,7 @@ import errno
 import functools
 import json
 import re
+import shutil
 import socket
 import sys
 import unicodedata
@@ -643,14 +644,24 @@ RETYPE_HINT = "use entities.retype to change its type"
 KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
 
 
-def install_command(*extras: str, pip: str = "pip install") -> str:
+def pip_command() -> list[str]:
+    """The command that installs packages into this interpreter, through uv when it is on the path.
+
+    @return (list[str]): the command, before the package specs.
+    """
+    uv = shutil.which("uv")
+    return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
+
+
+def install_command(*extras: str) -> str:
     """The shell command that adds selfgraph extras the way this selfgraph was installed: uv tool, pipx, or pip.
 
     A uv tool or pipx environment keeps a receipt in its folder, and a plain pip install there is lost on the next
-    tool upgrade, so the command goes through the tool instead.
+    tool upgrade, so the command goes through the tool instead. Any other environment gets a pip command bound to
+    this interpreter, because agents run <venv>/bin/selfgraph without activating the venv, and a bare pip there
+    can belong to another environment.
 
     @param extras (str): the extras to add, such as kuzu.
-    @param pip (str): the pip command for an environment that is not a uv tool or pipx one.
     @return (str): the command, such as `uv tool install "selfgraph[mcp,kuzu]" --force`.
     """
     prefix = Path(sys.prefix)
@@ -676,6 +687,7 @@ def install_command(*extras: str, pip: str = "pip install") -> str:
             if any(re.search(rf"extra\s*==\s*['\"]{re.escape(extra)}['\"]", requirement) for extra in extras)
         ]
         return "pipx inject selfgraph " + " ".join(f'"{name}"' for name in wanted or extras)
+    pip = " ".join(f'"{part}"' if " " in part else part for part in pip_command())
     return f'{pip} "selfgraph[{",".join(extras)}]"'
 
 
