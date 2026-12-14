@@ -3939,6 +3939,7 @@ async def upsert_relations(
     caps: Mapping[str, RelationCap] | None = None,
     warnings: list[InsertWarning] | None = None,
     via: list[list[list[str]]] | None = None,
+    returned: Collection[str] = frozenset(),
     dry_run: bool = False,
 ) -> list[Relation]:
     """Insert-semantics upsert of many relations: merge properties, versioning on change, recording evidence.
@@ -3969,6 +3970,8 @@ async def upsert_relations(
     @param warnings (list[InsertWarning] | None): receives the contradiction warnings.
     @param via (list[list[list[str]]] | None): for each input, each evidence record's statements (see _plan_evidence);
         None for all direct.
+    @param returned (Collection[str]): the ids the source states again after its current text dropped them (see
+        returned_targets); one a rival retired comes back even when nothing about it changed.
     @param dry_run (bool): compute relation versions without writing them.
     @return (list[Relation]): each input's stored version, in input order.
     """
@@ -4053,6 +4056,7 @@ async def upsert_relations(
             if (
                 unchanged
                 and prev.invalidated_at is not None
+                and not (named is None and rid in returned)
                 and not _by_source(prev.invalidated_by)
                 and contradiction == "supersede"
                 and (named is None or effective == prev.invalidated_at)
@@ -5649,6 +5653,26 @@ async def source_targets(runner: Any, ns: str, source_id: str) -> set[str]:
     return {row["target_id"] for row in await _paged(fetch, page=_BATCH) if row.get("source_version") not in replaced}
 
 
+async def returned_targets(
+    runner: Any, ns: str, source_id: str | None, prior: Collection[str], facts: Extraction
+) -> set[str]:
+    """List the relations and preferences a source states again after its current versions stopped stating them.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str | None): the source whose text is replaced, or None for none.
+    @param prior (Collection[str]): the ids the source's current versions support, from source_targets.
+    @param facts (Extraction): the facts the source's new text states.
+    @return (set[str]): the ids whose evidence from the source is all from replaced versions.
+    """
+    if not source_id:
+        return set()
+    stated = {r.id or _ids.relation_id(r.from_entity, r.type, r.to_entity) for r in facts.relations}
+    stated |= {p.id or _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity) for p in facts.preferences}
+    rows = await _nodes_where(runner, ns, L_EVIDENCE, "target_id", sorted(stated.difference(prior)))
+    return {row["target_id"] for row in rows if row["source_id"] == source_id}
+
+
 async def _version_nodes(runner: Any, ns: str, source_id: str) -> list[dict]:
     """List every version node of a source, linked or left unlinked by a failed insert.
 
@@ -6506,6 +6530,7 @@ async def upsert_preference(
     created_at: datetime,
     warnings: list[InsertWarning] | None = None,
     settle: bool = True,
+    returned: Collection[str] = frozenset(),
 ) -> Preference:
     """Insert-semantics upsert of a preference: merge properties, versioning on change.
 
@@ -6523,6 +6548,8 @@ async def upsert_preference(
     @param created_at (datetime): timestamp.
     @param warnings (list[InsertWarning] | None): receives the stance and value warnings.
     @param settle (bool): retire the opposite stance and warn on other values; merges and unmerges turn it off.
+    @param returned (Collection[str]): the ids the source states again after its current text dropped them, which come
+        back even when unchanged (see returned_targets).
     @return (Preference): the stored version, still retired when the write left a retired one unchanged.
     """
     _validate_strength(pref.strength)
@@ -6577,6 +6604,7 @@ async def upsert_preference(
     if (
         same
         and base.invalidated_at is not None
+        and not (named is None and pid in returned)
         and not _by_source(base.invalidated_by)
         and (named is None or aware(named) <= base.invalidated_at)
     ):
@@ -6600,6 +6628,7 @@ async def upsert_preferences(
     created_at: datetime,
     warnings: list[InsertWarning] | None = None,
     settle: bool = True,
+    returned: Collection[str] = frozenset(),
 ) -> list[Preference]:
     """Insert-semantics upsert of many preferences, folding the inputs that share an id into one write.
 
@@ -6615,6 +6644,7 @@ async def upsert_preferences(
     @param created_at (datetime): timestamp.
     @param warnings (list[InsertWarning] | None): receives the stance and value warnings.
     @param settle (bool): passed to upsert_preference, and drops inputs a later opposite stance overrides.
+    @param returned (Collection[str]): passed to upsert_preference.
     @return (list[Preference]): each written input's stored version, in input order.
     """
     folded: dict[str, PreferenceInput] = {}
@@ -6646,6 +6676,7 @@ async def upsert_preferences(
             created_at=created_at,
             warnings=warnings,
             settle=settle,
+            returned=returned,
         )
         for pid, pref in folded.items()
         if not settle or last[(pref.subject_entity, _ids.preference_key(pref.key), pref.value_entity)] == pref.stance

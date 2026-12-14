@@ -4375,6 +4375,7 @@ async def write(graph):
     out["rename_type"] = await renamed_types(graph)
     out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)
+    out["stated_again"] = await stated_again(graph)
     out["restated_facts"] = await restated_facts(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
     out["retrieval_rerank"] = await rerank_tiers(graph)
@@ -6279,6 +6280,45 @@ async def restated_source(graph):
             "as_of": (await g.retrieve("ann fay", as_of="2024-06-01T00:00:00Z")).context,
         }
     )
+
+
+async def stated_again(graph):
+    """Change a note from one job and stance to another source's rival and back, then repeat the rival unchanged.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (list): each insert's warning codes, with the current companies and stances after it.
+    """
+    schema = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
+    ns = f"{graph.namespace}_stated_again"
+    g = SelfGraph(store=graph.store, namespace=ns, schema=schema, contradiction="supersede")
+    out = []
+    for source, text, company, stance, weight in (
+        ("hr", "list", "globex", "disinterest", 0.5),
+        ("note", "v1", "initech", "preference", None),
+        ("note", "v2", "globex", "disinterest", 0.9),
+        ("note", "v3", "initech", "preference", None),
+        ("log", "entry", "globex", "disinterest", None),
+    ):
+        job = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": f"company:{company}"}
+        vendor = {"subject_entity": "person:ann", "key": "vendor", "value_entity": "company:globex"}
+        facts = {
+            "entities": [
+                {"type": "Person", "name": "Ann"},
+                {"type": "Company", "name": "Globex"},
+                {"type": "Company", "name": "Initech"},
+            ],
+            "relations": [{**job, "properties": {} if weight is None else {"weight": weight}}],
+            "preferences": [{**vendor, "stance": stance, "strength": weight}],
+        }
+        result = await g.insert.text(text, source_id=source, facts=facts, replace_source=True)
+        out.append(
+            [
+                [w.code for w in result.warnings],
+                [r.to_entity for r in (await g.relations.list()).items],
+                [p.stance for p in (await g.preferences.list()).items],
+            ]
+        )
+    return out
 
 
 async def restated_facts(graph):
