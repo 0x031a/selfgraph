@@ -308,6 +308,18 @@ describe("Schema.parse and asSchema", () => {
     );
   });
 
+  it("rejects a symbol-only relation alias at its indexed field", () => {
+    const spec = { relations: [{ type: "WORKS_AT", aliases: ["employed by", "!!!"] }] };
+    expect(() => asSchema(spec)).toThrow(
+      expect.objectContaining({
+        name: "ValidationError",
+        code: "invalid_argument",
+        field: "relations[0].aliases[1]",
+        message: "relation type cannot be empty; use a verb phrase, e.g. 'works at' or 'WORKS_AT'",
+      }),
+    );
+  });
+
   it("rejects a synonym that is another type's name, alias, or synonym", () => {
     const clashes: Array<[Schema, string]> = [
       [
