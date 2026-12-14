@@ -722,16 +722,18 @@ describe("selfgraph install", () => {
     expect(npmCli([join(root, "none")])).toBeUndefined();
   });
 
-  it("runs npm without the npm config a project exports when it starts install through npm", () => {
+  it("runs npm without the npm config a project exports, and with the NPM_TOKEN the user .npmrc reads", () => {
     const where = dirs();
     const probe = join(where.home, "probe");
     mkdirSync(probe);
     writeFileSync(join(probe, "package.json"), JSON.stringify({ name: "probe", version: "1.0.0" }));
     const npmrc = join(where.project, ".npmrc");
     writeFileSync(npmrc, "dry-run=true\n");
+    writeFileSync(join(where.home, ".npmrc"), `cache=${join(where.home, "cache-${NPM_TOKEN}")}\n`);
     for (const [name, value] of Object.entries({
       HOME: where.home,
       USERPROFILE: where.home,
+      NPM_TOKEN: "token",
       npm_config_userconfig: npmrc,
       npm_config_registry: "http://127.0.0.1:9/",
       npm_config_prefix: where.project,
@@ -749,6 +751,7 @@ describe("selfgraph install", () => {
     }
     expect(json(join(serverFolder(where.home), "node_modules/probe/package.json"))).toMatchObject({ name: "probe" });
     expect(existsSync(join(where.project, "node_modules"))).toBe(false);
+    expect(existsSync(join(where.home, "cache-token"))).toBe(true);
   });
 
   it("installs the store package into the server folder before it writes, and writes nothing when that fails", () => {

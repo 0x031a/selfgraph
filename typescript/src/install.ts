@@ -1958,8 +1958,9 @@ export function npmCli(bins: string[]): string | undefined {
 /**
  * The variables npm sets for a command it starts, such as npm_config_registry from a project's .npmrc. Install keeps
  * them away from the npm it runs, so a project that starts install through npm or npx does not set that npm's config.
+ * Other npm-like names, such as the NPM_TOKEN a user's ~/.npmrc reads, stay.
  */
-const NPM_VARIABLES = /^(npm_.*|init_cwd|node)$/i;
+const NPM_VARIABLES = /^(npm_(config|package|lifecycle)_.*|npm_execpath|npm_node_execpath|npm_command|init_cwd|node)$/i;
 
 /**
  * Run npm in the server folder with this Node: the npm-cli.js beside it, else one in an absolute PATH folder, with
