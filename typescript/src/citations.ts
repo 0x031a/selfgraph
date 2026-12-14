@@ -1,7 +1,7 @@
 import { ValidationError } from "./errors.js";
 import { normalizeText, wordRuns } from "./ids.js";
 import { PY_WS_CLASS, pyStrip } from "./internal/py.js";
-import { DECIMAL_CLASS, WORD_CLASS } from "./internal/unicode.js";
+import { DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import type { CitationReport, RetrievalResult, UnsupportedSentence } from "./models.js";
 import { CLITIC, FILLER, fold, IRREGULAR, STOPWORDS } from "./retrieval.js";
 import { stem } from "./terms.js";
@@ -19,10 +19,7 @@ const CONTINUATION = /[\p{Lowercase}\p{Nd}]/u;
 const DIGIT = new RegExp(`[${DECIMAL_CLASS}]`, "u");
 const ENDING = new RegExp(CLITIC.source, "giu");
 const SPLIT = new RegExp(IRREGULAR.source, "giu");
-const ELISION = new RegExp(
-  `(?<![${WORD_CLASS}])(?:l|d|s|qu|j|n|c)['’ʼ](?![${DECIMAL_CLASS}])(?=[${WORD_CLASS}])`,
-  "giu",
-);
+const ELISION = new RegExp(`(?<![${WORD_CLASS}])(?:l|d|s|qu|j|n|c)['’ʼ](?=[${LETTER_CLASS}])`, "giu");
 const COMMON = new Set([
   ...STOPWORDS,
   ...FILLER,
@@ -142,7 +139,12 @@ export function checkCitations(answer: string, evidence: RetrievalResult | unkno
     const records = cited.flatMap((n) => {
       const record = texts.get(n);
       return record
-        ? [{ entity: record[0], words: new Set(wordRuns(fold(record[1]).replace(CLITIC, "")).map(stem)) }]
+        ? [
+            {
+              entity: record[0],
+              words: new Set(wordRuns(fold(record[1]).replace(ELISION, "").replace(CLITIC, "")).map(stem)),
+            },
+          ]
         : [];
     });
     const keyed = terms(sentence).map((term) => ({ term, key: stem(fold(term)) }));

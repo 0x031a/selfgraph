@@ -228,3 +228,7 @@ def test_check_citations_ignores_romance_and_german_function_words_and_elisions(
         ["die", "without"]
     ]
     assert [u.missing for u in check_citations("Cells need l'2 oxygen [1].", english).unsupported] == [["l", "2"]]
+    two = [{"n": 1, "kind": "passage", "id": "p1", "text": "Cells need 2 oxygen."}]
+    assert [u.missing for u in check_citations("Cells need l'_2 oxygen [1].", two).unsupported] == [["l"]]
+    modifier = [{"n": 1, "kind": "passage", "id": "p1", "text": "L\u02bcenfant dort."}]
+    assert check_citations("L\u02bcenfant dort [1].", modifier).ok

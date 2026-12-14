@@ -6,7 +6,7 @@ from typing import TypedDict
 
 from typing_extensions import NotRequired
 
-from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern
+from ._unicode import DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS, LazyPattern
 from .errors import ValidationError
 from .ids import _word_runs, normalize_text, type_name
 from .models import CitationReport, ContextEvidence, RetrievalResult, UnsupportedSentence
@@ -25,7 +25,7 @@ _ABBREV = LazyPattern(
 _DIGIT = LazyPattern(f"[{DECIMAL_CLASS}]")
 _ENDING = LazyPattern(f"(?i){_CLITIC._source}")
 _SPLIT = LazyPattern(f"(?i){_IRREGULAR._source}")
-_ELISION = LazyPattern(rf"(?i)(?<![{WORD_CLASS}])(?:l|d|s|qu|j|n|c)['’ʼ](?![{DECIMAL_CLASS}])(?=[{WORD_CLASS}])")
+_ELISION = LazyPattern(rf"(?i)(?<![{WORD_CLASS}])(?:l|d|s|qu|j|n|c)['’ʼ](?=[{LETTER_CLASS}])")
 _COMMON = (
     _STOPWORDS
     | _FILLER
@@ -295,7 +295,7 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
         if all(n not in texts for n in cited):
             continue
         records = [
-            (texts[n][0], {stem(word) for word in _word_runs(_CLITIC.sub("", _fold(texts[n][1])))})
+            (texts[n][0], {stem(word) for word in _word_runs(_CLITIC.sub("", _ELISION.sub("", _fold(texts[n][1]))))})
             for n in cited
             if n in texts
         ]

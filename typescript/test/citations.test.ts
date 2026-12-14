@@ -242,6 +242,10 @@ it("checkCitations ignores romance and German function words and elisions", () =
     ["die", "without"],
   ]);
   expect(checkCitations("Cells need l'2 oxygen [1].", english).unsupported.map((u) => u.missing)).toEqual([["l", "2"]]);
+  const two = [{ n: 1, kind: "passage", id: "p1", text: "Cells need 2 oxygen." }];
+  expect(checkCitations("Cells need l'_2 oxygen [1].", two).unsupported.map((u) => u.missing)).toEqual([["l"]]);
+  const modifier = [{ n: 1, kind: "passage", id: "p1", text: "L\u02bcenfant dort." }];
+  expect(checkCitations("L\u02bcenfant dort [1].", modifier).ok).toBe(true);
 });
 
 it("supports with the best entity record in any order, and keeps clitics whole", () => {
