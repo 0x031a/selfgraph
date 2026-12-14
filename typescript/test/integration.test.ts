@@ -3182,6 +3182,9 @@ describe("property values", () => {
     expect((await g.relations.update(rel.id, { remove_properties: ["x"] })).revision).toBe(1);
     await expect(g.decisions.list({ status: "zzz" as never })).rejects.toThrow(ValidationError);
     await expect(g.preferences.list({ stance: "zzz" as never })).rejects.toThrow(ValidationError);
+    for (const blank of ["", " "]) {
+      await expect(g.relations.list({ type: blank })).rejects.toThrow(/^relation type cannot be empty$/);
+    }
     const link = (from_entity: string, to_entity: string) =>
       g.insert.facts({ relations: [{ from_entity, type: "R", to_entity }] });
     await expect(link("person:ann", "t:zz")).rejects.toThrow(/^relation endpoint not found \(to='t:zz'\);/);

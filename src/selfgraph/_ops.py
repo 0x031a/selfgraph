@@ -4544,7 +4544,7 @@ async def list_relations(
     for name, ids in (("from_in filter", from_in), ("to_in filter", to_in)):
         if ids is not None:
             _require_list(name, ids)
-    rtype = _ids.normalize_rel_type(type) if type else None
+    rtype = None if type is None else _ids.normalize_rel_type(type)
     types = set() if rtype is None else {rtype, *map(_ids.normalize_rel_type, aliases)}
     read = partial(
         runner.match_edges,

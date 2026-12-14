@@ -3994,6 +3994,10 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     range_with_as_of: await errorOf(() => graph.retrieve("x", { as_of: "2024-08-01", valid_from: "2024-07-01" })),
     range_reversed: await errorOf(() => graph.search("x", { valid_from: "2024-10-01", valid_to: "2024-07-01" })),
     range_starts_alone: await errorOf(() => graph.relations.list({ valid_mode: "starts" })),
+    relations_empty_type: [
+      await errorOf(() => graph.relations.list({ type: "" })),
+      await errorOf(() => graph.relations.list({ type: " " })),
+    ],
     range_bad_mode: await errorOf(() =>
       graph.retrieve("x", { valid_from: "2024-07-01", valid_mode: "during" as never }),
     ),

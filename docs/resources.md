@@ -549,3 +549,4 @@ spelling, such as `type="KNOWS"` and `type="knows"` or `person:ann` and
 
 List filters are validated like writes: `decisions.list(status="zzz")` and
 `preferences.list(stance="zzz")` raise `ValidationError`.
+An empty `relations.list(type="")` raises the same `ValidationError` as a blank type, so it never lists every relation. `type=None` means no filter.
