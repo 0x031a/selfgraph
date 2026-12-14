@@ -20,7 +20,7 @@ _MARKERS = re.compile(_MARKER)
 _SENTENCE_END = re.compile(rf"[.!?]+(?:\s*{_MARKER})*(?=\s|$)")
 _ABBREV = LazyPattern(
     rf"(?i)(?:^|[^{WORD_CLASS}.])"
-    rf"(?:(?:[A-Za-z]\.){{2,}}|(?:Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\.D|et\s+al)\.$)"
+    rf"(?:(?:[A-Za-z]\.){{2,}}|(?:Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\.D|et\s+al)\.)$"
 )
 _DIGIT = LazyPattern(f"[{DECIMAL_CLASS}]")
 _ENDING = LazyPattern(f"(?i){_CLITIC._source}")
@@ -76,9 +76,10 @@ def _sentences(answer: str) -> Iterator[str]:
     @return (Iterator[str]): each sentence, stripped, in order; empty ones included.
     """
     for line in re.split(r"\r\n|[\n\r]", answer):
+        line = line.strip()
         start = 0
         for end in _SENTENCE_END.finditer(line):
-            if end.group(0) == "." and line[end.end() :].strip() and _ABBREV.search(line[: end.end()]):
+            if end.group(0) == "." and end.end() < len(line) and _ABBREV.search(line[start : end.end()]):
                 continue
             yield line[start : end.end()].strip()
             start = end.end()

@@ -209,6 +209,8 @@ it("keeps abbreviations inside cited sentences while splitting real sentence end
   ]) {
     expect(checkCitations(answer, evidence).ok).toBe(true);
   }
+  const split = checkCitations("U.S. utilities operate. European grid assets expanded [2].", evidence);
+  expect([split.uncited, split.unsupported]).toEqual([["U.S. utilities operate."], []]);
   const splitQ = checkCitations("Did it operate in the U.S.? European grid assets expanded [2].", evidence);
   expect([splitQ.ok, splitQ.uncited, splitQ.unsupported]).toEqual([false, ["Did it operate in the U.S.?"], []]);
   const uncited = checkCitations("Duke Energy Corp. operates in the U.S.", evidence);

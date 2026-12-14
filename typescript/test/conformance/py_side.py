@@ -5933,6 +5933,7 @@ async def citations(graph):
         "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
         "Dr. Zoë, Ph.D. [1] Árhus 2021 [2].",
         "Zoë Corp. moved in 2021 [1].",
+        "U.S. schools expanded. Zoë lives in Århus [2].",
         "Oslo Inc. and Århus Ltd. teach 3 classes in the U.S. [1].",
         "Oslo hosts 9 schools [40, 41].",
         "She teaches 3 robots in oslo [1].",

@@ -12,7 +12,7 @@ const MARKER = `\\[${WS}*[0-9]+(?:${WS}*,${WS}*[0-9]+)*${WS}*\\]`;
 const MARKERS = new RegExp(MARKER, "gu");
 const SENTENCE_END = new RegExp(`[.!?]+(?:${WS}*${MARKER})*(?=${WS}|$)`, "gu");
 const ABBREV = new RegExp(
-  `(?:^|[^${WORD_CLASS}.])(?:(?:[A-Za-z]\\.){2,}|(?:Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\\.D|et${WS}+al)\\.$)`,
+  `(?:^|[^${WORD_CLASS}.])(?:(?:[A-Za-z]\\.){2,}|(?:Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\\.D|et${WS}+al)\\.)$`,
   "iu",
 );
 const DIGIT = new RegExp(`[${DECIMAL_CLASS}]`, "u");
@@ -65,11 +65,12 @@ function evidenceTexts(evidence: unknown): Map<number, [boolean, string]> {
  */
 function sentences(answer: string): string[] {
   const out: string[] = [];
-  for (const line of answer.split(/\r\n|[\n\r]/)) {
+  for (const raw of answer.split(/\r\n|[\n\r]/)) {
+    const line = pyStrip(raw);
     let start = 0;
     for (const end of line.matchAll(SENTENCE_END)) {
       const stop = end.index + end[0].length;
-      if (end[0] === "." && pyStrip(line.slice(stop)) && ABBREV.test(line.slice(0, stop))) continue;
+      if (end[0] === "." && stop < line.length && ABBREV.test(line.slice(start, stop))) continue;
       out.push(pyStrip(line.slice(start, stop)));
       start = stop;
     }

@@ -190,6 +190,8 @@ def test_check_citations_keeps_abbreviations_inside_cited_sentences():
         "NextEra Energy, Inc. operates in the U.S. [1] European grid assets expanded [2].",
     ):
         assert check_citations(answer, evidence).ok
+    split = check_citations("U.S. utilities operate. European grid assets expanded [2].", evidence)
+    assert (split.uncited, split.unsupported) == (["U.S. utilities operate."], [])
     split_q = check_citations("Did it operate in the U.S.? European grid assets expanded [2].", evidence)
     assert (split_q.ok, split_q.uncited, split_q.unsupported) == (False, ["Did it operate in the U.S.?"], [])
     uncited = check_citations("Duke Energy Corp. operates in the U.S.", evidence)
