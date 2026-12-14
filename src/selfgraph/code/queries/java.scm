@@ -23,7 +23,7 @@
 ((method_declaration (modifiers (marker_annotation name: (identifier) @route.verb))) @route.handler
   (#any-of? @route.verb "GetMapping" "PostMapping" "PutMapping" "PatchMapping" "DeleteMapping" "RequestMapping"))
 ((method_declaration (modifiers (annotation name: (identifier) @route.verb
-  arguments: (annotation_argument_list . [(string_literal) (element_value_array_initializer)] @route.path)))) @route.handler
+  arguments: (annotation_argument_list [(string_literal) (element_value_array_initializer)] @route.path)))) @route.handler
   (#any-of? @route.verb "GetMapping" "PostMapping" "PutMapping" "PatchMapping" "DeleteMapping" "RequestMapping"))
 ((method_declaration (modifiers (annotation name: (identifier) @route.verb
   arguments: (annotation_argument_list (element_value_pair key: (identifier) @_key value: [(string_literal) (element_value_array_initializer)] @route.path))))) @route.handler
@@ -40,7 +40,7 @@
   arguments: (annotation_argument_list) @route.mapping))) @route.owner
   (#eq? @_name "RequestMapping"))
 ((class_declaration (modifiers (annotation name: (identifier) @_name
-  arguments: (annotation_argument_list . [(string_literal) (element_value_array_initializer)] @route.prefix)))) @route.owner
+  arguments: (annotation_argument_list [(string_literal) (element_value_array_initializer)] @route.prefix)))) @route.owner
   (#eq? @_name "RequestMapping"))
 ((class_declaration (modifiers (annotation name: (identifier) @_name
   arguments: (annotation_argument_list (element_value_pair key: (identifier) @_key value: [(string_literal) (element_value_array_initializer)] @route.prefix))))) @route.owner

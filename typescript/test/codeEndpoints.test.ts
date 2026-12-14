@@ -175,6 +175,36 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
     ]);
   });
 
+  it("keeps Spring routes whose path array follows a comment", async () => {
+    const text = [
+      "package demo;",
+      "import org.springframework.web.bind.annotation.*;",
+      "@RestController",
+      '@RequestMapping(/* prefix */ {"/api", "/v1"})',
+      "class Api {",
+      '  @GetMapping(/* paths */ {"/a", "/b"})',
+      '  String a() { return ""; }',
+      '  @PostMapping(/* p */ "/c")',
+      '  String c() { return ""; }',
+      "}",
+    ].join("\n");
+    const model = await parseFile({
+      root: 0,
+      path: "Api.java",
+      source_id: "Api.java",
+      language: "java",
+      text,
+    });
+    expect(model.routes.map((r) => [r.method, r.path])).toEqual([
+      ["GET", "/api/a"],
+      ["GET", "/api/b"],
+      ["GET", "/v1/a"],
+      ["GET", "/v1/b"],
+      ["POST", "/api/c"],
+      ["POST", "/v1/c"],
+    ]);
+  });
+
   it("registers Express routes on any receiver the file binds to an app or router", async () => {
     const text =
       'import express, { Router } from "express";\n' +
