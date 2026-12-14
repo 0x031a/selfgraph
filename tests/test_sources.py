@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from helpers import fresh_graph, run
+from helpers import WORKS_AT_SPEC, fresh_graph, run
 
 from selfgraph import NotFoundError, ValidationError, _ops, relation_id
 
@@ -78,3 +78,58 @@ def test_a_retire_that_fails_partway_finishes_on_retry(monkeypatch):
     assert run(g.entities.get("person:ann")).source_count == 1
     assert run(g.relations.get(relation_id(**ADVISES))) is None
     assert run(g.sources.get("crm")).source_version is None
+
+
+@pytest.mark.parametrize("mode", ["retire", "replace"])
+def test_a_retire_or_replace_cut_off_before_restore_finishes_on_retry(monkeypatch, mode):
+    g = fresh_graph(f"sources-restore-{mode}", schema=WORKS_AT_SPEC, contradiction="supersede")
+    acme = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
+    globex = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex"}
+    run(
+        g.insert.text(
+            "Ann works at Acme.",
+            source_id="doc1",
+            event_time="2020-01-01",
+            facts={"entities": PEOPLE[:2], "relations": [acme]},
+        )
+    )
+    run(
+        g.insert.text(
+            "Ann works at Globex.",
+            source_id="doc2",
+            event_time="2024-01-01",
+            facts={"entities": [PEOPLE[0], PEOPLE[2]], "relations": [globex]},
+        )
+    )
+    acme_id = relation_id(**acme)
+    original = g.store.create_edges
+
+    async def flaky(ns, from_label, to_label, rows):
+        if any(row[3].get("id") == acme_id for row in rows):
+            raise ConnectionError("store disconnected")
+        return await original(ns, from_label, to_label, rows)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(g.store, "create_edges", flaky)
+        with pytest.raises(ConnectionError, match="store disconnected"):
+            if mode == "retire":
+                run(g.sources.retire("doc2"))
+            else:
+                run(
+                    g.insert.text(
+                        "Ann moved on.", source_id="doc2", replace_source=True, facts={"entities": [], "relations": []}
+                    )
+                )
+    if mode == "retire":
+        result = run(g.sources.retire("doc2"))
+        assert result.source_diff.retired == [relation_id(**globex)]
+    else:
+        result = run(
+            g.insert.text(
+                "Ann moved on.", source_id="doc2", replace_source=True, facts={"entities": [], "relations": []}
+            )
+        )
+        assert result.source_diff.retired == [relation_id(**globex)]
+    assert [r.to_entity for r in run(g.relations.list()).items] == ["company:acme"]
+    assert run(g.relations.get(relation_id(**globex))) is None
+    assert (run(g.sources.get("doc2")).source_version is not None) is (mode == "replace")

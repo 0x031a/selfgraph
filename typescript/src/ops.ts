@@ -741,10 +741,19 @@ async function evidenceVersions(runner: Runner, ns: string, rows: readonly Props
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param rows (readonly Props[]): evidence records.
+ * @param overrides (ReadonlyMap<string, Props>): unwritten source version rows keyed by id.
  * @return (Promise<Map<string, Set<string>>>): each target's sources.
  */
-async function liveSources(runner: Runner, ns: string, rows: readonly Props[]): Promise<Map<string, Set<string>>> {
+async function liveSources(
+  runner: Runner,
+  ns: string,
+  rows: readonly Props[],
+  overrides?: ReadonlyMap<string, Props>,
+): Promise<Map<string, Set<string>>> {
   const versions = await evidenceVersions(runner, ns, rows);
+  if (overrides) {
+    for (const [id, row] of overrides) versions.set(id, row);
+  }
   const out = new Map<string, Set<string>>();
   for (const row of rows) {
     if (versions.get(row.source_version as string)?.replaced_by) continue;
@@ -3941,7 +3950,7 @@ export async function restoreStated(
   const keep = new Set(written.map((rel) => rel.id));
   if (!(await resettleRetired(runner, ns, retired, caps, at, allowed, keep))) return written;
   const out = [];
-  for (const rel of written) out.push(rel.is_current ? rel : ((await newestRelation(runner, ns, rel.id)) ?? rel));
+  for (const rel of written) out.push((await newestRelation(runner, ns, rel.id)) ?? rel);
   return out;
 }
 
@@ -6239,7 +6248,7 @@ export async function bumpWriteGeneration(runner: Runner, ns: string): Promise<v
  *   at the insert's effective time even when its evidence is from the version just recorded, as when the text is
  *   unchanged but what it yields is not.
  * @param wasCurrent (boolean): the kept version was linked and current before recording it again.
- * @return ([string[], InsertWarning[]]): the retired relation ids, and one warning per decision.
+ * @return ([string[], InsertWarning[], NodeRow[]]): the retired relation ids, one warning per decision, and the version marks still to write last.
  */
 export async function replaceSource(
   runner: Runner,
@@ -6251,24 +6260,12 @@ export async function replaceSource(
   known: Date,
   restated = false,
   wasCurrent = false,
-): Promise<[string[], InsertWarning[]]> {
+): Promise<[string[], InsertWarning[], NodeRow[]]> {
   const stored = restated ? null : await runner.getNode(ns, L_SOURCE_VERSION, version);
   if (stored !== null && (stored.replaced_by ?? null) === null) {
     at = sourceVersionStart(stored);
   }
-  const [retired, warnings] = await supersedeSource(
-    runner,
-    ns,
-    sourceId,
-    version,
-    version,
-    stale,
-    at,
-    known,
-    restated,
-    wasCurrent,
-  );
-  return [retired, warnings];
+  return supersedeSource(runner, ns, sourceId, version, version, stale, at, known, restated, wasCurrent);
 }
 
 /**
@@ -6730,7 +6727,7 @@ function sourceBackfillMarks(rows: Props[], keep: string, at: Date, known: Date)
  * @param known (Date): the timestamp of the write.
  * @param restated (boolean): evidence from this source no longer supports a candidate, whatever its version.
  * @param wasCurrent (boolean): the kept version was linked and current before recording it again.
- * @return ([string[], InsertWarning[], NodeRow[]]): the retired relation ids, one warning per decision, and the version marks still to write, empty unless keep is null.
+ * @return ([string[], InsertWarning[], NodeRow[]]): the retired relation ids, one warning per decision, and the version marks still to write last.
  */
 async function supersedeSource(
   runner: Runner,
@@ -6747,6 +6744,10 @@ async function supersedeSource(
   const rows = await versionNodes(runner, ns, sourceId);
   const knownAt = toIso(known);
   const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known);
+  const retiredBy = new Set([
+    by,
+    ...rows.filter((row) => (row.replaced_by ?? null) === null).map((row) => row.id as string),
+  ]);
   const candidates = [...new Set(stale)].sort(comparePy);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
@@ -6781,7 +6782,25 @@ async function supersedeSource(
       stances.push(edge);
       continue;
     }
-    if (edge === null || !isRelationType(edge.type)) continue;
+    if (edge === null) {
+      const lower = rid.toLowerCase();
+      if (lower.startsWith("relation:") || lower.startsWith("preference:")) {
+        const newest = newestEdge(
+          await typedEdgeVersions(runner, ns, rid, (t) => isRelationType(t) || isPreferenceType(t)),
+        );
+        if (newest !== null && !newest.props.is_current && retiredBy.has(newest.props.invalidated_by as string)) {
+          if (isPreferenceType(newest.type)) {
+            warnings.push(insertWarning("fact_retired_by_source", `preference ${rid} was retired: ${reason}`));
+            stances.push(newest);
+          } else {
+            retired.push(rid);
+            warnings.push(insertWarning("fact_retired_by_source", `relation ${rid} was retired: ${reason}`));
+          }
+        }
+      }
+      continue;
+    }
+    if (!isRelationType(edge.type)) continue;
     if (edge.props.certified_at !== null && edge.props.certified_at !== undefined) {
       const message = `relation ${rid} is certified, so it stays current though source ${sourceId} no longer states it`;
       warnings.push(insertWarning("certified_kept", message));
@@ -6817,7 +6836,6 @@ async function supersedeSource(
       marks.push([row.id as string, { ...row, ...mark }]);
     }
   }
-  if (marks.length && keep !== null) await runner.upsertNodes(ns, L_SOURCE_VERSION, marks);
   const held = restated ? (await sourceSupport(runner, ns, sourceId, keep, candidates))[1] : active;
   const counts = new Map(
     candidates.map((rid) => [rid, new Set((support.get(rid) ?? []).filter(held).map((r) => r.source_id)).size]),
@@ -6828,11 +6846,16 @@ async function supersedeSource(
     const restored = [...new Set(kept.map((row) => row.target_id as string))]
       .filter((t) => !counts.has(t))
       .sort(comparePy);
-    const live = await liveSources(runner, ns, await nodesWhere(runner, ns, L_EVIDENCE, "target_id", restored));
+    const live = await liveSources(
+      runner,
+      ns,
+      await nodesWhere(runner, ns, L_EVIDENCE, "target_id", restored),
+      new Map(marks),
+    );
     for (const target of restored) counts.set(target, live.get(target)?.size ?? 0);
   }
   await writeSourceCounts(runner, ns, counts);
-  return [retired, warnings, keep === null ? marks : []];
+  return [retired, warnings, marks];
 }
 
 /**

@@ -80,6 +80,48 @@ function suite(spec: StoreSpec): void {
     expect(await g.relations.get(relationId(ADVISES.from_entity, ADVISES.type, ADVISES.to_entity))).toBeNull();
     expect((await g.sources.get("crm"))!.source_version).toBeNull();
   });
+  it.runIf(!spec.transactional)("finishes restoring displaced facts on retire or replace retry", async () => {
+    const schema = {
+      entities: [{ name: "Person" }, { name: "Company" }],
+      relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 } }],
+    };
+    const globex = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:globex" };
+    const acmeId = relationId(WORKS.from_entity, WORKS.type, WORKS.to_entity);
+    const globexId = relationId(globex.from_entity, globex.type, globex.to_entity);
+    for (const mode of ["retire", "replace"] as const) {
+      const g = open({ schema, contradiction: "supersede" });
+      await g.insert.text("Ann works at Acme.", {
+        source_id: "doc1",
+        event_time: "2020-01-01",
+        facts: { entities: PEOPLE.slice(0, 2), relations: [WORKS] },
+      });
+      await g.insert.text("Ann works at Globex.", {
+        source_id: "doc2",
+        event_time: "2024-01-01",
+        facts: { entities: [PEOPLE[0]!, PEOPLE[2]!], relations: [globex] },
+      });
+      const act = () =>
+        mode === "retire"
+          ? g.sources.retire("doc2")
+          : g.insert.text("Ann moved on.", {
+              source_id: "doc2",
+              replace_source: true,
+              facts: { entities: [], relations: [] },
+            });
+      const original = g.store.createEdges.bind(g.store);
+      const crash = vi.spyOn(g.store, "createEdges").mockImplementation(async (ns, fromLabel, toLabel, rows) => {
+        if (rows.some((row) => row[3].id === acmeId)) throw new Error("store disconnected");
+        return original(ns, fromLabel, toLabel, rows);
+      });
+      await expect(act()).rejects.toThrow("store disconnected");
+      crash.mockRestore();
+      const retried = await act();
+      expect(retried.source_diff?.retired).toEqual([globexId]);
+      expect((await g.relations.list()).items.map((r) => r.to_entity)).toEqual(["company:acme"]);
+      expect(await g.relations.get(globexId)).toBeNull();
+      expect((await g.sources.get("doc2"))!.source_version !== null).toBe(mode === "replace");
+    }
+  });
 }
 
 await forEachStore("sources", suite);

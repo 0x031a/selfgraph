@@ -7058,6 +7058,89 @@ async def cut_decision_deletes():
     return out
 
 
+async def cut_source_restore_case(store, ns, mode, cut):
+    """Run retire or replace_source with a failed write or restore, retry, and read the stored state back.
+
+    @param store (KuzuStore): the store.
+    @param ns (str): a fresh namespace.
+    @param mode (str): "retire" or "replace".
+    @param cut (int | str | None): a write index, "restore" to fail create_edges on the restored edge, or None.
+    @return (tuple[int, dict]): the number of store writes the first attempt made, and the state after retry.
+    """
+    schema = {
+        "entities": [{"name": "Person"}, {"name": "Company"}],
+        "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}],
+    }
+
+    def works_at(company):
+        return {
+            "entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": company}],
+            "relations": [{"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:" + company.lower()}],
+        }
+
+    graph = SelfGraph(store=store, namespace=ns, schema=schema, contradiction="supersede")
+    await graph.initialize()
+    await graph.insert.text("Ann works at Acme.", source_id="doc1", event_time="2020-01-01", facts=works_at("Acme"))
+    await graph.insert.text("Ann works at Globex.", source_id="doc2", event_time="2024-01-01", facts=works_at("Globex"))
+    acme = ids.relation_id("person:ann", "WORKS_AT", "company:acme")
+    globex = ids.relation_id("person:ann", "WORKS_AT", "company:globex")
+
+    def act():
+        if mode == "retire":
+            return graph.sources.retire("doc2")
+        return graph.insert.text(
+            "Ann moved on.", source_id="doc2", replace_source=True, facts={"entities": [], "relations": []}
+        )
+
+    if cut == "restore":
+        original = store.create_edges
+
+        async def flaky(ns_arg, from_label, to_label, rows):
+            if any(row[3].get("id") == acme for row in rows):
+                raise ConnectionError("connection lost")
+            return await original(ns_arg, from_label, to_label, rows)
+
+        store.create_edges = flaky
+        try:
+            await act()
+        except ConnectionError:
+            pass
+        finally:
+            delattr(store, "create_edges")
+        writes = 0
+    else:
+        writes = await cut_run(store, cut, act)
+    await act()
+    doc2 = await graph.sources.get("doc2")
+    return writes, {
+        "current": [r.to_entity for r in (await graph.relations.list()).items],
+        "globex_current": await graph.relations.get(globex) is not None,
+        "doc2_current": doc2 is not None and doc2.source_version is not None,
+    }
+
+
+async def cut_source_restore():
+    """Cut sources.retire and replace_source on restore and at every write, retry, and check the restored fact.
+
+    @return (dict): per mode, the clean state, whether failing create_edges on restore recovered, and any failing cuts.
+    """
+    import tempfile
+
+    store = KuzuStore(os.path.join(tempfile.mkdtemp(prefix="sg-conf-cut-"), "g.kuzu"))
+    out = {}
+    for mode in ("retire", "replace"):
+        writes, whole = await cut_source_restore_case(store, f"{mode}-clean", mode, None)
+        _, restore_state = await cut_source_restore_case(store, f"{mode}-restore", mode, "restore")
+        cuts = [await cut_source_restore_case(store, f"{mode}-{cut}", mode, cut) for cut in range(writes)]
+        out[mode] = {
+            "whole": whole,
+            "restore_ok": restore_state == whole,
+            "failed_cuts": [cut for cut, (_, state) in enumerate(cuts) if state != whole],
+        }
+    await store.close()
+    return out
+
+
 async def provider_capabilities(store):
     class Provider:
         async def generate(self, *, system, user, output):
@@ -7235,6 +7318,9 @@ async def main():
         return
     if cmd == "kuzu_cut_delete":
         json.dump(await cut_decision_deletes(), sys.stdout)
+        return
+    if cmd == "kuzu_cut_source_restore":
+        json.dump(await cut_source_restore(), sys.stdout)
         return
     if cmd == "sqlite_files":
         json.dump(await sqlite_files(sys.argv[2], sys.argv[3]), sys.stdout, ensure_ascii=False)

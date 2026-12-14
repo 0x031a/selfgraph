@@ -1827,8 +1827,8 @@ class SelfGraph:
                 kept = await _ops.held_targets(tx, ns, stale, held) if incomplete and held is not None else set()
                 if kept:
                     await _ops.record_evidence(tx, ns, kept, base_evidence, created_at)
-                retired, notes = (
-                    ([], [])
+                retired, notes, marks = (
+                    ([], [], [])
                     if incomplete and held is None
                     else await _ops.replace_source(
                         tx, ns, source_id, source_version, stale - kept, at, created_at, restates, source_version in had
@@ -1837,6 +1837,8 @@ class SelfGraph:
                 found.extend(notes)
                 if conflicts == "supersede" and caps:
                     relations = await _ops.restore_stated(tx, ns, source_id, retired, relations, caps, created_at)
+                if marks:
+                    await tx.upsert_nodes(ns, L_SOURCE_VERSION, marks)
                 diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
 
             if source_id is not None and source_version is not None:
