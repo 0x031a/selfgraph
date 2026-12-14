@@ -833,6 +833,10 @@ and `sync`, `chunking` on the MCP `insert_text` and `sync_folder` tools) chunk t
   code blocks. A section runs from its heading line to the next heading.
 - **Sizes.** Each section is chunked as `chunk_text` chunks text, so no chunk
   spans two sections. A section with nothing under its heading gets no chunk.
+- **Pipe tables.** When a table spans chunks, each continuation repeats the header
+  and separator in its text. These rows count toward the token budget. Offsets
+  point to the original source span, excluding any repeated prefix. If there is
+  no room for both the header and body text, ordinary chunking applies.
 - **`section`.** Each chunk carries its heading path joined with ` > `, such as
   `Guide > Install`, and `""` before the first heading. The Chunk node stores it.
 - **Retrieval.** A passage with a section starts with one
