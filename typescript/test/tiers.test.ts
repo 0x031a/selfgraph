@@ -192,6 +192,56 @@ function suite(spec: StoreSpec): void {
     });
   });
 
+  it("sets max_tokens per task and inherits the graph value", async () => {
+    const sent: Record<string, unknown> = {};
+    vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as {
+        model: string;
+        max_tokens?: number;
+        response_format: { json_schema: { schema: { properties: Record<string, unknown> } } };
+      };
+      const kind = Object.keys(body.response_format.json_schema.schema.properties)[0]!;
+      sent[kind] = body.max_tokens;
+      const message = { role: "assistant", content: JSON.stringify({ [kind]: [] }) };
+      return Response.json({
+        id: "c1",
+        object: "chat.completion",
+        created: 0,
+        model: body.model,
+        choices: [{ index: 0, message, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      });
+    });
+    const gateway = { provider: "openai", base_url: "https://gateway.example/v1", api_key: "sk-test" };
+    try {
+      const g = open({
+        llm: { ...gateway, model: "gpt-4o-mini", max_tokens: 1000 },
+        llm_tasks: {
+          entities: { max_tokens: 4000 },
+          relations: { model: { ...gateway, model: "gpt-4o" } },
+          contradiction: { enabled: true, max_tokens: 300 },
+        },
+      });
+      await g.insert.text("Ann works at Acme.");
+      expect(sent).toEqual({ entities: 4000, relations: 1000, preferences: 1000, decisions: 1000 });
+      const tiers = (g as unknown as { graph: { tiers: { llm: { max_tokens: number } } } }).graph.tiers;
+      expect(tiers.llm.max_tokens).toBe(300);
+      for (const key of Object.keys(sent)) delete sent[key];
+      await open({ llm: { ...gateway, model: "gpt-4o-mini" } }).insert.text("Ann works at Acme.");
+      expect(new Set(Object.values(sent))).toEqual(new Set([8192]));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const caught = (() => {
+      try {
+        open({ llm: new Judge(), llm_tasks: { entities: { max_tokens: 10 } } });
+      } catch (exc) {
+        return exc as ValidationError;
+      }
+    })();
+    expect([caught?.code, caught?.field]).toEqual(["invalid_setting", "llm_tasks.entities.max_tokens"]);
+  });
+
   it("routes distinct embedding tasks and respects the cap", async () => {
     const seeds = new FakeEmbedder();
     const rerank = new FakeEmbedder();

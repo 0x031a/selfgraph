@@ -32,6 +32,7 @@ import {
   PASSES,
   resolvedPasses,
   taskCap,
+  taskClient,
   taskDefault,
   taskLlm,
   taskModel,
@@ -294,8 +295,18 @@ export class SelfGraph {
     const sharedEmbedder = embedderArg != null && maxTier === "max" ? buildEmbedder(embedderArg) : null;
     const embedder = taskModel(tasks.seeds, maxTier, buildEmbedder, sharedEmbedder);
     const rerankEmbedder = taskModel(tasks.rerank, maxTier, buildEmbedder, sharedEmbedder);
-    const judgeLlm = taskModel(tasks.contradiction, maxTier, (model) => taskLlm(model, options.llm), llm);
-    const resolverLlm = taskModel(tasks.resolution, maxTier, (model) => taskLlm(model, options.llm), llm);
+    const judgeLlm = taskClient(
+      tasks,
+      "contradiction",
+      taskModel(tasks.contradiction, maxTier, (model) => taskLlm(model, options.llm), llm),
+      llm,
+    );
+    const resolverLlm = taskClient(
+      tasks,
+      "resolution",
+      taskModel(tasks.resolution, maxTier, (model) => taskLlm(model, options.llm), llm),
+      llm,
+    );
     const reranker = options.reranker ?? null;
     if (reranker !== null && typeof (reranker as { score?: unknown }).score !== "function") {
       throw new ValidationError(`reranker must have a score method, got ${typeName(reranker)}`);

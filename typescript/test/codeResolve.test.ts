@@ -1,5 +1,5 @@
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -696,6 +696,33 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
     expect(reached).toEqual(["function:m.py:use"]);
     const callers = (await g.code.impact("function:m.py:f")).reached.map((r) => r.entity.id);
     expect(callers.sort()).toEqual(["function:b.py:far", "function:m.py:call"]);
+  });
+
+  it("indexes star import cycles and a field set from its own method", async () => {
+    const cycles = tempDir("sg-code-cycles-");
+    const files = {
+      "app.py": "from pkg import helper\n\n\ndef run():\n    return helper()\n",
+      "client.py":
+        "class Client:\n    def __init__(self):\n        self.token = self.token()\n\n" +
+        "    def login(self):\n        return self.token()\n",
+      "pkg/__init__.py": "from .api import *\nfrom .util import *\n",
+      "pkg/api.py": "from . import helper, util\n\n\ndef get():\n    return helper(), util.helper()\n",
+      "pkg/util.py": "def helper():\n    return 1\n",
+      "a.ts": 'export * from "./b";\nexport function one() {}\n',
+      "b.ts": 'export * from "./a";\nexport function two() {}\n',
+      "c.ts": 'import { missing, one } from "./b";\nexport function use() {\n  missing();\n  one();\n}\n',
+    };
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(cycles, name)), { recursive: true });
+      writeFileSync(join(cycles, name), text);
+    }
+    const g = open();
+    await g.code.index(cycles);
+    expect((await resolved(g)).filter((edge) => edge.startsWith("CALLS")).sort()).toEqual([
+      "CALLS function:app.py:run function:pkg/util.py:helper import",
+      "CALLS function:c.ts:use function:a.ts:one import",
+      "CALLS function:pkg/api.py:get function:pkg/util.py:helper import",
+    ]);
   });
 
   it("keeps a call on a variable whose bindings disagree as a call site", async () => {

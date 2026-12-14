@@ -19,6 +19,7 @@ Property keys and values follow the [property value rules](inserting.md#property
 and `delete` do for many records in one write, reading and writing in batches:
 
 ```python
+r, other = (await graph.relations.list(from_entity="person:jane")).items[:2]
 await graph.entities.update_many([{"id": "company:acme", "name": "Acme Inc"}, {"id": "person:jane", "aliases": ["JD"]}])
 await graph.relations.update_many([{"id": r.id, "set_properties": {"title": "Chair"}}])
 await graph.relations.delete_many([r.id, other.id])   # one DeleteResult for the batch
@@ -548,3 +549,4 @@ spelling, such as `type="KNOWS"` and `type="knows"` or `person:ann` and
 
 List filters are validated like writes: `decisions.list(status="zzz")` and
 `preferences.list(stance="zzz")` raise `ValidationError`.
+An empty `relations.list(type="")` raises the same `ValidationError` as a blank type, so it never lists every relation. `type=None` means no filter.

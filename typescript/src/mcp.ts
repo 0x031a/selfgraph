@@ -1355,7 +1355,7 @@ export const TOOLS: Tool[] = [
     description:
       "Check an answer's [n] citations against every numbered retrieve of this session, without an LLM. Returns ok, " +
       "unknown (cited numbers no retrieve returned), uncited (sentences with no [n]), and unsupported (cited sentences " +
-      "with numbers or capitalized names none of their cited records hold, with the missing terms).",
+      "with words none of their cited records hold, with the missing terms).",
     input: { answer: str },
     run: async (_g, a) => {
       const held = heldEvidence();

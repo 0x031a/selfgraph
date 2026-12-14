@@ -93,6 +93,35 @@ it("does not make a home folder that is a git repo every folder's project", () =
 });
 
 describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
+  it("reads through the endpoint indexes, not the whole namespace", async () => {
+    const store = new SQLiteStore(":memory:");
+    const g = new SelfGraph(store, { namespace: "sq" });
+    await g.initialize();
+    await g.insert.facts({
+      entities: [
+        { name: "A", type: "T", id: "t:a" },
+        { name: "B", type: "T", id: "t:b" },
+      ],
+      relations: [{ id: "relation:ab", from_entity: "t:a", type: "KNOWS", to_entity: "t:b" }],
+    });
+    const seen = await recorded(store, async () => {
+      for (const filters of [{ from_id: "t:a" }, { to_id: "t:b" }, { from_in: ["t:a"] }, { to_in: ["t:b"] }]) {
+        expect((await store.matchEdges("sq", { from_label: "Entity", ...filters })).length).toBeGreaterThan(0);
+      }
+    });
+    const reads = seen.filter(([sql]) => sql.includes("FROM edges r JOIN nodes a"));
+    expect(reads).toHaveLength(4);
+    for (const [sql, params] of reads) {
+      const plan = (store as unknown as RawSqlite).db
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(...params)
+        .map((row) => row.detail)
+        .join(" ");
+      expect([sql, plan]).toEqual([sql, expect.stringMatching(/INDEX edges_(from|to) /)]);
+    }
+    await g.close();
+  });
+
   it("is a store name with a per-project default file", async () => {
     const app = join(dir, "app");
     mkdirSync(join(app, ".git"), { recursive: true });
