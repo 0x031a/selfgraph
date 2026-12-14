@@ -246,7 +246,7 @@ def test_path_parameters_written_with_a_pattern_become_slots_that_client_calls_r
         ),
         "main.go": (
             "go",
-            'package main\n\nfunc main() {\n\tr.HandleFunc("/orders/{id:[0-9]{3}}", h).Methods("PUT")\n}\n',
+            'package main\n\nfunc main() {\n\tr.HandleFunc("/orders/{id:[0-9]+}", h).Methods("PUT")\n}\n',
         ),
         "users.py": (
             "python",

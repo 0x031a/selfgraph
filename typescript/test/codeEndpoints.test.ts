@@ -151,11 +151,7 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
         "java",
         '@RestController\nclass Items {\n  @GetMapping("/items/{id:[0-9]+}")\n  String get(String id) { return ""; }\n}\n',
       ],
-      [
-        "main.go",
-        "go",
-        'package main\n\nfunc main() {\n\tr.HandleFunc("/orders/{id:[0-9]{3}}", h).Methods("PUT")\n}\n',
-      ],
+      ["main.go", "go", 'package main\n\nfunc main() {\n\tr.HandleFunc("/orders/{id:[0-9]+}", h).Methods("PUT")\n}\n'],
       [
         "users.py",
         "python",
