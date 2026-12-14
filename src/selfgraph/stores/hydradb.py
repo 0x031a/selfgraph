@@ -875,6 +875,10 @@ class HydraDBStore(AutoCommitStore):
         limit: int = 1000,
         id_gt: str | None = None,
     ) -> list[dict]:
+        if any_of:
+            any_of = {key: list(values) for key, values in any_of.items()}
+            if any(not values for values in any_of.values()):
+                return []
         if order_by == "id" and not equals and not any_of:
             key = _sort_key(ns, label)
             params: dict[str, Any] = {"skip": skip, "limit": limit}
@@ -1163,6 +1167,8 @@ class HydraDBStore(AutoCommitStore):
         @param sources (list[str]): the source node ids of every version of those edges.
         @return (int): the number deleted.
         """
+        if not ids or not sources:
+            return 0
         res = await self._run(
             f"MATCH (a)-[r:{_EDGE}]->() WHERE a.id IN $sources AND {_same('r', 'ns', 'ns')} "
             "AND NOT (NOT r.sid IN $sids) DELETE r RETURN count(r) AS n",
@@ -1188,6 +1194,8 @@ class HydraDBStore(AutoCommitStore):
         limit: int = 1000,
         id_gt: str | None = None,
     ) -> list[dict]:
+        if (from_in is not None and not from_in) or (to_in is not None and not to_in):
+            return []
         params: dict[str, Any] = {"ns": ns, "skip": skip, "limit": limit}
         apat = f"a:{from_label}"
         bpat = f"b:{to_label}" if to_label else "b"
