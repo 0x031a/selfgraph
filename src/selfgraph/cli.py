@@ -2649,8 +2649,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 run_stdio(settings, **schedule)
             return 0
-        given = {
-            key: {True: "1", False: "0"}.get(v, v) for key, v in flags.items() if v is not None and key not in ignored
+        given: dict[str, str] = {
+            key: ("1" if v else "0") if isinstance(v, bool) else v
+            for key, v in flags.items()
+            if v is not None and key not in ignored
         }
         if args.command in ("llm", "install"):
             with _diagnostics(args):

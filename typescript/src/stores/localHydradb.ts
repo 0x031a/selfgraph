@@ -242,7 +242,6 @@ async function launch(folder: string, port: number, log: string): Promise<boolea
   const node = which("graph-node");
   const docker = which("docker");
   if (node === null && docker === null) return false;
-  // stdout carries the MCP stdio protocol, so notes go to stderr only.
   process.stderr.write(
     `selfgraph: starting this project's HydraDB node with ${node !== null ? "graph-node" : "docker"} at bolt://${address}\n`,
   );

@@ -56,7 +56,8 @@ def test_no_store_opens_this_projects_local_hydradb_node(project):
     assert store_kind(GraphSettings()) == "hydradb" and folder.endswith(".hydradb")
     store = runtime._build_store(check_settings(GraphSettings(store="hydradb")))
     assert store.start is True
-    assert runtime._build_store(check_settings(GraphSettings(store="hydradb", start_local="0"))).start is False
+    off = runtime._build_store(check_settings(GraphSettings(store="hydradb", start_local="0")))
+    assert isinstance(off, LocalHydraDBStore) and off.start is False
     assert isinstance(store, LocalHydraDBStore) and store.folder == folder
     assert 21000 <= store.port < 30000 and store.port == node_port(folder)
     assert [node_port(f"/home/u/.selfgraph/projects/{name}-0123456789ab.hydradb") for name in ("app", "ünï")] == [

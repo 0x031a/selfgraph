@@ -194,6 +194,8 @@ def test_install_without_docker_or_graph_node_writes_the_sqlite_store_and_says_w
     project, _ = dirs
     monkeypatch.setattr(_install, "_can_start_node", CAN_START_NODE)
     monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    node = Path(default_store_path("hydradb"))
+    (node / "store").mkdir(parents=True)
     code, _, err = install(capsys, "claude")
     assert code == 0 and err == [f"note: {_install.NO_NODE_LAUNCHER}"]
     assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
@@ -207,6 +209,13 @@ def test_install_without_docker_or_graph_node_writes_the_sqlite_store_and_says_w
         code, _, err = install(capsys, "claude", *argv)
         assert code == 0 and err == []
         assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == env
+    (project / ".mcp.json").unlink()
+    (node / "migrated").write_text("")
+    Path(default_store_path("sqlite")).write_text("")
+    assert install(capsys, "claude")[2] == []
+    assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
+        "SELFGRAPH_START_LOCAL": "1"
+    }
     monkeypatch.setattr(_install.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "docker" else None)
     (project / ".mcp.json").unlink()
     assert install(capsys, "claude")[2] == []

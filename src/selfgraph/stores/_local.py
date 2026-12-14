@@ -169,7 +169,6 @@ def _launch(folder: str, port: int, log: str) -> bool:
     node, docker = shutil.which("graph-node"), shutil.which("docker")
     if node is None and docker is None:
         return False
-    # stdout carries the MCP stdio protocol, so notes go to stderr only.
     print(
         f"selfgraph: starting this project's HydraDB node with {'graph-node' if node else 'docker'} at bolt://{address}",
         file=sys.stderr,

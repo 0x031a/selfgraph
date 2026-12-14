@@ -30,6 +30,7 @@ import { llmPackages } from "./llm/index.js";
 import {
   buildLlm,
   DEFAULT_SETTINGS,
+  defaultStorePath,
   FILE_STORES,
   type GraphSettings,
   legacyFile,
@@ -1854,10 +1855,25 @@ function entryStore(env: Record<string, string>, args: string[] = []): string {
 }
 
 /**
+ * Whether the project's local node folder holds a graph: the migrated marker, or anything in its store folder.
+ *
+ * @return (boolean): true when the project already uses the node.
+ */
+function nodeHoldsData(): boolean {
+  const node = defaultStorePath("hydradb");
+  if (existsSync(join(node, "migrated"))) return true;
+  try {
+    return readdirSync(join(node, "store")).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Merge an entry again when its store moved, clearing the old connection env, or when it opens this project's local
- * HydraDB node and leaves start_local unset, adding SELFGRAPH_START_LOCAL=1. When the entry names no store, no older
- * graph file holds the project's graph, and neither graph-node nor docker is on PATH, it adds SELFGRAPH_STORE=sqlite
- * instead.
+ * HydraDB node and leaves start_local unset, adding SELFGRAPH_START_LOCAL=1. When the entry names no store, the
+ * project's local node holds no data and no older graph file holds its graph, and neither graph-node nor docker is on
+ * PATH, it adds SELFGRAPH_STORE=sqlite instead.
  *
  * @param entry (ServerEntry): the entry install writes; its env gains the settings added.
  * @param old (string | null): the config as it was read.
@@ -1886,7 +1902,8 @@ function settledEntry(
   }
   const env = entryConnection(entryEnv(text, key), entryArgs(text, key));
   if (!fresh || store(text) !== "hydradb" || env.SELFGRAPH_URI || env.SELFGRAPH_START_LOCAL !== undefined) return text;
-  if (!env.SELFGRAPH_STORE && legacyFile(DEFAULT_SETTINGS) === null && !canStartNode()) {
+  const unused = !nodeHoldsData() && legacyFile(DEFAULT_SETTINGS) === null;
+  if (!env.SELFGRAPH_STORE && unused && !canStartNode()) {
     entry.env = { ...entry.env, SELFGRAPH_STORE: "sqlite" };
     printed.add(NO_NODE_LAUNCHER);
   } else entry.env = { ...entry.env, SELFGRAPH_START_LOCAL: "1" };

@@ -522,8 +522,10 @@ function givenSettings(
   settings = connectSettings(cmd),
 ): Record<string, string> {
   const given: Record<string, unknown> = cmd.optsWithGlobals();
-  const value = (key: string) =>
-    (({ true: "1", false: "0" }) as Record<string, string>)[String(given[flag(key)])] ?? given[flag(key)];
+  const value = (key: string) => {
+    const raw = given[flag(key)];
+    return typeof raw === "boolean" ? (raw ? "1" : "0") : raw;
+  };
   const keys = SETTING_KEYS.filter(
     (key) => typeof value(key) === "string" && settings[key as keyof GraphSettings] !== null,
   );

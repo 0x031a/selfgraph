@@ -59,6 +59,11 @@ const TOML = toml(SERVER_ARGS);
 const entry = { command: SERVER_COMMAND, args: SERVER_ARGS };
 const kuzuEntry = { command: SERVER_COMMAND, args: KUZU_ARGS };
 const startLocal = { SELFGRAPH_START_LOCAL: "1" };
+const dockerBin = tempDir("sg-install-bin-");
+const dockerStub = join(dockerBin, process.platform === "win32" ? "docker.exe" : "docker");
+writeFileSync(dockerStub, "");
+chmodSync(dockerStub, 0o755);
+process.env.PATH = `${dockerBin}${delimiter}${process.env.PATH}`;
 
 /**
  * List every file and folder under a folder, relative to it, with forward slashes.
@@ -493,9 +498,6 @@ it("reports a missing final newline and preserves capability arguments in a tabl
 
 const CODEX = 'model = "o3"\n\n[mcp_servers.other]\ncommand = "other"\nargs = []\n';
 const base = tempDir("sg-install-");
-const dockerBin = mkdtempSync(join(base, "bin-"));
-writeFileSync(join(dockerBin, process.platform === "win32" ? "docker.exe" : "docker"), "");
-chmodSync(join(dockerBin, process.platform === "win32" ? "docker.exe" : "docker"), 0o755);
 const NO_SETTINGS = Object.fromEntries(SETTING_KEYS.map((key) => [`SELFGRAPH_${key.toUpperCase()}`, undefined]));
 
 /**
@@ -519,14 +521,10 @@ function dirs(): { project: string; home: string } {
  * @param args (string[]): the arguments after install.
  * @return ({ code: number; out: string[]; err: string[] }): the exit code, stdout lines, and stderr lines.
  */
-function install(
-  where: { project: string; home: string },
-  args: string[],
-  path = `${dockerBin}${delimiter}${process.env.PATH}`,
-) {
+function install(where: { project: string; home: string }, args: string[]) {
   const res = runCli(["install", ...args], {
     cwd: where.project,
-    env: { ...NO_SETTINGS, HOME: where.home, USERPROFILE: where.home, PATH: path },
+    env: { ...NO_SETTINGS, HOME: where.home, USERPROFILE: where.home },
   });
   return { code: res.code, out: String(res.out).split("\n").filter(Boolean), err: res.err.split("\n") };
 }
@@ -932,18 +930,29 @@ describe("selfgraph install", () => {
     const env = () =>
       (json(join(where.project, ".mcp.json")) as { mcpServers: { selfgraph: { env: unknown } } }).mcpServers.selfgraph
         .env;
-    const res = install(where, ["claude"], empty);
-    expect([res.code, res.err.filter(Boolean)]).toEqual([0, [`note: ${NO_NODE_LAUNCHER}`]]);
+    const home = { HOME: where.home, USERPROFILE: where.home, PATH: empty };
+    runCli(["--no-start-local", "readiness"], { cwd: where.project, env: { ...NO_SETTINGS, ...home } });
+    const projects = join(where.home, ".selfgraph/projects");
+    const node = join(projects, readdirSync(projects).find((name) => name.endsWith(".hydradb"))!);
+    const bare = (args: string[]) => {
+      const res = runCli(["install", ...args], { cwd: where.project, env: { ...NO_SETTINGS, ...home } });
+      return { code: res.code, err: res.err.split("\n").filter(Boolean) };
+    };
+    const res = bare(["claude"]);
+    expect([res.code, res.err]).toEqual([0, [`note: ${NO_NODE_LAUNCHER}`]]);
     expect(env()).toEqual({ SELFGRAPH_STORE: "sqlite" });
     for (const [args, want] of [
       [["--store", "hydradb"], { SELFGRAPH_STORE: "hydradb", ...startLocal }],
-      [["--store", "sqlite"], { SELFGRAPH_STORE: "sqlite" }],
       [["--store", "hydradb", "--no-start-local"], { SELFGRAPH_STORE: "hydradb", SELFGRAPH_START_LOCAL: "0" }],
+      [["--store", "sqlite", "--namespace", "true"], { SELFGRAPH_STORE: "sqlite", SELFGRAPH_NAMESPACE: "true" }],
     ] as const) {
-      const again = install(where, ["claude", ...args], empty);
-      expect([again.code, again.err.filter(Boolean)]).toEqual([0, []]);
+      expect(bare(["claude", ...args])).toEqual({ code: 0, err: [] });
       expect(env()).toEqual(want);
     }
+    unlinkSync(join(where.project, ".mcp.json"));
+    writeFileSync(join(node, "migrated"), "");
+    expect(bare(["claude"])).toEqual({ code: 0, err: [] });
+    expect(env()).toEqual(startLocal);
   });
 
   it("writes --start-local into the entry as SELFGRAPH_START_LOCAL=1", () => {

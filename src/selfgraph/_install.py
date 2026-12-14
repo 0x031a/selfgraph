@@ -22,6 +22,7 @@ from .runtime import (
     _FILE_STORES,
     SETTING_KEYS,
     GraphSettings,
+    _default_store_path,
     _legacy_file,
     _switch,
     _tool_profile,
@@ -333,12 +334,26 @@ def _sqlite_instead_of_node(text: str, key: str | None) -> bool:
 
     @param text (str): the config text.
     @param key (str | None): the object that holds the servers, or None for a TOML file.
-    @return (bool): True when the entry names no store, no older graph file holds the project's graph, and neither
-        graph-node nor docker is on PATH.
+    @return (bool): True when the entry names no store, the project's local node holds no data and no older graph file
+        holds its graph, and neither graph-node nor docker is on PATH.
     """
-    if entry_settings(text, key).get("store") or _legacy_file(GraphSettings()) is not None:
+    if entry_settings(text, key).get("store") or _node_holds_data() or _legacy_file(GraphSettings()) is not None:
         return False
     return not _can_start_node()
+
+
+def _node_holds_data() -> bool:
+    """Whether the project's local node folder holds a graph: the migrated marker, or anything in its store folder.
+
+    @return (bool): True when the project already uses the node.
+    """
+    node = _default_store_path("hydradb")
+    if os.path.exists(os.path.join(node, "migrated")):
+        return True
+    try:
+        return bool(os.listdir(os.path.join(node, "store")))
+    except OSError:
+        return False
 
 
 def _can_start_node() -> bool:
