@@ -69,6 +69,15 @@ def test_a_repeated_default_read_reads_no_scheduled_versions_however_many_facts_
         assert (listed, read) == (["company:acme"], [])
 
 
+def test_editing_a_record_a_default_read_returned_does_not_change_the_next_read():
+    g = scheduled()
+    first = run(g.relations.list(from_entity="person:ann")).items[0]
+    first.properties["note"] = "edited"
+    first.to_entity = "company:edited"
+    again = run(g.relations.list(from_entity="person:ann")).items[0]
+    assert (again.to_entity, again.properties.get("note")) == ("company:acme", None)
+
+
 def stances():
     g = fresh_graph("schedfact")
     run(g.entities.create("Ann", "Person"))

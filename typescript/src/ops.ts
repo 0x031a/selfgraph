@@ -5436,7 +5436,13 @@ export async function readAtHeld(
   return {
     valid: at,
     known: null,
-    scheduled: new Map([...found].map(([id, group]) => [id, versionAsOf(group, valid)])),
+    // Copies, so a caller editing a returned record cannot change the versions the graph keeps for later reads.
+    scheduled: new Map(
+      [...found].map(([id, group]) => {
+        const v = versionAsOf(group, valid);
+        return [id, v === null ? null : structuredClone(v)];
+      }),
+    ),
   };
 }
 

@@ -4951,7 +4951,9 @@ async def read_at(runner: Any, ns: str, as_of: AsOf | None = None, held: dict | 
     if found is None:
         return None
     valid = AsOf(at)
-    return AsOf(at, scheduled={oid: version_as_of(group, valid) for oid, group in found.items()})
+    picked = {oid: version_as_of(group, valid) for oid, group in found.items()}
+    # Copies, so a caller editing a returned record cannot change the versions the graph keeps for later reads.
+    return AsOf(at, scheduled={oid: v if v is None else v.model_copy(deep=True) for oid, v in picked.items()})
 
 
 def pending(version: Relation | Preference, at: datetime) -> bool:

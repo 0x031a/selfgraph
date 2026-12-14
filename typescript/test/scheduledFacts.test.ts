@@ -70,6 +70,16 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it("does not let an edit to a record a default read returned change the next read", async () => {
+    const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+    await scheduled(g, ahead());
+    const first = (await g.relations.list({ from_entity: "person:ann" })).items[0]!;
+    first.properties.note = "edited";
+    first.to_entity = "company:edited";
+    const again = (await g.relations.list({ from_entity: "person:ann" })).items[0]!;
+    expect([again.to_entity, again.properties.note]).toEqual(["company:acme", undefined]);
+  });
+
   it("exports the stored timeline, so an insert schedules it again", async () => {
     const at = ahead();
     const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
