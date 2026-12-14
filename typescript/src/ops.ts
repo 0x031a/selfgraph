@@ -5415,6 +5415,7 @@ async function scheduledHeld(
  *
  * A default read while a recorded day is ahead reads the current versions and swaps in, for each recorded relation and
  * preference, its version valid now (see withScheduled), so it answers as asOf now does.
+ * The versions it returns are copies, so a caller editing a returned record cannot change the kept schedule.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -5436,7 +5437,6 @@ export async function readAtHeld(
   return {
     valid: at,
     known: null,
-    // Copies, so a caller editing a returned record cannot change the versions the graph keeps for later reads.
     scheduled: new Map(
       [...found].map(([id, group]) => {
         const v = versionAsOf(group, valid);

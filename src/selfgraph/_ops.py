@@ -4937,6 +4937,7 @@ async def read_at(runner: Any, ns: str, as_of: AsOf | None = None, held: dict | 
 
     A default read while a recorded day is ahead reads the current versions and swaps in, for each recorded relation
     and preference, its version valid now (see with_scheduled), so it answers as as_of now does.
+    The versions it returns are copies, so a caller editing a returned record cannot change the kept schedule.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -4952,7 +4953,6 @@ async def read_at(runner: Any, ns: str, as_of: AsOf | None = None, held: dict | 
         return None
     valid = AsOf(at)
     picked = {oid: version_as_of(group, valid) for oid, group in found.items()}
-    # Copies, so a caller editing a returned record cannot change the versions the graph keeps for later reads.
     return AsOf(at, scheduled={oid: v if v is None else v.model_copy(deep=True) for oid, v in picked.items()})
 
 
