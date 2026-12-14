@@ -984,8 +984,11 @@ function mapped(text: Text, caps: Map<string, Node>, name: string): (string | nu
   const mapping = caps.get("route.mapping");
   for (const child of mapping !== undefined ? namedChildren(mapping) : []) {
     if (isComment(child)) continue;
-    if (child.type !== "element_value_pair") return [null];
-    if (["value", "path"].includes(text.node(child.childForFieldName("key")!))) return [null];
+    if (child.type === "element_value_pair") {
+      if (["value", "path"].includes(text.node(child.childForFieldName("key")!))) return [null];
+      continue;
+    }
+    return mapped(text, new Map([["route.path", child]]), "route.path");
   }
   return [""];
 }

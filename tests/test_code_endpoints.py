@@ -282,4 +282,7 @@ def test_spring_mappings_with_no_path_or_a_list_of_paths_give_their_routes():
         ("DELETE", "/v2/orders"),
         ("GET", "/shop"),
         ("GET", "/store"),
+        ("GET", "/cm/a"),
+        ("GET", "/cm/b"),
+        ("POST", "/cm/c"),
     ]

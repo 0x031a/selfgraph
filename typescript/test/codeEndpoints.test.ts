@@ -172,6 +172,9 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
       ["DELETE", "/v2/orders"],
       ["GET", "/shop"],
       ["GET", "/store"],
+      ["GET", "/cm/a"],
+      ["GET", "/cm/b"],
+      ["POST", "/cm/c"],
     ]);
   });
 

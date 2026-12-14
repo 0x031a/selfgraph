@@ -57,3 +57,13 @@ class Shop {
   @GetMapping(produces = "text/html")
   String page() { return ""; }
 }
+
+@RestController
+@RequestMapping("/cm")
+class Commented {
+  @GetMapping(/* paths */ {"/a", "/b"})
+  String a() { return ""; }
+
+  @PostMapping(/* one */ "/c")
+  String c() { return ""; }
+}

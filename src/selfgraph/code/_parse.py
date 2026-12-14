@@ -713,8 +713,11 @@ def _mapped(text: _Text, caps: dict[str, Any], name: str) -> list[str | None]:
     for child in caps["route.mapping"].named_children if "route.mapping" in caps else []:
         if child.type in comments:
             continue
-        if child.type != "element_value_pair" or text.node(child.child_by_field_name("key")) in ("value", "path"):
-            return [None]
+        if child.type == "element_value_pair":
+            if text.node(child.child_by_field_name("key")) in ("value", "path"):
+                return [None]
+            continue
+        return _mapped(text, {"route.path": child}, "route.path")
     return [""]
 
 
