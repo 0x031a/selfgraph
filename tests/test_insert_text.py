@@ -1236,3 +1236,13 @@ def test_issue_1296_same_text_with_a_new_event_time_or_metadata_is_extracted_aga
     assert seen[-1] == {"a": 3} and not tagged.warnings
     assert [r.properties for r in run(g.relations.list(type="WORKS_AT")).items if r.is_current] == [{"a": 3, "b": [2]}]
     assert run(g.insert.text(text, source_id="doc1")).relations and len(seen) == 4
+
+
+def test_text_without_source_id_is_kept_as_a_source_under_its_digest():
+    g = fresh_graph("textsource")
+    text = "Priya Shah leads the payments team at Acme."
+    first = run(g.insert.text(text))
+    assert first.source_id == f"text:{_ids.content_hash(text.encode('utf-8'))}"
+    assert run(g.retrieve("who leads payments")).context.splitlines()[0] == f"SOURCE | {text}"
+    again = run(g.insert.text(text))
+    assert (again.source_id, again.source_version, again.status) == (first.source_id, first.source_version, "unchanged")
