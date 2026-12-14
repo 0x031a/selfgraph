@@ -40,7 +40,7 @@ const NAME = /^[$@]?[A-Za-z_][A-Za-z0-9_$]*$/;
 const PATH = /^[$@]?[A-Za-z_][A-Za-z0-9_$]*(?:(?:\.|->|::|\?\.)[A-Za-z_$#][A-Za-z0-9_$]*)*$/;
 const BASES = ["reference.class", "reference.implementation", "reference.interface"];
 const HTTP = DATA.http;
-const PARAM = /^(?::(\w+)|<(?:\w+:)?(\w+)>)$/;
+const PARAM = /^(?::(\w+)|<(?:\w+:)?(\w+)>|\{(\w+):[^/]+\})$/;
 const VERB_PATH = /^([A-Z]+) +(\/.*)$/s;
 const ORIGIN = /^(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/[^/?#]*/;
 const UNTIL_QUERY = /^[^?#]*/;
@@ -880,7 +880,7 @@ function methods(raw: string): string[] | null {
 }
 
 /**
- * Write a route path's parameters as "{name}": ":name" and "<name>" or "<converter:name>" segments.
+ * Write a route path's parameters, ":name", "<name>", "<converter:name>", and "{name:pattern}", as "{name}".
  *
  * @param path (string): the route path.
  * @return (string): the path template.
@@ -890,7 +890,7 @@ function template(path: string): string {
     .split("/")
     .map((seg) => {
       const found = PARAM.exec(seg);
-      return found ? `{${found[1] ?? found[2]}}` : seg;
+      return found ? `{${found[1] ?? found[2] ?? found[3]}}` : seg;
     })
     .join("/");
 }
