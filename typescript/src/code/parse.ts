@@ -978,6 +978,23 @@ function mountPrefixes(args: Node[], text: Text): (string | null)[] {
 }
 
 /**
+ * Record what a use call mounts: its last argument, when that is a name, on the receiver at each prefix it reads.
+ *
+ * @param uses (Map<string, [string, string | null][]>): what each Express router is mounted on, and at which prefix.
+ * @param receiver (string): the app or router the use call is on.
+ * @param use (Node): the call's arguments.
+ * @param text (Text): the file text.
+ */
+function addUse(uses: Map<string, [string, string | null][]>, receiver: string, use: Node, text: Text): void {
+  const args = namedChildren(use).filter((c) => c.type !== "comment");
+  const last = args[args.length - 1];
+  if (last === undefined || last.type !== "identifier") return;
+  const list = uses.get(text.node(last)) ?? [];
+  for (const prefix of mountPrefixes(args, text)) list.push([receiver, prefix]);
+  uses.set(text.node(last), list);
+}
+
+/**
  * Join the prefix a router is mounted at to a route path, as Express serves them.
  *
  * @param base (string): the mount prefix, "" for a router mounted at the root.
@@ -1239,14 +1256,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     }
     const use = one("mount.args");
     if (use !== null) {
-      const args = namedChildren(use).filter((c) => c.type !== "comment");
-      const last = args[args.length - 1];
-      if (last !== undefined && last.type === "identifier") {
-        const parent = text.node(one("mount.receiver")!);
-        const list = uses.get(text.node(last)) ?? [];
-        for (const prefix of mountPrefixes(args, text)) list.push([parent, prefix]);
-        uses.set(text.node(last), list);
-      }
+      addUse(uses, text.node(one("mount.receiver")!), use, text);
       continue;
     }
     const anchor = one("route.owner") ?? one("route.verb");

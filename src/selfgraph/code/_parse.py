@@ -804,6 +804,20 @@ def _mount_prefixes(args: list[Any], text: _Text) -> list[str | None]:
     return [_literal(text.node(c)) if c.type in ("string", "template_string") else None for c in items] or [None]
 
 
+def _add_use(uses: dict[str, list[tuple[str, str | None]]], receiver: str, use: Any, text: _Text) -> None:
+    """Record what a use call mounts: its last argument, when that is a name, on the receiver at each prefix it reads.
+
+    @param uses (dict[str, list[tuple[str, str | None]]]): what each Express router is mounted on, and at which prefix.
+    @param receiver (str): the app or router the use call is on.
+    @param use (Any): the call's arguments.
+    @param text (_Text): the file text.
+    """
+    args = [c for c in use.named_children if c.type != "comment"]
+    if args and args[-1].type == "identifier":
+        for prefix in _mount_prefixes(args, text):
+            uses.setdefault(text.node(args[-1]), []).append((receiver, prefix))
+
+
 def _prefixed(base: str, path: str) -> str:
     """Join the prefix a router is mounted at to a route path, as Express serves them.
 
@@ -1054,11 +1068,7 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
             continue
         use = one("mount.args")
         if use is not None:
-            args = [c for c in use.named_children if c.type != "comment"]
-            if args and args[-1].type == "identifier":
-                parent = text.node(one("mount.receiver"))
-                for prefix in _mount_prefixes(args, text):
-                    uses.setdefault(text.node(args[-1]), []).append((parent, prefix))
+            _add_use(uses, text.node(one("mount.receiver")), use, text)
             continue
         anchor = one("route.owner") or one("route.verb")
         if anchor is not None:
