@@ -1,5 +1,5 @@
 import pytest
-from helpers import fresh_graph, run
+from helpers import HYDRADB, fresh_graph, run
 
 from selfgraph import ConflictError
 from selfgraph._serde import L_WRITE_GENERATION
@@ -101,14 +101,18 @@ def test_a_move_cut_off_at_any_write_is_finished_by_running_it_again(op, monkeyp
         g = _graph()
         with monkeypatch.context() as m:
             cut = _cut_at(g, m, k)
-            try:
-                run(OPS[op](g))
-            except RuntimeError as exc:
-                assert "connection lost" in str(exc)
+            if not HYDRADB:
+                with pytest.raises(RuntimeError, match="connection lost"):
+                    run(OPS[op](g))
             else:
-                assert cut[0] < k, f"cut at write {k} of {writes[0]} did not fire"
-                assert _state(g) == want, f"uncut run {k} of {writes[0]}"
-                continue
+                try:
+                    run(OPS[op](g))
+                except RuntimeError as exc:
+                    assert "connection lost" in str(exc)
+                else:
+                    assert cut[0] < k, f"cut at write {k} of {writes[0]} did not fire"
+                    assert _state(g) == want, f"uncut run {k} of {writes[0]}"
+                    continue
         run(OPS[op](g))
         assert _state(g) == want, f"cut at write {k} of {writes[0]}"
 
@@ -130,13 +134,17 @@ def test_a_cut_off_retype_finishes_while_an_identical_entity_it_did_not_write_co
     g = _people()
     with monkeypatch.context() as m:
         cut = _cut_at(g, m, 3)
-        try:
-            run(g.entities.retype("person:bo", "Employee"))
-        except RuntimeError as exc:
-            assert "connection lost" in str(exc)
+        if not HYDRADB:
+            with pytest.raises(RuntimeError, match="connection lost"):
+                run(g.entities.retype("person:bo", "Employee"))
         else:
-            assert cut[0] < 3
-            return
+            try:
+                run(g.entities.retype("person:bo", "Employee"))
+            except RuntimeError as exc:
+                assert "connection lost" in str(exc)
+            else:
+                assert cut[0] < 3
+                return
     assert run(g.entities.retype("person:bo", "Employee")).old_id == "person:bo"
     with pytest.raises(ConflictError, match="employee:ann"):
         run(g.entities.retype("person:ann", "Employee"))

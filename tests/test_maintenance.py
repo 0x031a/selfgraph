@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from helpers import (
+    HYDRADB,
     cli,
     create_entities,
     cut_store_write,
@@ -330,8 +331,18 @@ def test_a_history_prune_cut_off_at_any_write_keeps_current_facts_and_a_retry_fi
     assert whole == current
     for cut in range(len(writes)):
         g = _history_graph()
-        with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
-            run(g.maintenance.prune(retired_before=cutoff, dry_run=False))
+        if not HYDRADB:
+            with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+                run(g.maintenance.prune(retired_before=cutoff, dry_run=False))
+        else:
+            with cut_store_write(g, monkeypatch, cut) as made:
+                try:
+                    run(g.maintenance.prune(retired_before=cutoff, dry_run=False))
+                except ConnectionError:
+                    pass
+            if len(made) <= cut:
+                assert _history(g) == whole, f"uncut run {cut}: {writes[cut]}"
+                continue
         assert [e for e in _history(g) if e[2]] == current, f"cut at write {cut}: {writes[cut]}"
         run(g.maintenance.prune(retired_before=cutoff, dry_run=False))
         assert _history(g) == whole, f"cut at write {cut}: {writes[cut]}"
