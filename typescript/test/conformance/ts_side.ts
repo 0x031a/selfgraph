@@ -2056,6 +2056,7 @@ const CODE_PARSE_FILES: [string, string][] = [
     "web/api.js",
     'app.get("/a/:id", show);\nfetch("//h.io/a/1?x#y", { method: "PUT" });\nfetch(`/b`, { method: m });\n',
   ],
+  ["web/template-path.js", `app.get(\`/static\`, show);\napp.get(\`/dynamic/\${id}\`, show);\n`],
   ["lib/bad.cpp", "void A\x01::f() {}\nclass EXPORT_API B { int x; };\nvoid g() {}\n"],
 ];
 
