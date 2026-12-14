@@ -5964,8 +5964,10 @@ async function codeChangeImpact(graph: SelfGraph): Promise<unknown> {
     "a.py": [[4, 5]],
   };
   return toJsonable({
+    quoted: await g.code.changeImpact('--- a/s.py\n+++ "b/caf\\303\\251 \\"x\\".py"\n@@ -1 +1 @@\n+z\n'),
     diff: await g.code.changeImpact(CHANGE_DIFF),
     ranges: await g.code.changeImpact(ranges, { direction: "out", max_depth: 1, limit: 1 }),
+    renamed: await g.code.changeImpact("diff --git a/s.py b/a.py\nrename from s.py\nrename to a.py\n"),
     errors: [
       await errorOf(() => g.code.changeImpact(3 as never)),
       await errorOf(() => g.code.changeImpact({ "a.py": "1-2" } as never)),

@@ -335,7 +335,9 @@ instead of an id. It takes unified diff text, such as `git diff` prints, or
 each path's changed `[start, end]` line ranges, and the same options as
 `impact`. Each changed range maps to the innermost declarations whose `line`
 to `end_line` it overlaps, or to the `File` when it falls in none. A hunk that
-only deletes lines maps to the declaration around the place it deleted from.
+only deletes lines maps to the declaration around the place it deleted from. A
+file the diff reports as renamed counts as changed in full, and the declarations
+indexed under its old path as deleted.
 The walk then starts from all of them at once.
 
 ```python
