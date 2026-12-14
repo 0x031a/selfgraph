@@ -824,6 +824,12 @@ def test_embedding_seeding_keeps_vectors_in_memory_when_the_store_refuses_them(m
     assert refused == ["EntityEmbedding"]
 
 
+def test_embedding_cache_charge_for_a_fixed_entry():
+    cache = EmbeddingCache()
+    cache.put(("cache_repro", "item:00042"), "f" * 24, [0.0] * 1536, evict=True)
+    assert cache.bytes_used == 12724  # 8 * 1536 + 4 * (11 + 10 + 24) + 256; the TypeScript SDK asserts the same
+
+
 @pytest.mark.parametrize(("budget", "stored_count"), [(4096, 2), (1024, 3)])
 def test_embedding_cache_evicts_by_bytes_and_reuses_stored_vectors(monkeypatch, budget, stored_count):
     class WideEmbedder(Embedder):

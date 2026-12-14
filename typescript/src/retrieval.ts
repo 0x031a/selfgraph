@@ -965,7 +965,6 @@ async function embeddingSeeds(
   const embedder = graph.tiers.embedder!;
   const [target] = await embed(embedder, [query]);
   const model = typeof embedder.model === "string" ? embedder.model : null;
-  const cacheKey = (eid: string): string => JSON.stringify([ns, eid]);
   let best: Array<[Entity, number]> = [];
   const terms = new Set([...tokens(query), ...shortTokens(query), ...accentedRuns(query)]);
   for await (const page of entityPages(store, ns, asOf, valid, keep, terms)) {
@@ -974,7 +973,7 @@ async function embeddingSeeds(
     const found = new Map<string, ArrayLike<number>>();
     const missing = new Map<string, string>();
     for (const [eid, key] of keys) {
-      const kept = cache.get(cacheKey(eid), key, target!.length);
+      const kept = cache.get(ns, eid, key, target!.length);
       if (kept !== undefined) found.set(eid, kept);
       else missing.set(eid, key);
     }
@@ -998,7 +997,7 @@ async function embeddingSeeds(
       if (score > 0) scored.push([e, score]);
     }
     await ops.storeEmbeddings(store, ns, new Map([...fresh].map(([eid, vector]) => [eid, [keys.get(eid)!, vector]])));
-    for (const [eid, key] of missing) cache.put(cacheKey(eid), key, found.get(eid)!, fresh.has(eid));
+    for (const [eid, key] of missing) cache.put(ns, eid, key, found.get(eid)!, fresh.has(eid));
     best = bestSeeds([...best, ...(await live(store, ns, scored, asOf, k))], k);
   }
   return best;

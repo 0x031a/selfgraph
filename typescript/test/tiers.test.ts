@@ -781,6 +781,12 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("embedding cache charges the same bytes as Python for a fixed entry", () => {
+    const cache = new EmbeddingCache();
+    cache.put("cache_repro", "item:00042", "f".repeat(24), new Array<number>(1536).fill(0), true);
+    expect(cache.bytesUsed).toBe(12724); // 8 * 1536 + 4 * (11 + 10 + 24) + 256
+  });
+
   it("embedding seeding rejects mismatched dimensions and can retry", async () => {
     let valid = false;
     const embedder: Embedder = {
