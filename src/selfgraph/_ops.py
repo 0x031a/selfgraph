@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from functools import partial
-from typing import Any, NamedTuple, TypeVar, get_args
+from typing import Any, NamedTuple, TypeVar, cast, get_args
 
 from . import ids as _ids
 from ._serde import (
@@ -2326,8 +2326,17 @@ async def _delete_nodes_where(runner: Any, ns: str, label: str, key: str, values
         await runner.delete_nodes(ns, label, batch)
 
 
-async def _interrupted(runner: Any, ns: str, kind: str, written: Mapping[str, datetime]) -> dict[str, tuple[str, str]]:
-    """Find the tombstones a delete left before it was cut off, so a retry of that delete keeps them.
+def _when(value: Any) -> datetime:
+    """Read a stored time as an aware datetime.
+
+    @param value (Any): the stored ISO text.
+    @return (datetime): the time, naive values read as UTC.
+    """
+    return aware(cast(datetime, from_iso(value)))
+
+
+async def _interrupted(runner: Any, ns: str, kind: str, written: Mapping[str, datetime]) -> set[str]:
+    """Find the targets a cut-off delete already buried, so a retry of that delete keeps their tombstones.
 
     A tombstone belongs to an interrupted delete when its target is still stored and was last written at or before the
     tombstone's deleted_at; a target written after it was created again since an earlier delete.
@@ -2336,16 +2345,10 @@ async def _interrupted(runner: Any, ns: str, kind: str, written: Mapping[str, da
     @param ns (str): namespace.
     @param kind (str): "entity" or "relation".
     @param written (Mapping[str, datetime]): when each still stored target was last written.
-    @return (dict[str, tuple[str, str]]): the tombstone id and stored deleted_at of each such target.
+    @return (set[str]): the ids of the targets that already have such a tombstone.
     """
-    found: dict[str, tuple[str, str]] = {}
-    for row in await _nodes_where(runner, ns, L_TOMBSTONE, "target_id", sorted(written), equals={"kind": kind}):
-        held = found.get(row["target_id"])
-        if aware(from_iso(row["deleted_at"])) >= aware(written[row["target_id"]]) and (
-            held is None or aware(from_iso(row["deleted_at"])) > aware(from_iso(held[1]))
-        ):
-            found[row["target_id"]] = (row["id"], row["deleted_at"])
-    return found
+    rows = await _nodes_where(runner, ns, L_TOMBSTONE, "target_id", sorted(written), equals={"kind": kind})
+    return {row["target_id"] for row in rows if _when(row["deleted_at"]) >= aware(written[row["target_id"]])}
 
 
 async def bury(
@@ -2371,7 +2374,7 @@ async def bury(
     @param history (Iterable[dict]): every version of those relations, in any order and possibly repeated.
     @return (None): nothing.
     """
-    at = to_iso(deleted_at or now())
+    at = cast(str, to_iso(deleted_at or now()))
     entities, relations = list(entities), list(relations)
     versions: dict[str, dict[int, dict]] = {}
     for edge in history:
@@ -2389,9 +2392,9 @@ async def bury(
         if row["target_id"] in versions:
             row["versions_json"] = _dumps([v for _, v in sorted(versions[row["target_id"]].items())])
         rows.append(row)
-    kept = await _interrupted(runner, ns, "entity", {e["id"]: from_iso(e["updated_at"]) for e in entities})
+    kept = await _interrupted(runner, ns, "entity", {e["id"]: _when(e["updated_at"]) for e in entities})
     kept |= await _interrupted(
-        runner, ns, "relation", {e["props"]["id"]: from_iso(e["props"]["created_at"]) for e in relations}
+        runner, ns, "relation", {e["props"]["id"]: _when(e["props"]["created_at"]) for e in relations}
     )
     nodes = []
     for row in rows:
