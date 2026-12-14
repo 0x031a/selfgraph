@@ -141,19 +141,30 @@ entry whose store settings hold a `${VAR}` reference, which the agent expands
 when it starts the server, that loads an `envFile`, that sets a URI with no
 store, or that leaves a server URI or Postgres database to the agent's
 environment, is not checked. A disabled entry (`enabled = false` in Codex, `"disabled": true` in JSON),
-`--dry-run`, and `--remove` skip the check. The TypeScript command writes
-the `npx` command below, with `--prefix /` so npx never runs a
-`@hydradb/selfgraph` found in the project's `node_modules`. npx still puts the
-project's `node_modules/.bin` on PATH, so a `node` or `sh` committed there runs
-when the agent starts the server; use the Python command for projects you do
-not trust. It adds the package the store needs: `-p kuzu` for
-embedded Kuzu, `-p falkordb`, or `-p pg`. Run again over an
-existing `npx` entry, it keeps its arguments and adds whichever of
-`@hydradb/selfgraph`, `@modelcontextprotocol/sdk`, and the store package they
-lack, and `--prefix /` when it has no `--prefix`. It pins `@hydradb/selfgraph` to the version that runs the install and
-`@modelcontextprotocol/sdk` to the major version it supports, such as
-`@modelcontextprotocol/sdk@1`, and replaces an unversioned spec of either with
-that pin; a version already in the entry is kept. Restart or reload the agent afterwards.
+`--dry-run`, and `--remove` skip the check.
+
+The TypeScript command keeps the server's packages in `~/.selfgraph/mcp`, outside
+every project, and writes a command that runs that copy by absolute path:
+`~/.selfgraph/mcp/node_modules/.bin/selfgraph mcp`, or on Windows the `node.exe`
+that ran install with that folder's `node_modules\@hydradb\selfgraph\dist\cli.js`.
+No package runner starts the server, so a `node`, `sh`, or `selfgraph` in a
+project's `node_modules/.bin` never runs. Before it writes any file, install adds
+to that folder whichever of these it lacks: `@hydradb/selfgraph` at its own
+version, `@modelcontextprotocol/sdk` at the major version it supports, the store
+package (`kuzu`, `@ladybugdb/core`, `falkordb`, or `pg`), and the LLM packages of
+the model and each `llm_tasks` model set in the entry's env or `--llm-*` args. It
+runs the npm beside the running Node, else the first one in an absolute `PATH`
+folder, with that Node, from that folder, and with no relative or
+`node_modules/.bin` folder on `PATH`. A package already there keeps its version.
+When npm fails, install fails with code `missing_package`, names the
+`npm install` line to run, and writes no file. `--dry-run` and `--remove` leave
+the folder alone.
+
+Over an `npx` entry, install writes this command, keeps the arguments after
+`selfgraph`, such as `--store kuzu`, and drops the `npx` options and `-p`
+packages. The command holds a path under your home folder (and on Windows the
+path of Node), so a committed project config works only on your machine; each
+teammate runs install. On Windows, run install again after moving Node. Restart or reload the agent afterwards.
 
 ## Client config
 
@@ -178,13 +189,17 @@ and exits at once with status 130. The client launches it from its config:
 }
 ```
 
-For TypeScript, use `"command": "npx"` with
-`"args": ["--prefix", "/", "-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk@1", "selfgraph", "mcp"]`.
-Neo4j, Memgraph, HydraDB (the default store), and SQLite (on Node 22.13 or
-later) need no extra package. For embedded Kuzu add `-p kuzu`, for FalkorDB
-`-p falkordb`, and for Postgres `-p pg`. The first start with `kuzu` downloads
-about 185 MB. If the client stops the server before the download completes,
-start the server again.
+For TypeScript, run `selfgraph install`, which writes the command for you. To
+write it by hand, run
+`npm install --prefix ~/.selfgraph/mcp @hydradb/selfgraph @modelcontextprotocol/sdk@1`
+and use the absolute path of `~/.selfgraph/mcp/node_modules/.bin/selfgraph` as
+`"command"` with `"args": ["mcp"]` (on Windows, `node.exe` with the absolute path
+of that folder's `node_modules\@hydradb\selfgraph\dist\cli.js`). Do not start
+the server with `npx`: it runs a `node` or `sh` found in the `node_modules/.bin`
+of the folder the agent opens. Neo4j, Memgraph, HydraDB (the default store), and
+SQLite (on Node 22.13 or later) need no extra package. For embedded Kuzu add
+`kuzu` to the `npm install` line, for FalkorDB `falkordb`, and for Postgres `pg`.
+Installing `kuzu` downloads about 185 MB.
 
 **Set variables in `env`.** Stdio clients start the server without your shell
 environment, so `SELFGRAPH_*` variables exported in a terminal do not reach it.
