@@ -9,12 +9,98 @@ import { resolve } from "../src/code/resolve.js";
 import { freshGraphs, KUZU_SPEC } from "./helpers.js";
 
 const ENDPOINTS = fileURLToPath(new URL("../../tests/fixtures/code-endpoints", import.meta.url));
+const ROUTERS = `from fastapi import APIRouter
+import flask
+
+plain = APIRouter()
+router = APIRouter(prefix="/users", tags=["users"])
+
+
+@router.get("/{id}")
+def one(id): ...
+
+
+@router.get("")
+def many(): ...
+
+
+@plain.get("/health")
+def health(): ...
+
+
+admin = flask.Blueprint("admin", __name__, url_prefix="/admin/")
+
+
+@admin.route("/stats", methods=["GET", "POST"])
+def stats(): ...
+
+
+dynamic = APIRouter(prefix=BASE)
+
+
+@dynamic.get("/dropped")
+def dropped(): ...
+
+
+def build():
+    router = APIRouter(prefix=None)
+
+    @router.put("/inner")
+    def inner(): ...
+
+
+@router.delete("/{id}")
+def remove(id): ...
+
+
+def register(router):
+    @router.patch("/given")
+    def given(): ...
+
+
+router = make_router()
+
+
+@router.post("/later")
+def later(): ...
+
+
+spread = APIRouter(**OPTIONS)
+listed = APIRouter(*ARGUMENTS)
+known = APIRouter(prefix="/known", **OPTIONS)
+shared = APIRouter(prefix="/public")
+
+
+@spread.get("/spread")
+def spread_out(): ...
+
+
+@listed.get("/listed")
+def listed_out(): ...
+
+
+@known.get("/a")
+def known_in(): ...
+
+
+class Api:
+    shared = APIRouter(prefix="/private")
+
+    @shared.get("/body")
+    def body(self): ...
+
+    def register(self):
+        @shared.get("/status")
+        def status(): ...
+`;
 const EXPOSED = [
   "function:py/users.py:user endpoint:get-/users/{user_id} ",
   "function:py/users.py:user endpoint:put-/users/{user_id} ",
   "function:py/users.py:health endpoint:get-/health ",
   "function:py/items.py:read_item endpoint:get-/items/{item_id} ",
   "method:py/items.py:admin.remove endpoint:delete-/items/{item_id} ",
+  "function:py/teams.py:read_team endpoint:get-/teams/{team_id} ",
+  "function:py/teams.py:stats endpoint:get-/staff/stats ",
   "function:ts/server.ts:getuser endpoint:get-/users/{id} scope",
   "function:ts/orders.ts:listorders endpoint:post-/orders import",
   "file:ts/server.ts endpoint:patch-/users/{id} ",
@@ -39,6 +125,24 @@ const REQUESTED = [
 
 describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l)))("code endpoints", () => {
   const open = freshGraphs(KUZU_SPEC, "code_endpoints");
+
+  it("starts the paths of a router's routes with its literal prefix", async () => {
+    const model = await parseFile({ root: 0, path: "r.py", source_id: "r.py", language: "python", text: ROUTERS });
+    expect(model.routes.map((r) => `${r.method} ${r.path}`)).toEqual([
+      "GET /users/{id}",
+      "GET /users",
+      "GET /health",
+      "GET /admin/stats",
+      "POST /admin/stats",
+      "PUT /inner",
+      "DELETE /users/{id}",
+      "PATCH /given",
+      "POST /later",
+      "GET /known/a",
+      "GET /private/body",
+      "GET /public/status",
+    ]);
+  });
 
   it("registers Express routes on any receiver the file binds to an app or router", async () => {
     const text =
@@ -83,7 +187,7 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
     expect(exposed.sort()).toEqual([...EXPOSED].sort());
     const endpoints = new Map<string, unknown[]>();
     for await (const e of g.entities.iterate({ type: "Endpoint" })) endpoints.set(e.id, [e.name, e.properties]);
-    expect(endpoints.size).toBe(16);
+    expect(endpoints.size).toBe(18);
     expect(endpoints.get("endpoint:get-/users/{user_id}")).toEqual([
       "GET /users/{user_id}",
       { method: "GET", path: "/users/{user_id}" },
@@ -91,6 +195,22 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
     expect(endpoints.get("endpoint:any-/health")).toEqual(["ANY /health", { method: "ANY", path: "/health" }]);
     const skipped = ["dynamic", "hidden", "cached", "prefix", "/x"];
     expect([...endpoints.keys()].filter((id) => skipped.some((word) => id.includes(word)))).toEqual([]);
+  });
+
+  it("accepts static template paths for Express routes", async () => {
+    const text =
+      'import express, { Router } from "express";\n' +
+      "const api = Router();\n" +
+      "app.get(`/tpl`, show);\n" +
+      "api.post(`/items/:id`, save);\n" +
+      `router.get(\`/users/\${id}\`, show);\n` +
+      'app.get("/plain", show);\n';
+    const model = await parseFile({ root: 0, path: "r.ts", source_id: "r.ts", language: "typescript", text });
+    expect(model.routes.map((r) => [r.method, r.path, r.handler])).toEqual([
+      ["GET", "/tpl", "show"],
+      ["POST", "/items/{id}", "save"],
+      ["GET", "/plain", "show"],
+    ]);
   });
 
   it("quotes the registration line as route evidence that slices back out of the text", async () => {
