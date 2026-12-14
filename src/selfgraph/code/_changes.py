@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -28,6 +29,7 @@ class Changes:
     lines: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
     gaps: dict[str, list[int]] = field(default_factory=dict)
     removed: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
+    renamed: set[str] = field(default_factory=set)
 
 
 def _runs(numbers: list[int]) -> list[tuple[int, int]]:
@@ -114,11 +116,17 @@ def _read_hunk(
 def diff_changes(text: str) -> Changes:
     """Read the lines a unified diff adds, the places where it only deletes, and the old lines it removes.
 
+    A renamed file counts as changed in full, and every line of its old path as removed.
+
     @param text (str): unified diff text, such as git diff prints.
-    @return (Changes): new-side line runs and deletion points by new path, and removed line runs by old path.
+    @return (Changes): new-side line runs and deletion points by new path, removed line runs by old path, and the new
+        paths of renamed files.
     """
     out: dict[str, dict[str, list[int]]] = {"added": {}, "gaps": {}, "removed": {}}
     paths: list[str | None] = [None, None]
+    old_names: set[str] = set()
+    new_names: set[str] = set()
+    header = False
     lines = _LINE_BREAK.split(text)
     if lines[-1] == "":
         lines.pop()
@@ -127,7 +135,14 @@ def diff_changes(text: str) -> Changes:
         line = lines[i]
         i += 1
         match = _HUNK.match(line)
-        if line.startswith("--- "):
+        if line.startswith("diff --git "):
+            header = True
+        elif header and line.startswith("rename from "):
+            old_names.add(_diff_path(line[12:], "") or "")
+        elif header and line.startswith("rename to "):
+            new_names.add(_diff_path(line[10:], "") or "")
+        elif line.startswith("--- "):
+            header = False
             paths[0] = _diff_path(line[4:], "a/")
         elif line.startswith("+++ "):
             paths[1] = _diff_path(line[4:], "b/")
@@ -136,7 +151,9 @@ def diff_changes(text: str) -> Changes:
     return Changes(
         lines={path: _runs(numbers) for path, numbers in out["added"].items()},
         gaps=out["gaps"],
-        removed={path: _runs(numbers) for path, numbers in out["removed"].items()},
+        removed={path: _runs(numbers) for path, numbers in out["removed"].items()}
+        | {path: [(1, sys.maxsize)] for path in old_names},
+        renamed=new_names,
     )
 
 
@@ -250,6 +267,10 @@ def _touched(
     """
     ranges = [(s, e, False) for s, e in changes.lines.get(path, [])]
     ranges += [(c, c + 1, True) for c in changes.gaps.get(path, [])]
+    if path in changes.renamed:
+        total = file.properties.get("lines") if file is not None else None
+        ends = [total if type(total) is int else 1, *(s[1] for _, s in current)]
+        ranges = [(1, max(ends), False)]
     if not ranges:
         return []
     if file is None:
@@ -280,7 +301,7 @@ async def _locate(
         declarations, and a notice per unknown path or range in no declaration.
     """
     ns = graph.namespace
-    paths = sorted({*changes.lines, *changes.gaps, *changes.removed})
+    paths = sorted({*changes.lines, *changes.gaps, *changes.removed, *changes.renamed})
     rows = await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "source_id", paths)
     stored = await _ops._nodes_by_id(graph.store, ns, L_ENTITY, list(dict.fromkeys(r["target_id"] for r in rows)))
     found = sorted((decode_entity(p) for p in stored.values()), key=lambda e: e.id)

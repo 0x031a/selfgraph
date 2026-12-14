@@ -12,6 +12,7 @@ export interface Changes {
   lines: Map<string, Array<[number, number]>>;
   gaps: Map<string, number[]>;
   removed: Map<string, Array<[number, number]>>;
+  renamed?: Set<string>;
 }
 
 const HUNK = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/;
@@ -113,26 +114,39 @@ function readHunk(
 /**
  * Read the lines a unified diff adds, the places where it only deletes, and the old lines it removes.
  *
+ * A renamed file counts as changed in full, and every line of its old path as removed.
+ *
  * @param text (string): unified diff text, such as git diff prints.
- * @return (Changes): new-side line runs and deletion points by new path, and removed line runs by old path.
+ * @return (Changes): new-side line runs and deletion points by new path, removed line runs by old path, and the new paths of renamed files.
  */
 export function diffChanges(text: string): Changes {
   const out: Lines = { added: new Map(), gaps: new Map(), removed: new Map() };
   const paths: [string | null, string | null] = [null, null];
+  const oldNames = new Set<string>();
+  const newNames = new Set<string>();
+  let header = false;
   const lines = text.split(/\r\n|\n|\r/);
   if (lines.at(-1) === "") lines.pop();
   let i = 0;
   while (i < lines.length) {
     const line = lines[i++]!;
     const match = HUNK.exec(line);
-    if (line.startsWith("--- ")) paths[0] = diffPath(line.slice(4), "a/");
-    else if (line.startsWith("+++ ")) paths[1] = diffPath(line.slice(4), "b/");
+    if (line.startsWith("diff --git ")) header = true;
+    else if (header && line.startsWith("rename from ")) oldNames.add(diffPath(line.slice(12), "") ?? "");
+    else if (header && line.startsWith("rename to ")) newNames.add(diffPath(line.slice(10), "") ?? "");
+    else if (line.startsWith("--- ")) {
+      header = false;
+      paths[0] = diffPath(line.slice(4), "a/");
+    } else if (line.startsWith("+++ ")) paths[1] = diffPath(line.slice(4), "b/");
     else if (match !== null) i = readHunk(lines, i, match, paths, out);
   }
+  const removed = new Map([...out.removed].map(([path, numbers]) => [path, runs(numbers)]));
+  for (const path of oldNames) removed.set(path, [[1, Number.MAX_SAFE_INTEGER]]);
   return {
     lines: new Map([...out.added].map(([path, numbers]) => [path, runs(numbers)])),
     gaps: out.gaps,
-    removed: new Map([...out.removed].map(([path, numbers]) => [path, runs(numbers)])),
+    removed,
+    renamed: newNames,
   };
 }
 
@@ -259,10 +273,15 @@ function touched(
   file: Entity | undefined,
   notices: CodeNotice[],
 ): Entity[] {
-  const ranges: Array<[number, number, boolean]> = [
+  let ranges: Array<[number, number, boolean]> = [
     ...(changes.lines.get(path) ?? []).map(([s, e]): [number, number, boolean] => [s, e, false]),
     ...(changes.gaps.get(path) ?? []).map((c): [number, number, boolean] => [c, c + 1, true]),
   ];
+  if (changes.renamed?.has(path)) {
+    const total = file?.properties.lines;
+    const ends = [Number.isInteger(total) ? (total as number) : 1, ...current.map(([, s]) => s[1])];
+    ranges = [[1, Math.max(...ends), false]];
+  }
   if (!ranges.length) return [];
   if (file === undefined) {
     notices.push({ path, line: null, code: "unknown_path", message: "no indexed file has this path" });
@@ -301,9 +320,8 @@ export async function locate(
   asOf: ops.AsOf | null,
   adjacency: (nodes: string[]) => Promise<Map<string, Relation[]>>,
 ): Promise<{ changed: Entity[]; deleted: string[]; notices: CodeNotice[] }> {
-  const paths = [...new Set([...changes.lines.keys(), ...changes.gaps.keys(), ...changes.removed.keys()])].sort(
-    comparePy,
-  );
+  const { lines, gaps, removed, renamed = [] } = changes;
+  const paths = [...new Set([...lines.keys(), ...gaps.keys(), ...removed.keys(), ...renamed])].sort(comparePy);
   const rows = await ops.nodesWhere(store, ns, L_EVIDENCE, "source_id", paths);
   const targets = [...new Set(rows.map((r) => r.target_id as string))];
   const stored = await ops.nodesById(store, ns, L_ENTITY, targets);
