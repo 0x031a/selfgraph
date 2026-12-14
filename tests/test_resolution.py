@@ -114,7 +114,8 @@ def test_default_resolver_decisions():
     ]
     assert decide(EntityInput(type="Person", name="Sam"), people).target_id == "person:a"
     assert decide(EntityInput(type="Person", name="Janie", aliases=["Jane"]), people).target_id == "person:jane"
-    assert decide(EntityInput(type="Person", name="Jay", aliases=["jd"]), people).target_id == "person:jd"
+    assert decide(EntityInput(type="Person", name="Jay", aliases=["Jd"]), people).target_id == "person:jd"
+    assert decide(EntityInput(type="Person", name="Jay", aliases=["jd"]), people).target_id is None
 
     stored = [_entity("person:jonathan-smith", "Person", "Jonathan Smith")]
     candidate = EntityInput(type="Person", name="Jonathon Smith")
@@ -2008,3 +2009,76 @@ def test_inputs_that_resolve_to_one_relation_or_preference_replay_without_new_re
         assert [p.id for p in res.preferences] == [pid]
         assert [(v.revision, v.properties) for v in run(g.relations.versions(rid))] == [(1, {"w": 2})]
         assert [(v.revision, v.strength) for v in run(g.preferences.versions(pid))] == [(1, 0.2)]
+
+
+def test_generic_aliases_do_not_merge_in_default_or_fuzzy_resolver():
+    alameda = _entity(
+        "organization:alameda-research",
+        "Organization",
+        "Alameda Research",
+        aliases=[
+            "Alameda",
+            "the company",
+            "company",
+            "A Startup",
+            "An Org",
+            "This Firm",
+            "That Case",
+            "These",
+            "Those",
+        ],
+    )
+    for alias in (
+        "the company",
+        "The Company",
+        "THE COMPANY",
+        "a startup",
+        "A Startup",
+        "an org",
+        "this firm",
+        "that case",
+        "these",
+        "those",
+        "company",
+    ):
+        for fuzzy in (False, True):
+            res = DefaultResolver(fuzzy=fuzzy).decide(
+                EntityInput(type="Organization", name="Uber Technologies", aliases=[alias]),
+                [alameda],
+            )
+            assert res.target_id is None, (alias, fuzzy)
+
+    assert (
+        DefaultResolver()
+        .decide(EntityInput(type="Organization", name="Other", aliases=["Alameda"]), [alameda])
+        .target_id
+        == alameda.id
+    )
+    assert DefaultResolver().decide(EntityInput(type="Organization", name="alameda"), [alameda]).target_id == alameda.id
+    cased = [_entity("person:t", "Person", "Target", aliases=["Theseus", "北京", "42"])]
+    for alias in ("Theseus", "北京", "42"):
+        assert (
+            DefaultResolver().decide(EntityInput(type="Person", name="Other", aliases=[alias]), cased).target_id
+            == "person:t"
+        )
+
+
+def test_generic_alias_kept_for_display_and_lookup_without_merging():
+    g = fresh_graph("res", resolver="default")
+    alameda_id = entity_id("Organization", "Alameda Research")
+    uber_id = entity_id("Organization", "Uber Technologies")
+    boeing_id = entity_id("Organization", "Boeing")
+    for source, ent in (
+        ("a1", {"type": "Organization", "name": "Alameda Research", "aliases": ["Alameda", "the company"]}),
+        ("a2", {"type": "Organization", "name": "Uber Technologies", "aliases": ["Uber", "the company"]}),
+        ("a3", {"type": "Organization", "name": "Boeing", "aliases": ["the company"]}),
+    ):
+        res = run(g.insert.facts({"entities": [ent]}, source_id=source))
+        assert res.merges == []
+        assert res.warnings == []
+    assert _ids(g) == sorted([alameda_id, uber_id, boeing_id])
+    assert "the company" in run(g.entities.get(alameda_id)).aliases
+    assert "the company" in run(g.entities.get(uber_id)).aliases
+    assert "the company" in run(g.entities.get(boeing_id)).aliases
+    found = sorted(m.entity.id for m in run(g.entities.find("the company")))
+    assert found == sorted([alameda_id, uber_id, boeing_id])
