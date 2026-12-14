@@ -21,6 +21,8 @@ from pydantic import ValidationError as PydanticValidationError
 from pydantic import create_model, validate_call
 
 from selfgraph import (
+    DefaultResolver,
+    Entity,
     EntityInput,
     EvidenceInput,
     Extraction,
@@ -955,6 +957,57 @@ def resolved_extracted_names():
     return {"extraction": to_jsonable(facts), "warnings": to_jsonable(warnings)}
 
 
+SHARED_ALIAS_PAIRS = [
+    ("Person", "John Smith", ["John"], "John Carter", ["John"]),
+    ("Person", "Barack Obama", ["Obama"], "Michelle Obama", ["Obama"]),
+    ("Organization", "Global Ventures", ["Global"], "Global Foods", ["Global"]),
+    ("Organization", "Apple", ["AI"], "Anthropic", ["AI"]),
+    ("Organization", "Acme Holdings", ["Inc"], "Zenith Labs", ["Inc"]),
+    ("Organization", "Acme Ltd", ["2024"], "Zenith Labs", ["2024"]),
+    ("Person", "Barack Obama", ["President Obama"], "Barack H. Obama", ["President Obama"]),
+    ("Person", "Barack Obama", ["Obama"], "Barack H. Obama", ["Obama"]),
+    ("Organization", "International Business Machines", ["IBM"], "IBM Corp", ["IBM"]),
+    ("Person", "Obama", [], "Barack Obama", ["Obama"]),
+    ("Person", "Jay", ["jd"], "J D", ["JD"]),
+    ("Person", "Adam Smith", ["Mr. Smith"], "Will Smith", ["Mr. Smith"]),
+    ("Person", "Adam Smith", ["Dr. Smith"], "Will Smith", ["Dr. Smith"]),
+    ("Organization", "United States", ["US"], "U.S. Steel", ["US"]),
+    ("Location", "United States", ["US"], "United States of America", ["US"]),
+    ("Organization", "United Nations", ["UN"], "U.N.", ["UN"]),
+    ("Organization", "International Business Machines", ["IBM"], "Big Blue", ["IBM"]),
+    ("Organization", "American Airlines", ["AA"], "Alcoholics Anonymous", ["AA"]),
+    ("Organization", "Associated Press", ["AP"], "Advanced Placement", ["AP"]),
+    ("Person", "John Smith", ["John"], "John Carter", ["John."]),
+    ("Person", "John Smith", ["John"], "Jon Carter", ["Jon"]),
+    ("Person", "Barack Obama", ["Obama"], "Michelle Obama", ["Obama."]),
+    ("Organization", "Global Ventures", ["Global"], "Global Foods", ["Global."]),
+]
+
+
+def shared_alias_verdicts():
+    """Score each pair in both directions, exact and fuzzy, for whether the default resolver merges them on a shared alias.
+
+    @return (list): for each pair the reason or None of the candidate scored against the stored entity, both ways, then fuzzy.
+    """
+    stamp = datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+    def stored(t, n, a):
+        return Entity(id=ids.entity_id(t, n), type=t, name=n, aliases=a, created_at=stamp, updated_at=stamp)
+
+    def reason(resolver, t, n, a, other, other_aliases):
+        hit = resolver.score(EntityInput(type=t, name=n, aliases=a), stored(t, other, other_aliases))
+        return hit and [hit[0], hit[1]]
+
+    out = []
+    for t, n, a, other, other_aliases in SHARED_ALIAS_PAIRS:
+        row = []
+        for fuzzy in (False, True):
+            r = DefaultResolver(fuzzy=fuzzy)
+            row += [reason(r, t, n, a, other, other_aliases), reason(r, t, other, other_aliases, n, a)]
+        out.append(row)
+    return out
+
+
 def dropped_extracted_entities():
     """Assemble extracted entities where some are blank or invalid, with a relation to each, and their warnings.
 
@@ -1276,6 +1329,7 @@ def schema_warnings():
         "lenient_event_times": [json_iso(_lenient_event_time(value)) for value in LENIENT_EVENT_TIMES],
         "repeated_extracted_relations": repeated_extracted_relations(),
         "resolved_extracted_names": resolved_extracted_names(),
+        "shared_alias_verdicts": shared_alias_verdicts(),
         "dropped_extracted_entities": dropped_extracted_entities(),
         "dropped_extracted_items": dropped_extracted_items(),
         "credential_masking": credential_masking(),

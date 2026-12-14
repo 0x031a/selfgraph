@@ -71,6 +71,7 @@ import type {
 import {
   checkCitations,
   checkGeneratedProperties,
+  DefaultResolver,
   FalkorDBStore,
   fromNeo4jOntology,
   fromTables,
@@ -1043,6 +1044,67 @@ function resolvedExtractedNames(): { extraction: unknown; warnings: unknown } {
   return { extraction: toJsonable(extraction), warnings: toJsonable(warnings) };
 }
 
+const SHARED_ALIAS_PAIRS: [string, string, string[], string, string[]][] = [
+  ["Person", "John Smith", ["John"], "John Carter", ["John"]],
+  ["Person", "Barack Obama", ["Obama"], "Michelle Obama", ["Obama"]],
+  ["Organization", "Global Ventures", ["Global"], "Global Foods", ["Global"]],
+  ["Organization", "Apple", ["AI"], "Anthropic", ["AI"]],
+  ["Organization", "Acme Holdings", ["Inc"], "Zenith Labs", ["Inc"]],
+  ["Organization", "Acme Ltd", ["2024"], "Zenith Labs", ["2024"]],
+  ["Person", "Barack Obama", ["President Obama"], "Barack H. Obama", ["President Obama"]],
+  ["Person", "Barack Obama", ["Obama"], "Barack H. Obama", ["Obama"]],
+  ["Organization", "International Business Machines", ["IBM"], "IBM Corp", ["IBM"]],
+  ["Person", "Obama", [], "Barack Obama", ["Obama"]],
+  ["Person", "Jay", ["jd"], "J D", ["JD"]],
+  ["Person", "Adam Smith", ["Mr. Smith"], "Will Smith", ["Mr. Smith"]],
+  ["Person", "Adam Smith", ["Dr. Smith"], "Will Smith", ["Dr. Smith"]],
+  ["Organization", "United States", ["US"], "U.S. Steel", ["US"]],
+  ["Location", "United States", ["US"], "United States of America", ["US"]],
+  ["Organization", "United Nations", ["UN"], "U.N.", ["UN"]],
+  ["Organization", "International Business Machines", ["IBM"], "Big Blue", ["IBM"]],
+  ["Organization", "American Airlines", ["AA"], "Alcoholics Anonymous", ["AA"]],
+  ["Organization", "Associated Press", ["AP"], "Advanced Placement", ["AP"]],
+  ["Person", "John Smith", ["John"], "John Carter", ["John."]],
+  ["Person", "John Smith", ["John"], "Jon Carter", ["Jon"]],
+  ["Person", "Barack Obama", ["Obama"], "Michelle Obama", ["Obama."]],
+  ["Organization", "Global Ventures", ["Global"], "Global Foods", ["Global."]],
+];
+
+/**
+ * Score each pair in both directions, exact and fuzzy, for whether the default resolver merges them on a shared alias.
+ *
+ * @return (unknown[]): for each pair the reason or null of the candidate scored against the stored entity, both ways, then fuzzy.
+ */
+function sharedAliasVerdicts(): unknown[] {
+  const at = new Date("2024-01-01T00:00:00Z");
+  const stored = (type: string, name: string, aliases: string[]) => ({
+    id: ids.entityId(type, name),
+    type,
+    name,
+    aliases,
+    external_ids: {},
+    properties: {},
+    source_count: 0,
+    created_at: at,
+    updated_at: at,
+    warnings: [],
+    outcome: null,
+    relevance: null,
+    relevance_at: null,
+    placeholder: false,
+  });
+  const reason = (r: DefaultResolver, t: string, n: string, a: string[], other: string, otherAliases: string[]) => {
+    const hit = r.score(EntityInput.parse({ type: t, name: n, aliases: a }), stored(t, other, otherAliases));
+    return hit && [hit[0], hit[1]];
+  };
+  return SHARED_ALIAS_PAIRS.map(([t, n, a, other, otherAliases]) =>
+    [false, true].flatMap((fuzzy) => {
+      const r = new DefaultResolver({ fuzzy });
+      return [reason(r, t, n, a, other, otherAliases), reason(r, t, other, otherAliases, n, a)];
+    }),
+  );
+}
+
 /**
  * Assemble extracted entities where some are blank or invalid, with a relation to each, and their warnings.
  *
@@ -1161,6 +1223,7 @@ export function schemaWarnings(): {
   lenient_event_times: Array<string | null>;
   repeated_extracted_relations: { extraction: unknown; warnings: unknown };
   resolved_extracted_names: { extraction: unknown; warnings: unknown };
+  shared_alias_verdicts: unknown[];
   dropped_extracted_entities: { extraction: unknown; warnings: unknown };
   dropped_extracted_items: { extraction: unknown; warnings: unknown };
   credential_masking: { mask: string; redact: string; redact_many: string; internal: string };
@@ -1470,6 +1533,7 @@ export function schemaWarnings(): {
     ),
     repeated_extracted_relations: repeatedExtractedRelations(),
     resolved_extracted_names: resolvedExtractedNames(),
+    shared_alias_verdicts: sharedAliasVerdicts(),
     dropped_extracted_entities: droppedExtractedEntities(),
     dropped_extracted_items: droppedExtractedItems(),
     lenient_event_times: LENIENT_EVENT_TIMES.map((value) => {

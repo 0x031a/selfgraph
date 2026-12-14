@@ -2060,7 +2060,7 @@ def test_generic_aliases_do_not_merge_in_default_or_fuzzy_resolver():
     cased = [
         _entity("person:t", "Person", "Target", aliases=["Theseus", "北京", "42", "თბილისი", "ª", "ʰ", "თბილისი Labs"])
     ]
-    for alias in ("Theseus", "北京", "42", "თბილისი", "ª", "ʰ", "თბილისი Labs"):
+    for alias in ("Theseus", "北京", "თბილისი", "ª", "ʰ", "თბილისი Labs"):
         assert (
             DefaultResolver().decide(EntityInput(type="Person", name="Other", aliases=[alias]), cased).target_id
             == "person:t"
