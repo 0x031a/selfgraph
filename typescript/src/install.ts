@@ -881,16 +881,24 @@ function pickAgents(names: string[], user: boolean, roots: Record<Scope, string>
       throw new ValidationError(`unknown agent ${pyRepr(name)}; choose from ${AGENTS.join(", ")}`, { field: "agents" });
   }
   if (names.length) return [...new Set(names)];
-  const scope: Scope = user ? "user" : "project";
-  const found = AGENTS.filter((name) => {
-    const folder = join(roots[scope], AGENT_SPECS[name]!.folder);
-    return AGENT_SPECS[name]!.files[scope] && existsSync(folder) && statSync(folder).isDirectory();
-  });
-  if (!found.length) {
-    const place = user ? "your home folder" : "this folder";
-    throw new ValidationError(`found no agent config folder in ${place}; name one or more of: ${AGENTS.join(", ")}`);
+  const found = (scope: Scope): string[] =>
+    AGENTS.filter((name) => {
+      const folder = join(roots[scope], AGENT_SPECS[name]!.folder);
+      return AGENT_SPECS[name]!.files[scope] && existsSync(folder) && statSync(folder).isDirectory();
+    });
+  const place = user ? "your home folder" : "this folder or your home folder";
+  let agents = found(user ? "user" : "project");
+  if (!user && !agents.length) {
+    agents = found("user");
+    if (agents.length > 1)
+      throw new ValidationError(
+        `found several agents in your home folder: ${agents.join(", ")}; run: selfgraph install <agent>`,
+        { field: "agents" },
+      );
   }
-  return found;
+  if (!agents.length)
+    throw new ValidationError(`found no agent config folder in ${place}; name one or more of: ${AGENTS.join(", ")}`);
+  return agents;
 }
 
 /**

@@ -1,3 +1,9 @@
+[(catch_clause) (generator_function) (generator_function_declaration)] @local.scope
+
+(catch_clause parameter: (identifier) @local.definition)
+(shorthand_property_identifier_pattern) @local.definition
+(rest_pattern (identifier) @local.definition)
+(arrow_function parameter: (identifier) @local.definition)
 (method_definition "get" name: (property_identifier) @local.definition.field)
 
 (variable_declarator name: (identifier) @local.definition value: (_) @local.value)
@@ -37,11 +43,11 @@
   value: (call_expression function: (identifier) @_require arguments: (arguments . (string (string_fragment) @import.module))))
   (#eq? @_require "require"))
 ((call_expression function: (member_expression object: (identifier) @route.named property: (property_identifier) @route.verb)
-  arguments: (arguments . (string) @route.path (_) @route.handler .))
+  arguments: (arguments . [(string) (template_string)] @route.path (_) @route.handler .))
   (#any-of? @route.named "app" "router")
   (#any-of? @route.verb "get" "post" "put" "patch" "delete"))
 ((call_expression function: (member_expression object: (identifier) @route.receiver property: (property_identifier) @route.verb)
-  arguments: (arguments . (string) @route.path (_) @route.handler .))
+  arguments: (arguments . [(string) (template_string)] @route.path (_) @route.handler .))
   (#any-of? @route.verb "get" "post" "put" "patch" "delete"))
 (variable_declarator name: (identifier) @route.app value: (call_expression function: (identifier) @route.factory))
 ((variable_declarator name: (identifier) @route.app

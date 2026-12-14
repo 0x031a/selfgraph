@@ -18,6 +18,8 @@ EXPOSED = {
     "function:py/users.py:health endpoint:get-/health ",
     "function:py/items.py:read_item endpoint:get-/items/{item_id} ",
     "method:py/items.py:admin.remove endpoint:delete-/items/{item_id} ",
+    "function:py/teams.py:read_team endpoint:get-/teams/{team_id} ",
+    "function:py/teams.py:stats endpoint:get-/staff/stats ",
     "function:ts/server.ts:getuser endpoint:get-/users/{id} scope",
     "function:ts/orders.ts:listorders endpoint:post-/orders import",
     "file:ts/server.ts endpoint:patch-/users/{id} ",
@@ -71,7 +73,7 @@ def test_routes_expose_their_handlers_through_endpoints_with_templated_paths():
     exposed = {f"{r.from_entity} {r.to_entity} {r.properties.get('resolution', '')}" for r in rows}
     assert exposed == EXPOSED
     endpoints = {e.id: (e.name, e.properties) for e in entities}
-    assert len(endpoints) == 16
+    assert len(endpoints) == 18
     assert endpoints["endpoint:get-/users/{user_id}"] == (
         "GET /users/{user_id}",
         {"method": "GET", "path": "/users/{user_id}"},
@@ -94,6 +96,127 @@ def test_route_evidence_quotes_the_registration_line_and_slices_back_out_of_the_
     assert evidence["quote"] == "@app.route('/café/<name>', methods=('POST',))"
     assert text[evidence["start_offset"] : evidence["end_offset"]] == evidence["quote"]
     assert exposes["properties"] == {"lines": [4]}
+
+
+ROUTERS = """from fastapi import APIRouter
+import flask
+
+plain = APIRouter()
+router = APIRouter(prefix="/users", tags=["users"])
+
+
+@router.get("/{id}")
+def one(id): ...
+
+
+@router.get("")
+def many(): ...
+
+
+@plain.get("/health")
+def health(): ...
+
+
+admin = flask.Blueprint("admin", __name__, url_prefix="/admin/")
+
+
+@admin.route("/stats", methods=["GET", "POST"])
+def stats(): ...
+
+
+dynamic = APIRouter(prefix=BASE)
+
+
+@dynamic.get("/dropped")
+def dropped(): ...
+
+
+def build():
+    router = APIRouter(prefix=None)
+
+    @router.put("/inner")
+    def inner(): ...
+
+
+@router.delete("/{id}")
+def remove(id): ...
+
+
+def register(router):
+    @router.patch("/given")
+    def given(): ...
+
+
+router = make_router()
+
+
+@router.post("/later")
+def later(): ...
+
+
+spread = APIRouter(**OPTIONS)
+listed = APIRouter(*ARGUMENTS)
+known = APIRouter(prefix="/known", **OPTIONS)
+shared = APIRouter(prefix="/public")
+
+
+@spread.get("/spread")
+def spread_out(): ...
+
+
+@listed.get("/listed")
+def listed_out(): ...
+
+
+@known.get("/a")
+def known_in(): ...
+
+
+class Api:
+    shared = APIRouter(prefix="/private")
+
+    @shared.get("/body")
+    def body(self): ...
+
+    def register(self):
+        @shared.get("/status")
+        def status(): ...
+"""
+
+
+def test_a_literal_prefix_on_the_router_is_part_of_its_routes_paths():
+    model = parse_file(SourceFile(0, "r.py", "r.py", "python", ROUTERS))
+    assert [(r.method, r.path) for r in model.routes] == [
+        ("GET", "/users/{id}"),
+        ("GET", "/users"),
+        ("GET", "/health"),
+        ("GET", "/admin/stats"),
+        ("POST", "/admin/stats"),
+        ("PUT", "/inner"),
+        ("DELETE", "/users/{id}"),
+        ("PATCH", "/given"),
+        ("POST", "/later"),
+        ("GET", "/known/a"),
+        ("GET", "/private/body"),
+        ("GET", "/public/status"),
+    ]
+
+
+def test_express_routes_accept_static_template_paths_only():
+    text = (
+        'import express, { Router } from "express";\n'
+        "const api = Router();\n"
+        "app.get(`/tpl`, show);\n"
+        "api.post(`/items/:id`, save);\n"
+        "router.get(`/users/${id}`, show);\n"
+        'app.get("/plain", show);\n'
+    )
+    model = parse_file(SourceFile(0, "r.ts", "r.ts", "typescript", text))
+    assert [(r.method, r.path, r.handler) for r in model.routes] == [
+        ("GET", "/tpl", "show"),
+        ("POST", "/items/{id}", "save"),
+        ("GET", "/plain", "show"),
+    ]
 
 
 def test_express_routes_register_on_any_receiver_the_file_binds_to_an_app_or_router():

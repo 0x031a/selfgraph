@@ -422,6 +422,16 @@ interface Lease {
 
 export type HydraDBStoreOptions = BoltStoreOptions;
 
+/**
+ * Whether a match_edges list filter can match nothing, so the call skips its query.
+ *
+ * @param from_in (readonly string[] | undefined): the from_in filter.
+ * @param to_in (readonly string[] | undefined): the to_in filter.
+ * @return (boolean): true when either filter was given empty.
+ */
+const emptyEdgeFilter = (from_in?: readonly string[] | null, to_in?: readonly string[] | null): boolean =>
+  (from_in != null && from_in.length === 0) || (to_in != null && to_in.length === 0);
+
 export class HydraDBStore extends AutoCommitStore implements GraphStore {
   override readonly isolatesProcesses = true;
   readonly parallelReads = 4;
@@ -1088,7 +1098,9 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
 
   async matchNodes(ns: string, label: string, options: MatchNodesOptions = {}): Promise<Props[]> {
     const { equals, any_of, skip = 0, limit = DEFAULT_MATCH_LIMIT, id_gt } = options;
-    if (!sortedEntries(equals).length && !sortedEntries(any_of).length) {
+    const anyOfEntries = sortedEntries(any_of);
+    if (anyOfEntries.some(([, values]) => !(values as readonly unknown[]).length)) return [];
+    if (!sortedEntries(equals).length && !anyOfEntries.length) {
       const key = sortKey(ns, label);
       const params: Props = { skip, limit };
       const where = [`n.\`${key}\` STARTS WITH ''`];
@@ -1117,7 +1129,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       pattern = keyed("n", label, equals, params);
       where = [same("n", "ns", "ns")];
     }
-    sortedEntries(any_of).forEach(([key, values], i) => {
+    anyOfEntries.forEach(([key, values], i) => {
       if (key === "id") return;
       where.push(`n.\`${requireIdentifier(key)}\` IN $in${i}`);
       params[`in${i}`] = [...(values as unknown[])];
@@ -1412,6 +1424,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    * @return (number): the number of deleted versions.
    */
   async deleteEdgesFrom(ns: string, ids: readonly string[], sources: readonly string[]): Promise<number> {
+    if (!ids.length || !sources.length) return 0;
     const res = await this._run(
       `MATCH (a)-[r:${EDGE}]->() WHERE a.id IN $sources AND ${same("r", "ns", "ns")} AND NOT (NOT r.sid IN $sids) DELETE r RETURN count(r) AS n`,
       { ns, sids: [...ids], sources: [...new Set(sources)].map((s) => surrogateKey(ns, s)) },
@@ -1434,6 +1447,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       limit = DEFAULT_MATCH_LIMIT,
       id_gt,
     } = options;
+    if (emptyEdgeFilter(from_in, to_in)) return [];
     const params: Props = { ns, skip, limit };
     let apat = `a:${from_label}`;
     let bpat = to_label ? `b:${to_label}` : "b";
