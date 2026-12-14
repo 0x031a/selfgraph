@@ -4312,6 +4312,52 @@ async function symbolEntityIds(graph: SelfGraph): Promise<Record<string, unknown
   };
 }
 
+/**
+ * Read repeated and backfilled source restores from the SDK.
+ * @param graph (SelfGraph): the graph under test.
+ * @return (Promise<unknown[]>): the quoted passages at and after each restore.
+ */
+async function sourceRestoreBoundaries(graph: SelfGraph): Promise<unknown[]> {
+  const paris = "Ann lives in Paris.";
+  const rome = "Ann lives in Rome.";
+  const acme = "Ann works at Acme.";
+  const globex = "Ann works at Globex.";
+  const cases = [
+    [
+      [
+        [paris, 2000],
+        [rome, 2004],
+        [paris, 2008],
+        [paris, 2008],
+      ],
+      [2006, 2009, null],
+    ],
+    [
+      [
+        [acme, 2000],
+        [globex, 2004],
+        [acme, 2002],
+      ],
+      [2001, 2003, 2005, null],
+    ],
+  ] as const;
+  const result = [];
+  for (const [i, [writes, years]] of cases.entries()) {
+    const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_restores_${i}`, extraction: "regex" });
+    for (const [text, year] of writes) {
+      await g.insert.text(text, { source_id: "note", event_time: `${year}-01-01T00:00:00Z`, replace_source: true });
+    }
+    const quoted = [];
+    for (const year of years) {
+      const date = year === null ? null : `${year}-01-01T00:00:00Z`;
+      const { hits } = await g.search("Ann", { kinds: ["passage"], as_of: date });
+      quoted.push(hits.map((hit) => hit.passage?.text));
+    }
+    result.push(quoted);
+  }
+  return result;
+}
+
 export async function write(graph: SelfGraph): Promise<Record<string, unknown>> {
   const out: Record<string, unknown> = {};
   const storedErrors: unknown[] = [];
@@ -5002,6 +5048,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   ) {
     throw new Error(`backfilled source quoted wrongly: ${JSON.stringify(backfilledSource)}`);
   }
+  out.source_restore_boundaries = await sourceRestoreBoundaries(graph);
   const synced = new SelfGraph(graph.store, { namespace: `${graph.namespace}_sync`, extraction: "regex" });
   const folder = { "a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin." };
   const syncFirst = await synced.insert.sync(folder);

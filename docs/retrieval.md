@@ -502,7 +502,8 @@ returns `None` (`null`) when `retrieve` would not show it then.
 
 ```python
 await graph.entities.get("person:ann", as_of="2020-01-01")   # None: stored later
-await graph.relations.get("relation:a4b698967fceb2c72cc81f83", known_at="2024-06-01")  # the version the graph held then
+rid = (await graph.relations.list(from_entity="person:ann")).items[0].id
+await graph.relations.get(rid, known_at="2024-06-01")        # the version the graph held then
 ```
 
 ### Scheduled facts

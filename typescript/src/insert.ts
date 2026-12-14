@@ -609,6 +609,7 @@ export class Insert {
                 at,
                 createdAt,
                 restates,
+                had.includes(sourceVersion),
               );
         found.push(...notes);
         if (conflicts === "supersede" && caps.size)

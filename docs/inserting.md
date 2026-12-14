@@ -31,7 +31,7 @@ records they return. Deletes and `sources.retire` return counts and ids, not
 records, so they have no `outcome`.
 
 ```python
-facts = {"entities": [{"type": "Company", "name": "Acme"}]}
+facts = {"entities": [{"name": "Acme", "type": "Company"}]}
 result = await graph.insert.facts(facts, source_id="crm")
 print(result.status, result.outcomes["entities"])  # created {'created': 1, 'updated': 0, 'unchanged': 0}
 ```

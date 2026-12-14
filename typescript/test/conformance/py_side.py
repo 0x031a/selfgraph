@@ -3609,6 +3609,32 @@ async def symbol_entity_ids(graph):
     }
 
 
+async def _source_restore_boundaries(graph):
+    """Read repeated and backfilled source restores from the SDK.
+
+    @param graph (SelfGraph): the graph under test.
+    @return (list): the quoted passages at and after each restore.
+    """
+    paris, rome = "Ann lives in Paris.", "Ann lives in Rome."
+    acme, globex = "Ann works at Acme.", "Ann works at Globex."
+    cases = (
+        (((paris, 2000), (rome, 2004), (paris, 2008), (paris, 2008)), (2006, 2009, None)),
+        (((acme, 2000), (globex, 2004), (acme, 2002)), (2001, 2003, 2005, None)),
+    )
+    result = []
+    for i, (writes, years) in enumerate(cases):
+        g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_restores_{i}", extraction="regex")
+        for text, year in writes:
+            await g.insert.text(text, source_id="note", event_time=f"{year}-01-01T00:00:00Z", replace_source=True)
+        quoted = []
+        for year in years:
+            date = None if year is None else f"{year}-01-01T00:00:00Z"
+            hits = (await g.search("Ann", kinds=["passage"], as_of=date)).hits
+            quoted.append([hit.passage.text for hit in hits])
+        result.append(quoted)
+    return result
+
+
 async def write(graph):
     from selfgraph.models import CypherResult
 
@@ -4225,6 +4251,7 @@ async def write(graph):
         result = await backfill.search("Ann lives", kinds=["passage"], as_of=date)
         out["backfilled_source"].append([hit.passage.text for hit in result.hits])
     assert out["backfilled_source"] == [[versions[0]], [versions[1]], [versions[2]], [versions[2]]]
+    out["source_restore_boundaries"] = await _source_restore_boundaries(graph)
     synced = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_sync", extraction="regex")
     folder = {"a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin."}
     sync_first = await synced.insert.sync(folder)

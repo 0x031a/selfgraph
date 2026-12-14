@@ -43,6 +43,18 @@ _CONFLICT_MARKERS = ("constraintvalidationfailed", "unique constraint violation"
 _OWN_KEY_MARKERS = ("(id, ns)", "(ns, id)")
 
 
+def _lost_schema_race(exc: BaseException) -> bool:
+    """Report whether index DDL failed only because another client created the same index first.
+
+    Neo4j's IF NOT EXISTS does not cover two clients creating the same rule at the same time.
+
+    @param exc (BaseException): the raw driver error, or a store error raised from it.
+    @return (bool): True when the rule now exists.
+    """
+    code = "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists"
+    return any(getattr(e, "code", None) == code for e in (exc, exc.__cause__))
+
+
 def _own_key_conflict(lowered: str) -> bool:
     """Report whether a lowercased uniqueness violation is on SelfGraph's own (id, ns) key in Neo4j or Memgraph words.
 
@@ -67,7 +79,7 @@ def _cypher_transient(lowered: str) -> bool:
         return False
     if any(k in lowered for k in _CONFLICT_MARKERS):
         return _own_key_conflict(lowered)
-    return (("constraint" in lowered or "index" in lowered) and "already exists" in lowered) or any(
+    return ("constraint" in lowered and "already exists" in lowered) or any(
         k in lowered for k in ("transient", "serializ", "conflicting transactions", "cannot get")
     )
 
@@ -339,8 +351,10 @@ class CypherStore(CypherPrimitives):
                         "FOR (n:Evidence) ON (n.ns, n.target_id)"
                     )
                     break
-                except TransientError:
-                    if attempt == _INIT_RETRIES - 1:
+                except StoreError as exc:
+                    if _lost_schema_race(exc):
+                        break
+                    if not isinstance(exc, TransientError) or attempt == _INIT_RETRIES - 1:
                         raise
                     await asyncio.sleep(_INIT_BASE_DELAY * 2**attempt)
         await self._backfill_edge_keys()

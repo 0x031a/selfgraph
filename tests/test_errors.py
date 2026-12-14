@@ -707,15 +707,9 @@ def test_only_a_selfgraph_key_violation_is_retried():
         "Neo.ClientError.Schema.ConstraintValidationFailed",
         "Memgraph.ClientError.MemgraphError.MemgraphError",
     )
-    neo4j_schema = "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists"
     cases = [
         (neo4j, "Node(7) already exists with label `Employee` and property `name` = 'Jane Doe'", False),
         (neo4j, "Node(7) already exists with label `Entity` and properties `id` = 'p:j', `ns` = 'x'", True),
-        (
-            neo4j_schema,
-            "An equivalent index already exists, 'Index( id=35, name='selfgraph_evidence_ns_target_id' )'.",
-            True,
-        ),
         (memgraph, "Unable to commit due to unique constraint violation on :Employee(name)", False),
         (memgraph, "Unable to commit due to unique constraint violation on :Entity(id, ns)", True),
     ]

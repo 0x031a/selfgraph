@@ -32,6 +32,18 @@ const CONFLICT_MARKERS = ["constraintvalidationfailed", "unique constraint viola
 const OWN_KEY_MARKERS = ["(id, ns)", "(ns, id)"];
 
 /**
+ * Report whether index DDL failed only because another client created the same index first.
+ * Neo4j's IF NOT EXISTS does not cover two clients creating the same rule at the same time.
+ *
+ * @param exc (unknown): the raw driver error, or a store error that wraps it.
+ * @return (boolean): true when the rule now exists.
+ */
+function lostSchemaRace(exc: unknown): boolean {
+  const cause = exc instanceof Error ? exc.cause : undefined;
+  return [exc, cause].some((e) => errorCode(e) === "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists");
+}
+
+/**
  * Report whether a lowercased uniqueness violation is on SelfGraph's own (id, ns) key in Neo4j or Memgraph words.
  *
  * @param lowered (string): the lowercased error code and message.
@@ -53,7 +65,7 @@ export function cypherTransient(lowered: string): boolean {
   if (SYNTAX_MARKERS.some((k) => lowered.includes(k))) return false;
   if (CONFLICT_MARKERS.some((k) => lowered.includes(k))) return ownKeyConflict(lowered);
   return (
-    ((lowered.includes("constraint") || lowered.includes("index")) && lowered.includes("already exists")) ||
+    (lowered.includes("constraint") && lowered.includes("already exists")) ||
     ["transient", "serializ", "conflicting transactions", "cannot get"].some((k) => lowered.includes(k))
   );
 }
@@ -327,21 +339,28 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       }
     }
     if (this.memgraph) await this.initializeIndexes();
-    else {
-      for (let attempt = 0; ; attempt++) {
-        try {
-          await this._run(
-            "CREATE RANGE INDEX selfgraph_evidence_ns_target_id IF NOT EXISTS " +
-              "FOR (n:Evidence) ON (n.ns, n.target_id)",
-          );
-          break;
-        } catch (exc) {
-          if (!(exc instanceof TransientError) || attempt === INIT_ATTEMPTS - 1) throw exc;
-          await sleep(INIT_BASE_DELAY_MS * 2 ** attempt);
-        }
+    else await this.initializeEvidenceIndex();
+    await this.backfillEdgeKeys();
+  }
+
+  /**
+   * Create the Neo4j evidence lookup index, retrying transient conflicts.
+   * @return (Promise<void>): resolves once the index exists, also when another client created it first.
+   */
+  private async initializeEvidenceIndex(): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this._run(
+          "CREATE RANGE INDEX selfgraph_evidence_ns_target_id IF NOT EXISTS " +
+            "FOR (n:Evidence) ON (n.ns, n.target_id)",
+        );
+        return;
+      } catch (exc) {
+        if (lostSchemaRace(exc)) return;
+        if (!(exc instanceof TransientError) || attempt === INIT_ATTEMPTS - 1) throw exc;
+        await sleep(INIT_BASE_DELAY_MS * 2 ** attempt);
       }
     }
-    await this.backfillEdgeKeys();
   }
 
   /**
