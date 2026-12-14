@@ -1,4 +1,3 @@
-import pytest
 from helpers import fresh_graph, run, utc
 
 from selfgraph import DefaultResolver, Entity, EntityInput, entity_id
@@ -48,10 +47,10 @@ def _scored(row, fuzzy: bool = False):
     return forward, reverse
 
 
-@pytest.mark.parametrize("row", SEPARATE, ids=lambda r: f"{r[1]}-{r[3]}")
-def test_1501_a_shared_generic_alias_does_not_merge_differently_named_entities(row):
-    assert _scored(row) == (None, None)
-    assert _scored(row, fuzzy=True) == (None, None)
+def test_1501_a_shared_generic_alias_does_not_merge_differently_named_entities():
+    for row in SEPARATE:
+        assert _scored(row) == (None, None), row
+        assert _scored(row, fuzzy=True) == (None, None), row
 
 
 def test_1501_a_shared_alias_that_is_specific_to_both_names_still_merges():

@@ -2065,6 +2065,7 @@ def test_generic_aliases_do_not_merge_in_default_or_fuzzy_resolver():
             DefaultResolver().decide(EntityInput(type="Person", name="Other", aliases=[alias]), cased).target_id
             == "person:t"
         )
+    assert DefaultResolver().decide(EntityInput(type="Person", name="Other", aliases=["42"]), cased).target_id is None
 
 
 def test_generic_alias_kept_for_display_and_lookup_without_merging():
