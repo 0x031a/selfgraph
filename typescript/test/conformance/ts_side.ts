@@ -136,6 +136,7 @@ import {
   buildLlm,
   checkSettings,
   codeRoots,
+  cypherEtypes,
   DEFAULT_SETTINGS,
   falkorCredentials,
   globPattern,
@@ -3796,6 +3797,10 @@ async function errorOf(call: () => Promise<unknown>): Promise<object | string> {
   return "accepted";
 }
 
+const ETYPE_QUERY =
+  "MATCH (a)-[r:R {etype: 'A'}]->(b), (b)-[s:R]->(c) WHERE s.etype = \"B\" AND r.etype in ['C', \"D\\\"x\", 'G]H'] " +
+  "AND a.name = 'E' AND r.etype <> 'F' RETURN a";
+
 const HTTP_OPTIONS: [string, number | string][] = [
   ["0.0.0.0", 8765],
   ["::", "8765"],
@@ -3846,6 +3851,7 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
   return {
     cypher_query_length: await errorOf(() => graph.runCypher(`RETURN 1 // ${"é".repeat(32_768)}`)),
     cypher_keyword_boundary: { blocked: isBlockedQuery("RETURN 42SET") },
+    cypher_etype_filters: cypherEtypes(ETYPE_QUERY),
     mcp_http_options: await Promise.all(
       HTTP_OPTIONS.map(([host, port]) => errorOf(async () => httpOptions({ host, port, token: "" }))),
     ),

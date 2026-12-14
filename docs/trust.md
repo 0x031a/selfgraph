@@ -216,7 +216,9 @@ returns no rows. `warnings` names:
   case or spacing;
 - on Kuzu and HydraDB, which keep every relation under one edge type (`R` and
   `RELATES`), each relationship type used in a pattern, with a note to match that
-  edge type and filter on `r.etype`;
+  edge type and filter on `r.etype`. On those stores, each relation type that
+  an `r.etype` filter compares to (`=`, `IN [...]`, or `{etype: '...'}`) and the
+  namespace never stored gets the same "not stored" note;
 - each stored entity type used as a label on a store that keeps it out of
   labels, with the pattern that matches it. Kuzu keeps every entity in table
   `N`, so `MATCH (n:Person)` gets
