@@ -628,9 +628,9 @@ it("writes an entry that starts the server without running a node, sh, npm, npx,
   const where = dirs();
   const modules = join(where.home, ".selfgraph", "mcp", "node_modules");
   rmSync(join(modules, "@hydradb/selfgraph"), { recursive: true, force: true });
-  mkdirSync(join(modules, "@hydradb"), { recursive: true });
   symlinkSync(fileURLToPath(new URL("..", import.meta.url)), join(modules, "@hydradb/selfgraph"), "junction");
   mkdirSync(join(modules, ".bin"), { recursive: true });
+  chmodSync(fileURLToPath(new URL("../dist/cli.js", import.meta.url)), 0o755);
   if (process.platform !== "win32") symlinkSync("../@hydradb/selfgraph/dist/cli.js", join(modules, ".bin/selfgraph"));
   const planted = join(where.home, "planted");
   const bin = join(where.project, "node_modules/.bin");
