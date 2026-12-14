@@ -2351,9 +2351,10 @@ async def _interrupted(runner: Any, ns: str, kind: str, written: Mapping[str, da
     found: dict[str, dict] = {}
     for row in rows:
         target = row["target_id"]
-        if _when(row["deleted_at"]) >= aware(written[target]):
-            if target not in found or _when(row["deleted_at"]) > _when(found[target]["deleted_at"]):
-                found[target] = row
+        if _when(row["deleted_at"]) >= aware(written[target]) and (
+            target not in found or _when(row["deleted_at"]) > _when(found[target]["deleted_at"])
+        ):
+            found[target] = row
     return found
 
 
