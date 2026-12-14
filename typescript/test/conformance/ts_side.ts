@@ -313,6 +313,8 @@ const TABLES = [
       { name: "slots", type: "int4range" },
       { name: "tags", type: "integer[]" },
       { name: "untyped" },
+      { name: "state", type: "enum('created','updated')" },
+      { name: "shape", type: "set('point','int')" },
     ],
   },
   {
