@@ -483,14 +483,19 @@ relation from its handler, whose evidence quotes the line that registers it:
 | Go | `http.HandleFunc("/p", h)`, `mux.HandleFunc`, and `Handle` on any receiver | a `"GET /p"` pattern, or `.Methods("GET")` chained on the call |
 
 The path comes from the first string literal, or `value =` or `path =` in a Java
-annotation. Parameters written `:name`, `<name>`, or `<int:name>` become `{name}`,
+annotation. A Java mapping that lists its paths, such as `@GetMapping({"/", "/home"})`,
+gives a route for each, and so does each path a class `@RequestMapping` lists.
+Parameters written `:name`, `<name>`, or `<int:name>` become `{name}`,
 so `/users/:id` and `/users/<int:id>` both give `/users/{id}`. A route that takes
 every method, such as `http.HandleFunc` without a method or `@RequestMapping`
 without `method`, has the method `ANY`. Nothing is guessed: a route whose path,
 methods, or prefix is not a plain literal, such as an f-string, a template
 with `${...}`, or `methods=METHODS`, gives no endpoint. A Java path without a
 leading `/` gets one, as the mapping annotations add it; in other languages such
-a path is not a route.
+a path is not a route. A Java mapping that sets no path, such as `@PostMapping()`
+or `@GetMapping(produces = "application/json")`, serves the class path, and a class
+`@RequestMapping` with no path, such as `@RequestMapping(produces = "application/json")`,
+adds nothing to the paths of its routes.
 
 A literal `prefix` on the FastAPI `APIRouter` or `url_prefix` on the Flask
 `Blueprint` a route is registered on starts its path, when the file that
