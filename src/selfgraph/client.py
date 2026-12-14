@@ -414,6 +414,7 @@ class SelfGraph:
         )
         self._embeddings = EmbeddingCache()
         self._seed_index: dict[str, tuple[str | None, list | None]] = {}
+        self._schedule: dict[str, tuple[tuple[str, str], dict | None]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
             tiers.require_tier("extraction", extraction)
@@ -715,7 +716,8 @@ class SelfGraph:
         if at_commit is not None:
             known = await commit_known_at(reader, self.namespace, at_commit, known_at)
             at = _ops.parse_as_of(as_of, known, valid_from, valid_to, valid_mode)
-        return await _ops.read_at(reader, self.namespace, at)
+        held = self._schedule if getattr(self.store, "seed_candidates", None) is None else None
+        return await _ops.read_at(reader, self.namespace, at, held)
 
     async def close(self) -> None:
         """Wait for running writes, close the store if no other open SelfGraph holds it; later calls fail."""
@@ -786,6 +788,7 @@ class SelfGraph:
             result = await self.store.run_cypher(query, params, timeout=timeout, max_rows=max_rows)
         finally:
             self._seed_index.clear()
+            self._schedule.clear()
         if len(result.rows) > max_rows:
             raise cypher_rows_error(max_rows)
         return result
@@ -1443,6 +1446,7 @@ class SelfGraph:
                 await asyncio.sleep(random.uniform(0, backoff))
             finally:
                 self._seed_index.clear()
+                self._schedule.clear()
 
     async def _write(self, op: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
         """Run an _ops write inside a transaction with the namespace injected.

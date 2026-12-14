@@ -4911,7 +4911,28 @@ async def scheduled_versions(runner: Any, ns: str, at: datetime) -> dict[str, li
     return found
 
 
-async def read_at(runner: Any, ns: str, as_of: AsOf | None = None) -> AsOf | None:
+async def _scheduled_held(runner: Any, ns: str, at: datetime, held: dict | None) -> dict[str, list[Any]] | None:
+    """Read the schedule's versions as scheduled_versions does, kept in held until the write token or the day changes.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param at (datetime): the time.
+    @param held (dict | None): the graph's kept schedules by namespace, or None to read without keeping.
+    @return (dict[str, list[Any]] | None): the versions by id, or None once every scheduled month has passed.
+    """
+    token = await write_generation(runner, ns) if held is not None else None
+    if held is None or token is None:
+        return await scheduled_versions(runner, ns, at)
+    key = (token, _schedule_day(at))
+    kept = held.get(ns)
+    if kept is not None and kept[0] == key:
+        return kept[1]
+    found = await scheduled_versions(runner, ns, at)
+    held[ns] = (key, found)
+    return found
+
+
+async def read_at(runner: Any, ns: str, as_of: AsOf | None = None, held: dict | None = None) -> AsOf | None:
     """The time a read goes by: as_of when given, now with the scheduled versions while one is ahead, else None.
 
     A default read while a recorded day is ahead reads the current versions and swaps in, for each recorded relation
@@ -4920,12 +4941,13 @@ async def read_at(runner: Any, ns: str, as_of: AsOf | None = None) -> AsOf | Non
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param as_of (AsOf | None): the time the caller asked for, or None for the current graph.
+    @param held (dict | None): the graph's kept schedules by namespace, reused while the write token holds, or None.
     @return (AsOf | None): the time to read at, or None to read the current versions.
     """
     if as_of is not None:
         return as_of
     at = now()
-    found = await scheduled_versions(runner, ns, at)
+    found = await _scheduled_held(runner, ns, at, held)
     if found is None:
         return None
     valid = AsOf(at)

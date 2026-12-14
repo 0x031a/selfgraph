@@ -488,6 +488,7 @@ export class SelfGraph {
       result = await this.graph.read((store) => store.runCypher(query, params, { timeout, max_rows }));
     } finally {
       this.graph.seedIndex.clear();
+      this.graph.schedule.clear();
     }
     if (result.rows.length > max_rows) throw cypherRowsError(max_rows);
     return result;
@@ -574,7 +575,15 @@ export class SelfGraph {
     if (depth < 1) throw new ValidationError(`depth must be >= 1, got ${depth}`, { field: "depth" });
     const asOf = ops.parseAsOf(options.as_of, options.known_at);
     const report = await this.graph.read(async (store, ns) =>
-      checkAnswerable(this.graph, store, ns, question, terms, await ops.readAt(store, ns, asOf), depth),
+      checkAnswerable(
+        this.graph,
+        store,
+        ns,
+        question,
+        terms,
+        await ops.readAtHeld(store, ns, asOf, this.graph.heldSchedule()),
+        depth,
+      ),
     );
     if (report.missing.length && this.graph.tiers.seeds === "embeddings") report.note = LEXICAL_NOTE;
     return report;
@@ -692,7 +701,7 @@ export class SelfGraph {
     return this.graph.read(async (store, ns) =>
       suggestFromGraph(
         await scanEntities(store, ns),
-        await scanRelations(store, ns, await ops.readAt(store, ns)),
+        await scanRelations(store, ns, await ops.readAtHeld(store, ns, null, this.graph.heldSchedule())),
         this.schema,
         extend,
         minCount,

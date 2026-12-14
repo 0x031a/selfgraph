@@ -40,6 +40,35 @@ def test_default_reads_match_as_of_now_before_and_after_a_scheduled_relation_tak
     assert found == reads(g, later)[2]
 
 
+def test_a_repeated_default_read_reads_no_scheduled_versions_however_many_facts_are_scheduled(monkeypatch):
+    g = fresh_graph("schedfact")
+    people = [
+        {"id": "person:ann", "type": "Person", "name": "Ann"},
+        {"id": "company:acme", "type": "Company", "name": "Acme"},
+    ]
+    run(g.insert.facts({"entities": people, "relations": [works_at("acme", 2020)]}))
+    real = g.store.edge_versions
+    for n in (5, 40):
+        ids = [f"{n}x{i}" for i in range(n)]
+        laws = [{"id": f"law:l{i}", "type": "Law", "name": f"L{i}"} for i in ids]
+        rates = [{"id": f"rate:r{i}", "type": "Rate", "name": f"R{i}"} for i in ids]
+        sets = [
+            {"type": "SETS", "from_entity": f"law:l{i}", "to_entity": f"rate:r{i}", "event_time": AHEAD} for i in ids
+        ]
+        run(g.insert.facts({"entities": laws + rates, "relations": sets}))
+        assert [r.to_entity for r in run(g.relations.list(from_entity="person:ann")).items] == ["company:acme"]
+        read = []
+
+        async def counting(ns, from_label, to_label, rids, read=read):
+            read.extend(rids)
+            return await real(ns, from_label, to_label, rids)
+
+        monkeypatch.setattr(g.store, "edge_versions", counting)
+        listed = [r.to_entity for r in run(g.relations.list(from_entity="person:ann")).items]
+        monkeypatch.setattr(g.store, "edge_versions", real)
+        assert (listed, read) == (["company:acme"], [])
+
+
 def stances():
     g = fresh_graph("schedfact")
     run(g.entities.create("Ann", "Person"))

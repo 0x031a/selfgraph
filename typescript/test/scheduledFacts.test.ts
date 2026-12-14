@@ -42,6 +42,34 @@ function suite(spec: StoreSpec) {
     expect(await g.preferences.get(avoid)).toBeNull();
   });
 
+  it("reads no scheduled versions on a repeated default read, however many facts are scheduled", async () => {
+    const g = open();
+    await g.insert.facts(ANN_AT_ACME);
+    for (const n of [5, 40]) {
+      const ids = Array.from({ length: n }, (_, i) => `${n}x${i}`);
+      await g.insert.facts({
+        entities: ids.flatMap((i) => [
+          { id: `law:l${i}`, type: "Law", name: `L${i}` },
+          { id: `rate:r${i}`, type: "Rate", name: `R${i}` },
+        ]),
+        relations: ids.map((i) => ({
+          type: "SETS",
+          from_entity: `law:l${i}`,
+          to_entity: `rate:r${i}`,
+          event_time: ahead(),
+        })),
+      });
+      expect((await g.relations.list({ from_entity: "person:ann" })).items.map((r) => r.to_entity)).toEqual([
+        "company:acme",
+      ]);
+      const spy = vi.spyOn(g.store, "edgeVersions");
+      const listed = await g.relations.list({ from_entity: "person:ann" });
+      const read = spy.mock.calls.reduce((sum, call) => sum + (call[3] as string[]).length, 0);
+      spy.mockRestore();
+      expect([listed.items.map((r) => r.to_entity), read]).toEqual([["company:acme"], 0]);
+    }
+  });
+
   it("exports the stored timeline, so an insert schedules it again", async () => {
     const at = ahead();
     const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });

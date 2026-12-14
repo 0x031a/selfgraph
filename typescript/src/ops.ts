@@ -5383,6 +5383,33 @@ export async function scheduledVersions(
   return found;
 }
 
+export type ScheduleHeld = Map<string, readonly [string, Map<string, (Relation | Preference)[]> | null]>;
+
+/**
+ * Read the schedule's versions as scheduledVersions does, kept in held until the write token or the day changes.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param at (Date): the time.
+ * @param held (ScheduleHeld | null): the graph's kept schedules by namespace, or null to read without keeping.
+ * @return (Promise<Map<string, (Relation | Preference)[]> | null>): the versions by id, or null once every scheduled month has passed.
+ */
+async function scheduledHeld(
+  runner: Runner,
+  ns: string,
+  at: Date,
+  held: ScheduleHeld | null,
+): Promise<Map<string, (Relation | Preference)[]> | null> {
+  const token = held === null ? null : await writeGeneration(runner, ns);
+  if (held === null || token === null) return scheduledVersions(runner, ns, at);
+  const key = `${token}@${scheduleDay(at)}`;
+  const kept = held.get(ns);
+  if (kept !== undefined && kept[0] === key) return kept[1];
+  const found = await scheduledVersions(runner, ns, at);
+  held.set(ns, [key, found]);
+  return found;
+}
+
 /**
  * The time a read goes by: asOf when given, now with the scheduled versions while one is ahead, else null.
  *
@@ -5392,12 +5419,18 @@ export async function scheduledVersions(
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param asOf (AsOf | null): the time the caller asked for, or null for the current graph.
+ * @param held (ScheduleHeld | null): the graph's kept schedules by namespace, reused while the write token holds, or null.
  * @return (Promise<AsOf | null>): the time to read at, or null to read the current versions.
  */
-export async function readAt(runner: Runner, ns: string, asOf: AsOf | null = null): Promise<AsOf | null> {
+export async function readAtHeld(
+  runner: Runner,
+  ns: string,
+  asOf: AsOf | null,
+  held: ScheduleHeld | null,
+): Promise<AsOf | null> {
   if (asOf !== null) return asOf;
   const at = now();
-  const found = await scheduledVersions(runner, ns, at);
+  const found = await scheduledHeld(runner, ns, at, held);
   if (found === null) return null;
   const valid = { valid: at, known: null };
   return {
@@ -5405,6 +5438,18 @@ export async function readAt(runner: Runner, ns: string, asOf: AsOf | null = nul
     known: null,
     scheduled: new Map([...found].map(([id, group]) => [id, versionAsOf(group, valid)])),
   };
+}
+
+/**
+ * The time a read goes by, as readAtHeld gives it with no kept schedule.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param asOf (AsOf | null): the time the caller asked for, or null for the current graph.
+ * @return (Promise<AsOf | null>): the time to read at, or null to read the current versions.
+ */
+export async function readAt(runner: Runner, ns: string, asOf: AsOf | null = null): Promise<AsOf | null> {
+  return readAtHeld(runner, ns, asOf, null);
 }
 
 /**
