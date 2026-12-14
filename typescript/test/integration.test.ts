@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import neo4j from "neo4j-driver";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as chunking from "../src/chunking.js";
 import { maskUri, redactUri, requireEncodedUserinfo, splitScheme, surfaceHint } from "../src/errors.js";
@@ -13,6 +14,7 @@ import {
   HydraDBStore,
   ids,
   KuzuStore,
+  Neo4jStore,
   NotFoundError,
   SelfGraph,
   StoreError,
@@ -2823,6 +2825,51 @@ describe("store setup errors", () => {
     const neo4jRows = LABELS.map((label) => ({ type: "UNIQUENESS", labelsOrTypes: [label], properties: ["id", "ns"] }));
     expect(uniqueLabels(neo4jRows)).toEqual(new Set(LABELS));
     expect(uniqueLabels(neo4jRows.slice(1))).toEqual(new Set(LABELS.slice(1)));
+  });
+
+  it("skips Bolt schema setup and backfill when read_only is set and only checks the server answers", async () => {
+    const queries: string[] = [];
+    const seenDatabases: Array<string | undefined> = [];
+    const fakeDriver = {
+      session: (cfg?: { database?: string }) => {
+        seenDatabases.push(cfg?.database);
+        return {
+          run: (query: string) => {
+            queries.push(query);
+            const result = {
+              records: [{ keys: ["ok"], get: () => 1 }],
+              summary: { counters: { updates: () => ({}) } },
+            };
+            return Object.assign(Promise.resolve(result), { keys: async () => ["ok"] });
+          },
+          close: async () => undefined,
+        };
+      },
+      close: async () => undefined,
+    };
+    const driverSpy = vi
+      .spyOn(neo4j, "driver")
+      .mockReturnValue(fakeDriver as unknown as ReturnType<typeof neo4j.driver>);
+    try {
+      const stores = [
+        new CypherStore("bolt://127.0.0.1:1", { read_only: true, database: "ro_db" }),
+        new Neo4jStore("bolt://127.0.0.1:1", { read_only: true, database: "ro_db" }),
+        SelfGraph.connect({ store: "neo4j", uri: "bolt://127.0.0.1:1", database: "ro_db", read_only: true }).store,
+        SelfGraph.connect({ store: "cypher", uri: "bolt://127.0.0.1:1", database: "ro_db", read_only: true }).store,
+        SelfGraph.connect({ store: "memgraph", uri: "bolt://127.0.0.1:1", database: "ro_db", read_only: "1" }).store,
+      ];
+      for (const call of driverSpy.mock.calls) expect(call[2]).not.toHaveProperty("read_only");
+      for (const store of stores) {
+        queries.length = 0;
+        seenDatabases.length = 0;
+        await store.initialize();
+        expect(queries).toEqual(["RETURN 1"]);
+        expect(seenDatabases).toEqual(["ro_db"]);
+        await store.close?.();
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("opens relative Kuzu paths in each store's working directory", async () => {

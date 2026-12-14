@@ -919,6 +919,11 @@ export function bindParams<T>(query: string, params: Record<string, T> | null | 
 
 const boltOptions = (settings: GraphSettings) => ({ auth: settings.auth, database: settings.database });
 
+const cypherOptions = (settings: GraphSettings) => ({
+  ...boltOptions(settings),
+  read_only: switchSetting(settings.read_only),
+});
+
 /**
  * Parse a FalkorDB address: host:port, or a redis://, rediss://, falkor://, or falkors:// URL.
  *
@@ -1001,9 +1006,9 @@ function falkorStore(uri: string, settings: GraphSettings): GraphStore {
 
 const SERVER_STORES: Record<string, { address: string; build: (uri: string, settings: GraphSettings) => GraphStore }> =
   {
-    neo4j: { address: "a Bolt URI", build: (uri, s) => new Neo4jStore(uri, boltOptions(s)) },
-    cypher: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, boltOptions(s)) },
-    memgraph: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, boltOptions(s)) },
+    neo4j: { address: "a Bolt URI", build: (uri, s) => new Neo4jStore(uri, cypherOptions(s)) },
+    cypher: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, cypherOptions(s)) },
+    memgraph: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, cypherOptions(s)) },
     hydradb: { address: "a Bolt URI", build: (uri, s) => new HydraDBStore(uri, boltOptions(s)) },
     falkordb: { address: FALKOR_ADDRESS, build: falkorStore },
     postgres: {
