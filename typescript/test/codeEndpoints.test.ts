@@ -122,6 +122,20 @@ const REQUESTED = [
   "method:java/accountclient.java:accountclient.load endpoint:get-/api/accounts/{id} [8]",
   "method:java/accountclient.java:accountclient.create endpoint:post-/api/accounts [12]",
 ];
+const EXPRESS_HEAD =
+  'import express, { Router } from "express";\nconst app = express();\nconst api = Router();\nfunction h(req, res) {}\n';
+
+/**
+ * Parse a TypeScript file that binds an Express app, a router, and a handler, and list its routes.
+ *
+ * @param body (string): the file text after the app, router, and handler.
+ * @return (Promise<string[][]>): the method and path of each route, in document order.
+ */
+async function expressRoutes(body: string): Promise<string[][]> {
+  const text = EXPRESS_HEAD + body;
+  const model = await parseFile({ root: 0, path: "r.ts", source_id: "r.ts", language: "typescript", text });
+  return model.routes.map((r) => [r.method, r.path]);
+}
 
 describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l)))("code endpoints", () => {
   const open = freshGraphs(KUZU_SPEC, "code_endpoints");
@@ -161,14 +175,6 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
       ["PUT", "/e"],
     ]);
   });
-
-  const expressRoutes = async (body: string) => {
-    const head =
-      'import express, { Router } from "express";\nconst app = express();\nconst api = Router();\nfunction h(req, res) {}\n';
-    const text = head + body;
-    const model = await parseFile({ root: 0, path: "r.ts", source_id: "r.ts", language: "typescript", text });
-    return model.routes.map((r) => [r.method, r.path]);
-  };
 
   it("registers one Express endpoint per verb chained off route(path)", async () => {
     expect(
