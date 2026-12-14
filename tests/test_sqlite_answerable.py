@@ -255,7 +255,6 @@ def test_sqlite_upgrade_rebuilds_answer_keys_written_with_the_old_stems(tmp_path
     run(g.insert.facts({"entities": [{"name": "Virus", "type": "Pathogen"}]}))
     run(g.close())
     with sqlite3.connect(path) as conn:
-        # a file from before this stem rule keeps its answer keys under the old stem, in a table with the old name
         conn.execute("UPDATE entity_terms_v3 SET key = REPLACE(key, 'virus', 'viru')")
         conn.execute("ALTER TABLE entity_terms_v3 RENAME TO entity_terms_v2")
     g = SelfGraph(store=SQLiteStore(path), namespace="ans")
