@@ -5841,6 +5841,8 @@ async def citations(graph):
         "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
         "Dr. Zoë, Ph.D. [1] Árhus 2021 [2].",
         "Oslo hosts 9 schools [40, 41].",
+        "She teaches 3 robots in oslo [1].",
+        "Zoë is in Århus [4, 5].",
     ]
     return to_jsonable(
         {
