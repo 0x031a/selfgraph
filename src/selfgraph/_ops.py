@@ -3909,9 +3909,11 @@ async def _corrected_relations(
     @return (dict[str, datetime | None]): the stored start each of those relations keeps, by id.
     """
     held = {rid: _relation_of(edge).event_time for rid, edge in stored.items()}
-    differ = [rid for rid in held if starts[rid] is not None and to_iso(starts[rid]) != to_iso(held[rid])]
-    versions = await _relation_versions(runner, ns, differ) if differ else {}
-    return {rid: held[rid] for rid, edges in versions.items() if _corrected_away(starts[rid], map(_relation_of, edges))}
+    differ = {
+        rid: at for rid, at in starts.items() if rid in held and at is not None and to_iso(at) != to_iso(held[rid])
+    }
+    versions = await _relation_versions(runner, ns, list(differ)) if differ else {}
+    return {rid: held[rid] for rid, edges in versions.items() if _corrected_away(differ[rid], map(_relation_of, edges))}
 
 
 async def upsert_relations(
