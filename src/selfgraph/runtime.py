@@ -252,7 +252,7 @@ def misspelt_env_text(name: str, meant: str) -> str:
 
 
 def _stdin_utf8() -> str:
-    """Read stdin as strict UTF-8, whatever error handler the locale chose.
+    """Read stdin as strict UTF-8, dropping a leading byte order mark, whatever error handler the locale chose.
 
     `sys.stdin` decodes with the locale's handler, which is surrogateescape on
     macOS, so invalid bytes would arrive as lone surrogates instead of raising
@@ -262,12 +262,12 @@ def _stdin_utf8() -> str:
     """
     buffer = getattr(sys.stdin, "buffer", None)
     if buffer is None:
-        return sys.stdin.read().encode("utf-8", "surrogateescape").decode("utf-8")
-    return buffer.read().decode("utf-8")
+        return sys.stdin.read().encode("utf-8", "surrogateescape").decode("utf-8-sig")
+    return buffer.read().decode("utf-8-sig")
 
 
 def read_text(path: str) -> str:
-    """Read a UTF-8 text file, or stdin when the path is '-'.
+    """Read a UTF-8 text file, or stdin when the path is '-'. A leading byte order mark is dropped.
 
     @param path (str): the file path, or '-'.
     @return (str): the text.
@@ -275,7 +275,7 @@ def read_text(path: str) -> str:
     try:
         if path == "-":
             return _stdin_utf8()
-        return Path(path).read_text(encoding="utf-8")
+        return Path(path).read_text(encoding="utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ValidationError(
             f"cannot read {path!r}: not valid UTF-8; save the file as UTF-8 and try again",

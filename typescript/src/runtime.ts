@@ -691,7 +691,7 @@ function readStdin(): Buffer {
 }
 
 /**
- * Read a UTF-8 text file, or stdin when the path is "-".
+ * Read a UTF-8 text file, or stdin when the path is "-". A leading byte order mark is dropped.
  *
  * @param path (string): the file path, or "-".
  * @return (string): the text.
@@ -705,7 +705,7 @@ export function readText(path: string): string {
         field: "path",
       });
     }
-    return text;
+    return text.startsWith("\uFEFF") ? text.slice(1) : text;
   } catch (exc) {
     if (exc instanceof ValidationError) throw exc;
     throw new ValidationError(`cannot read ${pyRepr(path)}: ${(exc as Error).message}`);
