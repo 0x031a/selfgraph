@@ -230,6 +230,20 @@ it("keeps abbreviations inside cited sentences while splitting real sentence end
   expect([uncited.ok, uncited.uncited]).toEqual([false, ["Duke Energy Corp. operates in the U.S."]]);
 });
 
+it("checkCitations ignores romance and German function words and elisions", () => {
+  const evidence = [
+    { n: 1, kind: "passage", id: "p1", text: "Le plafond est fixé à 32 600 € et la majoration à 100 € par enfant." },
+  ];
+  expect(checkCitations("Le plafond de la majoration est de 100 € par enfant [1].", evidence).ok).toBe(true);
+  const report = checkCitations("Le plafond du quotient familial s'élève à 32 600 € [1].", evidence);
+  expect(report.unsupported.map((u) => u.missing)).toEqual([["quotient", "familial", "élève"]]);
+  const english = [{ n: 1, kind: "passage", id: "p1", text: "Cells need oxygen." }];
+  expect(checkCitations("Cells die without oxygen [1].", english).unsupported.map((u) => u.missing)).toEqual([
+    ["die", "without"],
+  ]);
+  expect(checkCitations("Cells need l'2 oxygen [1].", english).unsupported.map((u) => u.missing)).toEqual([["l", "2"]]);
+});
+
 it("supports with the best entity record in any order, and keeps clitics whole", () => {
   const team = { n: 1, kind: "entity", id: "team:platform-team", text: "Platform Team (Team)" };
   const head = {

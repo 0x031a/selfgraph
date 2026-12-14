@@ -19,11 +19,27 @@ const CONTINUATION = /[\p{Lowercase}\p{Nd}]/u;
 const DIGIT = new RegExp(`[${DECIMAL_CLASS}]`, "u");
 const ENDING = new RegExp(CLITIC.source, "giu");
 const SPLIT = new RegExp(IRREGULAR.source, "giu");
+const ELISION = new RegExp(
+  `(?<![${WORD_CLASS}])(?:l|d|s|qu|j|n|c)['’ʼ](?![${DECIMAL_CLASS}])(?=[${WORD_CLASS}])`,
+  "giu",
+);
 const COMMON = new Set([
   ...STOPWORDS,
   ...FILLER,
   ..."also am been being both but each he her here him his if may might must no nor".split(" "),
   ..."not only she so than then these this those too us very yes yet".split(" "),
+  ...[
+    "le la les un une des du de au aux et ou en dans sur est sont été être ce cet cette ces qui que",
+    "ne pas se sa ses leur leurs il elle ils elles nous vous je y avec sans sous entre aussi mais",
+    "donc dont où lui ont el los las una unos unas del al es fue ser su sus lo por para como más pero",
+    "este esta estos estas gli di della dei degli delle dello alla agli alle nel nella nei negli ed è",
+    "sono che da dal dalla sul sulla tra fra non anche più os um uma umas do dos das na nas em ao aos",
+    "é são foi seu sua com não pelo pela der dem ein eine einer eines und oder ist sind wird werden",
+    "wurde zu zum zur im vom bei aus von sich nicht auch auf nach wie dass sie",
+  ]
+    .join(" ")
+    .split(" ")
+    .map(fold),
 ]);
 const BAD_EVIDENCE = "evidence must be a retrieve result or a list of {n, kind, id, text} records";
 const NO_EVIDENCE = "evidence holds no numbered records; check against the result of a numbered retrieve";
@@ -88,7 +104,9 @@ function sentences(answer: string): string[] {
  */
 function terms(sentence: string): string[] {
   const found = new Set<string>();
-  for (const word of wordRuns(normalizeText(sentence.replace(MARKERS, " ")).replace(SPLIT, " ").replace(ENDING, ""))) {
+  for (const word of wordRuns(
+    normalizeText(sentence.replace(MARKERS, " ")).replace(SPLIT, " ").replace(ENDING, "").replace(ELISION, ""),
+  )) {
     if (DIGIT.test(word) || !COMMON.has(fold(word))) found.add(word);
   }
   return [...found];

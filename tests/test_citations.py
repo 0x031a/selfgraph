@@ -208,3 +208,23 @@ def test_check_citations_keeps_abbreviations_inside_cited_sentences():
     assert (split_q.ok, split_q.uncited, split_q.unsupported) == (False, ["Did it operate in the U.S.?"], [])
     uncited = check_citations("Duke Energy Corp. operates in the U.S.", evidence)
     assert (uncited.ok, uncited.uncited) == (False, ["Duke Energy Corp. operates in the U.S."])
+
+
+def test_check_citations_ignores_romance_and_german_function_words_and_elisions():
+    """A French answer that restates its record passes; elided articles and function words are not terms."""
+    evidence = [
+        {
+            "n": 1,
+            "kind": "passage",
+            "id": "p1",
+            "text": "Le plafond est fixé à 32 600 € et la majoration à 100 € par enfant.",
+        }
+    ]
+    assert check_citations("Le plafond de la majoration est de 100 € par enfant [1].", evidence).ok
+    report = check_citations("Le plafond du quotient familial s'élève à 32 600 € [1].", evidence)
+    assert [u.missing for u in report.unsupported] == [["quotient", "familial", "élève"]]
+    english = [{"n": 1, "kind": "passage", "id": "p1", "text": "Cells need oxygen."}]
+    assert [u.missing for u in check_citations("Cells die without oxygen [1].", english).unsupported] == [
+        ["die", "without"]
+    ]
+    assert [u.missing for u in check_citations("Cells need l'2 oxygen [1].", english).unsupported] == [["l", "2"]]
