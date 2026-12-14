@@ -470,6 +470,7 @@ def test_relations_get_counts_the_sources_known_at_its_known_at():
 
     with_one = instant()
     run(g.insert.facts({"relations": [works_at("acme")]}, source_id="two"))
+    assert [counts(known_at=with_one), counts()] == [(1, 1), (2, 2)]
     with_two = instant()
     run(g.sources.retire("two"))
     assert [counts(known_at=with_one), counts(known_at=with_two), counts()] == [(1, 1), (2, 2), (1, 1)]

@@ -984,6 +984,8 @@ function suite(spec: StoreSpec): void {
     };
     const withOne = await instant();
     await g.insert.facts(facts, { source_id: "two" });
+    expect(await counts({ known_at: withOne })).toEqual([1, 1]);
+    expect(await counts()).toEqual([2, 2]);
     const withTwo = await instant();
     await g.sources.retire("two");
     expect(await counts({ known_at: withOne })).toEqual([1, 1]);
