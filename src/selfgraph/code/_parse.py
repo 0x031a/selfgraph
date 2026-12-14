@@ -788,12 +788,17 @@ def _served(name: str, path: str, uses: dict[str, list[tuple[str, str | None]]],
 def _mount_prefixes(args: list[Any], text: _Text) -> list[str | None]:
     """Read the prefixes a use call mounts its last argument at, the way Express reads its first argument.
 
+    A function or a call is never a path: as the first argument, or the first item of a list there, it is
+    middleware, and the router is mounted at the root.
+
     @param args (list[Any]): the call's arguments, with the mounted router last.
     @param text (_Text): the file text.
     @return (list[str | None]): "" for the root, each literal path, and None for a path that is not literal.
     """
-    first = args[0]
-    if len(args) == 1 or first.type in ("arrow_function", "function_expression", "function"):
+    first = head = args[0]
+    while head.type == "array" and (items := [c for c in head.named_children if c.type != "comment"]):
+        head = items[0]
+    if len(args) == 1 or head.type in ("arrow_function", "function_expression", "function", "call_expression"):
         return [""]
     items = [c for c in first.named_children if c.type != "comment"] if first.type == "array" else [first]
     return [_literal(text.node(c)) if c.type in ("string", "template_string") else None for c in items] or [None]

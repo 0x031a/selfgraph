@@ -284,6 +284,17 @@ def test_express_sub_router_mounted_at_the_root_keeps_its_own_paths():
     assert _express_routes(inline) == [("GET", "/items")]
 
 
+def test_express_call_before_the_router_is_middleware_so_the_router_is_mounted_at_the_root():
+    called = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(express.json(), api);\n'
+    assert _express_routes(called) == [("GET", "/items")]
+    several = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(cors(), helmet(), api);\n'
+    assert _express_routes(several) == [("GET", "/items")]
+    listed = EXPRESS_HEAD + 'api.get("/items", h);\napp.use([cors(), helmet()], api);\n'
+    assert _express_routes(listed) == [("GET", "/items")]
+    prefixed = EXPRESS_HEAD + 'api.get("/items", h);\napp.use("/api", express.json(), api);\n'
+    assert _express_routes(prefixed) == [("GET", "/api/items")]
+
+
 def test_express_nested_mounts_join_every_prefix_up_to_the_app_and_stop_at_a_cycle():
     nested = EXPRESS_HEAD + 'const v1 = Router();\nv1.get("/x", h);\napi.use("/v1", v1);\napp.use("/api", api);\n'
     assert _express_routes(nested) == [("GET", "/api/v1/x")]

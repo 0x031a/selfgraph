@@ -216,6 +216,19 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
     ]);
   });
 
+  it("reads a call before an Express sub-router as middleware, so the router is mounted at the root", async () => {
+    expect(await expressRoutes('api.get("/items", h);\napp.use(express.json(), api);\n')).toEqual([["GET", "/items"]]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use(cors(), helmet(), api);\n')).toEqual([
+      ["GET", "/items"],
+    ]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use([cors(), helmet()], api);\n')).toEqual([
+      ["GET", "/items"],
+    ]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use("/api", express.json(), api);\n')).toEqual([
+      ["GET", "/api/items"],
+    ]);
+  });
+
   it("joins every prefix of nested Express mounts up to the app and stops at a cycle", async () => {
     expect(
       await expressRoutes('const v1 = Router();\nv1.get("/x", h);\napi.use("/v1", v1);\napp.use("/api", api);\n'),

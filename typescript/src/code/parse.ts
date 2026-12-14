@@ -955,13 +955,23 @@ function chained(call: Node): [Node, Node][] {
 /**
  * Read the prefixes a use call mounts its last argument at, the way Express reads its first argument.
  *
+ * A function or a call is never a path: as the first argument, or the first item of a list there, it is
+ * middleware, and the router is mounted at the root.
+ *
  * @param args (Node[]): the call's arguments, with the mounted router last.
  * @param text (Text): the file text.
  * @return ((string | null)[]): "" for the root, each literal path, and null for a path that is not literal.
  */
 function mountPrefixes(args: Node[], text: Text): (string | null)[] {
   const first = args[0]!;
-  if (args.length === 1 || ["arrow_function", "function_expression", "function"].includes(first.type)) return [""];
+  let head = first;
+  for (;;) {
+    const items = head.type === "array" ? namedChildren(head).filter((c) => c.type !== "comment") : [];
+    if (items.length === 0) break;
+    head = items[0]!;
+  }
+  const middleware = ["arrow_function", "function_expression", "function", "call_expression"];
+  if (args.length === 1 || middleware.includes(head.type)) return [""];
   const items = first.type === "array" ? namedChildren(first).filter((c) => c.type !== "comment") : [first];
   const out = items.map((c) => (["string", "template_string"].includes(c.type) ? literal(text.node(c)) : null));
   return out.length > 0 ? out : [null];

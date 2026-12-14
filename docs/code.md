@@ -490,7 +490,9 @@ mounts with `app.use("/api", api)` serves its routes under that prefix, so
 `api.get("/items", h)` gives `/api/items`. Middleware before the router, as in
 `app.use("/api", auth, api)`, is skipped, a list of paths mounts it at each, a
 router mounted on a router joins both prefixes, and a router mounted twice
-serves each path. `app.use(api)` mounts it at the root. A name as the first
+serves each path. `app.use(api)` mounts it at the root, and so does a function
+or a call first, as in `app.use(express.json(), api)` or `app.use([cors()], api)`,
+since Express reads that as middleware, not a path. A name as the first
 argument, as in `app.use(prefix, api)`, is read as a prefix that is not a
 literal. A route that takes every method, such as
 `http.HandleFunc` without a method or `@RequestMapping` without `method`, has
@@ -506,8 +508,8 @@ registers the route creates the router: `@router.get("/{id}")` after
 `router = APIRouter(prefix="/users")` is `GET /users/{id}`. A router created with
 `**options` or `*args` and no `prefix` of its own may hold one, so its routes give no
 endpoint. A prefix given where
-a router is mounted, such as `include_router(router, prefix="/api")` or
-`app.use("/api", router)`, is not read.
+a router is mounted, such as `include_router(router, prefix="/api")`, is not
+read.
 
 The handler is the decorated or annotated function. A handler passed by name,
 such as `getUser` or `s.getItem`, resolves the way a call to that name would, and
