@@ -299,6 +299,8 @@ def test_express_first_argument_that_is_not_a_path_is_middleware_so_the_router_i
     assert _express_routes(created) == [("GET", "/items")]
     awaited = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(await mw(), api);\n'
     assert _express_routes(awaited) == [("GET", "/items")]
+    either = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(auth || noop, api);\n'
+    assert _express_routes(either) == [("GET", "/items")]
     prefixed = EXPRESS_HEAD + 'api.get("/items", h);\napp.use("/api", express.json(), api);\n'
     assert _express_routes(prefixed) == [("GET", "/api/items")]
 
@@ -313,6 +315,14 @@ def test_express_nested_mounts_join_every_prefix_up_to_the_app_and_stop_at_a_cyc
 def test_express_dynamic_mount_prefix_serves_no_endpoint_and_other_objects_mount_nothing():
     dynamic = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(`/v${version}`, api);\n'
     assert _express_routes(dynamic) == []
+    joined = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(base + "/v1", api);\n'
+    assert _express_routes(joined) == []
+    pattern = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(/\\/v[12]/, api);\n'
+    assert _express_routes(pattern) == []
+    chosen = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(flag ? "/a" : "/b", api);\n'
+    assert _express_routes(chosen) == []
+    fallback = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(process.env.BASE || "/api", api);\n'
+    assert _express_routes(fallback) == []
     other = EXPRESS_HEAD + 'const i18n = makeI18n();\napi.get("/items", h);\ni18n.use("/z", api);\n'
     assert _express_routes(other) == [("GET", "/items")]
 

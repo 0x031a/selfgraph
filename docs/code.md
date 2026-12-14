@@ -490,8 +490,10 @@ mounts with `app.use("/api", api)` serves its routes under that prefix, so
 `api.get("/items", h)` gives `/api/items`. Middleware before the router, as in
 `app.use("/api", auth, api)`, is skipped, a list of paths mounts it at each, a
 router mounted on a router joins both prefixes, and a router mounted twice
-serves each path. `app.use(api)` mounts it at the root. Only a string or
-template literal first, or a list of them, is read as a path: anything else
+serves each path. `app.use(api)` mounts it at the root. A first argument that
+can only be a path, or a list of them, is read as the path: a string, a
+template, a regular expression, a sum such as `base + "/v1"`, or a choice that
+can give one, such as `flag ? "/a" : "/b"` or `BASE || "/api"`. Anything else
 first, such as a name, a call, `new`, or `await`, as in `app.use(auth, api)`,
 `app.use(express.json(), api)`, or `app.use([cors()], api)`, is read as
 middleware, so the router is mounted at the root, even when the name holds a

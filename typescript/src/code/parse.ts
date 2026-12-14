@@ -953,11 +953,36 @@ function chained(call: Node): [Node, Node][] {
 }
 
 /**
+ * Tell whether an expression can only be a path, so Express could not read it as middleware.
+ *
+ * A string, a template, a regular expression, or a sum such as `base + "/v1"` is one. A choice, as in
+ * `flag ? "/a" : "/b"` or `BASE || "/api"`, is one when a side it can give is, so `auth || noop` is not.
+ *
+ * @param node (Node): the expression.
+ * @return (boolean): true when the expression is a path.
+ */
+function pathLike(node: Node): boolean {
+  let sides: (Node | null)[];
+  if (node.type === "binary_expression") {
+    const operator = node.childForFieldName("operator");
+    if (operator === null || !["&&", "||", "??"].includes(operator.type)) return true;
+    sides = [node.childForFieldName("left"), node.childForFieldName("right")];
+  } else if (node.type === "ternary_expression") {
+    sides = [node.childForFieldName("consequence"), node.childForFieldName("alternative")];
+  } else if (node.type === "parenthesized_expression") {
+    sides = namedChildren(node);
+  } else {
+    return ["string", "template_string", "regex"].includes(node.type);
+  }
+  return sides.some((side) => side !== null && pathLike(side));
+}
+
+/**
  * Read the prefixes a use call mounts its last argument at, the way Express reads its first argument.
  *
- * Only a string or template literal is read as a path, as the first argument or the first item of a list there.
- * Anything else first, such as a name, a call, `new`, or `await`, is middleware, and the router is mounted at the
- * root.
+ * A first argument that can only be a path, or a list that starts with one, is read as the path, and only a plain
+ * string or template literal gives a prefix. Anything else first, such as a name, a call, `new`, or `await`, is
+ * middleware, and the router is mounted at the root.
  *
  * @param args (Node[]): the call's arguments, with the mounted router last.
  * @param text (Text): the file text.
@@ -972,7 +997,7 @@ function mountPrefixes(args: Node[], text: Text): (string | null)[] {
     head = items[0]!;
   }
   const paths = ["string", "template_string"];
-  if (args.length === 1 || !paths.includes(head.type)) return [""];
+  if (args.length === 1 || !pathLike(head)) return [""];
   const items = first.type === "array" ? namedChildren(first).filter((c) => c.type !== "comment") : [first];
   return items.map((c) => (paths.includes(c.type) ? literal(text.node(c)) : null));
 }

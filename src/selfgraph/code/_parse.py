@@ -785,12 +785,35 @@ def _served(name: str, path: str, uses: dict[str, list[tuple[str, str | None]]],
     return out
 
 
+def _path_like(node: Any) -> bool:
+    """Tell whether an expression can only be a path, so Express could not read it as middleware.
+
+    A string, a template, a regular expression, or a sum such as `base + "/v1"` is one. A choice, as in
+    `flag ? "/a" : "/b"` or `BASE || "/api"`, is one when a side it can give is, so `auth || noop` is not.
+
+    @param node (Any): the expression.
+    @return (bool): True when the expression is a path.
+    """
+    if node.type == "binary_expression":
+        operator = node.child_by_field_name("operator")
+        if operator is None or operator.type not in ("&&", "||", "??"):
+            return True
+        sides = [node.child_by_field_name("left"), node.child_by_field_name("right")]
+    elif node.type == "ternary_expression":
+        sides = [node.child_by_field_name("consequence"), node.child_by_field_name("alternative")]
+    elif node.type == "parenthesized_expression":
+        sides = node.named_children
+    else:
+        return node.type in ("string", "template_string", "regex")
+    return any(side is not None and _path_like(side) for side in sides)
+
+
 def _mount_prefixes(args: list[Any], text: _Text) -> list[str | None]:
     """Read the prefixes a use call mounts its last argument at, the way Express reads its first argument.
 
-    Only a string or template literal is read as a path, as the first argument or the first item of a list there.
-    Anything else first, such as a name, a call, `new`, or `await`, is middleware, and the router is mounted at the
-    root.
+    A first argument that can only be a path, or a list that starts with one, is read as the path, and only a plain
+    string or template literal gives a prefix. Anything else first, such as a name, a call, `new`, or `await`, is
+    middleware, and the router is mounted at the root.
 
     @param args (list[Any]): the call's arguments, with the mounted router last.
     @param text (_Text): the file text.
@@ -799,7 +822,7 @@ def _mount_prefixes(args: list[Any], text: _Text) -> list[str | None]:
     first = head = args[0]
     while head.type == "array" and (items := [c for c in head.named_children if c.type != "comment"]):
         head = items[0]
-    if len(args) == 1 or head.type not in ("string", "template_string"):
+    if len(args) == 1 or not _path_like(head):
         return [""]
     items = [c for c in first.named_children if c.type != "comment"] if first.type == "array" else [first]
     return [_literal(text.node(c)) if c.type in ("string", "template_string") else None for c in items]

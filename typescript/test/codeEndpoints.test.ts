@@ -236,6 +236,7 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
     ]);
     expect(await expressRoutes('api.get("/items", h);\napp.use(new Limiter(), api);\n')).toEqual([["GET", "/items"]]);
     expect(await expressRoutes('api.get("/items", h);\napp.use(await mw(), api);\n')).toEqual([["GET", "/items"]]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use(auth || noop, api);\n')).toEqual([["GET", "/items"]]);
     expect(await expressRoutes('api.get("/items", h);\napp.use("/api", express.json(), api);\n')).toEqual([
       ["GET", "/api/items"],
     ]);
@@ -253,6 +254,10 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
   it("serves no Express endpoint under a dynamic prefix and mounts nothing on other objects", async () => {
     // biome-ignore lint/suspicious/noTemplateCurlyInString: the source under test holds a template literal
     expect(await expressRoutes('api.get("/items", h);\napp.use(`/v${version}`, api);\n')).toEqual([]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use(base + "/v1", api);\n')).toEqual([]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use(/\\/v[12]/, api);\n')).toEqual([]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use(flag ? "/a" : "/b", api);\n')).toEqual([]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use(process.env.BASE || "/api", api);\n')).toEqual([]);
     expect(await expressRoutes('const i18n = makeI18n();\napi.get("/items", h);\ni18n.use("/z", api);\n')).toEqual([
       ["GET", "/items"],
     ]);
