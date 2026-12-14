@@ -6625,21 +6625,23 @@ async function supersedeSource(
   const knownAt = toIso(known);
   let historicalMarks: NodeRow[] | null = null;
   const written = rows.find((row) => row.id === keep);
-  if (written?.event_time && written.created_at === knownAt) {
+  const writtenTime = fromIso(written?.event_time);
+  if (writtenTime && epochMicros(writtenTime) === epochMicros(at)) {
     const starts = rows.map((row) => [epochMicros(fromIso(row.event_time ?? row.created_at)!), row] as const);
     const atMicros = epochMicros(at);
     const later = starts.filter(([start]) => start > atMicros).sort(([a], [b]) => a - b)[0]?.[1];
     if (later !== undefined) {
       historicalMarks = [];
       for (const [start, row] of starts) {
-        const end = row.replaced_at as string | null | undefined;
-        if (row.id !== keep && (start > atMicros || (end != null && epochMicros(fromIso(end)!) <= atMicros))) continue;
+        const end = fromIso(row.replaced_at);
+        if (row.id !== keep && (start > atMicros || (end && epochMicros(end) <= atMicros))) continue;
         const newEnd = row.id === keep ? ((later.event_time ?? later.created_at) as string) : toIso(at);
         const successor = row.id === keep ? (later.id as string) : keep;
+        if (end && epochMicros(end) === epochMicros(fromIso(newEnd)!) && row.replaced_by === successor) continue;
         const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
-        if (end != null) {
+        if (end) {
           history.at(-1)!.until = knownAt;
-          history.at(-1)!.valid_until = end;
+          history.at(-1)!.valid_until = row.replaced_at as string;
         }
         history.push({ at: newEnd, by: successor, known_at: knownAt, until: null });
         historicalMarks.push([

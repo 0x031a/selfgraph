@@ -6142,24 +6142,26 @@ async def _supersede_source(
     known_at = to_iso(known)
     historical_marks = None
     written = next((row for row in rows if row["id"] == keep), None)
-    if written is not None and written.get("event_time") and written["created_at"] == known_at:
-        starts = [(aware(from_iso(row.get("event_time") or row["created_at"])), row["id"], row) for row in rows]
+    if written is not None and from_iso(written.get("event_time")) == at:
+        starts = [(_parse_iso(row.get("event_time") or row["created_at"]), row["id"], row) for row in rows]
         later = min(((start, sid) for start, sid, _ in starts if start > at), default=None)
         if later is not None:
             historical_marks = []
             for start, sid, row in starts:
-                end = row.get("replaced_at")
+                end = from_iso(row.get("replaced_at"))
                 if sid == keep:
                     boundary, successor = later
-                elif start <= at and (end is None or at < aware(from_iso(end))):
+                elif start <= at and (end is None or at < end):
                     boundary, successor = at, keep
                 else:
+                    continue
+                new_end = to_iso(boundary)
+                if end == boundary and row.get("replaced_by") == successor:
                     continue
                 history = _loads(row.get("replacements_json"), [])
                 if end is not None:
                     history[-1]["until"] = known_at
-                    history[-1]["valid_until"] = end
-                new_end = to_iso(boundary)
+                    history[-1]["valid_until"] = row["replaced_at"]
                 history.append({"at": new_end, "by": successor, "known_at": known_at, "until": None})
                 historical_marks.append(
                     (

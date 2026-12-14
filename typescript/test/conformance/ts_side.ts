@@ -4982,6 +4982,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     [2, 2004],
     [0, 2000],
     [1, 2002],
+    [1, 2002],
   ] as const) {
     await backfill.insert.text(backfillTexts[index], {
       source_id: "note",

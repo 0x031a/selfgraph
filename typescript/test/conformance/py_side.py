@@ -4216,7 +4216,7 @@ async def write(graph):
     assert out["restore_source"] == [[berlin], [paris], [paris], [paris], [berlin]], out["restore_source"]
     backfill = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_backfill", extraction="regex")
     versions = ["Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."]
-    for index, year in ((2, 2004), (0, 2000), (1, 2002)):
+    for index, year in ((2, 2004), (0, 2000), (1, 2002), (1, 2002)):
         await backfill.insert.text(
             versions[index], source_id="note", event_time=f"{year}-01-01T00:00:00Z", replace_source=True
         )

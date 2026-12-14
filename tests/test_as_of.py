@@ -332,6 +332,11 @@ def test_source_backfill_preserves_newer_versions():
     assert quoted(as_of=utc(2004)) == [versions[2]]
     assert quoted() == [versions[2]]
 
+    run(g.insert.text(versions[1], source_id="note", event_time=utc(2002), replace_source=True))
+    assert quoted(as_of=utc(2003)) == [versions[1]]
+    assert quoted(as_of=utc(2004)) == [versions[2]]
+    assert quoted() == [versions[2]]
+
 
 def test_a_restored_source_version_stays_replaced_before_its_restore():
     g = graph()

@@ -793,6 +793,11 @@ function suite(spec: StoreSpec): void {
     expect(await quoted({ as_of: at(2003), known_at: before })).toEqual([versions[0]]);
     expect(await quoted({ as_of: at(2004) })).toEqual([versions[2]]);
     expect(await quoted()).toEqual([versions[2]]);
+
+    await insert(versions[1], 2002);
+    expect(await quoted({ as_of: at(2003) })).toEqual([versions[1]]);
+    expect(await quoted({ as_of: at(2004) })).toEqual([versions[2]]);
+    expect(await quoted()).toEqual([versions[2]]);
   });
 
   it("a restored source version stays replaced before its restore", async () => {
