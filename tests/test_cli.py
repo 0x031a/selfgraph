@@ -1,6 +1,7 @@
 import argparse
 import errno
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -31,7 +32,7 @@ import selfgraph
 import selfgraph.cli as cli_module
 from selfgraph._serde import from_iso
 from selfgraph.cli import _USAGE_CODES, _metadata, build_parser, main
-from selfgraph.errors import WARNING_HINTS, SelfGraphError, ValidationError
+from selfgraph.errors import WARNING_HINTS, SelfGraphError, ValidationError, install_command
 from selfgraph.runtime import parse_time, read_json
 
 
@@ -463,10 +464,11 @@ def test_a_project_started_with_store_hydradb_opens_its_node_beside_the_shared_k
         (tmp_path / name / ".git").mkdir(parents=True)
     monkeypatch.chdir(tmp_path / "app")
     capsys.readouterr()
+    kuzu = "" if importlib.util.find_spec("kuzu") else f"{install_command('kuzu')}, then "
     assert main(["entity", "get", "person:ann"]) == 2
     assert capsys.readouterr().err.startswith(
         f"error[store_migration_required]: no store is set, so SelfGraph now uses HydraDB, but this project's graph "
-        f"is in the Kuzu file {str(shared)!r}; to copy it into HydraDB run selfgraph migrate, then selfgraph install "
+        f"is in the Kuzu file {str(shared)!r}; to copy it into HydraDB run {kuzu}selfgraph migrate, then selfgraph install "
         "again for the agents you set up, such as selfgraph install claude; or pass --store kuzu (or "
         "SELFGRAPH_STORE=kuzu); it is the file every project shared in earlier releases, so migrate copies all of it "
         "into this project, or pass --store hydradb (or SELFGRAPH_STORE=hydradb) to start this project empty\n"
