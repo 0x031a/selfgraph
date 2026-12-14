@@ -189,6 +189,35 @@ def test_markdown_keeps_a_fenced_block_whole_when_its_edge_fits_the_budget(monke
     assert "".join(c.text for c in chunks) == doc
 
 
+ARABIC_LIST = "مقدمة قصيرة هنا\n١. البند الأول في القائمة\nسطر آخر بعد القائمة\n٢. البند الثاني\n"
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        (
+            20,
+            [
+                "مقدمة قصيرة هنا\n",
+                "١. البند الأول في ",
+                "القائمة\nسطر آخر بعد ",
+                "القائمة\n٢. البند الثاني\n",
+            ],
+        ),
+        (
+            40,
+            [
+                "مقدمة قصيرة هنا\n١. البند الأول في ",
+                "القائمة\nسطر آخر بعد القائمة\n٢. البند الثاني\n",
+            ],
+        ),
+    ],
+)
+def test_markdown_list_numbers_are_ascii_digits_as_in_typescript(size, expected):
+    pytest.importorskip("tiktoken")
+    assert [c.text for c in chunk_markdown(ARABIC_LIST, max_tokens=size, overlap_tokens=0)] == expected
+
+
 def test_markdown_keeps_a_list_item_whole_when_its_edge_fits_the_budget(monkeypatch):
     from selfgraph.extraction import chunking
 
