@@ -69,20 +69,33 @@ async def snapshot_rows(reader: Any, ns: str) -> list[SnapshotRow]:
     """
     rows: list[SnapshotRow] = [SnapshotHeader(version=SNAPSHOT_VERSION, namespace=ns)]
     held = []
-    label_of: dict[str, str] = {}
+    labels_of: dict[str, set[str]] = {}
     for label in _SNAPSHOT_LABELS:
         nodes = [props async for page in _ops.scan_nodes(reader, ns, label) for props in page]
         held += [label] if nodes else []
-        label_of.update((props["id"], label) for props in nodes)
+        for props in nodes:
+            labels_of.setdefault(props["id"], set()).add(label)
         rows += (SnapshotNode(label=label, props=_local(props)) for props in nodes)
     for from_label in held:
         edges = await _ops._paged(partial(reader.match_edges, ns, from_label=from_label))
         by_to: dict[str, list[dict]] = {}
+        refetch: set[str] = set()
         for edge in edges:
-            to_label = label_of.get(edge["to_id"])
-            if to_label is not None:
-                by_to.setdefault(to_label, []).append(edge)
+            candidates = labels_of.get(edge["to_id"])
+            if not candidates:
+                continue
+            if len(candidates) == 1:
+                by_to.setdefault(next(iter(candidates)), []).append(edge)
+            else:
+                # Ids are unique per label only; a shared id's edges keep their real target
+                # label by reading those pairs directly below.
+                refetch.update(candidates)
         for to_label in held:
+            pair_edges = (
+                await _ops._paged(partial(reader.match_edges, ns, from_label=from_label, to_label=to_label))
+                if to_label in refetch
+                else by_to.get(to_label, [])
+            )
             rows += (
                 SnapshotEdge(
                     type=edge["type"],
@@ -92,7 +105,7 @@ async def snapshot_rows(reader: Any, ns: str) -> list[SnapshotRow]:
                     to_id=edge["to_id"],
                     props=_local(edge["props"]),
                 )
-                for edge in by_to.get(to_label, [])
+                for edge in pair_edges
             )
     kinds = [row.kind for row in rows]
     return [*rows, SnapshotEnd(nodes=kinds.count("node"), edges=kinds.count("edge"))]

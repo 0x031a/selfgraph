@@ -595,6 +595,36 @@ def test_migrate_into_an_empty_sqlite_file_leaves_it_empty_when_the_copy_fails(c
     assert [n["namespace"] for n in json.loads(capsys.readouterr().out)["namespaces"]] == ["one", "two"]
 
 
+def test_snapshot_keeps_real_target_labels_when_ids_repeat_across_labels():
+    from selfgraph._snapshot import snapshot_rows
+
+    nodes = {
+        "Profile": [{"id": "p", "ns": "sq"}, {"id": "x", "ns": "sq"}],
+        "Source": [{"id": "x", "ns": "sq"}],
+    }
+    edges = [
+        {"type": "KNOWS", "from_id": "p", "to_id": "x", "props": {"id": "e1"}},
+    ]
+
+    class Reader:
+        async def match_nodes(self, ns, label, *, order_by="id", id_gt=None, skip=0, limit=1000, **kw):
+            rows = [n for n in nodes.get(label, []) if id_gt is None or n["id"] > id_gt]
+            return rows[skip : skip + limit]
+
+        async def match_edges(self, ns, *, from_label, to_label=None, **kw):
+            if from_label != "Profile":
+                return []
+            if to_label == "Profile":
+                return edges
+            if to_label == "Source":
+                return [{"type": "CITES", "from_id": "p", "to_id": "x", "props": {"id": "e2"}}]
+            return edges
+
+    rows = run(snapshot_rows(Reader(), "sq"))
+    edge_rows = [(r.type, r.to_label) for r in rows if r.kind == "edge"]
+    assert edge_rows == [("KNOWS", "Profile"), ("CITES", "Source")]
+
+
 def test_export_snapshot_pages_nodes_by_keyset_not_offset(monkeypatch):
     g = fresh_graph("snapshotpaging")
     run(g.insert.facts({"entities": [{"type": "Person", "name": f"P{i}"} for i in range(600)]}))
