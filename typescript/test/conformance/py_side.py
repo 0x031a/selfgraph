@@ -4614,6 +4614,9 @@ MARKDOWN_DOC = (
 )
 
 
+ARABIC_LIST = "مقدمة قصيرة هنا\n١. البند الأول في القائمة\nسطر آخر بعد القائمة\n٢. البند الثاني\n"
+
+
 async def markdown_chunking(graph):
     """Chunk markdown by heading, store each chunk's section, and show it above the retrieved passages.
 
@@ -4638,6 +4641,9 @@ async def markdown_chunking(graph):
                     "# Table\n" + ("| A | B |\n| --- | --- |\n" + "| row | value |\n" * 10 + "\n") * 4,
                     "| Region | FY2024 | FY2023 |\n|---|---|---|\n" + "| Aurora | 917 | 608 |\n" * 24,
                 ]
+            ],
+            "arabic_list": [
+                [c.text for c in chunk_markdown(ARABIC_LIST, max_tokens=size, overlap_tokens=0)] for size in (20, 40)
             ],
             "stored": await g.store.child_nodes(
                 g.namespace, "SourceVersion", sv, "HAS_CHUNK", "Chunk", order_by="index"

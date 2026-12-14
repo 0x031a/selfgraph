@@ -5406,6 +5406,7 @@ async function namespaceList(graph: SelfGraph): Promise<Record<string, unknown>>
   };
 }
 
+const ARABIC_LIST = "مقدمة قصيرة هنا\n١. البند الأول في القائمة\nسطر آخر بعد القائمة\n٢. البند الثاني\n";
 const MARKDOWN_DOC =
   "Intro about Acme.\n\n# Guide #\nAnn works at Acme.\n\n```sh\n# not a heading\n```\n## Install\r\n" +
   "Ann installs the Widget with a long install command.\n### \n#### Deep\nrocket \u{1f680} text\n# Other\nlast";
@@ -5434,6 +5435,9 @@ async function markdownChunking(graph: SelfGraph): Promise<unknown> {
       "| Region | FY2024 | FY2023 |\n|---|---|---|\n" + "| Aurora | 917 | 608 |\n".repeat(24),
     ].map((doc) =>
       chunkMarkdown(doc, { max_tokens: 64 }).map((c) => [c.text, c.start_offset, c.end_offset, c.section]),
+    ),
+    arabic_list: [20, 40].map((size) =>
+      chunkMarkdown(ARABIC_LIST, { max_tokens: size, overlap_tokens: 0 }).map((c) => c.text),
     ),
     stored: stored.sort((a, b) => Number(a.index) - Number(b.index)),
     context: (await g.retrieve("Ann widget install")).context,
