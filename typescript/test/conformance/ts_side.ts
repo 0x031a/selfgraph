@@ -5976,7 +5976,6 @@ async function navigation(graph: SelfGraph): Promise<unknown> {
       path(await g.findPath("thing:e", "thing:a", { direction: "out" })),
       path(await g.findPath("thing:e", "thing:a", { direction: "in" })),
       path(await g.findPath("thing:a", "thing:g")),
-      path(await g.findPath("thing:a", "thing:g", { as_of: "2025-01-01" })),
       path(await g.findPath("thing:a", "thing:e", { max_depth: 2 })),
       path(await g.findPath("thing:f", "thing:b", { types: ["OWNS"] })),
       path(await g.findPath("thing:a", "thing:a")),
@@ -5991,6 +5990,7 @@ async function navigation(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.neighbors("thing:a", { types: [] })),
       await errorOf(() => g.neighbors("thing:a", { limit: 0 })),
       await errorOf(() => g.neighbors("nocolon")),
+      await errorOf(() => g.findPath("thing:a", "thing:g", { as_of: "2025-01-01" })),
     ],
   });
 }

@@ -155,6 +155,24 @@ function suite(spec: StoreSpec): void {
     await expect(g.neighbors("thing:d")).rejects.toThrow(NotFoundError);
   });
 
+  it("rejects endpoints created after the requested cutoff", async () => {
+    const g = open();
+    const alice = await g.entities.create("Alice", "Person");
+    const before = "2000-01-01T00:00:00Z";
+    expect(await g.entities.get(alice.id, { known_at: before })).toBeNull();
+    for (const opts of [{ known_at: before }, { as_of: before }]) {
+      await expect(g.neighbors(alice.id, opts)).rejects.toThrow(NotFoundError);
+      await expect(g.neighbors(alice.id, opts)).rejects.toThrow(`Entity '${alice.id}' does not exist`);
+      await expect(g.findPath(alice.id, alice.id, opts)).rejects.toThrow(NotFoundError);
+      await expect(g.findPath(alice.id, alice.id, opts)).rejects.toThrow(`Entity '${alice.id}' does not exist`);
+    }
+    expect((await g.neighbors(alice.id)).start.id).toBe(alice.id);
+    const zeroHop = await g.findPath(alice.id, alice.id);
+    expect(zeroHop.found).toBe(true);
+    expect(zeroHop.start.id).toBe(alice.id);
+    expect(zeroHop.end.id).toBe(alice.id);
+  });
+
   it("validates its arguments", async () => {
     const g = await graph();
     for (const [call, message] of [

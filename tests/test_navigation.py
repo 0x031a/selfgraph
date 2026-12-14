@@ -226,3 +226,20 @@ def test_mcp_neighbors_and_find_path():
             run(srv.neighbors("thing:zed"))
         with pytest.raises(ValidationError, match="invalid known_at"):
             run(srv.find_path("thing:a", "thing:b", known_at="later"))
+
+
+def test_historical_navigation_rejects_endpoints_created_after_cutoff():
+    g = fresh_graph("nav")
+    alice = run(g.entities.create("Alice", "Person"))
+    before = "2000-01-01T00:00:00Z"
+    assert run(g.entities.get(alice.id, known_at=before)) is None
+    for kw in ({"known_at": before}, {"as_of": before}):
+        with pytest.raises(NotFoundError, match=f"Entity '{alice.id}' does not exist"):
+            run(g.neighbors(alice.id, **kw))
+        with pytest.raises(NotFoundError, match=f"Entity '{alice.id}' does not exist"):
+            run(g.find_path(alice.id, alice.id, **kw))
+    assert run(g.neighbors(alice.id)).start.id == alice.id
+    zero_hop = run(g.find_path(alice.id, alice.id))
+    assert zero_hop.found is True
+    assert zero_hop.start.id == alice.id
+    assert zero_hop.end.id == alice.id
