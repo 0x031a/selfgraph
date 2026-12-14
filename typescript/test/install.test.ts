@@ -764,7 +764,7 @@ describe("selfgraph install", () => {
     );
     expect(readdirSync(where.project)).toEqual([]);
     seed(where.home);
-    expect(runCli(argv, { cwd: where.project, env: { ...env, ...offline } }).code).toBe(0);
+    expect(runCli(argv, { cwd: where.project, env }).code).toBe(0);
     expect(json(join(where.project, ".cursor/mcp.json"))).toMatchObject({
       mcpServers: { selfgraph: { ...where.server, env: { SELFGRAPH_STORE: "kuzu", SELFGRAPH_URI: "./g.kuzu" } } },
     });
