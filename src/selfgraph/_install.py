@@ -151,7 +151,7 @@ def _pip_command(*, isolated: bool = False) -> list[str]:
     )
     if uv:
         return [uv, *(["--no-config"] if isolated else []), "pip", "install", "--python", sys.executable]
-    safe = ["-P"] if sys.version_info >= (3, 11) else []
+    safe = ["-P"] if isolated and sys.version_info >= (3, 11) else []
     return [sys.executable, *safe, "-m", "pip", "install"]
 
 
