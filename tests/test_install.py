@@ -272,6 +272,31 @@ def test_llm_extra_targets_the_running_interpreter(monkeypatch):
     assert calls == [["uv", "pip", "install", "--python", sys.executable, "selfgraph[llm]"]]
 
 
+def test_llm_install_runs_outside_the_working_directory(monkeypatch, tmp_path):
+    seen = {}
+
+    def run(args, **kwargs):
+        seen["cwd"] = kwargs.get("cwd")
+        seen["contents"] = sorted(Path(kwargs["cwd"]).iterdir()) if kwargs.get("cwd") else None
+        seen["args"] = args
+
+    monkeypatch.setattr(_install.shutil, "which", lambda _: "uv")
+    monkeypatch.setattr(_install.subprocess, "run", run)
+    monkeypatch.chdir(tmp_path)
+    _install.install_llm()
+    assert seen["cwd"] and Path(seen["cwd"]) != tmp_path
+    assert seen["contents"] == []
+    assert not Path(seen["cwd"]).exists()
+
+
+def test_pip_command_uses_safe_path_where_available(monkeypatch):
+    monkeypatch.setattr(_install.shutil, "which", lambda _: None)
+    command = _install._pip_command()
+    if sys.version_info >= (3, 11):
+        assert command[:3] == [sys.executable, "-P", "-m"]
+    assert command[-3:] == ["-m", "pip", "install"]
+
+
 def test_dry_run_reports_a_missing_final_newline(capsys, dirs):
     project, _ = dirs
     install(capsys, "cursor")
@@ -562,10 +587,10 @@ def test_fails_when_a_server_package_is_missing(capsys, dirs, monkeypatch, argv,
     monkeypatch.setattr(_install.shutil, "which", lambda name: None)
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name in absent else real(name, *a))
-    python = f'"{sys.executable}"' if " " in sys.executable else sys.executable
+    pip = _install._pip_text()
     error = (
         f"error[missing_package]: the Python that runs the MCP server does not have the {what}; "
-        f'run {python} -m pip install "selfgraph[{extras}]", then run install again'
+        f'run {pip} "selfgraph[{extras}]", then run install again'
     )
     for agents in (("cursor", "codex"), ("cursor", "--dry-run")):
         code, out, err = install(capsys, *agents, *argv)
@@ -781,7 +806,7 @@ def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkey
     err = capsys.readouterr().err.splitlines()
     assert [line for line in err if "package" in line] == [
         "warning: The falkordb store needs the falkordb package, and the Python that runs the server does not have "
-        f'it. Run {_install._pip_command()[0]} -m pip install "selfgraph[falkordb]".'
+        f'it. Run {_install._pip_text()} "selfgraph[falkordb]".'
     ]
 
 

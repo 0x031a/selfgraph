@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib import resources
@@ -137,7 +138,10 @@ def _pip_command() -> list[str]:
     @return (list[str]): the command, before the package specs.
     """
     uv = shutil.which("uv")
-    return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
+    if uv:
+        return [uv, "pip", "install", "--python", sys.executable]
+    safe = ["-P"] if sys.version_info >= (3, 11) else []
+    return [sys.executable, *safe, "-m", "pip", "install"]
 
 
 def _pip_text() -> str:
@@ -1700,9 +1704,15 @@ def apply_hooks(changes: Sequence[Change]) -> list[str]:
 
 
 def install_llm() -> None:
-    """Install the LLM extra into this interpreter. @return (None): nothing."""
+    """Install the LLM extra into this interpreter from an empty folder.
+
+    Running from an empty folder keeps a cloned repo's planted pip package or uv.toml from steering the install.
+
+    @return (None): nothing.
+    """
     try:
-        subprocess.run([*_pip_command(), "selfgraph[llm]"], check=True)
+        with tempfile.TemporaryDirectory() as neutral:
+            subprocess.run([*_pip_command(), "selfgraph[llm]"], check=True, cwd=neutral)
     except (OSError, subprocess.CalledProcessError):
         raise ValidationError(
             "could not install the LLM extra; check the package installer and retry", code="missing_package"
