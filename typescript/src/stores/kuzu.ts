@@ -380,7 +380,7 @@ const KUZU_PACKAGE: EnginePackage = {
   engine: "Kuzu",
   module: "kuzu",
   minimum: [0, 11, 3],
-  missing: "the 'kuzu' package is required for KuzuStore; npm install kuzu, or add -p kuzu to the npx arguments",
+  missing: "the 'kuzu' package is required for KuzuStore; npm install kuzu, or rerun selfgraph install",
   upgrade: "npm install kuzu@^0.11.3",
 };
 
