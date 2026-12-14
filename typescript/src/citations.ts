@@ -3,7 +3,7 @@ import { normalizeText, wordRuns } from "./ids.js";
 import { PY_WS_CLASS, pyStrip } from "./internal/py.js";
 import { DECIMAL_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import type { CitationReport, RetrievalResult, UnsupportedSentence } from "./models.js";
-import { CLITIC, digitGroups, FILLER, fold, groupSearch, IRREGULAR, STOPWORDS } from "./retrieval.js";
+import { CLITIC, DASHES, digitGroups, FILLER, fold, groupSearch, IRREGULAR, STOPWORDS } from "./retrieval.js";
 import { stem } from "./terms.js";
 import { typeName } from "./validate.js";
 
@@ -130,7 +130,7 @@ export function checkCitations(answer: string, evidence: RetrievalResult | unkno
             {
               entity: record[0],
               words: new Set(wordRuns(fold(record[1]).replace(CLITIC, "")).map(stem)),
-              text: fold(record[1]),
+              text: fold(record[1]).replace(DASHES, "-"),
             },
           ]
         : [];

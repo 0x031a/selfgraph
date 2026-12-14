@@ -156,7 +156,8 @@ _IRREGULAR = LazyPattern(rf"(?<![{WORD_CLASS}])(?:won|can)['’ʼ]t(?![{WORD_CLA
 _CLITIC = LazyPattern(
     rf"n(?<=[{WORD_CLASS}]n)['’ʼ]t(?![{WORD_CLASS}])|['’ʼ](?<=[{WORD_CLASS}]['’ʼ])(?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
 )
-_DIGIT_GROUP = LazyPattern(rf"[{DECIMAL_CLASS}]+(?:[-/:][{DECIMAL_CLASS}]+)+")
+_DASHES = str.maketrans(dict.fromkeys(map(chr, (*range(0x2010, 0x2016), 0x2212)), "-"))
+_DIGIT_GROUP = LazyPattern(rf"(?<![{DECIMAL_CLASS}])[{DECIMAL_CLASS}]+(?:[-/:][{DECIMAL_CLASS}]+)+")
 _ACCENT = re.compile("([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+")
 _CJK = (
     "\u1100-\u11ff\u3005\u3007\u3021-\u3029\u3038-\u303b\u3041-\u30ff\u3131-\u318e\u31f0-\u31ff"
@@ -2970,7 +2971,8 @@ def _graph_terms(question: str, entities: Iterable[Entity], forms: Mapping[str, 
     @param forms (Mapping[str, Mapping[str, object]]): the schema term forms by kind.
     @return (list[str]): the distinct terms, in question order.
     """
-    return _question_terms(question, _graph_names(entities, forms))
+    terms = _question_terms(question, _graph_names(entities, forms))
+    return [*terms, *(g for g in dict.fromkeys(_digit_groups(_fold(question))) if g not in terms)]
 
 
 def _graph_names(entities: Iterable[Entity], forms: Mapping[str, Mapping[str, object]]) -> list[str]:
@@ -3087,7 +3089,7 @@ def _digit_groups(text: str) -> list[str]:
     @param text (str): the folded text.
     @return (list[str]): the groups as written, in order.
     """
-    return [m[0] for m in _DIGIT_GROUP.finditer(text)]
+    return [m[0] for m in _DIGIT_GROUP.finditer(text.translate(_DASHES))]
 
 
 @lru_cache(maxsize=256)
@@ -3107,6 +3109,7 @@ def _holds_groups(text: str, groups: Iterable[str]) -> bool:
     @param groups (Iterable[str]): the digit groups.
     @return (bool): True when each one occurs.
     """
+    text = text.translate(_DASHES)
     return all(_group_search(g).search(text) for g in groups)
 
 

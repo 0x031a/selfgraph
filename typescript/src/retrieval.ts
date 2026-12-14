@@ -3609,7 +3609,8 @@ function graphTerms(
   entities: Iterable<Entity>,
   forms: Record<string, Map<string, unknown>>,
 ): string[] {
-  return questionTerms(question, graphNames(entities, forms));
+  const terms = questionTerms(question, graphNames(entities, forms));
+  return [...terms, ...new Set(digitGroups(fold(question)).filter((g) => !terms.includes(g)))];
 }
 
 /**
@@ -3731,7 +3732,8 @@ function dateWords(question: string): Set<string> {
   return new Set(words.filter((_, i) => dated[i]));
 }
 
-const DIGIT_GROUP = new RegExp(`[${DECIMAL_CLASS}]+(?:[-/:][${DECIMAL_CLASS}]+)+`, "gu");
+export const DASHES = /[\u2010-\u2015\u2212]/gu;
+const DIGIT_GROUP = new RegExp(`(?<![${DECIMAL_CLASS}])[${DECIMAL_CLASS}]+(?:[-/:][${DECIMAL_CLASS}]+)+`, "gu");
 const GROUP_SEARCHES = new Map<string, RegExp>();
 
 /**
@@ -3741,7 +3743,7 @@ const GROUP_SEARCHES = new Map<string, RegExp>();
  * @return (string[]): the groups as written, in order.
  */
 export function digitGroups(text: string): string[] {
-  return [...text.matchAll(DIGIT_GROUP)].map((m) => m[0]);
+  return [...text.replace(DASHES, "-").matchAll(DIGIT_GROUP)].map((m) => m[0]);
 }
 
 /**
@@ -3768,7 +3770,8 @@ export function groupSearch(group: string): RegExp {
  * @return (boolean): true when each one occurs.
  */
 function holdsGroups(text: string, groups: string[]): boolean {
-  return groups.every((g) => groupSearch(g).test(text));
+  const dashed = text.replace(DASHES, "-");
+  return groups.every((g) => groupSearch(g).test(dashed));
 }
 
 /**

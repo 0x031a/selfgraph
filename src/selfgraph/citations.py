@@ -10,7 +10,7 @@ from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern
 from .errors import ValidationError
 from .ids import _word_runs, normalize_text, type_name
 from .models import CitationReport, ContextEvidence, RetrievalResult, UnsupportedSentence
-from .retrieval import _CLITIC, _FILLER, _IRREGULAR, _STOPWORDS, _digit_groups, _fold, _group_search
+from .retrieval import _CLITIC, _DASHES, _FILLER, _IRREGULAR, _STOPWORDS, _digit_groups, _fold, _group_search
 from .terms import stem
 
 __all__ = ["CitationEvidence", "check_citations"]
@@ -142,7 +142,7 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
             (
                 texts[n][0],
                 {stem(word) for word in _word_runs(_CLITIC.sub("", _fold(texts[n][1])))},
-                _fold(texts[n][1]),
+                _fold(texts[n][1]).translate(_DASHES),
             )
             for n in cited
             if n in texts

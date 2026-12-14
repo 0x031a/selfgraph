@@ -65,6 +65,19 @@ it("1528 check_answerable keeps a digit group in order", () => {
   expect(statuses).toEqual(rows.map(([, , status]) => status));
 });
 
+it("1528 digit groups fold dashes and stay linear on a long number", () => {
+  const nb = "On 2021\u201103\u201105 [1].";
+  const ok = (answer: string, text: string) => checkCitations(answer, [{ n: 1, text }]).ok;
+  expect(ok("From 10:30\u201311:30 [1].", "From 10:30-11:30.")).toBe(true);
+  expect(ok("From 10:30-11:30 [1].", "From 10:30\u201311:30.")).toBe(true);
+  expect(ok(nb, "On 2021-03-05.")).toBe(true);
+  expect(ok(nb, "On 2021\u201105\u201103.")).toBe(false);
+  const started = performance.now();
+  const long = ok(`Code ${"7".repeat(20000)} [1].`, `Code ${"7".repeat(20000)}`);
+  expect(long).toBe(true);
+  expect(performance.now() - started).toBeLessThan(1000);
+});
+
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "digit-groups");
 
@@ -73,6 +86,14 @@ function suite(spec: StoreSpec): void {
     await g.insert.facts({ entities: [{ type: "Company", name: "Acme" }], relations: [] });
     await g.insert.text("Acme revenue was 1.2 million on 2021-05-03.", { source_id: "memo" });
     const verdict = async (term: string) => (await g.checkAnswerable("when", { terms: ["Acme", term] })).verdict;
+    expect([await verdict("2021-03-05"), await verdict("2021-05-03")]).toEqual(["partial", "answerable"]);
+  });
+
+  it("1528 check_answerable keeps a digit group in order from the question", async () => {
+    const g = open();
+    await g.insert.facts({ entities: [{ type: "Company", name: "Acme" }], relations: [] });
+    await g.insert.text("The Acme deal closed on 2021-05-03.", { source_id: "memo" });
+    const verdict = async (date: string) => (await g.checkAnswerable(`Acme deal ${date}`)).verdict;
     expect([await verdict("2021-03-05"), await verdict("2021-05-03")]).toEqual(["partial", "answerable"]);
   });
 }

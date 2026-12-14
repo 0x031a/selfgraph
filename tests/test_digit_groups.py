@@ -62,3 +62,22 @@ def test_1528_check_answerable_keeps_a_digit_group_in_order_inside_a_passage():
     run(g.insert.text("Acme revenue was 1.2 million on 2021-05-03.", source_id="memo"))
     verdicts = [run(g.check_answerable("when", terms=["Acme", term])).verdict for term in ("2021-03-05", "2021-05-03")]
     assert verdicts == ["partial", "answerable"]
+
+
+def test_1528_digit_groups_fold_dashes_and_stay_linear_on_a_long_number():
+    en, nb = "From 10:30–11:30 [1].", "On 2021‑03‑05 [1]."
+    assert check_citations(en, [{"n": 1, "text": "From 10:30-11:30."}]).ok is True
+    assert check_citations("From 10:30-11:30 [1].", [{"n": 1, "text": "From 10:30–11:30."}]).ok is True
+    assert check_citations(nb, [{"n": 1, "text": "On 2021-03-05."}]).ok is True
+    assert check_citations(nb, [{"n": 1, "text": "On 2021‑05‑03."}]).ok is False
+    started = time.perf_counter()
+    long = check_citations("Code " + "7" * 20000 + " [1].", [{"n": 1, "text": "Code " + "7" * 20000}])
+    assert long.ok is True and time.perf_counter() - started < 1.0
+
+
+def test_1528_check_answerable_keeps_a_digit_group_in_order_from_the_question():
+    g = fresh_graph("dgq")
+    run(g.insert.facts({"entities": [{"type": "Company", "name": "Acme"}], "relations": []}))
+    run(g.insert.text("The Acme deal closed on 2021-05-03.", source_id="memo"))
+    verdicts = [run(g.check_answerable(f"Acme deal {date}")).verdict for date in ("2021-03-05", "2021-05-03")]
+    assert verdicts == ["partial", "answerable"]
