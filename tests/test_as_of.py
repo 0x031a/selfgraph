@@ -672,6 +672,43 @@ def test_correct_moves_a_start_and_retires_the_rival_from_the_new_time():
     assert run(g.relations.get(acme.id)).is_current
 
 
+def test_an_insert_that_restates_a_corrected_start_keeps_the_correction():
+    g = employment_graph("correct-restated", contradiction="supersede")
+    run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))
+
+    def state(start, source="crm", **props):
+        row = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex", "properties": props}
+        result = run(g.insert.facts({"relations": [{**row, "event_time": start}]}, source_id=source))
+        return result.relations[0]
+
+    globex = state("2022-01-01")
+    run(g.relations.correct(globex.id, event_time="2025-01-01"))
+    again = state("2022-01-01")
+    assert (again.revision, again.event_time, again.outcome) == (1, utc(2025), "unchanged")
+    assert state("2022-01-01", "hr").source_count == 2
+    changed = state("2022-01-01", role="cto")
+    assert (changed.revision, changed.event_time, changed.properties) == (2, utc(2025), {"role": "cto"})
+    assert state("2022-01-01").revision == 2
+    assert [_employers(g, f"{y}-06-01") for y in (2021, 2023, 2026)] == [["company:acme"]] * 2 + [["company:globex"]]
+    assert state("2023-01-01").event_time == utc(2023)
+    assert _employers(g, "2023-06-01") == ["company:globex"]
+    run(g.relations.correct(globex.id, event_time="2024-01-01"))
+    assert [state(day).event_time for day in ("2023-01-01", "2022-01-01")] == [utc(2024)] * 2
+    run(g.relations.update(globex.id, event_time="2022-01-01"))
+    run(g.relations.update(globex.id, event_time="2026-01-01"))
+    assert state("2022-01-01").event_time == utc(2022)
+
+
+def test_an_insert_keeps_a_start_corrected_on_a_version_after_the_first():
+    g = employment_graph("correct-later-version")
+    row = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme", "event_time": "2022-01-01"}
+    run(g.insert.facts({"relations": [row]}))
+    changed = run(g.insert.facts({"relations": [{**row, "properties": {"role": "cto"}}]})).relations[0]
+    run(g.relations.correct(changed.id, event_time="2025-01-01"))
+    again = run(g.insert.facts({"relations": [row]})).relations[0]
+    assert (again.revision, again.event_time, again.outcome) == (2, utc(2025), "unchanged")
+
+
 def test_correct_targets_a_revision_and_rejects_bad_input(capsys):
     g = employment_graph("correct", contradiction="supersede")
     acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))

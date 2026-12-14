@@ -4067,12 +4067,59 @@ function foldRelations(keyed: readonly KeyedRelation[], defaultEventTime: Date |
 }
 
 /**
+ * Report whether the newest version that ever had a start had it corrected away.
+ *
+ * @param named (Date): the start an insert gives.
+ * @param versions (ReadonlyArray<Relation | Preference>): every version of the relation or preference.
+ * @return (boolean): true when the insert restates a start known to be wrong.
+ */
+function correctedAway(named: Date, versions: ReadonlyArray<Relation | Preference>): boolean {
+  const start = toIso(named);
+  for (const version of [...versions].sort((a, b) => b.revision - a.revision)) {
+    if (toIso(version.event_time) === start) return false;
+    if (version.corrections.some((c) => toIso(c.event_time) === start)) return true;
+  }
+  return false;
+}
+
+/**
+ * Find the stored relations an insert restates with a start that was corrected away.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param stored (ReadonlyMap<string, EdgeRow>): the newest edge of each stored relation by id.
+ * @param starts (ReadonlyMap<string, Date | null>): the start the insert gives each relation.
+ * @return (Map<string, Date | null>): the stored start each of those relations keeps, by id.
+ */
+async function correctedRelations(
+  runner: Runner,
+  ns: string,
+  stored: ReadonlyMap<string, EdgeRow>,
+  starts: ReadonlyMap<string, Date | null>,
+): Promise<Map<string, Date | null>> {
+  const held = new Map([...stored].map(([rid, edge]) => [rid, relationOf(edge).event_time ?? null] as const));
+  const differ = [...held].filter(([rid, at]) => starts.get(rid) != null && toIso(starts.get(rid)) !== toIso(at));
+  const kept = new Map<string, Date | null>();
+  if (!differ.length) return kept;
+  const versions = await relationVersions(
+    runner,
+    ns,
+    differ.map(([rid]) => rid),
+  );
+  for (const [rid, edges] of versions) {
+    if (correctedAway(starts.get(rid)!, edges.map(relationOf))) kept.set(rid, held.get(rid)!);
+  }
+  return kept;
+}
+
+/**
  * Insert-semantics upsert of many relations: merge properties, versioning on change, recording evidence.
  *
  * Relations are read and written in batches; inputs that share an id are folded into one input first, so a
  * repeated id writes at most one new revision, and replaying the same inputs writes none. A relation invalidated
  * by a contradiction is reasserted, as a new current revision, by an input whose effective time is at or after its
- * invalidation; an earlier input restates history and leaves it retired.
+ * invalidation; an earlier input restates history and leaves it retired. An input that gives a start a correction
+ * replaced keeps the corrected one (see correctRelation).
  * A superseded relation is retired in place: its version keeps its revision and gains invalidated_at and
  * invalidated_by, so the version list shows exactly the writes that happened. In supersede mode each constrained
  * endpoint the batch touches is settled once after the whole batch (see Contradictions.settle): an input older than
@@ -4143,8 +4190,10 @@ export async function upsertRelations(
   const retires = new Map<string, readonly [string, Props]>();
   const out: Array<readonly [string, number, Relation]> = [];
   const moved = new Set<string>();
+  const starts = new Map(keyed.map((k) => [k.rid, k.rel.event_time ?? defaultEventTime ?? null] as const));
+  for (const [rid, start] of await correctedRelations(runner, ns, stored, starts)) starts.set(rid, start);
   for (const { rid, rtype, rel } of keyed) {
-    const named = rel.event_time ?? defaultEventTime ?? null;
+    const named = starts.get(rid)!;
     let edge = current.get(rid);
     let props: Props;
     let write = true;
@@ -6922,7 +6971,7 @@ export async function requirePreferenceIdentities(
 /**
  * Insert-semantics upsert of a preference: merge properties, versioning on change.
  *
- * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it or names an event time after its retirement, one a replaced source retired is current again, and a reasserted one does not inherit the retired event time. With settle, a preference that becomes current settles with its opposite stance by effective time (see settlePreference).
+ * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it or names an event time after its retirement, one a replaced source retired is current again, and a reasserted one does not inherit the retired event time. One given a start a correction replaced keeps the corrected one (see correctPreference). With settle, a preference that becomes current settles with its opposite stance by effective time (see settlePreference).
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -6945,7 +6994,7 @@ export async function upsertPreference(
   validateStrength(pref.strength);
   validateOwnId("preference", pref.id);
   const pid = pref.id || ids.preferenceId(pref.subject_entity, pref.stance, pref.key, pref.value_entity);
-  const named = pref.event_time ?? defaultEventTime ?? null;
+  let named = pref.event_time ?? defaultEventTime ?? null;
   await requirePreferenceRefs(runner, ns, pref);
   const profileId = await ensureProfile(runner, ns, pref.subject_entity, createdAt);
 
@@ -6956,6 +7005,10 @@ export async function upsertPreference(
   if (current !== null) foundCurrent(claim);
   else if (base !== null) requireUnshared(claim, pid, "preference");
   if (base !== null) requireSamePreference(pid, preferenceIdentity(base), preferenceIdentity(pref));
+  if (base !== null && named !== null && toIso(named) !== toIso(base.event_time)) {
+    const versions = (await typedEdgeVersions(runner, ns, pid, isPreferenceType)).map(preferenceOf);
+    if (correctedAway(named, versions)) named = base.event_time;
+  }
   const eventTime = named ?? (base?.invalidated_at == null ? (base?.event_time ?? null) : null);
   const strength = base === null || pref.strength != null ? pref.strength : base.strength;
   const aboutEntity = base === null || pref.about_entity != null ? pref.about_entity : base.about_entity;
