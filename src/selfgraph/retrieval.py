@@ -3385,7 +3385,7 @@ async def check_answerable(
     else:
         relations = await _ops.relations_as_of(graph.store, ns, asked)
         visible = await _visible_at(graph, ns, entities, asked, preferences)
-        entities = [e for e in entities if e.id in visible]
+        entities = await _ops.entities_as_of(graph.store, ns, [e for e in entities if e.id in visible], asked)
     if not indexed:
         keys = [k for item in (*entities, *relations) for k in item.properties]
     keys = [*keys, *(p.key for p in preferences)]

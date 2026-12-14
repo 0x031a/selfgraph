@@ -4066,7 +4066,12 @@ export async function checkAnswerable(
   } else {
     relations = await ops.relationsAsOf(store, ns, asked, {});
     const visible = await visibleAt(store, ns, entities, asked, preferences);
-    entities = entities.filter((e) => visible.has(e.id));
+    entities = await ops.entitiesAsOf(
+      store,
+      ns,
+      entities.filter((e) => visible.has(e.id)),
+      asked,
+    );
   }
   if (!indexed) keys = [...entities, ...relations].flatMap((item) => Object.keys(item.properties));
   keys = [...keys, ...preferences.map((p) => p.key)];
