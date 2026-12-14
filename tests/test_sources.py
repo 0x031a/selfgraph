@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from helpers import WORKS_AT_SPEC, fresh_graph, run
+from helpers import AUTO_COMMIT, WORKS_AT_SPEC, fresh_graph, run
 
 from selfgraph import NotFoundError, ValidationError, _ops, relation_id
 
@@ -80,6 +80,7 @@ def test_a_retire_that_fails_partway_finishes_on_retry(monkeypatch):
     assert run(g.sources.get("crm")).source_version is None
 
 
+@pytest.mark.skipif(not AUTO_COMMIT, reason="auto-commit stores keep earlier writes when restore fails")
 @pytest.mark.parametrize("mode", ["retire", "replace"])
 def test_a_retire_or_replace_cut_off_before_restore_finishes_on_retry(monkeypatch, mode):
     g = fresh_graph(f"sources-restore-{mode}", schema=WORKS_AT_SPEC, contradiction="supersede")
