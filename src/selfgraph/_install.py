@@ -147,9 +147,9 @@ def missing_store_package(store: str) -> str | None:
     @param store (str): the store the entry resolves to, such as kuzu.
     @return (str | None): the install warning, or None when the store needs no package or it is installed.
     """
-    module, extra = _STORE_PACKAGES.get(store, (None, None))
-    if module is None or _has_package(module):
+    if store not in _STORE_PACKAGES or _has_package(_STORE_PACKAGES[store][0]):
         return None
+    module, extra = _STORE_PACKAGES[store]
     return (
         f"The {store} store needs the {module} package, and the Python that runs the server does not have it. "
         f"Run {install_command(extra)}."
