@@ -129,9 +129,6 @@ function suite(spec: StoreSpec) {
           (exc: unknown) => exc,
         );
         counted.restore();
-        // How many writes a move makes can follow the order a store returns rows in, and on HydraDB that order
-        // follows keys hashed from the namespace, so this run can make fewer writes than the first. A cut past its
-        // last write never fires; the move just finishes, in the same state.
         if (outcome === null && counted.count < k) {
           expect([k, await state(cut)]).toEqual([k, want]);
           continue;
@@ -168,7 +165,6 @@ function suite(spec: StoreSpec) {
       (exc: unknown) => exc,
     );
     counted.restore();
-    // As above: this run can make fewer writes than the probe, and then no cut fires.
     if (outcome === null && counted.count < 3) return;
     expect((outcome as Error).message).toContain("connection lost");
     expect((await g.entities.retype("person:bo", "Employee")).old_id).toBe("person:bo");
