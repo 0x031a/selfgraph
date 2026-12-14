@@ -159,6 +159,54 @@ def test_upsert_nodes_applies_extra_label():
     assert run(go()) == (["x:a", "x:b"], ["x:a", "x:b"])
 
 
+def test_match_nodes_reads_a_value_list_with_one_seek_per_value():
+    store, ns = make_store(), unique_ns("seek")
+    real, lists = store._exec, []
+    names = [f"n{i}" for i in range(8)]
+
+    async def recording(query, params=None):
+        lists.extend(key for key in params or {} if key.startswith("in"))
+        return await real(query, params)
+
+    async def go():
+        rows = [
+            (f"x:{i:02d}", {**_props(ns, f"x:{i:02d}"), "name": names[i % 8], "kind": "ab"[i % 2]}) for i in range(16)
+        ]
+        await store.upsert_nodes(ns, "Source", rows)
+        store._exec = recording
+        every = await store.match_nodes(ns, "Source", any_of={"name": names + names})
+        page = await store.match_nodes(ns, "Source", any_of={"name": names}, skip=5, limit=4)
+        after = await store.match_nodes(ns, "Source", any_of={"name": names}, id_gt="x:11")
+        few = await store.match_nodes(ns, "Source", any_of={"name": names[:3]}, equals={"kind": "a"})
+        await store.close()
+        return [[row["id"] for row in found] for found in (every, page, after, few)]
+
+    ids = [f"x:{i:02d}" for i in range(16)]
+    assert run(go()) == [ids, ids[5:9], ids[12:], ["x:00", "x:02", "x:08", "x:10"]]
+    assert lists == []
+
+
+def test_clearing_a_column_finds_the_stored_rows_by_an_id_seek():
+    store, ns = make_store(), unique_ns("clear")
+    real, probes = store._exec, []
+
+    async def recording(query, params=None):
+        if "IS NOT NULL" in query:
+            probes.append(query)
+        return await real(query, params)
+
+    async def go():
+        await store.upsert_node(ns, "Source", "x:a", {**_props(ns, "x:a"), "note": "stored"})
+        store._exec = recording
+        await store.upsert_nodes(ns, "Source", [(i, {**_props(ns, i), "note": None}) for i in ("x:a", "x:new")])
+        found = [await store.get_node(ns, "Source", i) for i in ("x:a", "x:new")]
+        await store.close()
+        return [(row["id"], row.get("note")) for row in found]
+
+    assert run(go()) == [("x:a", None), ("x:new", None)]
+    assert probes and all(query.startswith("MATCH (n) WHERE n.id IN $iids") for query in probes)
+
+
 def test_entity_types_that_are_not_hydradb_labels_still_write():
     ns = unique_ns("labels")
     g = SelfGraph(make_store(), namespace=ns)

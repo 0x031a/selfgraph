@@ -950,9 +950,10 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     for (const [keys, iids] of cleared.values()) {
       for (const batch of batches(iids, DELETE_BATCH)) {
         const params = { iids: batch };
+        const have = keys.map((k) => `n.\`${requireIdentifier(k)}\` IS NOT NULL`).join(" OR ");
         const found = await this._run(
-          `MATCH (n:${label}) WHERE n.id IN $iids AND (${keys.map((k) => `n.\`${requireIdentifier(k)}\` IS NOT NULL`).join(" OR ")}) RETURN n.sid AS sid`,
-          params,
+          `MATCH (n) WHERE n.id IN $iids AND ${same("n", "label", "label")} AND (${have}) RETURN n.sid AS sid`,
+          { ...params, label },
           batch,
         );
         const members = new Set(batch);
@@ -1113,6 +1114,49 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       );
       return docs(res.rows);
     }
+    const taken = new Set(sortedEntries(equals).map(([key]) => key));
+    const seekOn = any_of?.id == null ? anyOfEntries.find(([key]) => !taken.has(key)) : undefined;
+    if (!seekOn) {
+      const { query, params } = this.matchQuery(ns, label, { equals, any_of, skip, limit, id_gt });
+      return docs((await this._run(query, params, (params.iids as bigint[] | undefined) ?? [labelKey(label)])).rows);
+    }
+    const [key, values] = seekOn;
+    const rest = Object.fromEntries(anyOfEntries.filter(([other]) => other !== key)) as Record<
+      string,
+      readonly unknown[]
+    >;
+    const seeks = [...new Set(values as readonly unknown[])].map((value) =>
+      this.matchQuery(ns, label, {
+        equals: { ...equals, [key]: value },
+        any_of: rest,
+        skip: 0,
+        limit: skip + limit,
+        id_gt,
+      }),
+    );
+    const rows = [...(await this._run(seeks[0]!.query, seeks[0]!.params, [labelKey(label)])).rows];
+    for (const wave of batches(seeks.slice(1), PARALLEL)) {
+      for (const found of await Promise.all(wave.map((seek) => this.exec(seek.query, seek.params))))
+        rows.push(...found.rows);
+    }
+    rows.sort((a, b) => comparePy(a.__ob as string, b.__ob as string));
+    return docs(rows.slice(skip, skip + limit));
+  }
+
+  /**
+   * Build the statement that reads one page of filtered nodes, each row carrying its sort value as __ob.
+   *
+   * The engine seeks an equality in the property map, and scans the whole label for an IN list it expects many
+   * rows from, so matchNodes turns a list on a property other than the id into one equality seek per value.
+   *
+   * @param ns (string): namespace.
+   * @param label (string): the node label.
+   * @param options (MatchNodesOptions): the filters with skip and limit set.
+   * @return ({ query: string; params: Props }): the statement and its parameters.
+   */
+  private matchQuery(ns: string, label: string, options: MatchNodesOptions): { query: string; params: Props } {
+    const { equals, any_of, skip, limit, id_gt } = options;
+    const anyOfEntries = sortedEntries(any_of);
     const params: Props = { ns, label, skip, limit };
     const ids = any_of?.id;
     let pattern: string;
@@ -1135,13 +1179,12 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       params[`in${i}`] = [...(values as unknown[])];
     });
     whereAfter("n.sid", id_gt, where, params);
-    const res = await this._run(
-      `MATCH (${pattern}) WHERE ${where.join(" AND ")} ` +
+    return {
+      query:
+        `MATCH (${pattern}) WHERE ${where.join(" AND ")} ` +
         "RETURN n.doc AS doc, n.sid AS stored_id, n.ns AS stored_ns, n.`sid` AS __ob ORDER BY __ob SKIP $skip LIMIT $limit",
       params,
-      (params.iids as bigint[] | undefined) ?? [labelKey(label)],
-    );
-    return docs(res.rows);
+    };
   }
 
   /**

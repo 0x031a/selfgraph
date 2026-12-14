@@ -745,8 +745,9 @@ class HydraDBStore(AutoCommitStore):
                 params = {"iids": batch}
                 have = " OR ".join(f"n.`{require_identifier(k)}` IS NOT NULL" for k in keys)
                 found = await self._run(
-                    f"MATCH (n:{label}) WHERE n.id IN $iids AND ({have}) RETURN n.sid AS sid",
-                    params,
+                    f"MATCH (n) WHERE n.id IN $iids AND {_same('n', 'label', 'label')} AND ({have}) "
+                    "RETURN n.sid AS sid",
+                    {**params, "label": label},
                     reads=batch,
                 )
                 members = set(batch)
@@ -892,7 +893,51 @@ class HydraDBStore(AutoCommitStore):
                 reads=[_label_key(label)],
             )
             return docs(res.rows)
-        params = {"ns": ns, "label": label, "skip": skip, "limit": limit}
+        key = (
+            None if "id" in (any_of or {}) else min((k for k in any_of or {} if k not in (equals or {})), default=None)
+        )
+        if key is None:
+            query, params = self._match_query(ns, label, equals, any_of, order_by, skip, limit, id_gt)
+            return docs((await self._run(query, params, reads=params.get("iids", [_label_key(label)]))).rows)
+        rest = {k: v for k, v in (any_of or {}).items() if k != key}
+        seeks = [
+            self._match_query(ns, label, {**(equals or {}), key: value}, rest, order_by, 0, skip + limit, id_gt)
+            for value in dict.fromkeys((any_of or {})[key])
+        ]
+        rows = list((await self._run(*seeks[0], reads=[_label_key(label)])).rows)
+        for wave in _batches(seeks[1:], _PARALLEL):
+            for found in await asyncio.gather(*(self._exec(query, params) for query, params in wave)):
+                rows += found.rows
+        rows.sort(key=lambda row: (row["__ob"] is None, row["__ob"]))
+        return docs(rows[skip : skip + limit])
+
+    def _match_query(
+        self,
+        ns: str,
+        label: str,
+        equals: dict | None,
+        any_of: dict | None,
+        order_by: str,
+        skip: int,
+        limit: int,
+        id_gt: str | None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Build the statement that reads one page of filtered nodes, each row carrying its sort value as __ob.
+
+        The engine seeks an equality in the property map, and scans the whole label for an IN list it expects many
+        rows from, so match_nodes turns a list on a property other than the id into one equality seek per value.
+
+        @param ns (str): namespace.
+        @param label (str): the node label.
+        @param equals (dict | None): property name to required value.
+        @param any_of (dict | None): property name to accepted values.
+        @param order_by (str): the property to order by.
+        @param skip (int): rows to skip.
+        @param limit (int): the most rows to return.
+        @param id_gt (str | None): the id to resume after.
+        @return (tuple[str, dict[str, Any]]): the statement and its parameters.
+        """
+        params: dict[str, Any] = {"ns": ns, "label": label, "skip": skip, "limit": limit}
         ids = (any_of or {}).get("id")
         if ids is not None:
             pattern = "n"
@@ -910,14 +955,12 @@ class HydraDBStore(AutoCommitStore):
                 params[f"in{i}"] = list(values)
         where_after("n.sid", id_gt, where, params)
         ob = "sid" if order_by == "id" else require_identifier(order_by, "order_by")
-        res = await self._run(
+        return (
             f"MATCH ({pattern}) WHERE {' AND '.join(where)} "
             f"RETURN n.doc AS doc, n.sid AS stored_id, n.ns AS stored_ns, n.`{ob}` AS __ob"
             f" ORDER BY __ob SKIP $skip LIMIT $limit",
             params,
-            reads=params.get("iids", [_label_key(label)]),
         )
-        return docs(res.rows)
 
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace with one grouped count.

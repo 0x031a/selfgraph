@@ -253,6 +253,71 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it.runIf(spec.name === "hydradb")("reads a value list with one seek per value", async () => {
+    const store: GraphStore = spec.make();
+    const ns = uniqueNs("seek");
+    const queue = store as unknown as { exec: (query: string, params?: Record<string, unknown>) => Promise<unknown> };
+    const real = queue.exec.bind(store);
+    const names = Array.from({ length: 8 }, (_, i) => `n${i}`);
+    const ids = Array.from({ length: 16 }, (_, i) => `x:${String(i).padStart(2, "0")}`);
+    const lists: string[] = [];
+    try {
+      await store.upsertNodes(
+        ns,
+        "Source",
+        ids.map((id, i) => [id, { ...props(ns, id), name: names[i % 8]!, kind: "ab"[i % 2]! }]),
+      );
+      queue.exec = (query, params) => {
+        lists.push(...Object.keys(params ?? {}).filter((key) => key.startsWith("in")));
+        return real(query, params);
+      };
+      const found = [
+        await store.matchNodes(ns, "Source", { any_of: { name: [...names, ...names] } }),
+        await store.matchNodes(ns, "Source", { any_of: { name: names }, skip: 5, limit: 4 }),
+        await store.matchNodes(ns, "Source", { any_of: { name: names }, id_gt: "x:11" }),
+        await store.matchNodes(ns, "Source", { any_of: { name: names.slice(0, 3) }, equals: { kind: "a" } }),
+      ];
+      expect(found.map((rows) => rows.map((row) => row.id))).toEqual([
+        ids,
+        ids.slice(5, 9),
+        ids.slice(12),
+        ["x:00", "x:02", "x:08", "x:10"],
+      ]);
+      expect(lists).toEqual([]);
+    } finally {
+      await store.close?.();
+    }
+  });
+
+  it.runIf(spec.name === "hydradb")("finds the stored rows by an id seek when it clears a column", async () => {
+    const store: GraphStore = spec.make();
+    const ns = uniqueNs("clear");
+    const queue = store as unknown as { exec: (query: string, params?: unknown) => Promise<unknown> };
+    const real = queue.exec.bind(store);
+    const probes: string[] = [];
+    try {
+      await store.upsertNode(ns, "Source", "x:a", { ...props(ns, "x:a"), note: "stored" });
+      queue.exec = (query, params) => {
+        if (query.includes("IS NOT NULL")) probes.push(query);
+        return real(query, params);
+      };
+      await store.upsertNodes(
+        ns,
+        "Source",
+        ["x:a", "x:new"].map((id) => [id, { ...props(ns, id), note: null }]),
+      );
+      const found = [await store.getNode(ns, "Source", "x:a"), await store.getNode(ns, "Source", "x:new")];
+      expect(found.map((row) => [row?.id, row?.note ?? null])).toEqual([
+        ["x:a", null],
+        ["x:new", null],
+      ]);
+      expect(probes.length).toBeGreaterThan(0);
+      expect(probes.every((query) => query.startsWith("MATCH (n) WHERE n.id IN $iids"))).toBe(true);
+    } finally {
+      await store.close?.();
+    }
+  });
+
   it.runIf(spec.name === "hydradb")("leaves evidence unwritten when a write queued before it fails", async () => {
     const store: GraphStore = spec.make();
     const ns = uniqueNs("queue");
