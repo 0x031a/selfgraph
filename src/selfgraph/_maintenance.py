@@ -1093,10 +1093,12 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
     relations = await scan_relations(runner, ns, at)
     preferences = await _ops.preferences_as_of(runner, ns, at)
     decisions = await _ops._paged(partial(_ops.list_traces, runner, ns, actor_entity=None, status=None))
-    if at is not None:
-        decisions = [
-            d for d in decisions if _ops.effective_time(d) <= at.valid and _ops._known_by(d.created_at, at.known)
-        ]
+    cutoff = at.valid if at is not None else _ops.now()
+    decisions = [
+        d
+        for d in decisions
+        if _ops.effective_time(d) <= cutoff and (at is None or _ops._known_by(d.created_at, at.known))
+    ]
     sources = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE, order_by="id"))
     versions = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE_VERSION, order_by="id"))
     live = {row["source_id"] for row in versions if row.get("replaced_by") is None}

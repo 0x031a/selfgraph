@@ -4694,6 +4694,12 @@ async def placeholders(graph):
     out["stored_filled"] = await g.store.get_node(g.namespace, "Entity", "person:jane-doe")
     out["listed_after"] = [e.id for e in (await g.entities.list(placeholder=True)).items]
     out["context_after"] = (await g.retrieve("acme editor")).context
+    sched = SelfGraph(graph.store, namespace=f"{g.namespace}-sched-dec")
+    actor = await sched.entities.create("Alice", "Person")
+    await sched.decisions.create("Ship now", actor_entity=actor.id, event_time="2020-01-01")
+    await sched.decisions.create("Use SQLite", actor_entity=actor.id, event_time="2099-01-01")
+    out["scheduled_decision_readiness"] = (await sched.readiness()).counts["decisions"]
+    out["scheduled_decision_stored"] = sorted(d.title for d in (await sched.decisions.list()).items)
     return to_jsonable(out)
 
 

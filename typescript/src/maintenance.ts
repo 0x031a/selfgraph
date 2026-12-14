@@ -1269,12 +1269,11 @@ export async function inspect(
   const relations = await scanRelations(runner, ns, at);
   const preferences = await ops.preferencesAsOf(runner, ns, at);
   const storedDecisions = await ops.scan((skip, limit) => ops.listTraces(runner, ns, { skip, limit }));
-  const decisions =
-    at === null
-      ? storedDecisions
-      : storedDecisions.filter(
-          (d) => epochMicros(ops.effectiveTime(d)) <= epochMicros(at.valid) && ops.knownBy(d.created_at, at.known),
-        );
+  const cutoff = at === null ? now() : at.valid;
+  const decisions = storedDecisions.filter(
+    (d) =>
+      epochMicros(ops.effectiveTime(d)) <= epochMicros(cutoff) && (at === null || ops.knownBy(d.created_at, at.known)),
+  );
   const sources = await ops.scan(ops.nodeListing(runner, ns, L_SOURCE, {}));
   const versions = await ops.scan(ops.nodeListing(runner, ns, L_SOURCE_VERSION, {}));
   const live = new Set(versions.filter((row) => (row.replaced_by ?? null) === null).map((row) => row.source_id));

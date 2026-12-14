@@ -5495,6 +5495,12 @@ async function placeholders(graph: SelfGraph): Promise<unknown> {
   out.stored_filled = await g.store.getNode(g.namespace, "Entity", "person:jane-doe");
   out.listed_after = (await g.entities.list({ placeholder: true })).items.map((e) => e.id);
   out.context_after = (await g.retrieve("acme editor")).context;
+  const sched = new SelfGraph(graph.store, { namespace: `${g.namespace}-sched-dec` });
+  const actor = await sched.entities.create("Alice", "Person");
+  await sched.decisions.create("Ship now", { actor_entity: actor.id, event_time: "2020-01-01" });
+  await sched.decisions.create("Use SQLite", { actor_entity: actor.id, event_time: "2099-01-01" });
+  out.scheduled_decision_readiness = (await sched.readiness()).counts.decisions;
+  out.scheduled_decision_stored = (await sched.decisions.list()).items.map((d) => d.title).sort();
   return toJsonable(out);
 }
 
