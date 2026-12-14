@@ -17,6 +17,7 @@ from ._serde import (
     L_PROFILE,
     L_SOURCE,
     L_SOURCE_VERSION,
+    L_STEP,
     L_TRACE,
     R_CONSIDERED,
     _dumps,
@@ -414,6 +415,17 @@ def plan_history(
     return whole, certified, keep
 
 
+async def stepped_relations(runner: Any, ns: str, rids: list[str]) -> set[str]:
+    """Find which of some relations a decision uses as a step, so a prune keeps them and deletes no decision.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rids (list[str]): relation ids.
+    @return (set[str]): the ids among them that some decision step points at.
+    """
+    return {step["relation_id"] for step in await _ops._nodes_where(runner, ns, L_STEP, "relation_id", rids)}
+
+
 async def scan_history(runner: Any, ns: str) -> dict[str, list[dict]]:
     """Read every version of every relation in the namespace, a page at a time.
 
@@ -439,8 +451,9 @@ async def compact_history(
 ) -> tuple[PruneBatch, dict[str, int]]:
     """Remove the versions of some relations retired before a time, rereading them under their source entities' locks.
 
-    A relation deleted whole goes through the normal delete. A trimmed relation loses only the versions it drops, so
-    a run cut off part way never touches a version it keeps, and running it again finishes the rest.
+    A relation deleted whole goes through the normal delete, unless a decision now uses it as a step. A trimmed
+    relation loses only the versions it drops, so a run cut off part way never touches a version it keeps, and running
+    it again finishes the rest.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -455,6 +468,8 @@ async def compact_history(
     await _ops._lock_nodes(runner, ns, L_ENTITY, sorted({e["from_id"] for edges in found.values() for e in edges}))
     versions = await _ops._relation_versions(runner, ns, rids)
     whole, certified, keep = plan_history(versions, before, include_certified)
+    steps = await stepped_relations(runner, ns, whole)
+    whole = [rid for rid in whole if rid not in steps]
     counts = await _ops.delete_relations(runner, ns, whole, caps)
     trimmed: dict[str, int] = {}
     for rid, edges in keep.items():
@@ -475,8 +490,8 @@ async def prune_relations(
 ) -> PruneBatch:
     """Delete the relations a prune planned, after reading each again under its source entity's lock.
 
-    A relation that is gone, no longer current, no longer matches, or is now certified (unless include_certified)
-    is kept.
+    A relation that is gone, no longer current, no longer matches, is now certified (unless include_certified), or
+    that a decision now uses as a step is kept.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -500,6 +515,8 @@ async def prune_relations(
             certified.append(rid)
             continue
         doomed.append(rid)
+    steps = await stepped_relations(runner, ns, doomed)
+    doomed = [rid for rid in doomed if rid not in steps]
     counts = await _ops.delete_relations(runner, ns, doomed, caps, "prune")
     return PruneBatch(counts, [], doomed, certified, [])
 

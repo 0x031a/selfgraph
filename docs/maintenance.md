@@ -132,6 +132,15 @@ one minute ahead raises `ValidationError`.
   stays, and running the same prune again removes the rest.
 - `relations.versions` and `as_of` reads no longer see a removed version.
 
+A relation a [decision](resources.md#decisions) uses as a step is never removed
+by `min_relevance`, `older_than`, or `retired_before`, current or retired, and
+the plan leaves it out of `relation_ids`, so a prune deletes a decision only
+with an entity it removes. An applied prune reads the steps again under its
+locks, so a decision made since the plan keeps its steps too. If Ann's move from
+Acme to Globex is a decision with both jobs as steps, the scheduled
+`--orphaned --retired-before 30d` keeps the retired `WORKS_AT` and Acme for as
+long as the decision stays.
+
 With `orphaned` and `retired_before`, a relation version a contradiction
 retired at or after that time keeps both its endpoints, so the history the
 compaction keeps stays readable through `relations.versions` and `as_of`. If

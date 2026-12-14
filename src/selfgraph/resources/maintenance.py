@@ -158,7 +158,8 @@ class Maintenance(Resource):
         with delete_limit before it deletes anything; it counts the planned entities and relations, not cascaded
         preference versions, decisions, or evidence. A relation version that takes effect or is retired later than now
         is never removed and keeps both its endpoints, so a scheduled relation and the one it displaces stay; such a
-        preference version keeps its subject, value, and about entities.
+        preference version keeps its subject, value, and about entities. A relation a decision uses as a step is never
+        removed directly or by retired_before, so a prune deletes a decision only with an entity it removes.
 
         @param min_relevance (float | None): remove items whose relevance is below this.
         @param older_than (date | str | None): remove items whose latest timestamp is before this; at most one
@@ -272,7 +273,8 @@ class Maintenance(Resource):
         doomed = sorted(hit - held - {eid for r in holding for eid in (r.from_entity, r.to_entity)})
         gone = set(doomed)
         cascaded = _m.taken_by(touching, doomed)
-        direct = sorted(r.id for r in relations if r.id in hit_rels and r.id not in cascaded and r.id not in kept)
+        steps = await _m.stepped_relations(reader, ns, list(hit_rels - cascaded - kept))
+        direct = sorted(r.id for r in relations if r.id in hit_rels - cascaded - kept - steps)
         merges = await _m.scan_live_merges(reader, ns)
         result = PruneResult(
             dry_run=dry_run,
@@ -292,6 +294,8 @@ class Maintenance(Resource):
                 and (rel_types is None or edges[0]["type"] in rel_types)
             }
             whole, kept_history, trimmed = _m.plan_history(history, before, include_certified)
+            steps = await _m.stepped_relations(reader, ns, whole)
+            whole = [rid for rid in whole if rid not in steps]
             result.relation_ids = sorted({*result.relation_ids, *whole})
             result.certified = sorted({*result.certified, *kept_history})
             result.retired_versions = {rid: len(history[rid]) - len(edges) for rid, edges in trimmed.items()}

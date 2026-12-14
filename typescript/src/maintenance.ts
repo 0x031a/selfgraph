@@ -22,6 +22,7 @@ import {
   L_PROFILE,
   L_SOURCE,
   L_SOURCE_VERSION,
+  L_STEP,
   L_TRACE,
   preferenceStanceOf,
   R_CONSIDERED,
@@ -588,6 +589,24 @@ export function planHistory(
 }
 
 /**
+ * Find which of some relations a decision uses as a step, so a prune keeps them and deletes no decision.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rids (readonly string[]): relation ids.
+ * @return (Set<string>): the ids among them that some decision step points at.
+ */
+export async function steppedRelations(
+  runner: GraphPrimitives,
+  ns: string,
+  rids: readonly string[],
+): Promise<Set<string>> {
+  return new Set(
+    (await ops.nodesWhere(runner, ns, L_STEP, "relation_id", rids)).map((step) => step.relation_id as string),
+  );
+}
+
+/**
  * Read every version of every relation in the namespace, a page at a time.
  *
  * @param runner (GraphPrimitives): the graph runner.
@@ -607,7 +626,7 @@ export async function scanHistory(runner: GraphPrimitives, ns: string): Promise<
 /**
  * Remove the versions of some relations retired before a time, rereading them under their source entities' locks.
  *
- * A relation deleted whole goes through the normal delete. A trimmed relation loses only the versions it drops, so a run cut off part way never touches a version it keeps, and running it again finishes the rest.
+ * A relation deleted whole goes through the normal delete, unless a decision now uses it as a step. A trimmed relation loses only the versions it drops, so a run cut off part way never touches a version it keeps, and running it again finishes the rest.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
@@ -629,7 +648,9 @@ export async function compactHistory(
   const sources = new Set([...found.values()].flatMap((edges) => edges.map((e) => e.from_id)));
   await ops.lockNodes(runner, ns, L_ENTITY, [...sources].sort(comparePy));
   const versions = await ops.relationVersions(runner, ns, rids);
-  const [whole, certified, keep] = planHistory(versions, before, includeCertified);
+  const [planned, certified, keep] = planHistory(versions, before, includeCertified);
+  const steps = await steppedRelations(runner, ns, planned);
+  const whole = planned.filter((rid) => !steps.has(rid));
   const counts = await ops.deleteRelations(runner, ns, whole, caps);
   const trimmed = new Map<string, number>();
   for (const [rid, edges] of keep) {
@@ -646,7 +667,7 @@ export async function compactHistory(
 /**
  * Delete the relations a prune planned, after reading each again under its source entity's lock.
  *
- * A relation that is gone, no longer current, no longer matches, or is now certified (unless includeCertified) is kept.
+ * A relation that is gone, no longer current, no longer matches, is now certified (unless includeCertified), or that a decision now uses as a step is kept.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
@@ -664,7 +685,7 @@ export async function pruneRelations(
   includeCertified: boolean,
   caps: ReadonlyMap<string, ops.RelationCap>,
 ): Promise<PruneBatch> {
-  const doomed: string[] = [];
+  const matched: string[] = [];
   const certified: string[] = [];
   for (const rid of rids) {
     const before = await ops.getRelationCurrent(runner, ns, rid);
@@ -673,8 +694,10 @@ export async function pruneRelations(
     const rel = await ops.getRelationCurrent(runner, ns, rid);
     if (rel === null || !stillMatches(rel)) continue;
     if (rel.certified_at !== null && !includeCertified) certified.push(rid);
-    else doomed.push(rid);
+    else matched.push(rid);
   }
+  const steps = await steppedRelations(runner, ns, matched);
+  const doomed = matched.filter((rid) => !steps.has(rid));
   const counts = await ops.deleteRelations(runner, ns, doomed, caps, "prune");
   return { counts, entity_ids: [], relation_ids: doomed, certified, merge_ids: [] };
 }
