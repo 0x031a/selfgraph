@@ -10,11 +10,12 @@ import { typeName } from "./validate.js";
 const WS = `[${PY_WS_CLASS}]`;
 const MARKER = `\\[${WS}*[0-9]+(?:${WS}*,${WS}*[0-9]+)*${WS}*\\]`;
 const MARKERS = new RegExp(MARKER, "gu");
-const SENTENCE_END = new RegExp(`[.!?]+(?:${WS}*${MARKER})*(?=${WS}|$)`, "gu");
+const SENTENCE_END = new RegExp(`[.!?]+(?:${WS}*${MARKER})*(?=${WS}+([^${PY_WS_CLASS}])|$)`, "gu");
 const ABBREV = new RegExp(
-  `(?:^|[^${WORD_CLASS}.])(?:(?:[A-Za-z]\\.){2,}|(?:Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\\.D|et${WS}+al)\\.)$`,
-  "iu",
+  `(?:^|[^${WORD_CLASS}.])(?:(?:[A-Z]\\.){2,}|(?:e\\.g|i\\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\\.D|et${WS}+al)\\.)$`,
+  "u",
 );
+const CONTINUATION = /[\p{Lowercase}\p{Nd}]/u;
 const DIGIT = new RegExp(`[${DECIMAL_CLASS}]`, "u");
 const ENDING = new RegExp(CLITIC.source, "giu");
 const SPLIT = new RegExp(IRREGULAR.source, "giu");
@@ -70,7 +71,7 @@ function sentences(answer: string): string[] {
     let start = 0;
     for (const end of line.matchAll(SENTENCE_END)) {
       const stop = end.index + end[0].length;
-      if (end[0] === "." && stop < line.length && ABBREV.test(line.slice(start, stop))) continue;
+      if (end[0] === "." && CONTINUATION.test(end[1] ?? "") && ABBREV.test(line.slice(start, stop))) continue;
       out.push(pyStrip(line.slice(start, stop)));
       start = stop;
     }

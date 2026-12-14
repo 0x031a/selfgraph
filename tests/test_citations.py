@@ -180,16 +180,28 @@ def test_check_citations_keeps_abbreviations_inside_cited_sentences():
             "n": 1,
             "kind": "passage",
             "id": "p1",
-            "text": "Duke Energy Corp. and NextEra Energy, Inc. and Chevron Corp. operate U.S. GAAP utilities.",
+            "text": "Duke Energy Corp. and NextEra Energy, Inc. and Chevron Corp. operate U.S. utilities. No. 1",
         },
         {"n": 2, "kind": "passage", "id": "p2", "text": "European grid assets expanded."},
     ]
     for answer in (
         "Duke Energy Corp. operates utilities [1].",
-        "NextEra Energy, Inc. and Chevron Corp. operate U.S. GAAP utilities [1].",
+        "Duke Energy Corp. operates No. 1 [1].",
+        "NextEra Energy, Inc. and Chevron Corp. operate U.S. utilities [1].",
         "NextEra Energy, Inc. operates in the U.S. [1] European grid assets expanded [2].",
     ):
         assert check_citations(answer, evidence).ok
+    ev = [
+        {"n": 1, "kind": "passage", "id": "p1", "text": "Ann acquired Globex."},
+        {"n": 2, "kind": "passage", "id": "p2", "text": "She leads sales."},
+    ]
+    for answer, first in (
+        ("Bob said no. Ann acquired Globex [1].", "Bob said no."),
+        ("Acme Corp. She leads sales [2].", "Acme Corp."),
+        ("Bob said no. she leads sales [2].", "Bob said no."),
+    ):
+        report = check_citations(answer, ev)
+        assert (report.uncited, report.unsupported) == ([first], [])
     split = check_citations("U.S. utilities operate. European grid assets expanded [2].", evidence)
     assert (split.uncited, split.unsupported) == (["U.S. utilities operate."], [])
     split_q = check_citations("Did it operate in the U.S.? European grid assets expanded [2].", evidence)
