@@ -59,7 +59,7 @@ from .ids import (
 )
 from .insert import Insert
 from .llm.base import EmbedderArg, LLMArg, build_embedder, resolve_llm
-from .llm.tasks import PASSES, LLMTasks, check_llm_tasks, resolved_passes, task_llm, task_tier
+from .llm.tasks import PASSES, LLMTasks, check_llm_tasks, resolved_passes, task_client, task_llm, task_tier
 from .models import (
     AnswerabilityReport,
     CitationReport,
@@ -228,6 +228,7 @@ class _ConnectionOptions(TypedDict, total=False):
     llm_base_url: str | None
     llm_timeout: float | str | None
     llm_concurrency: int | str | None
+    llm_max_tokens: int | str | None
     schema: str | Schema | Mapping[str, Any] | None
     instructions: str | ExtractionInstructions | Mapping[str, Any] | None
     prompts: str | ExtractionPrompts | Mapping[str, Any] | None
@@ -328,8 +329,8 @@ class SelfGraph:
         Args:
             store: Backend that holds the graph.
             llm: Configuration or client for model-based capabilities.
-            llm_tasks: Per-task model settings, one entry per task with enabled and model; a task without
-                an entry uses llm.
+            llm_tasks: Per-task model settings, one entry per task with enabled, model, and max_tokens; a task
+                without an entry uses llm.
             instructions: Domain guidance for text extraction.
             prompts: Templates that override the default extraction prompts.
             extractor: Custom text extractor.
@@ -428,8 +429,18 @@ class SelfGraph:
         shared_embedder = build_embedder(embedder) if embedder is not None and max_tier == "max" else None
         self._embedder = self._task_model("seeds", build_embedder, shared_embedder)
         self._rerank_embedder = self._task_model("rerank", build_embedder, shared_embedder)
-        self._judge_llm = self._task_model("contradiction", lambda model: task_llm(model, llm), default_llm)
-        self._resolver_llm = self._task_model("resolution", lambda model: task_llm(model, llm), default_llm)
+        self._judge_llm = task_client(
+            tasks,
+            "contradiction",
+            self._task_model("contradiction", lambda model: task_llm(model, llm), default_llm),
+            default_llm,
+        )
+        self._resolver_llm = task_client(
+            tasks,
+            "resolution",
+            self._task_model("resolution", lambda model: task_llm(model, llm), default_llm),
+            default_llm,
+        )
         if seeds is None:
             seeds = self._task_default("seeds", preset["seeds"])
             if seeds == "embeddings" and self._embedder is None and tasks.get("seeds", {}).get("enabled") is not True:

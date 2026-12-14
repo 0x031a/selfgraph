@@ -323,6 +323,7 @@ including its chained cause.
 | `max_retries` | 3 retries of a reply that does not parse or lacks the pass's array (such as `entities`), and of a 408, 409, 429 or 5xx response for every provider. A 408 is retried only when the server sent it; reaching `timeout` is not retried. A retry waits for the provider's `retry-after-ms` or `Retry-After` when it asks for under 60 seconds, else backs off 2, 4, 8 seconds and so on. | |
 | `timeout` | 120 seconds per LLM call. `None` waits indefinitely. | `--llm-timeout` |
 | `concurrency` | 4 chunks at once, each running four calls. | `--llm-concurrency` |
+| `max_tokens` | 8192 output tokens per LLM call. Both SDKs send it on every provider call, so a reply is cut at the same length in either. A reply that stops at the limit raises `ExtractionError` with `invalid_llm_output`, naming `max_tokens`. | `--llm-max-tokens` |
 
 The CLI options also read their `SELFGRAPH_*` variables. Gemini models extract in
 JSON mode and are sent no `temperature`. Anthropic models that reject a forced tool call, such
@@ -334,7 +335,7 @@ The config is checked when it is built. These raise `ValidationError`:
 - an unknown provider, or an unknown key such as `apikey` (with a did-you-mean
   suggestion);
 - a missing model;
-- a `timeout` or `concurrency` that is not positive;
+- a `timeout` or `concurrency` that is not positive, or a `max_tokens` that is not a positive integer;
 - a first-party provider with another provider's model prefix
   (`provider="anthropic", model="gemini/x"`).
 

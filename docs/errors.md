@@ -338,7 +338,8 @@ The provider does not know the model. Check the model name and the provider.
 #### `invalid_llm_output`
 
 The model, or a custom LLM client, returned output that does not match the
-pass's schema. Use another model, or fix the client.
+pass's schema, or a reply cut off at `max_tokens`. Raise `max_tokens`, use
+another model, or fix the client.
 
 #### `invalid_prompt_template`
 

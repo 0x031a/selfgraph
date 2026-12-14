@@ -143,6 +143,8 @@ def _subcommands(parser):
             "error[invalid_setting]: llm_concurrency must be a positive integer, got '++5'",
         ),
         ([], {"SELFGRAPH_LLM_CONCURRENCY": "++5"}, "llm_concurrency must be a positive integer, got '++5'"),
+        (["--llm-max-tokens", "0"], {}, "error[invalid_setting]: llm_max_tokens must be a positive integer, got '0'"),
+        ([], {"SELFGRAPH_LLM_MAX_TOKENS": "lots"}, "llm_max_tokens must be a positive integer, got 'lots'"),
         (["--llm-concurrency", "\u0665"], {}, "llm_concurrency must be a positive integer"),
         ([], {"SELFGRAPH_LLM_CONCURRENCY": "99999999999999999999"}, "llm_concurrency must be a positive integer"),
         (["--llm-timeout", "1_0"], {}, "llm_timeout must be a positive number"),

@@ -168,6 +168,7 @@ class GraphSettings:
     llm_base_url: str | None = None
     llm_timeout: float | str | None = None
     llm_concurrency: int | str | None = None
+    llm_max_tokens: int | str | None = None
     schema: str | Schema | Mapping[str, Any] | None = None
     instructions: str | ExtractionInstructions | Mapping[str, Any] | None = None
     prompts: str | ExtractionPrompts | Mapping[str, Any] | None = None
@@ -1173,26 +1174,42 @@ def _llm_timeout(value: float | str | None) -> float:
     return seconds
 
 
-def _llm_concurrency(value: int | str | None) -> int:
-    """Parse the LLM concurrency setting: how many chunks extract at once, a positive integer, default 4.
+def _positive_integer(value: int | str | None, field: str) -> int | None:
+    """Parse a positive integer setting such as llm_concurrency.
 
-    @param value (int | str | None): the setting, or None for the default.
-    @return (int): the number of chunks.
+    @param value (int | str | None): the setting, or None or empty when unset.
+    @param field (str): the setting's name for the error.
+    @return (int | None): the integer, or None when unset.
     """
     if value is None or value == "":
-        return LLM_CONCURRENCY
+        return None
     text = value.strip() if isinstance(value, str) else value
     if isinstance(text, str):
         match = _LLM_CONCURRENCY_NUMBER.fullmatch(text)
         digits = match[1].lstrip("0") if match else None
         text = int(digits or "0") if digits is not None and len(digits) <= len(str(MAX_SAFE_INTEGER)) else None
     if type(text) is not int or not 1 <= text <= MAX_SAFE_INTEGER:
-        raise ValidationError(
-            f"llm_concurrency must be a positive integer, got {value!r}",
-            code="invalid_setting",
-            field="llm_concurrency",
-        )
+        raise ValidationError(f"{field} must be a positive integer, got {value!r}", code="invalid_setting", field=field)
     return text
+
+
+def _llm_concurrency(value: int | str | None) -> int:
+    """Parse the LLM concurrency setting: how many chunks extract at once, a positive integer, default 4.
+
+    @param value (int | str | None): the setting, or None for the default.
+    @return (int): the number of chunks.
+    """
+    parsed = _positive_integer(value, "llm_concurrency")
+    return LLM_CONCURRENCY if parsed is None else parsed
+
+
+def _llm_max_tokens(value: int | str | None) -> int | None:
+    """Parse the LLM max_tokens setting: the most output tokens per call, a positive integer.
+
+    @param value (int | str | None): the setting, or None when unset.
+    @return (int | None): the limit, or None for the default.
+    """
+    return _positive_integer(value, "llm_max_tokens")
 
 
 def _redact_setting(value: bool | str | Sequence[str] | None) -> bool | list[str]:
@@ -1308,6 +1325,7 @@ def _build_llm(settings: GraphSettings) -> LLMConfig | None:
         base_url=settings.llm_base_url,
         timeout=_llm_timeout(settings.llm_timeout),
         concurrency=_llm_concurrency(settings.llm_concurrency),
+        max_tokens=_llm_max_tokens(settings.llm_max_tokens),
     )
 
 
@@ -1372,6 +1390,7 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
         require_resolver(settings.resolver)
     _llm_timeout(settings.llm_timeout)
     _llm_concurrency(settings.llm_concurrency)
+    _llm_max_tokens(settings.llm_max_tokens)
     read_only = _switch(settings.read_only)
     pin_namespace = _pinned_namespace(settings)
     allow_remote_code = _switch(settings.allow_remote_code, "allow_remote_code")

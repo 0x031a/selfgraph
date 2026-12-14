@@ -714,7 +714,14 @@ const LLM_SETTING_VALUES: Record<"timeout" | "concurrency", string[]> = {
 function llmTaskSettings(): unknown[] {
   return [
     modelShorthand("openai/group/model"),
-    ...['{"entities":{"enabled":false}}', '{"seeds":{"enabled":"false"}}', '{"unknown":{}}'].map((value) => {
+    ...[
+      '{"entities":{"enabled":false}}',
+      '{"seeds":{"enabled":"false"}}',
+      '{"unknown":{}}',
+      '{"entities":{"max_tokens":4000}}',
+      '{"relations":{"max_tokens":0}}',
+      '{"seeds":{"max_tokens":5}}',
+    ].map((value) => {
       try {
         return checkSettings({ ...DEFAULT_SETTINGS, store: "kuzu", llm_tasks: value }).llm_tasks;
       } catch (exc) {
