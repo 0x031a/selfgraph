@@ -2335,20 +2335,26 @@ def _when(value: Any) -> datetime:
     return aware(cast(datetime, from_iso(value)))
 
 
-async def _interrupted(runner: Any, ns: str, kind: str, written: Mapping[str, datetime]) -> set[str]:
+async def _interrupted(runner: Any, ns: str, kind: str, written: Mapping[str, datetime]) -> dict[str, dict]:
     """Find the targets a cut-off delete already buried, so a retry of that delete keeps their tombstones.
 
-    A tombstone belongs to an interrupted delete when its target is still stored and was last written at or before the
+    A tombstone belongs to an interrupted delete when its target is still stored and was first written at or before the
     tombstone's deleted_at; a target written after it was created again since an earlier delete.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param kind (str): "entity" or "relation".
-    @param written (Mapping[str, datetime]): when each still stored target was last written.
-    @return (set[str]): the ids of the targets that already have such a tombstone.
+    @param written (Mapping[str, datetime]): when each still stored target was first written.
+    @return (dict[str, dict]): the latest matching tombstone for each target.
     """
     rows = await _nodes_where(runner, ns, L_TOMBSTONE, "target_id", sorted(written), equals={"kind": kind})
-    return {row["target_id"] for row in rows if _when(row["deleted_at"]) >= aware(written[row["target_id"]])}
+    found: dict[str, dict] = {}
+    for row in rows:
+        target = row["target_id"]
+        if _when(row["deleted_at"]) >= aware(written[target]):
+            if target not in found or _when(row["deleted_at"]) > _when(found[target]["deleted_at"]):
+                found[target] = row
+    return found
 
 
 async def bury(
@@ -2392,15 +2398,23 @@ async def bury(
         if row["target_id"] in versions:
             row["versions_json"] = _dumps([v for _, v in sorted(versions[row["target_id"]].items())])
         rows.append(row)
-    kept = await _interrupted(runner, ns, "entity", {e["id"]: _when(e["updated_at"]) for e in entities})
-    kept |= await _interrupted(
-        runner, ns, "relation", {e["props"]["id"]: _when(e["props"]["created_at"]) for e in relations}
-    )
+    kept_entities = await _interrupted(runner, ns, "entity", {e["id"]: _when(e["created_at"]) for e in entities})
+    first = {e["props"]["id"]: _when(e["props"]["created_at"]) for e in relations}
+    for rid, revisions in versions.items():
+        first[rid] = min(_when(props["created_at"]) for props in revisions.values())
+    kept_relations = await _interrupted(runner, ns, "relation", first)
     nodes = []
     for row in rows:
-        if row["target_id"] in kept:
+        target = row["target_id"]
+        previous = (kept_entities if row["kind"] == "entity" else kept_relations).get(target)
+        if previous:
+            if row["kind"] == "relation" and target in versions:
+                merged = {int(v["revision"]): v for v in _loads(previous.get("versions_json"), [])}
+                merged.update(versions[target])
+                updated = {**previous, "versions_json": _dumps([v for _, v in sorted(merged.items())])}
+                nodes.append((previous["id"], updated))
             continue
-        tid = _ids.tombstone_id(row["kind"], row["target_id"], at)
+        tid = _ids.tombstone_id(row["kind"], target, at)
         nodes.append((tid, {**row, "id": tid, "ns": ns, "cause": cause, "deleted_at": at}))
     for batch in _batches(nodes):
         await runner.upsert_nodes(ns, L_TOMBSTONE, batch)

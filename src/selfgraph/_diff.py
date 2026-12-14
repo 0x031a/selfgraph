@@ -105,7 +105,7 @@ def _relation(
 async def _relations(runner: Any, ns: str, within: Callable[[datetime | None], bool], result: GraphDiff) -> None:
     """Add the entity and relation changes in the window, the versions a relation tombstone keeps included.
 
-    A tombstone whose target is still stored and was last written before it belongs to a delete that was cut off, so
+    A tombstone whose target is still stored and was first written before it belongs to a delete that was cut off, so
     the diff leaves it out until the delete is retried.
 
     @param runner (Any): the graph runner.
@@ -119,12 +119,12 @@ async def _relations(runner: Any, ns: str, within: Callable[[datetime | None], b
     async for page in _nodes(runner, ns, L_ENTITY):
         for row in page:
             entity = decode_entity(row)
-            written[entity.id] = aware(entity.updated_at)
+            written[entity.id] = aware(entity.created_at)
             if within(entity.created_at):
                 result.entities_created.append(entity)
         for row in await _ops._edges_into(runner, ns, L_ENTITY, L_ENTITY, "from_in", [row["id"] for row in page]):
             relation = _ops._relation_of(row)
-            written[relation.id] = max(written.get(relation.id, aware(relation.created_at)), aware(relation.created_at))
+            written[relation.id] = min(written.get(relation.id, aware(relation.created_at)), aware(relation.created_at))
             _relation(relation, within, result, retired)
     async for page in _nodes(runner, ns, L_TOMBSTONE):
         for row in page:

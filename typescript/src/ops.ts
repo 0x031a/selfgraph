@@ -2451,25 +2451,32 @@ export async function deleteEntities(
 /**
  * Find the tombstones a delete left before it was cut off, so a retry of that delete keeps them.
  *
- * A tombstone belongs to an interrupted delete when its target is still stored and was last written at or before the
+ * A tombstone belongs to an interrupted delete when its target is still stored and was first written at or before the
  * tombstone's deleted_at; a target written after it was created again since an earlier delete.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param kind ("entity" | "relation"): the kind of target.
- * @param written (Map<string, Date>): when each still stored target was last written.
- * @return (Promise<Set<string>>): the ids of the targets that already have such a tombstone.
+ * @param written (Map<string, Date>): when each still stored target was first written.
+ * @return (Promise<Map<string, Props>>): the latest matching tombstone for each target.
  */
 async function interrupted(
   runner: Runner,
   ns: string,
   kind: "entity" | "relation",
   written: ReadonlyMap<string, Date>,
-): Promise<Set<string>> {
-  const found = new Set<string>();
+): Promise<Map<string, Props>> {
+  const found = new Map<string, Props>();
   for (const row of await nodesWhere(runner, ns, L_TOMBSTONE, "target_id", [...written.keys()].sort(), { kind })) {
     const last = written.get(row.target_id as string)!;
-    if (epochMicros(fromIso(row.deleted_at as string)!) >= epochMicros(last)) found.add(row.target_id as string);
+    const previous = found.get(row.target_id as string);
+    if (
+      epochMicros(fromIso(row.deleted_at as string)!) >= epochMicros(last) &&
+      (!previous ||
+        epochMicros(fromIso(row.deleted_at as string)!) > epochMicros(fromIso(previous.deleted_at as string)!))
+    ) {
+      found.set(row.target_id as string, row);
+    }
   }
   return found;
 }
@@ -2520,26 +2527,39 @@ export async function bury(
     if (kept) row.versions_json = dumps([...kept].sort(([a], [b]) => a - b).map(([, v]) => v));
     rows.push(row);
   }
-  const buried = await interrupted(
+  const buriedEntities = await interrupted(
     runner,
     ns,
     "entity",
-    new Map(stored.map((e) => [e.id as string, fromIso(e.updated_at as string)!])),
+    new Map(stored.map((e) => [e.id as string, fromIso(e.created_at as string)!])),
   );
-  for (const id of await interrupted(
-    runner,
-    ns,
-    "relation",
-    new Map(newest.map((e) => [idOf(e.props), fromIso(e.props.created_at as string)!])),
-  )) {
-    buried.add(id);
+  const first = new Map(newest.map((e) => [idOf(e.props), fromIso(e.props.created_at as string)!]));
+  for (const [id, revisions] of versions) {
+    for (const props of revisions.values()) {
+      const date = fromIso(props.created_at as string)!;
+      if (epochMicros(date) < epochMicros(first.get(id)!)) first.set(id, date);
+    }
   }
-  const nodes = rows
-    .filter((row) => !buried.has(row.target_id as string))
-    .map((row): NodeRow => {
-      const tid = ids.tombstoneId(row.kind as string, row.target_id as string, at);
-      return [tid, { ...row, id: tid, ns, cause, deleted_at: at }];
-    });
+  const buriedRelations = await interrupted(runner, ns, "relation", first);
+  const nodes: NodeRow[] = [];
+  for (const row of rows) {
+    const target = row.target_id as string;
+    const previous = (row.kind === "entity" ? buriedEntities : buriedRelations).get(target);
+    if (previous) {
+      const current = versions.get(target);
+      if (row.kind === "relation" && current) {
+        const merged = new Map(loads<Props[]>(previous.versions_json, []).map((v) => [Number(v.revision), v]));
+        for (const [revision, props] of current) merged.set(revision, props);
+        nodes.push([
+          previous.id as string,
+          { ...previous, versions_json: dumps([...merged].sort(([a], [b]) => a - b).map(([, v]) => v)) },
+        ]);
+      }
+      continue;
+    }
+    const tid = ids.tombstoneId(row.kind as string, target, at);
+    nodes.push([tid, { ...row, id: tid, ns, cause, deleted_at: at }]);
+  }
   for (const batch of batches(nodes)) await runner.upsertNodes(ns, L_TOMBSTONE, batch);
 }
 

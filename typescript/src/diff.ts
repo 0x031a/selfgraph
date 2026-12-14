@@ -102,7 +102,7 @@ function addRelation(
 /**
  * Add the entity and relation changes in the window, the versions a relation tombstone keeps included.
  *
- * A tombstone whose target is still stored and was last written before it belongs to a delete that was cut off, so
+ * A tombstone whose target is still stored and was first written before it belongs to a delete that was cut off, so
  * the diff leaves it out until the delete is retried.
  *
  * @param runner (GraphPrimitives): the graph reader.
@@ -122,13 +122,13 @@ async function relations(
   for await (const page of nodes(runner, ns, L_ENTITY)) {
     for (const row of page) {
       const entity = decodeEntity(row);
-      written.set(entity.id, epochMicros(entity.updated_at));
+      written.set(entity.id, epochMicros(entity.created_at));
       if (within(entity.created_at)) result.entities_created.push(entity);
     }
     const from = page.map((row) => row.id as string);
     for (const row of await edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, "from_in", from)) {
       const relation = relationOf(row);
-      written.set(relation.id, Math.max(written.get(relation.id) ?? 0, epochMicros(relation.created_at)));
+      written.set(relation.id, Math.min(written.get(relation.id) ?? Infinity, epochMicros(relation.created_at)));
       addRelation(relation, within, result, retired);
     }
   }

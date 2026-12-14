@@ -51,3 +51,34 @@ def test_1569_a_delete_cut_off_at_any_write_is_recorded_once_after_a_retry(name,
         with suppress(NotFoundError):
             run(operation(g))
         assert _outcome(g, since) == clean, f"{name} cut at write {cut}: {writes[cut]}"
+
+
+def test_1569_pending_delete_keeps_entity_updates_and_relation_certifications():
+    from selfgraph import _ops
+    from selfgraph._serde import L_ENTITY
+
+    g = _graph()
+    ns = g.namespace
+    since = instant()
+    entity = run(_ops._nodes_by_id(g.store, ns, L_ENTITY, ["person:ann"]))["person:ann"]
+    run(_ops.bury(g.store, ns, "delete", [entity], []))
+    run(g.entities.update("person:ann", properties={"note": "updated"}))
+    assert not run(g.diff(since, instant())).entities_deleted
+    run(g.entities.delete("person:ann"))
+    assert [t.id for t in run(g.diff(since, instant())).entities_deleted] == ["person:ann"]
+
+    g = _graph()
+    ns = g.namespace
+    since = instant()
+    history = run(_ops._relation_versions(g.store, ns, ["relation:knows"]))["relation:knows"]
+    run(_ops.bury(g.store, ns, "delete", [], [history[-1]], history=history))
+    run(g.relations.update("relation:knows", set_properties={"note": "updated"}))
+    run(g.relations.certify("relation:knows", by="reviewer"))
+    before = run(g.diff(since, instant()))
+    assert not before.relations_deleted
+    assert any(r.certifications for r in before.relations_certified)
+    run(g.relations.delete("relation:knows"))
+    after = run(g.diff(since, instant()))
+    assert [t.id for t in after.relations_deleted] == ["relation:knows"]
+    assert any(r.certifications for r in after.relations_certified)
+    assert len([r for r in after.relations_revised if r.id == "relation:knows"]) == 1

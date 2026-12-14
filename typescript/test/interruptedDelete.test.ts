@@ -1,5 +1,7 @@
 import { expect, it } from "vitest";
 import { NotFoundError, type SelfGraph } from "../src/index.js";
+import { L_ENTITY } from "../src/labels.js";
+import { bury, nodesById, relationVersions } from "../src/ops.js";
 import { countStoreWrites, forEachStore, freshGraphs } from "./helpers.js";
 
 const OPERATIONS: Record<string, (g: SelfGraph) => Promise<unknown>> = {
@@ -71,4 +73,29 @@ await forEachStore("interrupted delete (#1569)", (spec) => {
     },
     120_000,
   );
+  it("retains updates and certifications after a pending deletion", async () => {
+    const g = await seed();
+    const since = await instant();
+    const entity = (await nodesById(g.store, g.namespace, L_ENTITY, ["person:ann"])).get("person:ann")!;
+    await bury(g.store, g.namespace, "delete", [entity], []);
+    await g.entities.update("person:ann", { properties: { note: "updated" } });
+    expect((await g.diff(since, await instant())).entities_deleted).toHaveLength(0);
+    await g.entities.delete("person:ann");
+    expect((await g.diff(since, await instant())).entities_deleted.map((t) => t.id)).toEqual(["person:ann"]);
+
+    const h = await seed();
+    const start = await instant();
+    const history = (await relationVersions(h.store, h.namespace, ["relation:knows"])).get("relation:knows")!;
+    await bury(h.store, h.namespace, "delete", [], [history[history.length - 1]!], undefined, history);
+    await h.relations.update("relation:knows", { set_properties: { note: "updated" } });
+    await h.relations.certify("relation:knows", { by: "reviewer" });
+    const before = await h.diff(start, await instant());
+    expect(before.relations_deleted).toHaveLength(0);
+    expect(before.relations_certified.some((r) => r.certifications.length > 0)).toBe(true);
+    await h.relations.delete("relation:knows");
+    const after = await h.diff(start, await instant());
+    expect(after.relations_deleted.map((t) => t.id)).toEqual(["relation:knows"]);
+    expect(after.relations_certified.some((r) => r.certifications.length > 0)).toBe(true);
+    expect(after.relations_revised.filter((r) => r.id === "relation:knows")).toHaveLength(1);
+  });
 });
