@@ -48,13 +48,12 @@ import {
   ENTRY_SETTINGS,
   HYDRADB_INSTALL_WARNING,
   hookCommand,
-  installLlm,
-  llmServerArgs,
+  installServer,
+  llmServerPackages,
   planHooks,
   planInstall,
-  SERVER_ARGS,
-  SERVER_COMMAND,
   secretOf,
+  serverCommand,
 } from "./install.js";
 import { log, setLogger } from "./internal/log.js";
 import { comparePy, isPlainObject, pyJsonDumps, pyRepr } from "./internal/py.js";
@@ -2034,8 +2033,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       const changes = planInstall(agents, {
         user: o.global === true,
         remove: o.remove === true,
-        command: SERVER_COMMAND,
-        args: SERVER_ARGS,
+        ...serverCommand(homedir()),
         settings: { ...envStore(given, settings), ...given },
         cwd: process.cwd(),
         home: homedir(),
@@ -2043,6 +2041,8 @@ export function buildParser(): Command<[], GlobalOptions> {
         readOnly: o.readOnly === true,
         force: o.force === true,
       });
+      const packages = changes.flatMap((change) => change.packages ?? []);
+      if (!o.dryRun && !o.remove && changes.some((change) => change.packages)) installServer(homedir(), packages);
       await writeOut(`${applyChanges(changes, o.dryRun === true).join("\n")}\n`);
       const remote = settings.uri && storeKind(settings) === "hydradb";
       if (changes.length && !o.remove && remote && !parseAuth(settings.auth)?.[1].trim())
@@ -2052,7 +2052,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .command("llm")
     .description("configure LLM extraction")
     .command("enable <model> [AGENT...]")
-    .description("install the LLM extra and merge settings into existing agent entries")
+    .description("install the LLM packages and merge settings into existing agent entries")
     .option(
       "--api-key-env <name>",
       "environment variable holding the key (default: the provider's own, such as OPENAI_API_KEY)",
@@ -2071,11 +2071,11 @@ export function buildParser(): Command<[], GlobalOptions> {
         llm_model: model.slice(separator + 1),
         ...(o.apiKeyEnv === undefined ? {} : { llm_api_key_env: o.apiKeyEnv }),
       };
+      const packages = llmServerPackages(settingsFromEnv(settings));
       const changes = planInstall(agents, {
         user: o.global === true,
         remove: false,
-        command: SERVER_COMMAND,
-        args: llmServerArgs(settingsFromEnv(settings)),
+        ...serverCommand(homedir()),
         settings,
         cwd: process.cwd(),
         home: homedir(),
@@ -2088,7 +2088,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       const preview = applyChanges(changes, true);
       await writeOut(`${(o.dryRun ? preview : preview.slice(0, -1)).join("\n")}\n`);
       if (!o.dryRun) {
-        installLlm(settingsFromEnv(settings));
+        installServer(homedir(), [...packages, ...changes.flatMap((change) => change.packages ?? [])]);
         await writeOut(`${applyChanges(changes, false).join("\n")}\n`);
       }
     });
