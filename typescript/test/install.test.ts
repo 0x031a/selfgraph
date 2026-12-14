@@ -26,6 +26,7 @@ import {
   installServer,
   llmServerPackages,
   mergeToml,
+  npmCli,
   planInstall,
   SERVER_PACKAGES,
   serverCommand,
@@ -472,20 +473,6 @@ it("installs into the server folder only the packages it lacks", () => {
   );
 });
 
-it("writes a command that names no package runner and nothing in the project", () => {
-  const { home } = dirs();
-  const folder = serverFolder(home);
-  expect(folder).toBe(join(home, ".selfgraph", "mcp"));
-  expect(serverCommand(home, "linux")).toEqual({
-    command: join(folder, "node_modules", ".bin", "selfgraph"),
-    args: ["mcp"],
-  });
-  expect(serverCommand(home, "win32")).toEqual({
-    command: process.execPath,
-    args: [join(folder, "node_modules", "@hydradb", "selfgraph", "dist", "cli.js"), "mcp"],
-  });
-});
-
 it("names an unset, empty or blank key reference variable at startup", () => {
   const message =
     "no API key for LLM provider openai: MY_KEY, named by {}, is unset, empty or blank; set MY_KEY to the key";
@@ -693,6 +680,47 @@ describe("selfgraph install", () => {
     },
   );
 
+  it("keeps a Windows entry's selfgraph arguments when Node moves", () => {
+    const where = dirs();
+    const { args } = serverCommand(where.home, "win32");
+    expect(serverCommand(where.home, "linux")).toEqual({
+      command: join(serverFolder(where.home), "node_modules/.bin/selfgraph"),
+      args: ["mcp"],
+    });
+    expect(args).toEqual([join(serverFolder(where.home), "node_modules/@hydradb/selfgraph/dist/cli.js"), "mcp"]);
+    const own = ["--store", "kuzu", "--uri", "g.kuzu", "--namespace", "team"];
+    const path = join(where.project, ".cursor/mcp.json");
+    mkdirSync(dirname(path));
+    const old = { command: join(where.home, "old", "node.exe"), args: [args[0]!, ...own, "mcp", "--read-only"] };
+    writeFileSync(path, JSON.stringify({ mcpServers: { selfgraph: old } }));
+    const command = join(where.home, "new", "node.exe");
+    const [change] = planInstall(["cursor"], {
+      user: false,
+      remove: false,
+      command,
+      args,
+      settings: {},
+      cwd: where.project,
+      home: where.home,
+    });
+    expect(JSON.parse(change!.text!).mcpServers.selfgraph).toMatchObject({
+      command,
+      args: [args[0], ...own, "mcp", "--read-only"],
+    });
+  });
+
+  it("finds npm beside Node or in a PATH folder, in the Windows and the Unix layout", () => {
+    const root = mkdtempSync(join(base, "npm-"));
+    const cli = (...parts: string[]) => join(root, ...parts, "npm", "bin", "npm-cli.js");
+    for (const path of [cli("win", "node_modules"), cli("usr", "lib", "node_modules")]) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, "");
+    }
+    expect(npmCli([join(root, "none"), join(root, "win")])).toBe(cli("win", "node_modules"));
+    expect(npmCli([join(root, "usr", "bin")])).toBe(cli("usr", "bin", "..", "lib", "node_modules"));
+    expect(npmCli([join(root, "none")])).toBeUndefined();
+  });
+
   it("installs the store package into the server folder before it writes, and writes nothing when that fails", () => {
     const where = dirs();
     rmSync(join(serverFolder(where.home), "node_modules/kuzu"), { recursive: true });
@@ -876,6 +904,8 @@ describe("selfgraph install", () => {
     const kuzu = { SELFGRAPH_STORE: "kuzu" };
     const llm = { SELFGRAPH_LLM_PROVIDER: "openai", SELFGRAPH_LLM_MODEL: "gpt-4o-mini" };
     const postgres = { SELFGRAPH_STORE: "postgres", SELFGRAPH_URI: "postgresql://h/db", SELFGRAPH_DATABASE: "g" };
+    const flags = ["--llm-provider", "openai", "--llm-model=gpt-4o-mini"];
+    const tasks = JSON.stringify({ relations: { model: "anthropic/claude-haiku-4-5" }, seeds: { model: "openai/e" } });
     const tomlEnv = (env: Record<string, string>) =>
       Object.entries(env)
         .map(([name, value]) => `${name} = '${value}'\n`)
@@ -931,6 +961,14 @@ describe("selfgraph install", () => {
         process.platform === "win32" ? [] : ["kuzu"],
       ],
       ["selfgraph", ["--store", "kuzu", "mcp"], {}, args, []],
+      ["npx", [...NPX_ARGS.slice(0, -1), ...flags, "mcp"], {}, [...lead, ...flags, "mcp"], ["ai", "@ai-sdk/openai"]],
+      [
+        command,
+        args,
+        { ...kuzu, SELFGRAPH_LLM_TASKS: tasks },
+        args,
+        ["kuzu", "ai", "@ai-sdk/anthropic", "@ai-sdk/openai"],
+      ],
     ] as Array<[string, string[], Record<string, string>, string[], string[]]>) {
       const config = { mcpServers: { selfgraph: { command: old, args: before, env } } };
       writeFileSync(join(where.project, ".cursor/mcp.json"), JSON.stringify(config));

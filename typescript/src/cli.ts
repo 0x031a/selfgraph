@@ -2041,11 +2041,8 @@ export function buildParser(): Command<[], GlobalOptions> {
         readOnly: o.readOnly === true,
         force: o.force === true,
       });
-      if (!o.dryRun && !o.remove && changes.some((change) => change.packages))
-        installServer(
-          homedir(),
-          changes.flatMap((change) => change.packages ?? []),
-        );
+      const packages = changes.flatMap((change) => change.packages ?? []);
+      if (!o.dryRun && !o.remove && changes.some((change) => change.packages)) installServer(homedir(), packages);
       await writeOut(`${applyChanges(changes, o.dryRun === true).join("\n")}\n`);
       const remote = settings.uri && storeKind(settings) === "hydradb";
       if (changes.length && !o.remove && remote && !parseAuth(settings.auth)?.[1].trim())

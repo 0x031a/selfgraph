@@ -143,34 +143,28 @@ store, or that leaves a server URI or Postgres database to the agent's
 environment, is not checked. A disabled entry (`enabled = false` in Codex, `"disabled": true` in JSON),
 `--dry-run`, and `--remove` skip the check.
 
-The TypeScript command keeps the server's packages in `~/.selfgraph/mcp`, a
-folder of its own outside every project, and writes a command that runs that
-copy by absolute path: `~/.selfgraph/mcp/node_modules/.bin/selfgraph mcp` on
-Linux and macOS, and on Windows the `node.exe` that ran install with
-`~\.selfgraph\mcp\node_modules\@hydradb\selfgraph\dist\cli.js mcp`. No
-package runner starts the server, so nothing in the folder the agent opens is
-on its `PATH`: a `node`, `sh`, or `selfgraph` committed to a project's
-`node_modules/.bin` never runs. Before it writes any file, install puts in that
-folder whichever of `@hydradb/selfgraph` (the version that runs the install),
-`@modelcontextprotocol/sdk` (the major version it supports), and the packages
-the entries load it lacks: `kuzu`, `@ladybugdb/core`, `falkordb`, or `pg` for
-the store, and the LLM packages when the entry's env configures an LLM. It runs
-the npm that ships with the running Node, from that folder, with no relative or
-`node_modules/.bin` folder on `PATH`, and only for packages that are missing, so
-a rerun with nothing to add starts no npm. A
-package already there keeps its version; to pin one, install it yourself with
-`npm install --prefix ~/.selfgraph/mcp kuzu@0.11.3`. When npm fails, install
-fails with code `missing_package`, names the `npm install` line to run, and
-writes no file. `--dry-run` and `--remove` leave the folder alone; delete it
-yourself once no entry uses it.
+The TypeScript command keeps the server's packages in `~/.selfgraph/mcp`, outside
+every project, and writes a command that runs that copy by absolute path:
+`~/.selfgraph/mcp/node_modules/.bin/selfgraph mcp`, or on Windows the `node.exe`
+that ran install with that folder's `node_modules\@hydradb\selfgraph\dist\cli.js`.
+No package runner starts the server, so a `node`, `sh`, or `selfgraph` in a
+project's `node_modules/.bin` never runs. Before it writes any file, install adds
+to that folder whichever of these it lacks: `@hydradb/selfgraph` at its own
+version, `@modelcontextprotocol/sdk` at the major version it supports, the store
+package (`kuzu`, `@ladybugdb/core`, `falkordb`, or `pg`), and the LLM packages of
+the model and each `llm_tasks` model set in the entry's env or `--llm-*` args. It
+runs the npm beside the running Node, else the first one in an absolute `PATH`
+folder, with that Node, from that folder, and with no relative or
+`node_modules/.bin` folder on `PATH`. A package already there keeps its version.
+When npm fails, install fails with code `missing_package`, names the
+`npm install` line to run, and writes no file. `--dry-run` and `--remove` leave
+the folder alone.
 
-Run again over an entry that starts `npx`, install replaces it with this
-command. It keeps the arguments after `selfgraph`, such as `--store kuzu`, and
-drops the `npx` options and `-p` packages: package names come from the entry's
-store and LLM settings, never from the entry's args. The command holds a path
-under your home folder, and on Windows the path of Node, so a project config
-you commit works only on your machine; each teammate runs install, and you run
-it again after moving Node on Windows. Restart or reload the agent afterwards.
+Over an `npx` entry, install writes this command, keeps the arguments after
+`selfgraph`, such as `--store kuzu`, and drops the `npx` options and `-p`
+packages. The command holds a path under your home folder (and on Windows the
+path of Node), so a committed project config works only on your machine; each
+teammate runs install. On Windows, run install again after moving Node. Restart or reload the agent afterwards.
 
 ## Client config
 
@@ -196,18 +190,16 @@ and exits at once with status 130. The client launches it from its config:
 ```
 
 For TypeScript, run `selfgraph install`, which writes the command for you. To
-write it by hand, install the packages into a folder of your own, outside any
-project, with
-`npm install --prefix ~/.selfgraph/mcp @hydradb/selfgraph @modelcontextprotocol/sdk@1`,
-then use the absolute path of `~/.selfgraph/mcp/node_modules/.bin/selfgraph` as
-`"command"` with `"args": ["mcp"]`. On Windows use the absolute path of
-`node.exe` as `"command"` and the absolute path of
-`node_modules\@hydradb\selfgraph\dist\cli.js` in that folder as the first
-argument. Do not start the server with `npx`: it runs a `node` or `sh` found in
-the `node_modules/.bin` of the folder the agent opens. Neo4j, Memgraph, HydraDB
-(the default store), and SQLite (on Node 22.13 or later) need no extra package.
-For embedded Kuzu add `kuzu` to the `npm install` line, for FalkorDB `falkordb`,
-and for Postgres `pg`. Installing `kuzu` downloads about 185 MB.
+write it by hand, run
+`npm install --prefix ~/.selfgraph/mcp @hydradb/selfgraph @modelcontextprotocol/sdk@1`
+and use the absolute path of `~/.selfgraph/mcp/node_modules/.bin/selfgraph` as
+`"command"` with `"args": ["mcp"]` (on Windows, `node.exe` with the absolute path
+of that folder's `node_modules\@hydradb\selfgraph\dist\cli.js`). Do not start
+the server with `npx`: it runs a `node` or `sh` found in the `node_modules/.bin`
+of the folder the agent opens. Neo4j, Memgraph, HydraDB (the default store), and
+SQLite (on Node 22.13 or later) need no extra package. For embedded Kuzu add
+`kuzu` to the `npm install` line, for FalkorDB `falkordb`, and for Postgres `pg`.
+Installing `kuzu` downloads about 185 MB.
 
 **Set variables in `env`.** Stdio clients start the server without your shell
 environment, so `SELFGRAPH_*` variables exported in a terminal do not reach it.

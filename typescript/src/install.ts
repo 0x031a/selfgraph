@@ -26,13 +26,15 @@ import { maskUri, redactUris, ValidationError } from "./errors.js";
 import { log } from "./internal/log.js";
 import { moduleUrl } from "./internal/optional.js";
 import { isPlainObject, pyRepr, shellQuote } from "./internal/py.js";
-import { llmPackages } from "./llm/index.js";
+import { type LLMArg, llmConfig, llmPackages } from "./llm/index.js";
+import { checkLlmTasks } from "./llm/tasks.js";
 import {
   buildLlm,
   DEFAULT_SETTINGS,
   FILE_STORES,
   type GraphSettings,
   parseJson,
+  SETTING_KEYS,
   settingsFromEnv,
   storeKind,
   switchSetting,
@@ -1611,7 +1613,8 @@ function keepArgs(command: unknown, args: unknown, entry: ServerEntry): string[]
   const lead = next.slice(0, at);
   let kept: string[];
   if (command === NPX && commandAt(args) >= 0) kept = cliArgs(command, args);
-  else if (command === entry.command && lead.every((value, i) => args[i] === value)) kept = args.slice(at);
+  else if ((command === entry.command || lead.length) && lead.every((value, i) => args[i] === value))
+    kept = args.slice(at);
   else return next;
   return [...lead, ...withoutProfile(kept), ...profileFlags(next.slice(at), null, false)];
 }
@@ -1872,22 +1875,43 @@ export function storePackage(env: Record<string, string>, args: string[] = []): 
 }
 
 /**
- * List the optional packages an entry's server loads: its store's, and its LLM's when its env configures one.
+ * Read the LLM settings an entry's selfgraph arguments set, as SELFGRAPH_* variables.
+ *
+ * @param args (string[]): selfgraph's own arguments in the entry, such as --llm-provider openai.
+ * @return (Record<string, string>): each LLM setting a flag sets, by its variable name.
+ */
+function llmFlags(args: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [i, arg] of args.entries()) {
+    const at = arg.indexOf("=");
+    const name = (at < 0 ? arg : arg.slice(0, at)).replace(/^--/, "").replaceAll("-", "_");
+    const value = at < 0 ? args[i + 1] : arg.slice(at + 1);
+    if (arg.startsWith("--llm") && SETTING_KEYS.includes(name) && value !== undefined && !value.startsWith("--"))
+      out[`SELFGRAPH_${name.toUpperCase()}`] = value;
+  }
+  return out;
+}
+
+/**
+ * List the optional packages an entry's server loads: its store's, and those of its LLM and each task model.
  *
  * @param env (Record<string, string>): the entry's env.
- * @param args (string[]): selfgraph's own arguments in the entry.
+ * @param args (string[]): selfgraph's own arguments in the entry; LLM flags override the env.
  * @return (string[]): the package names, all from SelfGraph's own tables, none read from the entry.
  */
 function entryPackages(env: Record<string, string>, args: string[]): string[] {
   const store = storePackage(env, args);
-  let llm: string[] = [];
+  const packages = new Set(store ? [store] : []);
   try {
-    const config = buildLlm(settingsFromEnv({}, env));
-    if (config !== null) llm = llmPackages(config);
+    const settings = settingsFromEnv({}, { ...env, ...llmFlags(args) });
+    const raw = settings.llm_tasks ?? null;
+    const tasks = checkLlmTasks(typeof raw === "string" ? parseJson(raw, " in llm_tasks", "llm_tasks") : raw);
+    const models = [buildLlm(settings), ...Object.values(tasks).map((task) => llmConfig(task?.model as LLMArg))];
+    for (const config of models) if (config) for (const name of llmPackages(config)) packages.add(name);
   } catch (exc) {
     if (!(exc instanceof ValidationError)) throw exc;
   }
-  return [...(store ? [store] : []), ...llm];
+  return [...packages];
 }
 
 /**
@@ -1911,8 +1935,21 @@ function hasPackage(folder: string, spec: string): boolean {
 }
 
 /**
- * Run npm in the server folder: the npm that ships with this Node when it can be found, with no relative or
- * node_modules/.bin folder on PATH, so nothing in the folder install runs from takes part.
+ * Find the npm-cli.js of an npm installed in one of some folders, in the Windows or the Unix layout.
+ *
+ * @param bins (string[]): absolute folders, in the order to search, such as the one that holds node.
+ * @return (string | undefined): the first npm-cli.js found, or undefined when there is none.
+ */
+export function npmCli(bins: string[]): string | undefined {
+  return bins
+    .flatMap((bin) => [join(bin, "node_modules", "npm"), join(bin, "..", "lib", "node_modules", "npm")])
+    .map((npm) => join(npm, "bin", "npm-cli.js"))
+    .find((place) => existsSync(place));
+}
+
+/**
+ * Run npm in the server folder with this Node: the npm-cli.js beside it, else one in an absolute PATH folder, and with
+ * no relative or node_modules/.bin folder on PATH, so nothing in the folder install runs from takes part.
  *
  * @param folder (string): the server folder, which is also the working folder.
  * @param args (string[]): the npm arguments.
@@ -1923,15 +1960,28 @@ function runNpm(folder: string, args: string[]): void {
   const kept = (process.env[key] ?? "")
     .split(delimiter)
     .filter((part) => isAbsolute(part) && !/[\\/]node_modules[\\/]\.bin[\\/]?$/.test(part));
-  const env = { ...process.env, [key]: [dirname(process.execPath), ...kept].join(delimiter) };
-  const options = { cwd: folder, env, stdio: ["ignore", 2, 2] as ["ignore", number, number] };
-  const bin = dirname(process.execPath);
-  const cli = [
-    join(bin, "node_modules", "npm", "bin", "npm-cli.js"),
-    join(bin, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
-  ].find((place) => existsSync(place));
-  if (cli !== undefined) execFileSync(process.execPath, [cli, ...args], options);
-  else execFileSync("npm", args, options);
+  const bins = [dirname(process.execPath), ...kept];
+  const cli = npmCli(bins);
+  if (cli === undefined) throw new Error("npm-cli.js not found");
+  execFileSync(process.execPath, [cli, ...args], {
+    cwd: folder,
+    env: { ...process.env, [key]: bins.join(delimiter) },
+    stdio: ["ignore", 2, 2],
+  });
+}
+
+/**
+ * Write the server folder's package.json unless one is there, without a separate check that could race the write.
+ *
+ * @param path (string): the package.json path.
+ * @return (void): nothing.
+ */
+function writeManifest(path: string): void {
+  try {
+    writeFileSync(path, '{\n  "name": "selfgraph-mcp",\n  "private": true\n}\n', { flag: "wx" });
+  } catch (exc) {
+    if ((exc as NodeJS.ErrnoException).code !== "EEXIST") throw exc;
+  }
 }
 
 /**
@@ -1953,8 +2003,7 @@ export function installServer(
   const args = ["install", "--prefix", folder, "--no-audit", "--no-fund", ...missing];
   try {
     mkdirSync(folder, { recursive: true });
-    const manifest = join(folder, "package.json");
-    if (!existsSync(manifest)) writeFileSync(manifest, '{\n  "name": "selfgraph-mcp",\n  "private": true\n}\n');
+    writeManifest(join(folder, "package.json"));
     run(folder, args);
   } catch {
     throw new ValidationError(
