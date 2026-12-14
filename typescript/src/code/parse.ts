@@ -924,6 +924,7 @@ function lineOf(text: Text, node: Node): [Span, string] {
  * @param mounts (Map<number, [string, Node]>): the prefix keyword and arguments of each router call, by the start of the name it is assigned to.
  * @param bindings (Binding[]): the names the file binds.
  * @param scopes ([number, number][]): the file's scopes.
+ * @param classes (Set<string>): the scopes that are class bodies, whose names only the body itself sees.
  * @param text (Text): the file text.
  * @return (string | null): the prefix, "" when the router has none or is not created in the file, or null when it is not a literal.
  */
@@ -932,15 +933,23 @@ function mountedPrefix(
   mounts: Map<number, [string, Node]>,
   bindings: Binding[],
   scopes: [number, number][],
+  classes: Set<string>,
   text: Text,
 ): string | null {
   const name = text.node(router);
   const at = text.span(router).start;
-  const closed = scopes.filter(([start, end]) => !(start <= at && at < end));
+  const innermost = (offset: number) =>
+    scopes
+      .filter(([start, end]) => start <= offset && offset < end)
+      .reduce((a, b) => (b[0] > a[0] || (b[0] === a[0] && b[1] < a[1]) ? b : a));
+  const here = innermost(at);
   const starts = bindings
     .filter((b) => b.kind === "var" && b.name === name && b.span.start < at)
     .map((b) => b.span.start)
-    .filter((begin) => !closed.some(([start, end]) => start <= begin && begin < end));
+    .filter((begin) => {
+      const scope = innermost(begin);
+      return scope === here || (scope[0] <= at && at < scope[1] && !classes.has(scope.join(":")));
+    });
   const mount = mounts.get(starts.reduce((a, b) => Math.max(a, b), -1));
   if (mount === undefined) return "";
   for (const argument of namedChildren(mount[1])) {
@@ -949,7 +958,7 @@ function mountedPrefix(
     const value = text.node(argument.childForFieldName("value")!);
     return value === "None" ? "" : literal(value);
   }
-  return "";
+  return namedChildren(mount[1]).some((a) => a.type === "list_splat" || a.type === "dictionary_splat") ? null : "";
 }
 
 /**
@@ -1063,6 +1072,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
   const requests = new Map<number, Map<string, Node>>();
   const apps: [string, string][] = [];
   const mounts = new Map<number, [string, Node]>();
+  const classes = new Set<string>();
   const bind = (kind: string, name: string, value: string, span: Span, owner: number | null = null) =>
     out.push({ kind, name, value, span, owner });
   for (const match of query.matches(root)) {
@@ -1072,6 +1082,11 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     for (const node of caps.get("local.scope") ?? []) {
       const span = text.span(node);
       scopes.set(`${span.start}:${span.end}`, [span.start, span.end]);
+    }
+    const body = one("route.class");
+    if (body !== null) {
+      classes.add(`${text.span(body).start}:${text.span(body).end}`);
+      continue;
     }
     const app = one("route.app");
     if (app !== null) {
@@ -1219,7 +1234,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     text,
     decls,
     new Set(apps.filter(([, factory]) => express.has(factory)).map(([name]) => name)),
-    (router) => mountedPrefix(router, mounts, out, model.scopes, text),
+    (router) => mountedPrefix(router, mounts, out, model.scopes, classes, text),
   );
   model.requests = requestsOf(requests, text);
   model.bindings = [...model.bindings, ...out].sort(

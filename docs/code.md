@@ -488,7 +488,9 @@ a path is not a route.
 A literal `prefix` on the FastAPI `APIRouter` or `url_prefix` on the Flask
 `Blueprint` a route is registered on starts its path, when the file that
 registers the route creates the router: `@router.get("/{id}")` after
-`router = APIRouter(prefix="/users")` is `GET /users/{id}`. A prefix given where
+`router = APIRouter(prefix="/users")` is `GET /users/{id}`. A router created with
+`**options` or `*args` and no `prefix` of its own may hold one, so its routes give no
+endpoint. A prefix given where
 a router is mounted, such as `include_router(router, prefix="/api")` or
 `app.use("/api", router)`, is not read.
 

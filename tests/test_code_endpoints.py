@@ -152,6 +152,35 @@ router = make_router()
 
 @router.post("/later")
 def later(): ...
+
+
+spread = APIRouter(**OPTIONS)
+listed = APIRouter(*ARGUMENTS)
+known = APIRouter(prefix="/known", **OPTIONS)
+shared = APIRouter(prefix="/public")
+
+
+@spread.get("/spread")
+def spread_out(): ...
+
+
+@listed.get("/listed")
+def listed_out(): ...
+
+
+@known.get("/a")
+def known_in(): ...
+
+
+class Api:
+    shared = APIRouter(prefix="/private")
+
+    @shared.get("/body")
+    def body(self): ...
+
+    def register(self):
+        @shared.get("/status")
+        def status(): ...
 """
 
 
@@ -167,6 +196,9 @@ def test_a_literal_prefix_on_the_router_is_part_of_its_routes_paths():
         ("DELETE", "/users/{id}"),
         ("PATCH", "/given"),
         ("POST", "/later"),
+        ("GET", "/known/a"),
+        ("GET", "/private/body"),
+        ("GET", "/public/status"),
     ]
 
 

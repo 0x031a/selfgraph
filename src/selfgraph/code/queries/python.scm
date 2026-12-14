@@ -52,6 +52,7 @@
   name: (aliased_import name: (dotted_name) @import.name alias: (identifier) @local.definition.import))
 (import_from_statement module_name: (_) @import.module (wildcard_import) @import.star)
 
+(class_definition) @route.class
 ((decorated_definition
   (decorator (call function: (attribute object: (_) @route.router attribute: (identifier) @route.verb)
     arguments: (argument_list . (string) @route.path)))
