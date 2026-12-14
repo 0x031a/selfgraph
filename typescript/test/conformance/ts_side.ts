@@ -4025,6 +4025,12 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
       new PgHydraDBStore(DEAD_PG, { graph: "work" }).upsertNode("n", "Entity", "x", {}),
     ),
     postgres_scan: await errorOf(() => new PgHydraDBStore(DEAD_PG, { graph: "work" }).countNodesByNs()),
+    postgres_namespace_nodes: await errorOf(() =>
+      new PgHydraDBStore(DEAD_PG, { graph: "work" }).countNodesInNs("default", "Entity"),
+    ),
+    postgres_namespace_edges: await errorOf(() =>
+      new PgHydraDBStore(DEAD_PG, { graph: "work" }).countEdgeVersionsInNs("default"),
+    ),
     postgres_uri: await errorOf(async () =>
       checkSettings(settingsFromEnv({ store: "postgres", uri: "bolt://u:p@h/db", database: "g" }, {})),
     ),

@@ -3357,6 +3357,12 @@ async def choice_errors(graph):
         "graph_unavailable": await error_of(_raise_later(graph_unavailable("it's", "is not registered"))),
         "postgres_write": await error_of(PgHydraDBStore(DEAD_PG, graph="work").upsert_node("n", "Entity", "x", {})),
         "postgres_scan": await error_of(PgHydraDBStore(DEAD_PG, graph="work").count_nodes_by_ns("Entity")),
+        "postgres_namespace_nodes": await error_of(
+            PgHydraDBStore(DEAD_PG, graph="work").count_nodes_in_ns("default", "Entity")
+        ),
+        "postgres_namespace_edges": await error_of(
+            PgHydraDBStore(DEAD_PG, graph="work").count_edge_versions_in_ns("default")
+        ),
         "postgres_uri": await error_of(_checked(GraphSettings(store="postgres", uri="bolt://u:p@h/db", database="g"))),
         "postgres_graph": await error_of(_checked(GraphSettings(store="postgres", uri=DEAD_PG))),
         "list_limit_zero": await error_of(graph.entities.list(limit=0)),

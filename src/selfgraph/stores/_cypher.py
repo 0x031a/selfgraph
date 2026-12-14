@@ -798,10 +798,21 @@ class CypherPrimitives(CypherRunner):
         return [r["n"] for r in res.rows]
 
     async def count_nodes_in_ns(self, ns: str, label: str) -> int:
+        """Count nodes of one label in a namespace.
+
+        @param ns (str): namespace to read.
+        @param label (str): node label.
+        @return (int): node count.
+        """
         res = await self._run(f"MATCH (n:{label}) WHERE n.ns = $ns RETURN count(n) AS n", {"ns": ns})
         return count_of(res.rows)
 
     async def count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]:
+        """Group one namespace's edges by endpoint labels and current status.
+
+        @param ns (str): namespace to read.
+        @return (dict): counts keyed by source label, target label and whether the version is current.
+        """
         res = await self._run(
             "MATCH (a)-[r]->(b) WHERE r.ns = $ns UNWIND labels(a) AS fl UNWIND labels(b) AS tl "
             "WITH fl, tl, r WHERE fl IN $labels AND tl IN $labels RETURN fl, tl, "
