@@ -273,8 +273,9 @@ class Maintenance(Resource):
         doomed = sorted(hit - held - {eid for r in holding for eid in (r.from_entity, r.to_entity)})
         gone = set(doomed)
         cascaded = _m.taken_by(touching, doomed)
-        steps = await _m.stepped_relations(reader, ns, list(hit_rels - cascaded - kept))
-        direct = sorted(r.id for r in relations if r.id in hit_rels - cascaded - kept - steps)
+        candidates = hit_rels - cascaded - kept
+        candidates -= await _m.stepped_relations(reader, ns, list(candidates))
+        direct = sorted(r.id for r in relations if r.id in candidates)
         merges = await _m.scan_live_merges(reader, ns)
         result = PruneResult(
             dry_run=dry_run,
