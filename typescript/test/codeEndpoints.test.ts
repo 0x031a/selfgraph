@@ -162,6 +162,81 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
     ]);
   });
 
+  const expressRoutes = async (body: string) => {
+    const head =
+      'import express, { Router } from "express";\nconst app = express();\nconst api = Router();\nfunction h(req, res) {}\n';
+    const text = head + body;
+    const model = await parseFile({ root: 0, path: "r.ts", source_id: "r.ts", language: "typescript", text });
+    return model.routes.map((r) => [r.method, r.path]);
+  };
+
+  it("registers one Express endpoint per verb chained off route(path)", async () => {
+    expect(
+      await expressRoutes('app.route("/books").get(h).post(h);\napi.route("/shelves").all(h).put(h).delete(h);\n'),
+    ).toEqual([
+      ["GET", "/books"],
+      ["POST", "/books"],
+      ["PUT", "/shelves"],
+      ["DELETE", "/shelves"],
+    ]);
+  });
+
+  it("registers Express route chains on app or router without a binding, like direct routes", async () => {
+    const text = 'import app from "./app";\nfunction h(req, res) {}\napp.route("/x").get(h);\napp.get("/y", h);\n';
+    const model = await parseFile({ root: 0, path: "r.ts", source_id: "r.ts", language: "typescript", text });
+    expect(model.routes.map((r) => [r.method, r.path])).toEqual([
+      ["GET", "/x"],
+      ["GET", "/y"],
+    ]);
+  });
+
+  it("serves an Express sub-router at each literal prefix it is mounted at", async () => {
+    expect(await expressRoutes('api.get("/items", h);\napp.use("/api", api);\n')).toEqual([["GET", "/api/items"]]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use("/api", auth, api);\n')).toEqual([
+      ["GET", "/api/items"],
+    ]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use(["/a", "/b"], api);\n')).toEqual([
+      ["GET", "/a/items"],
+      ["GET", "/b/items"],
+    ]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use("/v1", api);\napp.use("/v2", api);\n')).toEqual([
+      ["GET", "/v1/items"],
+      ["GET", "/v2/items"],
+    ]);
+  });
+
+  it("keeps an Express sub-router's own paths when it is mounted at the root", async () => {
+    expect(await expressRoutes('api.get("/items", h);\napp.use(api);\n')).toEqual([["GET", "/items"]]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use(api);\napp.use("/api", api);\n')).toEqual([
+      ["GET", "/items"],
+      ["GET", "/api/items"],
+    ]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use((req, res, next) => next(), api);\n')).toEqual([
+      ["GET", "/items"],
+    ]);
+  });
+
+  it("joins every prefix of nested Express mounts up to the app and stops at a cycle", async () => {
+    expect(
+      await expressRoutes('const v1 = Router();\nv1.get("/x", h);\napi.use("/v1", v1);\napp.use("/api", api);\n'),
+    ).toEqual([["GET", "/api/v1/x"]]);
+    expect(await expressRoutes('api.get("/items", h);\napi.use("/x", app);\napp.use("/api", api);\n')).toEqual([
+      ["GET", "/api/items"],
+    ]);
+  });
+
+  it("serves no Express endpoint under a dynamic prefix and mounts nothing on other objects", async () => {
+    expect(await expressRoutes('const prefix = pick();\napi.get("/items", h);\napp.use(prefix, api);\n')).toEqual([]);
+    expect(await expressRoutes('const i18n = makeI18n();\napi.get("/items", h);\ni18n.use("/z", api);\n')).toEqual([
+      ["GET", "/items"],
+    ]);
+  });
+
+  it("accepts a template literal path without substitutions on an Express route chain", async () => {
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the source under test holds a template literal
+    expect(await expressRoutes("app.route(`/c`).get(h);\napp.route(`/d/${id}`).get(h);\n")).toEqual([["GET", "/c"]]);
+  });
+
   it("requests the one endpoint a client call with a literal path matches", async () => {
     const g = open();
     await g.code.index(ENDPOINTS);

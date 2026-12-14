@@ -478,19 +478,27 @@ relation from its handler, whose evidence quotes the line that registers it:
 | Language | Routes | Method |
 |----------|--------|--------|
 | Python | `@<router>.get`, `.post`, `.put`, `.patch`, `.delete`, or `.route` on a function, such as `@app.get("/items/{id}")` | the decorator name; `route` reads `methods=[...]` and is `GET` without it |
-| JavaScript, TypeScript | `app.get("/p", handler)` and `router.get(...)`, and `post`, `put`, `patch`, `delete`, on `app`, `router`, or any name the file binds to a call of `express`, `express.Router`, or `Router` as imported from `"express"`, such as `const api = express.Router()` | the method name |
+| JavaScript, TypeScript | `app.get("/p", handler)` and `router.get(...)`, and `post`, `put`, `patch`, `delete`, on `app`, `router`, or any name the file binds to a call of `express`, `express.Router`, or `Router` as imported from `"express"`, such as `const api = express.Router()`; also each of those verbs chained off `.route("/p")` on such a name, as in `app.route("/p").get(h).post(h)` | the method name |
 | Java | `@GetMapping`, `@PostMapping`, `@PutMapping`, `@PatchMapping`, `@DeleteMapping`, `@RequestMapping` on a method, after the class's `@RequestMapping` path | the annotation; `@RequestMapping` reads `method = RequestMethod.X` |
 | Go | `http.HandleFunc("/p", h)`, `mux.HandleFunc`, and `Handle` on any receiver | a `"GET /p"` pattern, or `.Methods("GET")` chained on the call |
 
-The path comes from the first string literal, or `value =` or `path =` in a Java
-annotation. Parameters written `:name`, `<name>`, or `<int:name>` become `{name}`,
-so `/users/:id` and `/users/<int:id>` both give `/users/{id}`. A route that takes
-every method, such as `http.HandleFunc` without a method or `@RequestMapping`
-without `method`, has the method `ANY`. Nothing is guessed: a route whose path,
-methods, or prefix is not a plain literal, such as an f-string, a template
-with `${...}`, or `methods=METHODS`, gives no endpoint. A Java path without a
-leading `/` gets one, as the mapping annotations add it; in other languages such
-a path is not a route.
+The path comes from the first string literal, a JavaScript template literal
+without `${...}`, or `value =` or `path =` in a Java annotation. Parameters
+written `:name`, `<name>`, or `<int:name>` become `{name}`, so `/users/:id` and
+`/users/<int:id>` both give `/users/{id}`. An Express router the same file
+mounts with `app.use("/api", api)` serves its routes under that prefix, so
+`api.get("/items", h)` gives `/api/items`. Middleware before the router, as in
+`app.use("/api", auth, api)`, is skipped, a list of paths mounts it at each, a
+router mounted on a router joins both prefixes, and a router mounted twice
+serves each path. `app.use(api)` mounts it at the root. A name as the first
+argument, as in `app.use(prefix, api)`, is read as a prefix that is not a
+literal. A route that takes every method, such as
+`http.HandleFunc` without a method or `@RequestMapping` without `method`, has
+the method `ANY`. Nothing is guessed: a route whose path, methods,
+or prefix is not a plain literal, such as an f-string, a template with
+`${...}`, or `methods=METHODS`, gives no endpoint. A Java path without a leading
+`/` gets one, as the mapping annotations add it; in other languages such a path
+is not a route.
 
 A literal `prefix` on the FastAPI `APIRouter` or `url_prefix` on the Flask
 `Blueprint` a route is registered on starts its path, when the file that

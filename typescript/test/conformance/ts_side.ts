@@ -2057,6 +2057,21 @@ const CODE_PARSE_FILES: [string, string][] = [
     'app.get("/a/:id", show);\nfetch("//h.io/a/1?x#y", { method: "PUT" });\nfetch(`/b`, { method: m });\n',
   ],
   ["web/template-path.js", `app.get(\`/static\`, show);\napp.get(\`/dynamic/\${id}\`, show);\n`],
+  [
+    "web/express-routes.ts",
+    'import express, { Router } from "express";\n' +
+      "const server = express();\n" +
+      "const api = Router();\n" +
+      "const v1 = Router();\n" +
+      "const dynamic = Router();\n" +
+      "server.route(`/books`).all(auth).get(list).post(create);\n" +
+      'v1.get("/items/:id", show);\n' +
+      'api.use("/v1", v1);\n' +
+      'server.use("/api", auth, api);\n' +
+      'server.use(["/a", "/b"], dynamic);\n' +
+      'dynamic.get("/hidden", show);\n' +
+      "server.use(prefix, dynamic);\n",
+  ],
   ["lib/bad.cpp", "void A\x01::f() {}\nclass EXPORT_API B { int x; };\nvoid g() {}\n"],
 ];
 

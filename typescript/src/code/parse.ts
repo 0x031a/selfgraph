@@ -917,6 +917,99 @@ function lineOf(text: Text, node: Node): [Span, string] {
   ];
 }
 
+const CHAIN_VERBS = ["get", "post", "put", "patch", "delete"];
+
+/**
+ * Tell whether two syntax nodes cover the same text with the same type.
+ *
+ * @param a (Node | null): a syntax node, or null.
+ * @param b (Node): a syntax node.
+ * @return (boolean): true when both are present and match.
+ */
+const same = (a: Node | null, b: Node): boolean =>
+  a !== null && a.type === b.type && a.startIndex === b.startIndex && a.endIndex === b.endIndex;
+
+/**
+ * Find the verb calls chained onto a call, such as the get and post in app.route(path).get(h).post(h).
+ *
+ * @param call (Node): the call the chain starts from.
+ * @return ([Node, Node][]): each verb name and the last argument of its call, in order.
+ */
+function chained(call: Node): [Node, Node][] {
+  const out: [Node, Node][] = [];
+  let node = call;
+  while (node.parent !== null && node.parent.type === "member_expression") {
+    const member = node.parent;
+    if (!same(member.childForFieldName("object"), node)) break;
+    const verbCall = member.parent;
+    if (verbCall === null || verbCall.type !== "call_expression") break;
+    if (!same(verbCall.childForFieldName("function"), member)) break;
+    const args = namedChildren(verbCall.childForFieldName("arguments")!).filter((c) => c.type !== "comment");
+    const property = member.childForFieldName("property");
+    if (args.length > 0 && property !== null) out.push([property, args[args.length - 1]!]);
+    node = verbCall;
+  }
+  return out;
+}
+
+/**
+ * Read the prefixes a use call mounts its last argument at, the way Express reads its first argument.
+ *
+ * @param args (Node[]): the call's arguments, with the mounted router last.
+ * @param text (Text): the file text.
+ * @return ((string | null)[]): "" for the root, each literal path, and null for a path that is not literal.
+ */
+function mountPrefixes(args: Node[], text: Text): (string | null)[] {
+  const first = args[0]!;
+  if (args.length === 1 || ["arrow_function", "function_expression", "function"].includes(first.type)) return [""];
+  const items = first.type === "array" ? namedChildren(first).filter((c) => c.type !== "comment") : [first];
+  const out = items.map((c) => (["string", "template_string"].includes(c.type) ? literal(text.node(c)) : null));
+  return out.length > 0 ? out : [null];
+}
+
+/**
+ * Join the prefix a router is mounted at to a route path, as Express serves them.
+ *
+ * @param base (string): the mount prefix, "" for a router mounted at the root.
+ * @param path (string): the route path, starting with "/".
+ * @return (string): the path the router serves the route at.
+ */
+function prefixed(base: string, path: string): string {
+  if (base === "") return path;
+  const prefix = base === "/" ? "" : base.startsWith("/") ? base : `/${base}`;
+  return prefix.replace(/\/+$/, "") + path;
+}
+
+/**
+ * Find the paths a route on an app or router is served at, through every chain of mounts in its file.
+ *
+ * @param name (string): the app or router the route is registered on.
+ * @param path (string): the route path, starting with "/".
+ * @param uses (Map<string, [string, string | null][]>): what each Express router is mounted on, and at which prefix.
+ * @param receivers (Set<string>): the names the file binds to an app or router.
+ * @return (string[]): the paths, without repeats; empty when every chain has a prefix that is not literal.
+ */
+function served(
+  name: string,
+  path: string,
+  uses: Map<string, [string, string | null][]>,
+  receivers: Set<string>,
+): string[] {
+  const out: string[] = [];
+  const pending: [string, string, Set<string>][] = [[name, path, new Set([name])]];
+  while (pending.length > 0) {
+    const [current, at, seen] = pending.shift()!;
+    const parents = (uses.get(current) ?? []).filter(
+      ([parent]) => !seen.has(parent) && (receivers.has(parent) || parent === "app" || parent === "router"),
+    );
+    if (parents.length === 0 && !out.includes(at)) out.push(at);
+    for (const [parent, prefix] of parents) {
+      if (prefix !== null) pending.push([parent, prefixed(prefix, at), new Set([...seen, parent])]);
+    }
+  }
+  return out;
+}
+
 /**
  * Read the prefix of the router a route is registered on, from the call the nearest assignment before it makes.
  *
@@ -972,6 +1065,7 @@ function mountedPrefix(
  * @param decls (Map<string, number>): the declarations, by span.
  * @param receivers (Set<string>): the names the file binds to an app or router.
  * @param mounted ((router: Node) => string | null): reads the prefix of the router a route is registered on.
+ * @param uses (Map<string, [string, string | null][]>): what each Express router is mounted on, and at which prefix.
  * @return (Route[]): the routes, in document order.
  */
 function routesOf(
@@ -982,6 +1076,7 @@ function routesOf(
   decls: Map<string, number>,
   receivers: Set<string>,
   mounted: (router: Node) => string | null,
+  uses: Map<string, [string, string | null][]>,
 ): Route[] {
   const out: Route[] = [];
   for (const [, caps] of [...found.entries()].sort(([a], [b]) => a - b)) {
@@ -1016,8 +1111,20 @@ function routesOf(
     const target = text.node(handler);
     const handled = decls.has(`${span.start}:${span.end}`) || !PATH.test(target) ? "" : target;
     const [line, quote] = lineOf(text, caps.get("route.verb")!);
-    for (const method of listed) {
-      out.push({ method, path: template(path), handler: handled, at: span.start, span: line, excerpt: quote, id: "" });
+    const named = caps.get("route.named") ?? receiver;
+    const paths = held.length > 0 || named === undefined ? [path] : served(text.node(named), path, uses, receivers);
+    for (const full of paths) {
+      for (const method of listed) {
+        out.push({
+          method,
+          path: template(full),
+          handler: handled,
+          at: span.start,
+          span: line,
+          excerpt: quote,
+          id: "",
+        });
+      }
     }
   }
   return out;
@@ -1073,6 +1180,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
   const apps: [string, string][] = [];
   const mounts = new Map<number, [string, Node]>();
   const classes = new Set<string>();
+  const uses = new Map<string, [string, string | null][]>();
   const bind = (kind: string, name: string, value: string, span: Span, owner: number | null = null) =>
     out.push({ kind, name, value, span, owner });
   for (const match of query.matches(root)) {
@@ -1097,6 +1205,33 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     if (mount !== null) {
       const keyword = HTTP.prefixes[text.node(one("route.factory")!)]!;
       mounts.set(text.span(mount).start, [keyword, one("route.arguments")!]);
+      continue;
+    }
+    const chain = one("route.chain");
+    if (chain !== null) {
+      const chainedOn = one("route.receiver")!;
+      for (const [verb, handler] of chained(chain)) {
+        if (!CHAIN_VERBS.includes(text.node(verb))) continue;
+        const entry = routes.get(verb.startIndex) ?? new Map<string, Node>();
+        entry.set("route.receiver", chainedOn);
+        entry.set("route.path", one("route.path")!);
+        entry.set("route.verb", verb);
+        entry.set("route.handler", handler);
+        if (["app", "router"].includes(text.node(chainedOn))) entry.set("route.named", chainedOn);
+        routes.set(verb.startIndex, entry);
+      }
+      continue;
+    }
+    const use = one("mount.args");
+    if (use !== null) {
+      const args = namedChildren(use).filter((c) => c.type !== "comment");
+      const last = args[args.length - 1];
+      if (last !== undefined && last.type === "identifier") {
+        const parent = text.node(one("mount.receiver")!);
+        const list = uses.get(text.node(last)) ?? [];
+        for (const prefix of mountPrefixes(args, text)) list.push([parent, prefix]);
+        uses.set(text.node(last), list);
+      }
       continue;
     }
     const anchor = one("route.owner") ?? one("route.verb");
@@ -1235,6 +1370,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     decls,
     new Set(apps.filter(([, factory]) => express.has(factory)).map(([name]) => name)),
     (router) => mountedPrefix(router, mounts, out, model.scopes, classes, text),
+    uses,
   );
   model.requests = requestsOf(requests, text);
   model.bindings = [...model.bindings, ...out].sort(
