@@ -197,6 +197,22 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
     expect([...endpoints.keys()].filter((id) => skipped.some((word) => id.includes(word)))).toEqual([]);
   });
 
+  it("accepts static template paths for Express routes", async () => {
+    const text =
+      'import express, { Router } from "express";\n' +
+      "const api = Router();\n" +
+      "app.get(`/tpl`, show);\n" +
+      "api.post(`/items/:id`, save);\n" +
+      `router.get(\`/users/\${id}\`, show);\n` +
+      'app.get("/plain", show);\n';
+    const model = await parseFile({ root: 0, path: "r.ts", source_id: "r.ts", language: "typescript", text });
+    expect(model.routes.map((r) => [r.method, r.path, r.handler])).toEqual([
+      ["GET", "/tpl", "show"],
+      ["POST", "/items/{id}", "save"],
+      ["GET", "/plain", "show"],
+    ]);
+  });
+
   it("quotes the registration line as route evidence that slices back out of the text", async () => {
     const text =
       "s = '\u{1f600}'\n\nclass Api:\n    @app.route('/café/<name>', methods=('POST',))  \n    def post(self):\n        pass\n";

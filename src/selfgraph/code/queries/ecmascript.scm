@@ -37,11 +37,11 @@
   value: (call_expression function: (identifier) @_require arguments: (arguments . (string (string_fragment) @import.module))))
   (#eq? @_require "require"))
 ((call_expression function: (member_expression object: (identifier) @route.named property: (property_identifier) @route.verb)
-  arguments: (arguments . (string) @route.path (_) @route.handler .))
+  arguments: (arguments . [(string) (template_string)] @route.path (_) @route.handler .))
   (#any-of? @route.named "app" "router")
   (#any-of? @route.verb "get" "post" "put" "patch" "delete"))
 ((call_expression function: (member_expression object: (identifier) @route.receiver property: (property_identifier) @route.verb)
-  arguments: (arguments . (string) @route.path (_) @route.handler .))
+  arguments: (arguments . [(string) (template_string)] @route.path (_) @route.handler .))
   (#any-of? @route.verb "get" "post" "put" "patch" "delete"))
 (variable_declarator name: (identifier) @route.app value: (call_expression function: (identifier) @route.factory))
 ((variable_declarator name: (identifier) @route.app
