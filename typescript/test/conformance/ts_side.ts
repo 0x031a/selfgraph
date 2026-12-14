@@ -2071,7 +2071,7 @@ const CODE_PARSE_FILES: [string, string][] = [
       'server.use("/api", auth, api);\n' +
       'server.use(["/a", "/b"], dynamic);\n' +
       'dynamic.get("/hidden", show);\n' +
-      "server.use(prefix, dynamic);\n",
+      `server.use(\`/v\${n}\`, dynamic);\n`,
   ],
   ["lib/bad.cpp", "void A\x01::f() {}\nclass EXPORT_API B { int x; };\nvoid g() {}\n"],
 ];

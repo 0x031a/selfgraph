@@ -222,7 +222,7 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
     ]);
   });
 
-  it("reads a call before an Express sub-router as middleware, so the router is mounted at the root", async () => {
+  it("reads a first argument that is not a path as middleware, so the Express sub-router is mounted at the root", async () => {
     expect(await expressRoutes('api.get("/items", h);\napp.use(express.json(), api);\n')).toEqual([["GET", "/items"]]);
     expect(await expressRoutes('api.get("/items", h);\napp.use(cors(), helmet(), api);\n')).toEqual([
       ["GET", "/items"],
@@ -230,6 +230,12 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
     expect(await expressRoutes('api.get("/items", h);\napp.use([cors(), helmet()], api);\n')).toEqual([
       ["GET", "/items"],
     ]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use(auth, api);\n')).toEqual([["GET", "/items"]]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use(passport.session, api);\n')).toEqual([
+      ["GET", "/items"],
+    ]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use(new Limiter(), api);\n')).toEqual([["GET", "/items"]]);
+    expect(await expressRoutes('api.get("/items", h);\napp.use(await mw(), api);\n')).toEqual([["GET", "/items"]]);
     expect(await expressRoutes('api.get("/items", h);\napp.use("/api", express.json(), api);\n')).toEqual([
       ["GET", "/api/items"],
     ]);
@@ -245,7 +251,8 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
   });
 
   it("serves no Express endpoint under a dynamic prefix and mounts nothing on other objects", async () => {
-    expect(await expressRoutes('const prefix = pick();\napi.get("/items", h);\napp.use(prefix, api);\n')).toEqual([]);
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the source under test holds a template literal
+    expect(await expressRoutes('api.get("/items", h);\napp.use(`/v${version}`, api);\n')).toEqual([]);
     expect(await expressRoutes('const i18n = makeI18n();\napi.get("/items", h);\ni18n.use("/z", api);\n')).toEqual([
       ["GET", "/items"],
     ]);

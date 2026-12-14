@@ -490,11 +490,12 @@ mounts with `app.use("/api", api)` serves its routes under that prefix, so
 `api.get("/items", h)` gives `/api/items`. Middleware before the router, as in
 `app.use("/api", auth, api)`, is skipped, a list of paths mounts it at each, a
 router mounted on a router joins both prefixes, and a router mounted twice
-serves each path. `app.use(api)` mounts it at the root, and so does a function
-or a call first, as in `app.use(express.json(), api)` or `app.use([cors()], api)`,
-since Express reads that as middleware, not a path. A name as the first
-argument, as in `app.use(prefix, api)`, is read as a prefix that is not a
-literal. A route that takes every method, such as
+serves each path. `app.use(api)` mounts it at the root. Only a string or
+template literal first, or a list of them, is read as a path: anything else
+first, such as a name, a call, `new`, or `await`, as in `app.use(auth, api)`,
+`app.use(express.json(), api)`, or `app.use([cors()], api)`, is read as
+middleware, so the router is mounted at the root, even when the name holds a
+path. A route that takes every method, such as
 `http.HandleFunc` without a method or `@RequestMapping` without `method`, has
 the method `ANY`. Nothing is guessed: a route whose path, methods,
 or prefix is not a plain literal, such as an f-string, a template with

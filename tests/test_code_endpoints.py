@@ -284,13 +284,21 @@ def test_express_sub_router_mounted_at_the_root_keeps_its_own_paths():
     assert _express_routes(inline) == [("GET", "/items")]
 
 
-def test_express_call_before_the_router_is_middleware_so_the_router_is_mounted_at_the_root():
+def test_express_first_argument_that_is_not_a_path_is_middleware_so_the_router_is_mounted_at_the_root():
     called = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(express.json(), api);\n'
     assert _express_routes(called) == [("GET", "/items")]
     several = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(cors(), helmet(), api);\n'
     assert _express_routes(several) == [("GET", "/items")]
     listed = EXPRESS_HEAD + 'api.get("/items", h);\napp.use([cors(), helmet()], api);\n'
     assert _express_routes(listed) == [("GET", "/items")]
+    named = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(auth, api);\n'
+    assert _express_routes(named) == [("GET", "/items")]
+    member = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(passport.session, api);\n'
+    assert _express_routes(member) == [("GET", "/items")]
+    created = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(new Limiter(), api);\n'
+    assert _express_routes(created) == [("GET", "/items")]
+    awaited = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(await mw(), api);\n'
+    assert _express_routes(awaited) == [("GET", "/items")]
     prefixed = EXPRESS_HEAD + 'api.get("/items", h);\napp.use("/api", express.json(), api);\n'
     assert _express_routes(prefixed) == [("GET", "/api/items")]
 
@@ -303,7 +311,7 @@ def test_express_nested_mounts_join_every_prefix_up_to_the_app_and_stop_at_a_cyc
 
 
 def test_express_dynamic_mount_prefix_serves_no_endpoint_and_other_objects_mount_nothing():
-    dynamic = EXPRESS_HEAD + 'const prefix = pick();\napi.get("/items", h);\napp.use(prefix, api);\n'
+    dynamic = EXPRESS_HEAD + 'api.get("/items", h);\napp.use(`/v${version}`, api);\n'
     assert _express_routes(dynamic) == []
     other = EXPRESS_HEAD + 'const i18n = makeI18n();\napi.get("/items", h);\ni18n.use("/z", api);\n'
     assert _express_routes(other) == [("GET", "/items")]
