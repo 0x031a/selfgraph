@@ -319,4 +319,52 @@ describe("a started node accepting writes", () => {
     expect((raised as StoreError).message).toContain("rejected this project's token");
     await store.close();
   });
+
+  it.skipIf(process.platform === "win32")("gives a slow launch its own listen and write budget", async () => {
+    let ready = false;
+    let offset = 0;
+    const real = Date.now();
+    const now = vi.spyOn(Date, "now").mockImplementation(() => real + offset);
+    const control = createServer((socket) => {
+      offset += 70_000;
+      ready = true;
+      socket.end();
+    });
+    const server = createServer((socket) => {
+      if (!ready) socket.end();
+      else socket.once("data", () => socket.end(Buffer.alloc(4)));
+    });
+    await Promise.all([
+      new Promise<void>((done) => control.listen(0, "127.0.0.1", done)),
+      new Promise<void>((done) => server.listen(0, "127.0.0.1", done)),
+    ]);
+    const controlPort = (control.address() as { port: number }).port;
+    writeFileSync(
+      join(bin, "docker"),
+      `#!/bin/sh\nexec "${process.execPath}" -e "require('node:net').connect(${controlPort}, '127.0.0.1')"\n`,
+    );
+    chmodSync(join(bin, "docker"), 0o755);
+    vi.spyOn(HydraDBStore.prototype, "initialize").mockResolvedValue(undefined);
+    const calls: string[] = [];
+    spyExec().mockImplementation(async (query: string) => {
+      calls.push(query);
+      if (calls.length === 1) {
+        throw new StoreError("could not connect to bolt://127.0.0.1:1: No write service available for pool 0", {
+          code: "store_unreachable",
+        });
+      }
+      return { rows: [] };
+    });
+    const store = probeStore((server.address() as { port: number }).port);
+    try {
+      await store.initialize();
+      expect(calls).toHaveLength(2);
+      expect(calls.every((query) => query.includes("MERGE") && query.includes("_SgInit"))).toBe(true);
+    } finally {
+      control.close();
+      server.close();
+      now.mockRestore();
+      await store.close();
+    }
+  });
 });

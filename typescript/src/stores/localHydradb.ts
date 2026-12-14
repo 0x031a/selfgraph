@@ -244,11 +244,10 @@ function startingUp(exc: StoreError): boolean {
  * @param folder (string): the project's HydraDB folder.
  * @param port (number): the node's Bolt port.
  * @param start (boolean): start a missing node with graph-node or Docker, as the start_local setting asks.
- * @param deadline (number | undefined): the epoch milliseconds by which the node must listen, default now plus START_SECONDS.
  * @return (Promise<boolean>): true when this call started the node, false when it was already listening; throws
  *   StoreError with code store_not_started when no node can be found or started.
  */
-export async function ensureNode(folder: string, port: number, start = false, deadline?: number): Promise<boolean> {
+export async function ensureNode(folder: string, port: number, start = false): Promise<boolean> {
   if (await listening(port)) return false;
   clearLeases(folder);
   const uri = `bolt://127.0.0.1:${port}`;
@@ -268,8 +267,8 @@ export async function ensureNode(folder: string, port: number, start = false, de
       { code: "store_not_started", field: "store" },
     );
   }
-  const end = deadline ?? Date.now() + START_SECONDS * 1000;
-  while (Date.now() < end) {
+  const deadline = Date.now() + START_SECONDS * 1000;
+  while (Date.now() < deadline) {
     if (await listening(port)) return true;
     await new Promise((done) => setTimeout(done, POLL_MS));
   }
@@ -308,8 +307,8 @@ export class LocalHydraDBStore extends HydraDBStore {
   override async initialize(): Promise<void> {
     const uri = `bolt://127.0.0.1:${this.port}`;
     const log = join(this.folder, "node.log");
+    const started = await ensureNode(this.folder, this.port, this.start);
     const deadline = Date.now() + START_SECONDS * 1000;
-    const started = await ensureNode(this.folder, this.port, this.start, deadline);
     const waitForWrites = started || this.start;
     let initialized = false;
     for (;;) {

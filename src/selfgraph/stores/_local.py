@@ -182,13 +182,12 @@ def _starting_up(exc: StoreError) -> bool:
     return any(marker in text for marker in _NOT_WRITABLE_MARKERS for text in texts)
 
 
-def ensure_node(folder: str, port: int, start: bool = False, deadline: float | None = None) -> bool:
+def ensure_node(folder: str, port: int, start: bool = False) -> bool:
     """Find the project's node listening on its port, else, when allowed, start it and wait until it listens.
 
     @param folder (str): the project's HydraDB folder.
     @param port (int): the node's Bolt port.
     @param start (bool): start a missing node with graph-node or Docker, as the start_local setting asks.
-    @param deadline (float | None): the monotonic time by which the node must listen, default now plus _START_SECONDS.
     @return (bool): True when this call started the node, False when it was already listening; raises StoreError
         with code store_not_started when no node can be found or started.
     """
@@ -211,8 +210,8 @@ def ensure_node(folder: str, port: int, start: bool = False, deadline: float | N
             code="store_not_started",
             field="store",
         )
-    end = time.monotonic() + _START_SECONDS if deadline is None else deadline
-    while time.monotonic() < end:
+    deadline = time.monotonic() + _START_SECONDS
+    while time.monotonic() < deadline:
         if _listening(port):
             return True
         time.sleep(_POLL_SECONDS)
@@ -241,8 +240,8 @@ class LocalHydraDBStore(HydraDBStore):
             or the node does not accept writes within _START_SECONDS.
         """
         uri, log = f"bolt://127.0.0.1:{self.port}", os.path.join(self.folder, "node.log")
+        started = await asyncio.to_thread(ensure_node, self.folder, self.port, self.start)
         deadline = time.monotonic() + _START_SECONDS
-        started = await asyncio.to_thread(ensure_node, self.folder, self.port, self.start, deadline)
         wait_for_writes = started or self.start
         initialized = False
         while True:

@@ -350,3 +350,37 @@ def test_a_started_node_fails_at_once_on_a_real_error_or_a_rejected_token(projec
     assert (raised.value.code, raised.value.field, len(calls)) == ("store_not_started", "store", 0)
     assert "rejected this project's token" in str(raised.value)
     run(store.close())
+
+
+def test_a_slow_launch_does_not_eat_the_listen_or_write_budget(project, monkeypatch):
+    async def healthy(self):
+        return None
+
+    launched = [False]
+    calls = []
+
+    def launch(folder, port, log):
+        time.sleep(0.6)
+        launched[0] = True
+        return True
+
+    async def probe(self, query, params=None):
+        calls.append(query)
+        if len(calls) == 1:
+            raise StoreError(
+                "could not connect to bolt://127.0.0.1:1: No write service available for pool 0",
+                code="store_unreachable",
+            )
+
+    monkeypatch.setattr("selfgraph.stores._local._START_SECONDS", 0.5)
+    monkeypatch.setattr("selfgraph.stores._local._POLL_SECONDS", 0.02)
+    monkeypatch.setattr("selfgraph.stores._local._listening", lambda port: launched[0])
+    monkeypatch.setattr("selfgraph.stores._local._launch", launch)
+    monkeypatch.setattr(HydraDBStore, "initialize", healthy)
+    monkeypatch.setattr(HydraDBStore, "_exec", probe)
+    store = runtime._build_store(check_settings(GraphSettings(store="hydradb", start_local="1")))
+    try:
+        run(store.initialize())
+    finally:
+        run(store.close())
+    assert len(calls) == 2 and all("MERGE" in query and "_SgInit" in query for query in calls)
