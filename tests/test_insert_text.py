@@ -1242,7 +1242,7 @@ def test_text_without_source_id_is_kept_as_a_source_under_its_digest():
     g = fresh_graph("textsource")
     text = "Priya Shah leads the payments team at Acme."
     first = run(g.insert.text(text))
-    assert first.source_id == f"text:{_ids.content_hash(text.encode('utf-8'))}"
+    assert first.source_id == "text:3025acfb3ad7c4261025cb9e"
     assert run(g.retrieve("who leads payments")).context.splitlines()[0] == f"SOURCE | {text}"
     again = run(g.insert.text(text))
     assert (again.source_id, again.source_version, again.status) == (first.source_id, first.source_version, "unchanged")
