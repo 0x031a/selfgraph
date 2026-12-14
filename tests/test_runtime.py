@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from helpers import NEO4J_URI, DriverError, make_store, run, store_settings
+from helpers import NEO4J_URI, DriverError, as_read, make_store, run, store_settings
 
 from selfgraph import KuzuStore, Neo4jStore, Schema, SelfGraph, SyncSelfGraph, runtime
 from selfgraph._serde import LABELS, _cached_iso, _parse_iso, from_iso
@@ -669,7 +669,7 @@ def test_kuzu_relative_path_uses_each_stores_working_directory(tmp_path, monkeyp
         monkeypatch.chdir(other)
         with SyncSelfGraph(KuzuStore("graph.kuzu")) as second:
             assert second.entities.get(entity.id) is None
-        assert first.entities.get(entity.id) == entity
+        assert first.entities.get(entity.id) == as_read(entity)
 
 
 def test_kuzu_reopens_its_connection_without_changing_results(tmp_path):
@@ -921,3 +921,19 @@ def test_the_postgres_store_needs_a_postgresql_uri_and_a_graph_name():
     assert "pw" not in str(bad_uri.value)
     g = build_graph(GraphSettings(store="postgres", uri="postgresql://reader:pw@h/db", database="work"))
     assert isinstance(g.store, PgHydraDBStore) and g.store._graph == "work"
+
+
+def test_a_json_file_with_a_leading_byte_order_mark_reads_like_one_without(tmp_path):
+    path = tmp_path / "facts.json"
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"entities": []}).encode())
+
+    assert runtime.read_text(str(path)) == '{"entities": []}'
+    assert runtime.read_json(str(path)) == {"entities": []}
+
+
+def test_a_json_stdin_with_a_leading_byte_order_mark_reads_like_one_without(monkeypatch):
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"\xef\xbb\xbf[1]")))
+
+    assert runtime.read_json("-") == [1]

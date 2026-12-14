@@ -111,6 +111,7 @@ export interface GraphSettings {
   llm_base_url: string | null;
   llm_timeout: number | string | null;
   llm_concurrency: number | string | null;
+  llm_max_tokens: number | string | null;
   schema: string | Schema | ParsedSchema | null;
   instructions: string | ExtractionInstructions | null;
   prompts: string | ExtractionPrompts | null;
@@ -141,6 +142,7 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   llm_base_url: null,
   llm_timeout: null,
   llm_concurrency: null,
+  llm_max_tokens: null,
   schema: null,
   instructions: null,
   prompts: null,
@@ -168,7 +170,14 @@ const FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkor
 const PARAM_REF = new RegExp(`\\$([${PY_WORD_CLASS}]+)`, "gu");
 
 export const SETTING_KEYS = Object.keys(DEFAULT_SETTINGS);
-const ENV_KEYS = [...SETTING_KEYS, "mcp_token", "mcp_allowed_hosts", "maintenance_every", "maintenance_prune"];
+const ENV_KEYS = [
+  ...SETTING_KEYS,
+  "mcp_token",
+  "mcp_allowed_hosts",
+  "maintenance_every",
+  "maintenance_prune",
+  "output",
+];
 const KEY_SETTINGS: Array<keyof GraphSettings> = ["llm_api_key", "llm_api_key_env"];
 
 /**
@@ -684,7 +693,7 @@ function readStdin(): Buffer {
 }
 
 /**
- * Read a UTF-8 text file, or stdin when the path is "-".
+ * Read a UTF-8 text file, or stdin when the path is "-". A leading byte order mark is dropped.
  *
  * @param path (string): the file path, or "-".
  * @return (string): the text.
@@ -698,7 +707,7 @@ export function readText(path: string): string {
         field: "path",
       });
     }
-    return text;
+    return text.startsWith("\uFEFF") ? text.slice(1) : text;
   } catch (exc) {
     if (exc instanceof ValidationError) throw exc;
     throw new ValidationError(`cannot read ${pyRepr(path)}: ${(exc as Error).message}`);
@@ -740,6 +749,13 @@ const NAME_LITERAL = new RegExp(
   `(?:\\.${S}*name${S}*=|(?<!${W})name${S}*:)${S}*(?:'((?:[^'\\\\]|\\\\.)*)'|"((?:[^"\\\\]|\\\\.)*)")`,
   "gu",
 );
+const QUOTED = `(?:'((?:[^'\\\\]|\\\\.)*)'|"((?:[^"\\\\]|\\\\.)*)")`;
+const QUOTED_RAW = `(?:'(?:[^'\\\\]|\\\\.)*'|"(?:[^"\\\\]|\\\\.)*")`;
+const ETYPE_FILTER = new RegExp(
+  `(?:\\.${S}*etype${S}*=|(?<!${W})etype${S}*:)${S}*${QUOTED}|\\.${S}*etype${S}+[Ii][Nn]${S}*\\[((?:[^\\]'"]|${QUOTED_RAW})*)\\]`,
+  "gu",
+);
+const QUOTED_ITEM = new RegExp(QUOTED, "gu");
 const LISTED_NAMES = 20;
 
 /**
@@ -762,6 +778,21 @@ export function cypherNames(query: string): [string[], string[], string[]] {
 }
 
 /**
+ * Read the relation types a Cypher query compares to r.etype, as = 'x', {etype: 'x'}, or IN ['x', 'y'].
+ *
+ * @param query (string): the Cypher query.
+ * @return (string[]): the distinct relation types, in order.
+ */
+export function cypherEtypes(query: string): string[] {
+  const found = new Set<string>();
+  for (const [, single, double, items] of query.matchAll(ETYPE_FILTER)) {
+    if (items === undefined) found.add(single ?? double ?? "");
+    else for (const [, one, two] of items.matchAll(QUOTED_ITEM)) found.add(one ?? two ?? "");
+  }
+  return [...found];
+}
+
+/**
  * Collapse whitespace and casefold, so a literal matches a stored name that differs only in case or spacing.
  *
  * @param text (string): the text.
@@ -778,10 +809,6 @@ const squash = (text: string): string => casefold(pySplit(text).join(" "));
  */
 async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
   const [labels, types, literals] = cypherNames(query);
-  if (!(labels.length || types.length || literals.length)) return [];
-  const ns = graph.namespace;
-  const entities = await scanEntities(graph.store, ns);
-  const relations = await scanRelations(graph.store, ns, await readAt(graph.store, ns));
   const store = graph.store as {
     queryLabels?: readonly string[];
     relationEdge?: string;
@@ -789,6 +816,12 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
     typeLabel?: RegExp;
   };
   const edge = store.relationEdge;
+  const etypes = edge ? cypherEtypes(query) : [];
+  if (!(labels.length || types.length || literals.length || etypes.length)) return [];
+  const ns = graph.namespace;
+  const entities = await scanEntities(graph.store, ns);
+  const relations = await scanRelations(graph.store, ns, await readAt(graph.store, ns));
+  const storedTypes = [...new Set(relations.map((r) => r.type))].sort(comparePy);
   const advice = `match [r:${edge}] and filter on r.etype`;
   const physical = new Set([...LABELS, ...EDGE_TYPES, ...PREFERENCE_EDGE_TYPES, ...(store.queryLabels ?? [])]);
   const typeMatch = store.typeMatch ?? "";
@@ -797,7 +830,7 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
   const notes: string[] = [];
   const kinds: Array<[string, string[], string[]]> = [
     ["label", labels, entityTypes],
-    ["relationship type", types, [...new Set(relations.map((r) => r.type))].sort(comparePy)],
+    ["relationship type", types, storedTypes],
   ];
   for (const [kind, used, stored] of kinds) {
     const listed = stored.slice(0, LISTED_NAMES).join(", ") || "none";
@@ -818,6 +851,11 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
       notes.push(onEdge ? `${note}; ${advice}` : note);
     }
   }
+  const listedTypes = storedTypes.slice(0, LISTED_NAMES).join(", ") || "none";
+  for (const name of etypes) {
+    if (!physical.has(name) && !storedTypes.includes(name) && !types.includes(name))
+      notes.push(`relationship type ${pyRepr(name)} is not stored in namespace ${pyRepr(ns)}; stored: ${listedTypes}`);
+  }
   const names = new Set(entities.map((e) => e.name));
   const squashed = new Map<string, string>();
   for (const name of [...names].sort(comparePy)) if (!squashed.has(squash(name))) squashed.set(squash(name), name);
@@ -833,7 +871,7 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
 /**
  * Run a Cypher query and, when it returns no rows or fails, explain likely mistakes.
  *
- * A note names each label or relationship type the namespace never stored (internal ones and the store's own physical names count as stored) and each name literal no entity has exactly while one differs only by letter case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to match that type and filter on r.etype, and on a store that keeps an entity type out of labels, such as Kuzu, a note says how to match that type. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read every entity and relation, so they run only then.
+ * A note names each label or relationship type the namespace never stored (internal ones and the store's own physical names count as stored) and each name literal no entity has exactly while one differs only by letter case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to match that type and filter on r.etype, and on a store that keeps an entity type out of labels, such as Kuzu, a note says how to match that type. A note also names each r.etype value in a filter that the namespace never stored. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read every entity and relation, so they run only then.
  *
  * @param graph (SelfGraph): the open graph.
  * @param query (string): the Cypher query.
@@ -1313,22 +1351,43 @@ export function toolsSetting(value: string | null): string {
 }
 
 /**
+ * Parse a positive integer setting such as llm_concurrency.
+ *
+ * @param value (number | string | null): the setting, or null or empty when unset.
+ * @param field (string): the setting's name for the error.
+ * @return (number | null): the integer, or null when unset.
+ */
+function positiveInteger(value: number | string | null, field: string): number | null {
+  if (value === null || value === "") return null;
+  const text = typeof value === "string" ? pyStrip(value) : value;
+  const n = typeof text === "string" && /^\+?\d+$/.test(text) ? Number(text) : text;
+  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) {
+    throw new ValidationError(`${field} must be a positive integer, got ${pyRepr(value)}`, {
+      code: "invalid_setting",
+      field,
+    });
+  }
+  return n;
+}
+
+/**
  * Parse the LLM concurrency setting: how many chunks extract at once, a positive integer, default 4.
  *
  * @param value (number | string | null): the setting, or null for the default.
  * @return (number): the number of chunks.
  */
 export function llmConcurrency(value: number | string | null): number {
-  if (value === null || value === "") return LLM_DEFAULTS.concurrency;
-  const text = typeof value === "string" ? pyStrip(value) : value;
-  const n = typeof text === "string" && /^\+?\d+$/.test(text) ? Number(text) : text;
-  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) {
-    throw new ValidationError(`llm_concurrency must be a positive integer, got ${pyRepr(value)}`, {
-      code: "invalid_setting",
-      field: "llm_concurrency",
-    });
-  }
-  return n;
+  return positiveInteger(value, "llm_concurrency") ?? LLM_DEFAULTS.concurrency;
+}
+
+/**
+ * Parse the LLM max_tokens setting: the most output tokens per call, a positive integer.
+ *
+ * @param value (number | string | null): the setting, or null when unset.
+ * @return (number | null): the limit, or null for the default.
+ */
+export function llmMaxTokens(value: number | string | null): number | null {
+  return positiveInteger(value, "llm_max_tokens");
 }
 
 /**
@@ -1377,6 +1436,7 @@ export function buildLlm(settings: GraphSettings): ParsedLLMConfig | null {
     base_url: settings.llm_base_url,
     timeout: llmTimeout(settings.llm_timeout),
     concurrency: llmConcurrency(settings.llm_concurrency),
+    max_tokens: llmMaxTokens(settings.llm_max_tokens),
   });
 }
 
@@ -1430,6 +1490,7 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   if (settings.resolver != null) requireResolver(settings.resolver);
   llmTimeout(settings.llm_timeout);
   llmConcurrency(settings.llm_concurrency);
+  llmMaxTokens(settings.llm_max_tokens);
   const read_only = switchSetting(settings.read_only);
   const pin_namespace = pinnedNamespace(settings);
   const allow_remote_code = switchSetting(settings.allow_remote_code, "allow_remote_code");

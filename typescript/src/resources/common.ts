@@ -157,6 +157,13 @@ export interface GetOptions {
 
 export const GET_KEYS = keysOf<GetOptions>({ as_of: true, known_at: true });
 
+export interface CorrectOptions {
+  event_time: DateTimeInput;
+  revision?: number | null;
+}
+
+export const CORRECT_KEYS = keysOf<CorrectOptions>({ event_time: true, revision: true });
+
 /**
  * Validate a page size: an integer from 1 to 1000, default 50.
  *

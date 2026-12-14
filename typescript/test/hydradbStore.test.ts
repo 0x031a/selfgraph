@@ -58,6 +58,60 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it.runIf(spec.name === "hydradb")("counts per namespace reading one row per namespace, not per node", async () => {
+    const store = spec.make() as HydraDBStore;
+    const [first, second] = [uniqueNs("count"), uniqueNs("count_other")];
+    const nodes: Record<string, string[]> = { [first]: ["x:a", "x:b", "x:c"], [second]: ["x:a", "x:b"] };
+    const edges: Record<string, Array<[string, string, string, boolean]>> = {
+      [first]: [
+        ["r1", "x:a", "x:b", true],
+        ["r2", "x:a", "x:c", false],
+      ],
+      [second]: [["r1", "x:a", "x:b", true]],
+    };
+    const raw = store as unknown as { _run: (...args: unknown[]) => Promise<{ rows: unknown[] }> };
+    const runQuery = raw._run;
+    const rowsRead: number[] = [];
+    try {
+      await store.initialize();
+      for (const [ns, names] of Object.entries(nodes)) {
+        for (const node of names) await store.upsertNode(ns, "Source", node, props(ns, node));
+        await store.upsertNode(ns, "Profile", "p:one", props(ns, "p:one"));
+      }
+      for (const [ns, rows] of Object.entries(edges)) {
+        for (const [id, source, target, current] of rows) {
+          const edge = { id, ns, revision: 1, is_current: current };
+          expect(await store.createEdge(ns, "LINK", "Source", source, "Source", target, edge)).toBe(true);
+        }
+      }
+      const linked = { id: "r3", ns: first, revision: 1, is_current: true };
+      expect(await store.createEdge(first, "LINK", "Profile", "p:one", "Source", "x:a", linked)).toBe(true);
+
+      raw._run = async function (...args) {
+        const res = await runQuery.apply(this, args);
+        rowsRead.push(res.rows.length);
+        return res;
+      };
+      const sources = await store.countNodesByNs("Source");
+      const every = await store.countEdgesByNs("Source", "Source");
+      raw._run = runQuery;
+      expect([sources.get(first), sources.get(second)]).toEqual([3, 2]);
+      expect([every.get(first), every.get(second)]).toEqual([2, 1]);
+      expect(rowsRead).toEqual([sources.size, every.size]);
+      const current = await store.countEdgesByNs("Source", "Source", { current_only: true });
+      expect([current.get(first), current.get(second)]).toEqual([1, 1]);
+      expect((await store.countNodesByNs("Profile")).get(first)).toBe(1);
+      expect((await store.countEdgesByNs("Profile", "Source")).get(first)).toBe(1);
+    } finally {
+      raw._run = runQuery;
+      for (const [ns, names] of Object.entries(nodes)) {
+        for (const node of names) await store.deleteNode(ns, "Source", node);
+        await store.deleteNode(ns, "Profile", "p:one");
+      }
+      await store.close();
+    }
+  });
+
   it.runIf(spec.name === "hydradb")("keeps parallel versions and namespace isolation in point reads", async () => {
     const store = spec.make();
     const namespaces = [uniqueNs("point"), uniqueNs("point_other")];

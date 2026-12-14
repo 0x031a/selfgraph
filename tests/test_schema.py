@@ -412,6 +412,15 @@ def test_schema_consistency_errors_identify_the_field(spec, field):
         assert str(err.value).startswith(f"invalid schema: {field}: ")
 
 
+def test_symbol_only_relation_alias_is_rejected():
+    spec = {"relations": [{"type": "WORKS_AT", "aliases": ["employed by", "!!!"]}]}
+    with pytest.raises(ValidationError) as err:
+        as_schema(spec)
+    assert err.value.code == "invalid_argument"
+    assert err.value.field == "relations[0].aliases[1]"
+    assert str(err.value) == "relation type cannot be empty; use a verb phrase, e.g. 'works at' or 'WORKS_AT'"
+
+
 @pytest.mark.parametrize(
     ("spec", "lines"),
     [

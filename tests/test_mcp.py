@@ -344,7 +344,7 @@ def test_server_metadata_tools_and_annotations(server):
     assert logging.getLogger("mcp").getEffectiveLevel() == logging.WARNING
     listed = run(server.list_tools())
     names = [t.name for t in listed]
-    assert len(names) == len(TOOL_NAMES) == 58
+    assert len(names) == len(TOOL_NAMES) == 59
     assert sorted(names) == sorted(TOOL_NAMES)
     tools = {t.name: t.annotations.model_dump(by_alias=True) for t in listed}
     for name in (
@@ -421,6 +421,8 @@ def test_call_tool_arguments_results_and_errors(server):
         "retryable": False,
         "tool": "list_entities",
     }
+    empty_type = tool_failure(server, "list_relations", {"type": ""})
+    assert (empty_type["error"], empty_type["code"]) == ("relation type cannot be empty", "invalid_argument")
     assert tool_failure(server, "update_relation", {"id": "relation:x", "properties": {"a": 1}}) == {
         "error": "unknown option 'properties' for update_relation; did you mean 'set_properties'? "
         "(valid options: id, set_properties, remove_properties, event_time, evidence)",

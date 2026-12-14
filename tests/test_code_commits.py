@@ -314,4 +314,4 @@ def test_messages_and_pull_requests_are_masked_like_insert_text(repo):
     assert run(g.entities.get(f"commit:{sha}")).name == "Rotate [redacted]"
     assert run(g.entities.get("pullrequest:3")).name == "Use [redacted]"
     assert llm.calls and not any(leaks(call) for call in llm.calls)
-    assert not leaks([row for row in run(g.export_snapshot()) if row.get("kind") != "snapshot"])
+    assert not leaks([row.model_dump() for row in run(g.export_snapshot()) if row.kind != "snapshot"])

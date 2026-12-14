@@ -65,6 +65,7 @@ import type {
   Relation,
   RetrievalResult,
   SearchOptions,
+  SnapshotNode,
   SourceInfo,
 } from "../../src/index.js";
 import {
@@ -128,13 +129,14 @@ import {
   RelationInput,
 } from "../../src/models.js";
 import { storedSchema, storeSchema } from "../../src/ops.js";
-import { dumps } from "../../src/output.js";
+import { dumps, summary } from "../../src/output.js";
 import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "../../src/protocols.js";
-import { tokenList, tokens } from "../../src/retrieval.js";
+import { answerKeys, tokenList, tokens } from "../../src/retrieval.js";
 import {
   buildLlm,
   checkSettings,
   codeRoots,
+  cypherEtypes,
   DEFAULT_SETTINGS,
   falkorCredentials,
   globPattern,
@@ -712,7 +714,14 @@ const LLM_SETTING_VALUES: Record<"timeout" | "concurrency", string[]> = {
 function llmTaskSettings(): unknown[] {
   return [
     modelShorthand("openai/group/model"),
-    ...['{"entities":{"enabled":false}}', '{"seeds":{"enabled":"false"}}', '{"unknown":{}}'].map((value) => {
+    ...[
+      '{"entities":{"enabled":false}}',
+      '{"seeds":{"enabled":"false"}}',
+      '{"unknown":{}}',
+      '{"entities":{"max_tokens":4000}}',
+      '{"relations":{"max_tokens":0}}',
+      '{"seeds":{"max_tokens":5}}',
+    ].map((value) => {
       try {
         return checkSettings({ ...DEFAULT_SETTINGS, store: "kuzu", llm_tasks: value }).llm_tasks;
       } catch (exc) {
@@ -2306,9 +2315,14 @@ const TERM_FOLDING_QUESTIONS = [
 /**
  * Tokenize accented and CJK text, search it, and check dated questions, as search and term matching see them.
  *
- * @return (Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown }>): the tokens of each text, the hits of each query, and the answerability of each question.
+ * @return (Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown; keys: string[][] }>): the tokens of each text, the hits of each query, the answerability of each question, and the answer keys of each text, query, and question.
  */
-export async function termFolding(): Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown }> {
+export async function termFolding(): Promise<{
+  tokens: string[][];
+  hits: unknown[][][];
+  answerable: unknown;
+  keys: string[][];
+}> {
   const g = new SelfGraph(new KuzuStore(":memory:"));
   try {
     const none = { entities: [], relations: [] };
@@ -2335,7 +2349,73 @@ export async function termFolding(): Promise<{ tokens: string[][]; hits: unknown
       tokens: TERM_FOLDING_TEXTS.map(tokenList),
       hits,
       answerable: toJsonable(answerable),
+      keys: [...TERM_FOLDING_TEXTS, ...TERM_FOLDING_QUERIES, ...TERM_FOLDING_QUESTIONS].map((t) =>
+        [...answerKeys([t])].sort(comparePy),
+      ),
     };
+  } finally {
+    await g.close();
+  }
+}
+
+const UNSPACED_TEXTS = [
+  "สมชายทำงานที่ธนาคารกรุงเทพ",
+  "ສົມພອນເຮັດວຽກຢູ່ທະນາຄານ",
+  "សុខដារាធ្វើការនៅធនាគារ",
+  "အောင်ကျော်သည်ဘဏ်တွင်အလုပ်လုပ်သည်",
+  "张伟在阿里巴巴工作",
+  "ผ้าฝ้ายราคาสองร้อยบาท",
+  "田中太郎は東京の会社で働いています",
+  "张伟住在北京",
+  "민수는 회사에서 일해요",
+  "田中太郎は銀行で働いています",
+  "田中太郎の祖父は医者です",
+  "田中太郎は住所を変えた",
+  "민수는 집중을 좋아해요",
+  "ひろしは学生です",
+];
+const UNSPACED_QUERIES = ["ธนาคาร", "ທະນາຄານ", "ធនាគារ", "ဘဏ်", "阿里巴巴"];
+const UNSPACED_QUESTIONS = [
+  "张伟在哪里工作？",
+  "田中太郎はどこで働いていますか？",
+  "สมชายทำงานที่ไหน",
+  "ສົມພອນເຮັດວຽກຢູ່ໃສ",
+  "Where does Ann Lee work?",
+  "ผ้าไหมราคาเท่าไหร่",
+  "อาคารไหม้เมื่อไหร่",
+  "အောင်ကျော်ဘာသာဘာသင်သလဲ",
+  "张伟教几何吗",
+  "张伟喜欢几何",
+  "张伟住哪里？",
+  "田中太郎は東京で働いていますか？",
+  "สมชายทำงานที่ไหนครับ",
+  "민수는 어느 회사에 다녀요?",
+  "田中太郎はどこへ行きましたか？",
+  "田中太郎の父は誰ですか？",
+  "田中太郎はどこに住んでいますか？",
+  "민수 집 좋아해요?",
+  "ひろしはどこ？",
+];
+
+/**
+ * Tokenize, search, and check questions in Thai, Lao, Khmer, Burmese, Chinese, and Japanese.
+ *
+ * @return (Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown }>): the tokens of each text, the hits of each query, and the answerability of each question.
+ */
+export async function unspacedScripts(): Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown }> {
+  const g = new SelfGraph(new KuzuStore(":memory:"));
+  try {
+    const none = { entities: [], relations: [] };
+    for (const [i, text] of UNSPACED_TEXTS.entries()) await g.insert.text(text, { source_id: `u${i}`, facts: none });
+    const names = ["张伟", "田中太郎", "สมชาย", "ສົມພອນ", "Ann Lee", "အောင်ကျော်", "ひろし"];
+    await g.insert.facts({ entities: names.map((name) => ({ type: "Person", name })) });
+    const hits = [];
+    for (const q of UNSPACED_QUERIES) {
+      hits.push((await g.search(q)).hits.map((h) => [h.kind, h.id, h.score, h.matched]));
+    }
+    const answerable = [];
+    for (const q of UNSPACED_QUESTIONS) answerable.push(await g.checkAnswerable(q));
+    return { tokens: UNSPACED_TEXTS.map(tokenList), hits, answerable: toJsonable(answerable) };
   } finally {
     await g.close();
   }
@@ -2524,6 +2604,9 @@ const FACTS_TYPE_CASES: unknown[] = [
       relations: [{ ...JOINED, evidence: [{ source_id: "s", [offset]: value }] }],
     })),
   ),
+  ...["a\x00b", "a\ud83db"].map((quote) => ({
+    relations: [{ ...JOINED, evidence: [{ source_id: "s", quote }] }],
+  })),
   { relations: [{ ...JOINED, event_time: "2021" }] },
   { relations: [{ ...JOINED, event_time: 2021 }] },
   { relations: [{ ...JOINED, event_time: true }] },
@@ -3069,6 +3152,37 @@ export async function cutDecisionDeletes(
   await store.close();
   await KuzuStore.closeDatabase(path);
   return out;
+}
+
+/**
+ * Whether two anonymous Kuzu graphs stay apart, then the error a second open of a file with other options raises.
+ *
+ * @param path (string): the Kuzu file to reopen.
+ * @return (Promise<(boolean | string)[]>): the isolation checks, then one message per reopen.
+ */
+export async function kuzuIsolation(path: string): Promise<(boolean | string)[]> {
+  const result: (boolean | string)[] = [];
+  for (const anonymous of ["", ":memory:"]) {
+    await using first = new SelfGraph(new KuzuStore(anonymous));
+    await using second = new SelfGraph(new KuzuStore(anonymous));
+    const entity = await first.entities.create("Jane", "Person");
+    result.push((await second.entities.get(entity.id)) === null);
+    await second.insert.facts({ entities: [{ name: "Jane", type: "Person" }] });
+    await second.entities.delete(entity.id);
+    result.push((await first.entities.get(entity.id))?.id === entity.id);
+  }
+  const shared = new KuzuStore(path);
+  await shared.initialize();
+  for (const options of [{ read_only: true }, { read_only: true, max_db_size: 1024 }]) {
+    try {
+      await new KuzuStore(path, options).initialize();
+      result.push("no error");
+    } catch (exc) {
+      result.push(exc instanceof Error ? exc.message : String(exc));
+    }
+  }
+  await shared.close();
+  return result;
 }
 
 /**
@@ -3753,6 +3867,10 @@ async function errorOf(call: () => Promise<unknown>): Promise<object | string> {
   return "accepted";
 }
 
+const ETYPE_QUERY =
+  "MATCH (a)-[r:R {etype: 'A'}]->(b), (b)-[s:R]->(c) WHERE s.etype = \"B\" AND r.etype in ['C', \"D\\\"x\", 'G]H'] " +
+  "AND a.name = 'E' AND r.etype <> 'F' RETURN a";
+
 const HTTP_OPTIONS: [string, number | string][] = [
   ["0.0.0.0", 8765],
   ["::", "8765"],
@@ -3803,6 +3921,7 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
   return {
     cypher_query_length: await errorOf(() => graph.runCypher(`RETURN 1 // ${"é".repeat(32_768)}`)),
     cypher_keyword_boundary: { blocked: isBlockedQuery("RETURN 42SET") },
+    cypher_etype_filters: cypherEtypes(ETYPE_QUERY),
     mcp_http_options: await Promise.all(
       HTTP_OPTIONS.map(([host, port]) => errorOf(async () => httpOptions({ host, port, token: "" }))),
     ),
@@ -3870,6 +3989,11 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     rel_create_evidence_item: await errorOf(() =>
       graph.relations.create("person:jane-doe", "KNOWS", "company:acme", { evidence: [bad] }),
     ),
+    rel_create_evidence_nul_quote: await errorOf(() =>
+      graph.relations.create("person:jane-doe", "KNOWS", "company:acme", {
+        evidence: [{ source_id: "s", quote: "a\x00b" }],
+      }),
+    ),
     rel_update_evidence: await errorOf(() => graph.relations.update(worksAt, { evidence: bad })),
     rel_update_evidence_item: await errorOf(() => graph.relations.update(worksAt, { evidence: [bad] })),
     rel_create_evidence_mapping: await errorOf(() =>
@@ -3933,10 +4057,17 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     schema_max_count_zero: await errorOf(() =>
       graph.insert.facts({}, { schema: { relations: [{ type: "R", from: { max_count: 0 } }] } }),
     ),
+    schema_relation_alias_empty: await errorOf(() =>
+      graph.insert.facts({}, { schema: { relations: [{ type: "WORKS_AT", aliases: ["!!!"] }] } }),
+    ),
     retrieve_as_of_text: await errorOf(() => graph.retrieve("x", { as_of: "soon" })),
     range_with_as_of: await errorOf(() => graph.retrieve("x", { as_of: "2024-08-01", valid_from: "2024-07-01" })),
     range_reversed: await errorOf(() => graph.search("x", { valid_from: "2024-10-01", valid_to: "2024-07-01" })),
     range_starts_alone: await errorOf(() => graph.relations.list({ valid_mode: "starts" })),
+    relations_empty_type: [
+      await errorOf(() => graph.relations.list({ type: "" })),
+      await errorOf(() => graph.relations.list({ type: " " })),
+    ],
     range_bad_mode: await errorOf(() =>
       graph.retrieve("x", { valid_from: "2024-07-01", valid_mode: "during" as never }),
     ),
@@ -3994,6 +4125,29 @@ async function preferenceDeleteCounts(graph: SelfGraph): Promise<Record<string, 
     out[name] = counts;
   }
   return out;
+}
+
+/**
+ * Create, revise, and delete a relation, then read the versions its tombstone keeps and what a diff lists.
+ *
+ * @param graph (SelfGraph): the graph whose store hosts the isolated case.
+ * @return (Promise<Record<string, unknown>>): the kept versions, and the diff's added, revised, and deleted relations.
+ */
+async function deletedRelationHistory(graph: SelfGraph): Promise<Record<string, unknown>> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_deleted_history` });
+  await g.entities.create("Ann", "Person");
+  await g.entities.create("Bo", "Person");
+  const rel = await g.relations.create("person:ann", "KNOWS", "person:bo", { properties: { how: "work" } });
+  await g.relations.update(rel.id, { set_properties: { since: "2019" }, remove_properties: ["how"] });
+  await g.relations.delete(rel.id);
+  const [tombstone] = await g.store.matchNodes(g.namespace, "Tombstone");
+  const d = await g.diff("1900-01-01", "2100-01-01");
+  return {
+    versions: JSON.parse(tombstone!.versions_json as string),
+    added: d.relations_added.map((r) => [r.id, r.revision, r.properties]),
+    revised: d.relations_revised.map((r) => [r.id, r.revision, r.properties]),
+    deleted: d.relations_deleted.map((t) => [t.id, t.from_entity, t.type, t.to_entity]),
+  };
 }
 
 /**
@@ -4857,6 +5011,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.diagrams = await diagrams(graph);
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.citations = await citations(graph);
+  out.text_summaries = await textSummaries(graph);
   out.entity_lookup = await entityLookup(graph);
   const migrated = new SelfGraph(graph.store, { namespace: `${graph.namespace}_attr` });
   await migrated.entities.create("A", "Person", { properties: { old: [null, false, 0] } });
@@ -5130,6 +5285,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     relation: String(largeRelation?.properties.blob ?? "").length,
   };
   out.preference_delete_counts = await preferenceDeleteCounts(graph);
+  out.deleted_relation_history = await deletedRelationHistory(graph);
   out.repeated_id_replays = await repeatedIdReplays(graph);
   out.rows_folded = await rowsFolded(graph);
   out.placeholders = await placeholders(graph);
@@ -5601,6 +5757,8 @@ async function citations(graph: SelfGraph): Promise<unknown> {
     "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
     "Dr. Zoë, Ph.D. [1] Árhus 2021 [2].",
     "Oslo hosts 9 schools [40, 41].",
+    "She teaches 3 robots in oslo [1].",
+    "Zoë is in Århus [4, 5].",
   ];
   return toJsonable({
     numbered: [first, later].map((r) => [r.context, r.evidence]),
@@ -5614,6 +5772,28 @@ async function citations(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.checkCitations("x", { evidence: [] })),
     ],
   });
+}
+
+/** Render real insert, search, list, and preference results as the CLI's text summaries, verbose and quiet. */
+async function textSummaries(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_text` });
+  const facts = {
+    entities: [
+      { type: "Person", name: "Zoë" },
+      { type: "City", name: "Århus" },
+    ],
+    relations: [{ from_entity: "person:zoë", type: "LIVES_IN", to_entity: "city:århus" }],
+  };
+  const results: unknown[] = [
+    await g.insert.facts(facts, { source_id: "s" }),
+    await g.insert.facts(facts, { source_id: "s" }),
+  ];
+  results.push(
+    await g.search("Zoë"),
+    await g.entities.list(),
+    await g.preferences.create("person:zoë", "home", "city:århus"),
+  );
+  return results.map((r) => [summary(toJsonable(r), { verbose: 1 }), summary(toJsonable(r), { quiet: true })]);
 }
 
 /**
@@ -5784,8 +5964,10 @@ async function codeChangeImpact(graph: SelfGraph): Promise<unknown> {
     "a.py": [[4, 5]],
   };
   return toJsonable({
+    quoted: await g.code.changeImpact('--- a/s.py\n+++ "b/caf\\303\\251 \\"x\\".py"\n@@ -1 +1 @@\n+z\n'),
     diff: await g.code.changeImpact(CHANGE_DIFF),
     ranges: await g.code.changeImpact(ranges, { direction: "out", max_depth: 1, limit: 1 }),
+    renamed: await g.code.changeImpact("diff --git a/s.py b/a.py\nrename from s.py\nrename to a.py\n"),
     errors: [
       await errorOf(() => g.code.changeImpact(3 as never)),
       await errorOf(() => g.code.changeImpact({ "a.py": "1-2" } as never)),
@@ -6120,6 +6302,7 @@ async function renamedTypes(graph: SelfGraph): Promise<unknown> {
   await g.entities.create("Ann", "Employer");
   const plan = await g.maintenance.renameType("company", "Employer");
   const done = await g.maintenance.renameType("company", "Employer", { dry_run: false });
+  const relation_noop = await g.maintenance.renameType("works at", "WORKS_AT", { kind: "relation", dry_run: false });
   const relation = await g.maintenance.renameType("works at", "employed_by", { kind: "relation", dry_run: false });
   const edges = [];
   for (const label of ["Entity", "Profile", "DecisionTrace"])
@@ -6131,6 +6314,7 @@ async function renamedTypes(graph: SelfGraph): Promise<unknown> {
     plan,
     done,
     relation,
+    relation_noop,
     edges,
     nodes,
     errors: [
@@ -6295,7 +6479,7 @@ async function snapshotCase(graph: SelfGraph): Promise<Record<string, unknown>> 
   const exported = new SelfGraph(graph.store, { namespace: `${graph.namespace}_export` });
   const rows = await exported.exportSnapshot();
   const empty = new SelfGraph(graph.store, { namespace: `${graph.namespace}_snapshot` });
-  const entity = rows.find((r) => r.label === "Entity")!;
+  const entity = rows.find((r) => r.kind === "node" && r.label === "Entity") as SnapshotNode;
   const bad = [
     {},
     [],
@@ -6319,7 +6503,14 @@ async function snapshotCase(graph: SelfGraph): Promise<Record<string, unknown>> 
     dropErrors.push(await errorOf(() => empty.dropNamespace(options as never)));
   }
   return {
-    rows: rows.slice(1).map((r) => [r.kind, r.label ?? r.type ?? null, r.from_label ?? null, r.to_label ?? null]),
+    rows: rows
+      .slice(1)
+      .map((r) => [
+        r.kind,
+        "label" in r ? r.label : "type" in r ? r.type : null,
+        r.kind === "edge" ? r.from_label : null,
+        r.kind === "edge" ? r.to_label : null,
+      ]),
     errors,
     drop,
     drop_errors: dropErrors,
@@ -7189,6 +7380,39 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     v.certified_by,
     v.certifications.map((c) => [c.by, c.until !== null && c.until.getTime() === written.get(v.revision + 1)]),
   ]);
+  const fixing = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}-correct`,
+    schema: SUPERSEDE_SCHEMA,
+    contradiction: "supersede",
+  });
+  await fixing.initialize();
+  await fixing.insert.facts({
+    entities: [{ type: "Person", name: "Ann" }, ...["Acme", "Globex"].map((name) => ({ type: "Company", name }))],
+  });
+  const first = await fixing.relations.create("person:ann", "WORKS_AT", "company:acme", { event_time: "2020-01-01" });
+  const later = await fixing.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: "2022-01-01" });
+  const fixed = await fixing.relations.correct(later.id, { event_time: "2025-01-01" });
+  const corrected_start: unknown[] = [fixed.changed];
+  for (const rid of [first.id, later.id]) {
+    corrected_start.push(
+      (await fixing.relations.versions(rid)).map((v) => [
+        v.revision,
+        v.is_current,
+        v.invalidated_by,
+        v.event_time ? jsonIso(v.event_time) : null,
+        v.corrections.map((c) => (c.event_time ? jsonIso(c.event_time) : null)),
+        v.invalidated_at ? jsonIso(v.invalidated_at) : null,
+      ]),
+    );
+  }
+  await fixing.relations.update(later.id, { set_properties: { role: "cto" }, event_time: "2027-01-01" });
+  let corrected_too_late: unknown = null;
+  try {
+    await fixing.relations.correct(later.id, { event_time: "2028-01-01", revision: 1 });
+  } catch (exc) {
+    if (!(exc instanceof ValidationError)) throw exc;
+    corrected_too_late = [exc.code, exc.field, exc.message];
+  }
   return {
     warnings,
     versions,
@@ -7207,6 +7431,8 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     reasserted_earlier,
     reasserted_earlier_valid,
     certified_history,
+    corrected_start,
+    corrected_too_late,
   };
 }
 

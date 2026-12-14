@@ -34,7 +34,7 @@ const BYPASSES = [
 const READS = ["MATCH (n) RETURN n.set AS x;", "RETURN 1; MATCH (n) RETURN n"];
 
 const TOOL_NAMES =
-  `certify_relation check_answerable check_citations check_readiness code_impact create_decision create_entity create_preference
+  `certify_relation check_answerable check_citations check_readiness code_impact correct_relation create_decision create_entity create_preference
   create_relation delete_decision delete_entity delete_preference delete_relation draft_schema_from_tables entity_evidence entity_merges
   find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff index_code insert_facts insert_text
   list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations maintenance_duplicate_entities
@@ -207,7 +207,7 @@ it("graph_diff returns stored changes and validates the window", async () => {
     until: "2100-01-01",
   });
   expect(result.entities_created.map((e) => e.id)).toEqual(["person:ann"]);
-  expect(result.limitations).toEqual(["Entity edits are not visible."]);
+  expect(result.limitations).toEqual(["Entity edits are not visible.", "Event time corrections are not visible."]);
   expect((await callTool("graph_diff", { since: "2100-01-01", until: "1900-01-01" })).isError).toBe(true);
   await mcpOk("create_entity", { name: "Anvil", type: "Tool" });
   const anvil = await mcpOk<{ entities_created: { id: string }[] }>("graph_diff", {
@@ -562,6 +562,11 @@ describe("MCP tools over Kuzu", () => {
     expect(rel.event_time).toMatch(/^2020-01-02T03:04:05/);
     const updated = await mcpOk("update_relation", { id: rel.id, set_properties: { w: 1 }, event_time: "2021-01-01" });
     expect(updated.event_time).toMatch(/^2021-01-01/);
+    const corrected = await mcpOk<{ relation: { event_time: string }; changed: string[] }>("correct_relation", {
+      id: rel.id,
+      event_time: "2021-06-01",
+    });
+    expect([corrected.relation.event_time, corrected.changed]).toEqual(["2021-06-01T00:00:00Z", []]);
     const prefArgs = { subject_entity: "t:b", key: "employer", value_entity: "t:a", event_time: "2019-05-05" };
     let pref = await mcpOk("create_preference", prefArgs);
     expect(pref.event_time).toMatch(/^2019-05-05/);
