@@ -1272,27 +1272,14 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       const keys = unset(props);
       if (!keys.length) return;
       const row = out[i]!;
+      const entry: Props = { f: row.f, t: row.t, id: row.id };
+      if ("sid" in row) entry.sid = row.sid;
       const group = cleared.get(keys.join("\u0000")) ?? [];
-      group.push({ f: row.f, t: row.t, id: row.id });
+      group.push(entry);
       cleared.set(keys.join("\u0000"), group);
     });
     for (const [joined, ends] of cleared) {
-      const ids = ends.map((row) => row.id as bigint);
-      const have = joined
-        .split("\u0000")
-        .map((key) => `r.\`${requireIdentifier(key)}\` IS NOT NULL`)
-        .join(" OR ");
-      const found = await this._run(
-        `MATCH (a:${fromLabel})-[r:${EDGE}]->() WHERE a.id IN $sources ` + `AND (${have}) RETURN r.sid AS sid LIMIT 1`,
-        { ids, sources: [...new Set(ends.map((row) => row.f as bigint))] },
-        [...ids, ...ends.map((row) => row.f as bigint)],
-      );
-      if (!found.rows.length) continue;
-      await this._run(
-        `UNWIND $rows AS row MATCH (a:${fromLabel} {id: row.f})-[r:${EDGE} {id: row.id}]->` +
-          `(b:${toLabel} {id: row.t}) REMOVE ${removes("r", joined.split("\u0000"))}`,
-        { rows: ends },
-      );
+      await this.clearUnsetEdgeKeys(ns, fromLabel, toLabel, joined.split("\u0000"), ends);
     }
     const retiring = out.filter((r) => r.is_current === false);
     for (const batch of [...byColumns(retiring), ...byColumns(out.filter((r) => r.is_current !== false))]) {
@@ -1310,6 +1297,54 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
         retires,
         retires,
         batch.some((r) => r.is_current === true),
+      );
+    }
+  }
+
+  /**
+   * Probe for stored copies of the edges about to lose properties, then remove those columns, batched like MERGE.
+   *
+   * @param ns (string): namespace.
+   * @param fromLabel (string): source node label.
+   * @param toLabel (string): destination node label.
+   * @param keys (readonly string[]): the properties being unset.
+   * @param ends (Props[]): the f, t, id, and sid (when known) of each edge being written.
+   * @return (Promise<void>): nothing.
+   */
+  private async clearUnsetEdgeKeys(
+    ns: string,
+    fromLabel: string,
+    toLabel: string,
+    keys: readonly string[],
+    ends: Props[],
+  ): Promise<void> {
+    const have = keys.map((key) => `r.\`${requireIdentifier(key)}\` IS NOT NULL`).join(" OR ");
+    const remove = removes("r", keys);
+    for (const batch of byColumns(ends)) {
+      const ids = batch.map((row) => row.id as bigint);
+      const sources = [...new Set(batch.map((row) => row.f as bigint))];
+      const params: Props = { sources };
+      const reads: bigint[] = [...ids, ...sources];
+      let scoped = "";
+      if ("sid" in batch[0]!) {
+        const sids = [...new Set(batch.map((row) => row.sid as string))];
+        scoped = ` AND ${same("r", "ns", "ns")} AND NOT (NOT r.sid IN $sids)`;
+        params.ns = ns;
+        params.sids = sids;
+        reads.push(...sids.map((sid) => sidKey(ns, sid)));
+      }
+      const found = await this._run(
+        `MATCH (a:${fromLabel})-[r:${EDGE}]->() WHERE a.id IN $sources${scoped} ` +
+          `AND (${have}) RETURN r.sid AS sid LIMIT 1`,
+        params,
+        reads,
+      );
+      if (!found.rows.length) continue;
+      const removeRows = batch.map((row) => ({ f: row.f, t: row.t, id: row.id }));
+      await this._run(
+        `UNWIND $rows AS row MATCH (a:${fromLabel} {id: row.f})-[r:${EDGE} {id: row.id}]->` +
+          `(b:${toLabel} {id: row.t}) REMOVE ${remove}`,
+        { rows: removeRows },
       );
     }
   }

@@ -190,3 +190,36 @@ def test_empty_list_filters_return_without_running_a_query(monkeypatch):
         execute.assert_not_awaited()
 
     asyncio.run(go())
+
+
+def test_create_edges_scopes_and_batches_unset_probes_and_removes(monkeypatch):
+    async def go():
+        store = HydraDBStore("bolt://127.0.0.1:1", auth=("neo4j", "unused"))
+
+        async def fake(query, params=None):
+            if "IS NOT NULL" in query:
+                return CypherResult(rows=[{"sid": "relation:0"}])
+            return CypherResult()
+
+        execute = AsyncMock(side_effect=fake)
+        monkeypatch.setattr(store, "_exec", execute)
+        rows = [
+            ("LINKS", "x:a", "x:b", {"id": f"relation:{i}", "ns": "edges", "event_time": None}) for i in range(1050)
+        ]
+        rows.append(("LINKS", "x:c", "x:d", {"ns": "edges", "event_time": None}))
+        try:
+            await store.create_edges("edges", "Entity", "Entity", rows)
+        finally:
+            await store.close()
+        calls = [(call.args[0], call.args[1] or {}) for call in execute.await_args_list]
+        probes = [(q, p) for q, p in calls if "IS NOT NULL" in q]
+        scoped = [(q, p) for q, p in probes if "r.sid IN $sids" in q]
+        assert [len(p["sids"]) for _, p in scoped] == [1000, 50]
+        assert all("NOT (NOT r.sid IN $sids)" in q and "ids" not in p for q, p in scoped)
+        unscoped = [(q, p) for q, p in probes if "r.sid IN $sids" not in q]
+        assert len(unscoped) == 1 and len(unscoped[0][1]["sources"]) == 1
+        assert "ns" not in unscoped[0][1] and "sids" not in unscoped[0][1]
+        removes = [(q, p) for q, p in calls if " REMOVE " in q]
+        assert [len(p["rows"]) for _, p in removes] == [1000, 50, 1]
+
+    asyncio.run(go())

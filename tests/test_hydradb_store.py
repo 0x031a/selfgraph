@@ -464,3 +464,99 @@ def test_empty_list_filters_succeed_against_hydradb():
         return empty, zero, kept, edge
 
     assert run(go()) == ([[], [], [], [], [], []], [0, 0], True, True)
+
+
+def test_create_edges_scopes_unset_probe_and_handles_over_1024_relations():
+    store, ns = make_store(), unique_ns("unset_batch")
+
+    async def go():
+        await store.initialize()
+        removes = []
+        real = store._exec
+
+        async def spy(query, params=None):
+            if " REMOVE " in query:
+                removes.append(len(params["rows"]))
+            return await real(query, params)
+
+        try:
+            store._exec = spy
+            await store.upsert_node(ns, "Source", "x:a", _props(ns, "x:a"))
+            await store.upsert_node(ns, "Source", "x:b", _props(ns, "x:b"))
+            await store.create_edge(
+                ns,
+                "LINK",
+                "Source",
+                "x:a",
+                "Source",
+                "x:b",
+                {
+                    "id": "r:dated",
+                    "ns": ns,
+                    "revision": 1,
+                    "is_current": True,
+                    "event_time": "2024-01-01T00:00:00+00:00",
+                },
+            )
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {"id": "r:plain", "ns": ns, "revision": 1, "is_current": True, "event_time": None},
+                    )
+                ],
+            )
+            scoped = list(removes)
+            removes.clear()
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {
+                            "id": f"r:{i}",
+                            "ns": ns,
+                            "revision": 1,
+                            "is_current": True,
+                            "event_time": "2024-01-01T00:00:00+00:00",
+                        },
+                    )
+                    for i in range(1050)
+                ],
+            )
+            removes.clear()
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {"id": f"r:{i}", "ns": ns, "revision": 1, "is_current": True, "event_time": None},
+                    )
+                    for i in range(1050)
+                ],
+            )
+            first = (await store.get_current_edge(ns, "r:0"))["props"].get("event_time")
+            last = (await store.get_current_edge(ns, "r:1049"))["props"].get("event_time")
+            dated = (await store.get_current_edge(ns, "r:dated"))["props"].get("event_time")
+            return scoped, list(removes), first, last, dated
+        finally:
+            await store.close()
+
+    scoped, removes, first, last, dated = run(go())
+    assert scoped == []
+    assert removes == [1000, 50]
+    assert first is None and last is None
+    assert dated == "2024-01-01T00:00:00+00:00"
