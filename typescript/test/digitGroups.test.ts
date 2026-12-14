@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 
 import { checkCitations } from "../src/index.js";
 import { answerability } from "../src/retrieval.js";
+import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
 const SEPARATE = [
   ["The deal closed on 2021-03-05 [1].", "The deal closed on 2021-05-03."],
@@ -27,6 +28,10 @@ it("1528 check_citations accepts the same digit groups and rejects the changed o
   const verdict = ([answer, record]: readonly [string, string]) => checkCitations(answer, [{ n: 1, text: record }]).ok;
   expect(MERGE.map(verdict)).toEqual(MERGE.map(() => true));
   expect(SEPARATE.map(verdict)).toEqual(SEPARATE.map(() => false));
+  const started = performance.now();
+  const record = `Codes ${Array(1600).fill("12").join("-")}`;
+  expect(checkCitations("Codes 12-12 [1].", [{ n: 1, text: record }]).ok).toBe(true);
+  expect(performance.now() - started).toBeLessThan(1000);
 });
 
 const event = (name: string) => ({
@@ -59,3 +64,17 @@ it("1528 check_answerable keeps a digit group in order", () => {
   );
   expect(statuses).toEqual(rows.map(([, , status]) => status));
 });
+
+function suite(spec: StoreSpec): void {
+  const open = freshGraphs(spec, "digit-groups");
+
+  it("1528 check_answerable keeps a digit group in order inside a passage", async () => {
+    const g = open();
+    await g.insert.facts({ entities: [{ type: "Company", name: "Acme" }], relations: [] });
+    await g.insert.text("Acme revenue was 1.2 million on 2021-05-03.", { source_id: "memo" });
+    const verdict = async (term: string) => (await g.checkAnswerable("when", { terms: ["Acme", term] })).verdict;
+    expect([await verdict("2021-03-05"), await verdict("2021-05-03")]).toEqual(["partial", "answerable"]);
+  });
+}
+
+await forEachStore("digit groups (#1528)", suite);

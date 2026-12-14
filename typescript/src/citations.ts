@@ -3,7 +3,7 @@ import { normalizeText, wordRuns } from "./ids.js";
 import { PY_WS_CLASS, pyStrip } from "./internal/py.js";
 import { DECIMAL_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import type { CitationReport, RetrievalResult, UnsupportedSentence } from "./models.js";
-import { CLITIC, digitGroups, FILLER, fold, IRREGULAR, STOPWORDS } from "./retrieval.js";
+import { CLITIC, digitGroups, FILLER, fold, groupSearch, IRREGULAR, STOPWORDS } from "./retrieval.js";
 import { stem } from "./terms.js";
 import { typeName } from "./validate.js";
 
@@ -129,19 +129,20 @@ export function checkCitations(answer: string, evidence: RetrievalResult | unkno
         ? [
             {
               entity: record[0],
-              words: new Set(
-                [...wordRuns(fold(record[1]).replace(CLITIC, "")), ...digitGroups(fold(record[1]), true)].map(stem),
-              ),
+              words: new Set(wordRuns(fold(record[1]).replace(CLITIC, "")).map(stem)),
+              text: fold(record[1]),
             },
           ]
         : [];
     });
     const keyed = terms(sentence).map((term) => ({ term, key: stem(fold(term)) }));
-    const hits = (words: Set<string>) => keyed.filter(({ key }) => words.has(key)).length;
-    const held = records.every((r) => r.entity)
-      ? records.reduce<Set<string>>((best, r) => (hits(r.words) > hits(best) ? r.words : best), new Set())
-      : new Set(records.flatMap((r) => [...r.words]));
-    const missing = keyed.filter(({ key }) => !held.has(key)).map(({ term }) => term);
+    const has = (r: (typeof records)[number], term: string, key: string) =>
+      digitGroups(term)[0] === term ? groupSearch(term).test(r.text) : r.words.has(key);
+    const hits = (r: (typeof records)[number]) => keyed.filter(({ term, key }) => has(r, term, key)).length;
+    const pool = records.every((r) => r.entity)
+      ? [records.reduce((best, r) => (hits(r) > hits(best) ? r : best))]
+      : records;
+    const missing = keyed.filter(({ term, key }) => !pool.some((r) => has(r, term, key))).map(({ term }) => term);
     if (missing.length) unsupported.push({ sentence, cited, missing });
   }
   return {

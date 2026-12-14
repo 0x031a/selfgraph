@@ -10,7 +10,7 @@ import unicodedata
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
-from functools import partial, wraps
+from functools import lru_cache, partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from . import _ops
@@ -157,7 +157,6 @@ _CLITIC = LazyPattern(
     rf"n(?<=[{WORD_CLASS}]n)['’ʼ]t(?![{WORD_CLASS}])|['’ʼ](?<=[{WORD_CLASS}]['’ʼ])(?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
 )
 _DIGIT_GROUP = LazyPattern(rf"[{DECIMAL_CLASS}]+(?:[-/:][{DECIMAL_CLASS}]+)+")
-_DIGIT_PART = LazyPattern(rf"[{DECIMAL_CLASS}]+|[-/:]")
 _ACCENT = re.compile("([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+")
 _CJK = (
     "\u1100-\u11ff\u3005\u3007\u3021-\u3029\u3038-\u303b\u3041-\u30ff\u3131-\u318e\u31f0-\u31ff"
@@ -3082,22 +3081,33 @@ def _date_words(question: str) -> set[str]:
     return {w for w, d in zip(words, dated, strict=True) if d}
 
 
-def _digit_groups(text: str, parts: bool = False) -> list[str]:
+def _digit_groups(text: str) -> list[str]:
     """Find the digit groups joined by -, / or : in folded text, such as a date, a time, or a phone number.
 
     @param text (str): the folded text.
-    @param parts (bool): also list every shorter stretch of a group, so 10:30 is found inside 10:30-11:30.
     @return (list[str]): the groups as written, in order.
     """
-    out: list[str] = []
-    for m in _DIGIT_GROUP.finditer(text):
-        if not parts:
-            out.append(m[0])
-            continue
-        pieces = _DIGIT_PART.findall(m[0])
-        count = len(pieces) // 2 + 1
-        out += ["".join(pieces[2 * i : 2 * j + 1]) for i in range(count - 1) for j in range(i + 1, count)]
-    return out
+    return [m[0] for m in _DIGIT_GROUP.finditer(text)]
+
+
+@lru_cache(maxsize=256)
+def _group_search(group: str) -> re.Pattern[str]:
+    """Build the search for a digit group that starts and ends on a piece boundary, so 10:30 is in 10:30-11:30.
+
+    @param group (str): the digit group.
+    @return (re.Pattern[str]): the compiled search.
+    """
+    return re.compile(f"(?<![{DECIMAL_CLASS}]){re.escape(group)}(?![{DECIMAL_CLASS}])")
+
+
+def _holds_groups(text: str, groups: Iterable[str]) -> bool:
+    """Tell whether folded text holds every digit group as written, on piece boundaries.
+
+    @param text (str): the folded text.
+    @param groups (Iterable[str]): the digit groups.
+    @return (bool): True when each one occurs.
+    """
+    return all(_group_search(g).search(text) for g in groups)
 
 
 def _covers(words: list[str], text: str, substring: bool = True, groups: Sequence[str] = ()) -> bool:
@@ -3112,8 +3122,7 @@ def _covers(words: list[str], text: str, substring: bool = True, groups: Sequenc
     """
     folded = _plain(text)
     stems = {stem(t) for t in _plain_runs(_fold(text))}
-    held = set(_digit_groups(folded, True))
-    return all(g in held for g in groups) and all(
+    return _holds_groups(folded, groups) and all(
         stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words
     )
 
@@ -3268,7 +3277,7 @@ def answerability(
                     for form in named
                     if words
                     and (
-                        _holds(need, said[form], form)
+                        _holds(need, said[form], form) and _holds_groups(_plain(form), groups)
                         if kind == "passage"
                         else _covers(words, form, True, groups) and (kind != "relation" or _says(form, phrases, heard))
                         if kind != "type" or form in type_names

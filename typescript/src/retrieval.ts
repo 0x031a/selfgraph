@@ -3732,29 +3732,43 @@ function dateWords(question: string): Set<string> {
 }
 
 const DIGIT_GROUP = new RegExp(`[${DECIMAL_CLASS}]+(?:[-/:][${DECIMAL_CLASS}]+)+`, "gu");
-const DIGIT_PART = new RegExp(`[${DECIMAL_CLASS}]+|[-/:]`, "gu");
+const GROUP_SEARCHES = new Map<string, RegExp>();
 
 /**
  * Find the digit groups joined by -, / or : in folded text, such as a date, a time, or a phone number.
  *
  * @param text (string): the folded text.
- * @param parts (boolean): also list every shorter stretch of a group, so 10:30 is found inside 10:30-11:30.
  * @return (string[]): the groups as written, in order.
  */
-export function digitGroups(text: string, parts = false): string[] {
-  const out: string[] = [];
-  for (const m of text.matchAll(DIGIT_GROUP)) {
-    if (!parts) {
-      out.push(m[0]);
-      continue;
-    }
-    const pieces = m[0].match(DIGIT_PART)!;
-    const count = Math.floor(pieces.length / 2) + 1;
-    for (let i = 0; i < count - 1; i++) {
-      for (let j = i + 1; j < count; j++) out.push(pieces.slice(2 * i, 2 * j + 1).join(""));
-    }
+export function digitGroups(text: string): string[] {
+  return [...text.matchAll(DIGIT_GROUP)].map((m) => m[0]);
+}
+
+/**
+ * Build the search for a digit group that starts and ends on a piece boundary, so 10:30 is in 10:30-11:30.
+ *
+ * @param group (string): the digit group.
+ * @return (RegExp): the compiled search.
+ */
+export function groupSearch(group: string): RegExp {
+  let found = GROUP_SEARCHES.get(group);
+  if (!found) {
+    found = new RegExp(`(?<![${DECIMAL_CLASS}])${group}(?![${DECIMAL_CLASS}])`, "u");
+    if (GROUP_SEARCHES.size >= 256) GROUP_SEARCHES.clear();
+    GROUP_SEARCHES.set(group, found);
   }
-  return out;
+  return found;
+}
+
+/**
+ * Tell whether folded text holds every digit group as written, on piece boundaries.
+ *
+ * @param text (string): the folded text.
+ * @param groups (string[]): the digit groups.
+ * @return (boolean): true when each one occurs.
+ */
+function holdsGroups(text: string, groups: string[]): boolean {
+  return groups.every((g) => groupSearch(g).test(text));
 }
 
 /**
@@ -3769,9 +3783,8 @@ export function digitGroups(text: string, parts = false): string[] {
 function covers(words: string[], text: string, substring = true, groups: string[] = []): boolean {
   const folded = plain(text);
   const stems = new Set(plainRuns(fold(text)).map(stem));
-  const held = new Set(digitGroups(folded, true));
   return (
-    groups.every((g) => held.has(g)) &&
+    holdsGroups(folded, groups) &&
     words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0))
   );
 }
@@ -3937,7 +3950,7 @@ export function answerability(
       const heard = [spoken, phrase(term)];
       const names = (kind: TermCoverage["status"], form: string): boolean =>
         kind === "passage"
-          ? holds(need, said.get(form)!, form)
+          ? holds(need, said.get(form)!, form) && holdsGroups(plain(form), groups)
           : kind !== "type" || typeNames.has(form)
             ? covers(words, form, true, groups) && (kind !== "relation" || says(form, phrases, heard))
             : covers(words, form, false, groups) && spells(form, stems, tokens);

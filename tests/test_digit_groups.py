@@ -1,5 +1,7 @@
+import time
+
 import pytest
-from helpers import utc
+from helpers import fresh_graph, run, utc
 
 from selfgraph import check_citations
 from selfgraph.models import Entity
@@ -30,6 +32,9 @@ def test_1528_check_citations_accepts_the_same_digit_groups():
     verdicts = [check_citations(answer, [{"n": 1, "text": record}]).ok for answer, record in MERGE]
     assert verdicts == [True] * len(MERGE)
     assert [check_citations(a, [{"n": 1, "text": r}]).ok for a, r in SEPARATE] == [False] * len(SEPARATE)
+    started = time.perf_counter()
+    long = check_citations("Codes 12-12 [1].", [{"n": 1, "text": "Codes " + "-".join(["12"] * 1600)}])
+    assert long.ok is True and time.perf_counter() - started < 1.0
 
 
 def _entity(eid, name):
@@ -49,3 +54,11 @@ def test_1528_check_answerable_keeps_a_digit_group_in_order():
         for name, term, _ in rows
     ]
     assert statuses == [status for _, _, status in rows]
+
+
+def test_1528_check_answerable_keeps_a_digit_group_in_order_inside_a_passage():
+    g = fresh_graph("dg")
+    run(g.insert.facts({"entities": [{"type": "Company", "name": "Acme"}], "relations": []}))
+    run(g.insert.text("Acme revenue was 1.2 million on 2021-05-03.", source_id="memo"))
+    verdicts = [run(g.check_answerable("when", terms=["Acme", term])).verdict for term in ("2021-03-05", "2021-05-03")]
+    assert verdicts == ["partial", "answerable"]
