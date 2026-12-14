@@ -4128,6 +4128,29 @@ async function preferenceDeleteCounts(graph: SelfGraph): Promise<Record<string, 
 }
 
 /**
+ * Create, revise, and delete a relation, then read the versions its tombstone keeps and what a diff lists.
+ *
+ * @param graph (SelfGraph): the graph whose store hosts the isolated case.
+ * @return (Promise<Record<string, unknown>>): the kept versions, and the diff's added, revised, and deleted relations.
+ */
+async function deletedRelationHistory(graph: SelfGraph): Promise<Record<string, unknown>> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_deleted_history` });
+  await g.entities.create("Ann", "Person");
+  await g.entities.create("Bo", "Person");
+  const rel = await g.relations.create("person:ann", "KNOWS", "person:bo", { properties: { how: "work" } });
+  await g.relations.update(rel.id, { set_properties: { since: "2019" }, remove_properties: ["how"] });
+  await g.relations.delete(rel.id);
+  const [tombstone] = await g.store.matchNodes(g.namespace, "Tombstone");
+  const d = await g.diff("1900-01-01", "2100-01-01");
+  return {
+    versions: JSON.parse(tombstone!.versions_json as string),
+    added: d.relations_added.map((r) => [r.id, r.revision, r.properties]),
+    revised: d.relations_revised.map((r) => [r.id, r.revision, r.properties]),
+    deleted: d.relations_deleted.map((t) => [t.id, t.from_entity, t.type, t.to_entity]),
+  };
+}
+
+/**
  * Replay one insert whose inputs repeat a relation id and a preference id, and read every version after each run.
  *
  * @param graph (SelfGraph): the graph whose store hosts the isolated case.
@@ -5262,6 +5285,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     relation: String(largeRelation?.properties.blob ?? "").length,
   };
   out.preference_delete_counts = await preferenceDeleteCounts(graph);
+  out.deleted_relation_history = await deletedRelationHistory(graph);
   out.repeated_id_replays = await repeatedIdReplays(graph);
   out.rows_folded = await rowsFolded(graph);
   out.placeholders = await placeholders(graph);
