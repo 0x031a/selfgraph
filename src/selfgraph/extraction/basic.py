@@ -121,11 +121,22 @@ def _clean(name: str) -> str:
     return " ".join(name.split()).rstrip(".,;:!?")
 
 
+def _owner(match: re.Match[str]) -> str:
+    """Return the capitalised run of a match without the possessive 's that ends it.
+
+    @param match (re.Match[str]): a _CAP match.
+    @return (str): the run, or the name that owns when the run ends in 's.
+    """
+    run = _clean(match.group(1))
+    return run.removesuffix("'s") or run
+
+
 def _regex_extract(text: str):
     entities, relations = [], []
     for sentence in _SENT.split(text):
         found = [m for line in sentence.splitlines() for m in _CAP.finditer(line)]
-        kept = (_clean(m.group(0)) for m in found if lower(_clean(m.group(1))) not in _STOPNAMES)
+        runs = ((_owner(m), m.group(0)[m.end(1) - m.start() :]) for m in found)
+        kept = (_clean(run + numbers) for run, numbers in runs if lower(run) not in _STOPNAMES)
         names = list(dict.fromkeys(n for n in kept if n))
         entities.extend(EntityInput(type=_FALLBACK_TYPE, name=name) for name in names)
         relations.extend(

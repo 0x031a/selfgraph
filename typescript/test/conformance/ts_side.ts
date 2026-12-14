@@ -4413,6 +4413,11 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
       source_id: "near-miss",
     }),
   );
+  out.possessive_text = toJsonable(
+    await graph.insert.text("Ada Wong's board removed Ada Wong. Initrode's 2023 plan failed.", {
+      source_id: "possessive",
+    }),
+  );
   const worksAt = ids.relationId("person:jane-doe", "WORKS_AT", "company:acme");
   out.rel_update = toJsonable(
     await graph.relations.update(worksAt, {

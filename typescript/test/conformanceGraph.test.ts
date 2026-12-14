@@ -39,6 +39,10 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
           ]);
           expect(nearMiss.warnings.map((w) => w.code)).toEqual(["basic_extraction", "caseless_script"]);
         }
+        for (const ops of [pyOps, tsOps]) {
+          const possessive = (ops as { possessive_text: { entities: { id: string }[] } }).possessive_text;
+          expect(possessive.entities.map((entity) => entity.id)).toEqual(["thing:ada-wong", "thing:initrode-2023"]);
+        }
 
         const pyReadsPy = py("dump", store, nsPy);
         const tsReadsPy = await ts(store, nsPy, (g) => dump(g, nsPy));

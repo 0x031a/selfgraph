@@ -3683,6 +3683,11 @@ async def write(graph):
             "Apollo 13 met Apollo 17. Stroustrup made C++20, C++ and C#. 马云 founded Alibaba.", source_id="near-miss"
         )
     )
+    out["possessive_text"] = to_jsonable(
+        await graph.insert.text(
+            "Ada Wong's board removed Ada Wong. Initrode's 2023 plan failed.", source_id="possessive"
+        )
+    )
     works_at = ids.relation_id("person:jane-doe", "WORKS_AT", "company:acme")
     out["rel_update"] = to_jsonable(
         await graph.relations.update(

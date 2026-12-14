@@ -50,6 +50,17 @@ function clean(name: string): string {
 }
 
 /**
+ * Return the capitalised run of a match without the possessive 's that ends it.
+ *
+ * @param match (RegExpMatchArray): a CAP match.
+ * @return (string): the run, or the name that owns when the run ends in 's.
+ */
+function owner(match: RegExpMatchArray): string {
+  const run = clean(match[1]!);
+  return (run.endsWith("'s") && run.slice(0, -2)) || run;
+}
+
+/**
  * Heuristic, LLM-free extraction: capitalised runs, with the numbers after them, become entities and neighbours in a sentence are related.
  *
  * @param text (string): the text to extract from.
@@ -60,7 +71,8 @@ function regexExtract(text: string): { entities: RawEntity[]; relations: RawRela
   const relations: RawRelation[] = [];
   for (const sentence of text.split(SENT)) {
     const found = pySplitLines(sentence).flatMap((line) => Array.from(line.matchAll(CAP)));
-    const kept = found.filter((m) => !STOPNAMES.has(lower(clean(m[1]!)))).map((m) => clean(m[0]));
+    const runs = found.map((m) => [owner(m), m[0].slice(m[1]!.length)] as const);
+    const kept = runs.filter(([run]) => !STOPNAMES.has(lower(run))).map(([run, numbers]) => clean(run + numbers));
     const names = [...new Set(kept.filter((n) => n))];
     entities.push(...names.map((name) => ({ type: FALLBACK_TYPE, name })));
     for (let i = 0; i + 1 < names.length; i++) {
