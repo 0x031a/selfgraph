@@ -108,9 +108,10 @@ const MASKED: Record<string, string> = {
   message: "<message>",
 };
 
-/** Mask what legitimately differs between two runs: wall-clock timestamps, the namespace, and timestamp-hashed source version ids. */
+/** Mask what legitimately differs between two runs: wall-clock timestamps, the namespace, timestamp-hashed source version ids, and the random record marker a failed git log names. */
 export function mask(value: unknown): unknown {
-  if (typeof value === "string") return value.replace(/sv:[0-9a-f]{24}/g, "sv:<sv>");
+  if (typeof value === "string")
+    return value.replace(/sv:[0-9a-f]{24}/g, "sv:<sv>").replace(/[0-9a-f]{32}(?=%x00)/g, "<marker>");
   if (Array.isArray(value)) return value.map(mask);
   if (value && typeof value === "object") {
     return Object.fromEntries(
