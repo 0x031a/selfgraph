@@ -604,22 +604,25 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
         rows.map(([, , toId]) => toId),
       );
       const versionKey = (sid: unknown, rev: unknown, fromId: string, toId: string): string =>
-        JSON.stringify([sid, rev, fromId, toId]);
+        JSON.stringify([sid, typeof rev === "string" && /^-?\d+$/.test(rev) ? Number(rev) : rev, fromId, toId]);
       const held = new Set<string>();
-      const sids = [
-        ...new Set(
-          rows.flatMap(([, fromId, toId, props]) =>
-            props.id != null && props.revision != null && fromOk.has(fromId) && toOk.has(toId)
-              ? [props.id as string]
-              : [],
-          ),
-        ),
+      const pairs = [
+        ...new Map(
+          rows
+            .flatMap(([, fromId, toId, props]) =>
+              props.id != null && props.revision != null && fromOk.has(fromId) && toOk.has(toId)
+                ? [[props.id, props.revision, fromId, toId] as const]
+                : [],
+            )
+            .map((pair) => [versionKey(pair[0], pair[1], pair[2], pair[3]), pair]),
+        ).values(),
       ];
-      for (let i = 0; i < sids.length; i += BATCH) {
-        const batch = sids.slice(i, i + BATCH);
+      for (let i = 0; i < pairs.length; i += 200) {
+        const batch = pairs.slice(i, i + 200);
+        const values = batch.map(() => "(?, ?, ?, ?)").join(", ");
         for (const row of this.rows(
-          `SELECT sid, revision, from_id, to_id FROM edges WHERE ns = ? AND sid IN (${marks(batch)})`,
-          [ns, ...batch],
+          `SELECT sid, revision, from_id, to_id FROM edges WHERE ns = ? AND (sid, revision, from_id, to_id) IN (VALUES ${values})`,
+          [ns, ...batch.flat()],
         ))
           held.add(versionKey(row.sid, row.revision, row.from_id as string, row.to_id as string));
       }

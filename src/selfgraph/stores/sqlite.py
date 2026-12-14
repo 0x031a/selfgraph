@@ -609,8 +609,15 @@ class SQLiteStore(AutoCommitStore):
         with self._atomic():
             from_ok = self._existing_nodes(ns, from_label, [from_id for _, from_id, _, _ in rows])
             to_ok = self._existing_nodes(ns, to_label, [to_id for _, _, to_id, _ in rows])
+
+            def version_key(sid: Any, rev: Any, from_id: str, to_id: str) -> tuple[Any, Any, str, str]:
+                """Key one edge version as the edges table stores it, so a text revision matches its integer row."""
+                if isinstance(rev, str) and rev.lstrip("-").isdigit():
+                    rev = int(rev)
+                return (sid, rev, from_id, to_id)
+
             versioned = {
-                (props.get("id"), props.get("revision"), from_id, to_id)
+                version_key(props.get("id"), props.get("revision"), from_id, to_id)
                 for _, from_id, to_id, props in rows
                 if props.get("id") is not None
                 and props.get("revision") is not None
@@ -618,18 +625,18 @@ class SQLiteStore(AutoCommitStore):
                 and to_id in to_ok
             }
             held: set[tuple[Any, Any, str, str]] = set()
-            if versioned:
-                sids = list(dict.fromkeys(s for s, _, _, _ in versioned))
-                for i in range(0, len(sids), _BATCH):
-                    batch = sids[i : i + _BATCH]
-                    held.update(
-                        (r["sid"], r["revision"], r["from_id"], r["to_id"])
-                        for r in self._fetch(
-                            "SELECT sid, revision, from_id, to_id FROM edges "
-                            f"WHERE ns = ? AND sid IN ({_marks(batch)})",
-                            [ns, *batch],
-                        )
+            pairs = list(versioned)
+            for i in range(0, len(pairs), 200):
+                batch = pairs[i : i + 200]
+                marks = ", ".join("(?, ?, ?, ?)" for _ in batch)
+                held.update(
+                    (r["sid"], r["revision"], r["from_id"], r["to_id"])
+                    for r in self._fetch(
+                        "SELECT sid, revision, from_id, to_id FROM edges "
+                        f"WHERE ns = ? AND (sid, revision, from_id, to_id) IN (VALUES {marks})",
+                        [ns, *(value for pair in batch for value in pair)],
                     )
+                )
             updates: list[tuple] = []
             inserts: list[tuple] = []
             seen: set[tuple[Any, Any, str, str]] = set()
@@ -638,7 +645,7 @@ class SQLiteStore(AutoCommitStore):
                     continue
                 sid, rev = props.get("id"), props.get("revision")
                 isc, doc = _flag(props.get("is_current")), _jv(props)
-                key = (sid, rev, from_id, to_id)
+                key = version_key(sid, rev, from_id, to_id)
                 if sid is not None and rev is not None and (key in held or key in seen):
                     updates.append((type, isc, doc, ns, sid, rev, from_id, to_id))
                 else:
