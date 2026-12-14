@@ -1488,7 +1488,11 @@ def hook_block(
     flags = [
         part
         for key, value in settings.items()
-        for part in (f"--{key.replace('_', '-')}", *(() if key in _SWITCHES else (value,)))
+        for part in (
+            (f"--{'no-' if value == '0' else ''}{key.replace('_', '-')}",)
+            if key in _SWITCHES
+            else (f"--{key.replace('_', '-')}", value)
+        )
     ]
     roots = list(directories or ["."])
     steps = [["code", "index", *roots], *([["code", "commits", *roots]] if commits else [])]

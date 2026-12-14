@@ -1278,8 +1278,9 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
         (
             "--start-local",
             {
-                "action": "store_true",
-                "help": "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL)",
+                "action": argparse.BooleanOptionalAction,
+                "help": "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL, "
+                "else on)",
             },
         ),
         (
@@ -2648,7 +2649,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 run_stdio(settings, **schedule)
             return 0
-        given = {key: "1" if v is True else v for key, v in flags.items() if v is not None and key not in ignored}
+        given = {
+            key: {True: "1", False: "0"}.get(v, v) for key, v in flags.items() if v is not None and key not in ignored
+        }
         if args.command in ("llm", "install"):
             with _diagnostics(args):
                 return _enable_llm(args, given) if args.command == "llm" else _install(args, given, settings)

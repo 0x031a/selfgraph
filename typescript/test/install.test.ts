@@ -938,6 +938,7 @@ describe("selfgraph install", () => {
     for (const [args, want] of [
       [["--store", "hydradb"], { SELFGRAPH_STORE: "hydradb", ...startLocal }],
       [["--store", "sqlite"], { SELFGRAPH_STORE: "sqlite" }],
+      [["--store", "hydradb", "--no-start-local"], { SELFGRAPH_STORE: "hydradb", SELFGRAPH_START_LOCAL: "0" }],
     ] as const) {
       const again = install(where, ["claude", ...args], empty);
       expect([again.code, again.err.filter(Boolean)]).toEqual([0, []]);

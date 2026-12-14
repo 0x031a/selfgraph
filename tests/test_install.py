@@ -202,6 +202,7 @@ def test_install_without_docker_or_graph_node_writes_the_sqlite_store_and_says_w
     for argv, env in (
         (("--store", "hydradb"), {"SELFGRAPH_STORE": "hydradb", "SELFGRAPH_START_LOCAL": "1"}),
         (("--store", "sqlite"), {"SELFGRAPH_STORE": "sqlite"}),
+        (("--store", "hydradb", "--no-start-local"), {"SELFGRAPH_STORE": "hydradb", "SELFGRAPH_START_LOCAL": "0"}),
     ):
         code, _, err = install(capsys, "claude", *argv)
         assert code == 0 and err == []

@@ -263,9 +263,9 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "store_not_started": (
         "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the "
-        "message names, if any, then run the start command in the message, or set `start_local` (`--start-local`, "
-        "`SELFGRAPH_START_LOCAL=1`) so SelfGraph starts the node with HydraDB's `graph-node` or Docker from PATH, "
-        "then reconnect. Do not switch the store to `sqlite` unless the user asks."
+        "message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node "
+        "(`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start "
+        "command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks."
     ),
     "store_auth_failed": (
         "The backend credentials are missing or were rejected. Supply valid credentials with `auth`, "

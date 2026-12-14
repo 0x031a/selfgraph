@@ -57,7 +57,9 @@ it("opens this project's local HydraDB node when no store is set", async () => {
   const folder = defaultStorePath("hydradb");
   expect([storeKind(DEFAULT_SETTINGS), folder.endsWith(".hydradb")]).toEqual(["hydradb", true]);
   const store = buildStore(checkSettings({ ...DEFAULT_SETTINGS, store: "hydradb" })) as LocalHydraDBStore;
-  expect([store instanceof LocalHydraDBStore, store.folder, store.start]).toEqual([true, folder, false]);
+  expect([store instanceof LocalHydraDBStore, store.folder, store.start]).toEqual([true, folder, true]);
+  const off = buildStore(checkSettings({ ...DEFAULT_SETTINGS, store: "hydradb", start_local: "0" }));
+  expect((off as LocalHydraDBStore).start).toBe(false);
   expect(store.port).toBe(nodePort(folder));
   expect(store.port >= 21000 && store.port < 30000).toBe(true);
   const ports = ["app", "ünï"].map((name) => nodePort(`/home/u/.selfgraph/projects/${name}-0123456789ab.hydradb`));
@@ -90,19 +92,19 @@ function startCommand(folder: string, port: number): string {
 it("reports a missing local node in readiness with the command that starts it", async () => {
   const folder = defaultStorePath("hydradb");
   const port = nodePort(folder);
-  const graph = buildGraph({ ...DEFAULT_SETTINGS, store: "hydradb" });
+  const graph = buildGraph({ ...DEFAULT_SETTINGS, store: "hydradb", start_local: "0" });
   const report = await graph.readiness();
   expect([report.ready, report.reachable, report.store]).toEqual([false, false, "LocalHydraDBStore"]);
   expect(report.error).toBe(
-    `no HydraDB node is running for this project at bolt://127.0.0.1:${port}; start it with: ` +
-      `${startCommand(folder, port)}, or pass the start_local option (or SELFGRAPH_START_LOCAL) to let SelfGraph ` +
-      "start it with graph-node or docker",
+    `no HydraDB node is running for this project at bolt://127.0.0.1:${port} and start_local is off; start it ` +
+      `with: ${startCommand(folder, port)}, or turn on the start_local option (or SELFGRAPH_START_LOCAL) to let ` +
+      "SelfGraph start it with graph-node or docker",
   );
   const raised = await graph.initialize().catch((exc: unknown) => exc);
   expect(raised).toBeInstanceOf(StoreError);
   expect([(raised as StoreError).code, (raised as StoreError).field]).toEqual(["store_not_started", "store"]);
   await graph.close();
-  const starting = buildGraph({ ...DEFAULT_SETTINGS, store: "hydradb", start_local: "1" });
+  const starting = buildGraph({ ...DEFAULT_SETTINGS, store: "hydradb" });
   expect((await starting.readiness()).error).toBe(
     `no HydraDB node is running for this project at bolt://127.0.0.1:${port}, and neither graph-node nor docker ` +
       "is on PATH to start one; install Docker (https://docs.docker.com/get-docker/) and retry, or use a SQLite file " +
@@ -225,6 +227,7 @@ it.skipIf(process.platform === "win32")(
           `bolt://127.0.0.1:${port} did not start; check that Docker runs and can reach ghcr.io, then retry`,
       ]);
       expect(note.mock.calls.filter(([text]) => String(text).startsWith("selfgraph:"))).toEqual([
+        [`selfgraph: starting this project's HydraDB node with docker at bolt://127.0.0.1:${port}\n`],
         ["selfgraph: pulling HydraDB image (~180 MB), first run only\n"],
       ]);
       expect(readFileSync(calls, "utf8").split("\n").filter(Boolean)).toEqual(["image", "pull"]);

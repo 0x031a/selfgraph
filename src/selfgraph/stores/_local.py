@@ -169,6 +169,12 @@ def _launch(folder: str, port: int, log: str) -> bool:
     node, docker = shutil.which("graph-node"), shutil.which("docker")
     if node is None and docker is None:
         return False
+    # stdout carries the MCP stdio protocol, so notes go to stderr only.
+    print(
+        f"selfgraph: starting this project's HydraDB node with {'graph-node' if node else 'docker'} at bolt://{address}",
+        file=sys.stderr,
+        flush=True,
+    )
     with open(log, "ab") as out:
         if node is not None:
             subprocess.Popen(
@@ -180,7 +186,6 @@ def _launch(folder: str, port: int, log: str) -> bool:
                 start_new_session=True,
             )
         elif docker is not None:
-            # stdout carries the MCP stdio protocol, so progress goes to stderr only.
             if _docker([docker, "image", "inspect", IMAGE], subprocess.DEVNULL, _DOCKER_SECONDS, address, False):
                 print("selfgraph: pulling HydraDB image (~180 MB), first run only", file=sys.stderr, flush=True)
                 _docker([docker, "pull", IMAGE], out, _PULL_SECONDS, address)
@@ -193,7 +198,8 @@ def ensure_node(folder: str, port: int, start: bool = False) -> None:
 
     @param folder (str): the project's HydraDB folder.
     @param port (int): the node's Bolt port.
-    @param start (bool): start a missing node with graph-node or Docker, as the start_local setting asks.
+    @param start (bool): start a missing node with graph-node or Docker, as the start_local setting (on by default)
+        asks.
     @return (None): nothing; raises StoreError with code store_not_started when no node can be found or started.
     """
     if _listening(port):
@@ -203,8 +209,8 @@ def ensure_node(folder: str, port: int, start: bool = False) -> None:
     command = start_line(folder, port)
     if not start:
         raise StoreError(
-            f"no HydraDB node is running for this project at {uri}; start it with: {command}, or pass "
-            f"{setting_hint('start_local')} to let SelfGraph start it with graph-node or docker",
+            f"no HydraDB node is running for this project at {uri} and start_local is off; start it with: {command}, "
+            f"or turn on {setting_hint('start_local')} to let SelfGraph start it with graph-node or docker",
             code="store_not_started",
             field="store",
         )

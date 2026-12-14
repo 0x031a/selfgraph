@@ -242,12 +242,15 @@ async function launch(folder: string, port: number, log: string): Promise<boolea
   const node = which("graph-node");
   const docker = which("docker");
   if (node === null && docker === null) return false;
+  // stdout carries the MCP stdio protocol, so notes go to stderr only.
+  process.stderr.write(
+    `selfgraph: starting this project's HydraDB node with ${node !== null ? "graph-node" : "docker"} at bolt://${address}\n`,
+  );
   const out = openSync(log, "a");
   try {
     if (node !== null) {
       spawn(node, [], { env: { ...process.env, ...env }, stdio: ["ignore", out, out], detached: true }).unref();
     } else {
-      // stdout carries the MCP stdio protocol, so progress goes to stderr only.
       if (await runDocker([docker!, "image", "inspect", IMAGE], "ignore", DOCKER_LIMITS.other, address, false)) {
         process.stderr.write("selfgraph: pulling HydraDB image (~180 MB), first run only\n");
         await runDocker([docker!, "pull", IMAGE], out, DOCKER_LIMITS.pull, address);
@@ -276,8 +279,8 @@ export async function ensureNode(folder: string, port: number, start = false): P
   const command = startLine(folder, port);
   if (!start) {
     throw new StoreError(
-      `no HydraDB node is running for this project at ${uri}; start it with: ${command}, or pass ` +
-        `${settingHint("start_local")} to let SelfGraph start it with graph-node or docker`,
+      `no HydraDB node is running for this project at ${uri} and start_local is off; start it with: ${command}, ` +
+        `or turn on ${settingHint("start_local")} to let SelfGraph start it with graph-node or docker`,
       { code: "store_not_started", field: "store" },
     );
   }

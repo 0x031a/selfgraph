@@ -1327,7 +1327,9 @@ export function hookBlock(
   commits = false,
 ): string {
   const flags = Object.entries(settings).flatMap(([key, value]) =>
-    SWITCHES.has(key) ? [`--${key.replaceAll("_", "-")}`] : [`--${key.replaceAll("_", "-")}`, value],
+    SWITCHES.has(key)
+      ? [`--${value === "0" ? "no-" : ""}${key.replaceAll("_", "-")}`]
+      : [`--${key.replaceAll("_", "-")}`, value],
   );
   const roots = directories.length ? directories : ["."];
   const steps = [["code", "index", ...roots], ...(commits ? [["code", "commits", ...roots]] : [])];
