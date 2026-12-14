@@ -752,6 +752,32 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
     expect(await resolved(g)).toEqual(["CALLS function:m.ts:use function:m.ts:helper scope"]);
   });
 
+  it("follows a re-exported default from a default import", async () => {
+    const defaults = tempDir("sg-code-default-");
+    const files = {
+      "Button.ts": "export default function Button() {}\nexport class Panel {}\n",
+      "index.ts": 'export { default } from "./Button";\n',
+      "star.ts": 'export * from "./Button";\n',
+      "named.ts": 'export { Panel as default } from "./Button";\n',
+      "local.ts": "function make() {}\nexport { make as default };\n",
+      "use.ts":
+        'import Button from "./index";\nimport Panel from "./named";\nimport make from "./local";\n' +
+        'import Missing from "./star";\n' +
+        "export function use() {\n  Button();\n  make();\n  Missing();\n  return new Panel();\n}\n",
+      "enc.py": "def default(value):\n    return value\n",
+      "use.py": "from enc import default\n\n\ndef dump():\n    return default(1)\n",
+    };
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(defaults, name), text);
+    const g = open();
+    await g.code.index(defaults);
+    expect((await resolved(g)).filter((edge) => edge.startsWith("C")).sort()).toEqual([
+      "CALLS function:use.py:dump function:enc.py:default import",
+      "CALLS function:use.ts:use function:button.ts:button import",
+      "CALLS function:use.ts:use function:local.ts:make import",
+      "CONSTRUCTS function:use.ts:use class:button.ts:panel import",
+    ]);
+  });
+
   it("follows class bases for super calls and never the interfaces a class implements", async () => {
     writeFileSync(join(heritage, "store.ts"), HERITAGE);
     const g = open();
