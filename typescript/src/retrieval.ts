@@ -3770,7 +3770,10 @@ function covers(words: string[], text: string, substring = true, groups: string[
   const folded = plain(text);
   const stems = new Set(plainRuns(fold(text)).map(stem));
   const held = new Set(digitGroups(folded, true));
-  return groups.every((g) => held.has(g)) && words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0));
+  return (
+    groups.every((g) => held.has(g)) &&
+    words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0))
+  );
 }
 
 /** Split text into its accent-free words in order, each without a plain plural ending, stopwords kept. */
