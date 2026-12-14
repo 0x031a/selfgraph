@@ -264,12 +264,42 @@ def test_an_unset_or_empty_key_reference_names_the_variable(capsys, monkeypatch,
         assert "field: llm_api_key_env" in err
 
 
-def test_llm_extra_targets_the_running_interpreter(monkeypatch):
+def test_llm_extra_targets_the_running_interpreter(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setattr(_install.shutil, "which", lambda _: "uv")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    uv = str(tmp_path / "uv")
+    monkeypatch.setattr(_install.shutil, "which", lambda name: name if name == uv else None)
     monkeypatch.setattr(_install.subprocess, "run", lambda args, **kwargs: calls.append(args))
     _install.install_llm()
-    assert calls == [["uv", "pip", "install", "--python", sys.executable, "selfgraph[llm]"]]
+    assert calls == [[uv, "--no-config", "pip", "install", "--python", sys.executable, "selfgraph[llm]"]]
+
+
+def test_llm_install_skips_relative_path_entries(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "relative", str(tmp_path)]))
+    checked = []
+    monkeypatch.setattr(_install.shutil, "which", lambda name: checked.append(name) or None)
+    command = _install._pip_command(isolated=True)
+    assert checked == [str(tmp_path / "uv")]
+    assert command[0] == sys.executable
+
+
+def test_llm_install_uses_absolute_path_not_working_directory(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    trusted = tmp_path / "trusted"
+    project.mkdir()
+    trusted.mkdir()
+    name = "uv.exe" if os.name == "nt" else "uv"
+    for folder in (project, trusted):
+        executable = folder / name
+        executable.write_text("")
+        executable.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(trusted)]))
+    if os.name == "nt":
+        monkeypatch.setenv("PATHEXT", ".EXE;.BAT;.CMD")
+    command = _install._pip_command(isolated=True)
+    assert Path(command[0]) == trusted / name
+    assert "--no-config" in command
 
 
 def test_llm_install_runs_outside_the_working_directory(monkeypatch, tmp_path):

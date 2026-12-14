@@ -132,14 +132,25 @@ _STORE_PACKAGES = {
 }
 
 
-def _pip_command() -> list[str]:
+def _pip_command(*, isolated: bool = False) -> list[str]:
     """The command that installs packages into this interpreter, through uv when it is on the path.
 
     @return (list[str]): the command, before the package specs.
     """
-    uv = shutil.which("uv")
+    uv = (
+        next(
+            (
+                found
+                for part in os.environ.get("PATH", "").split(os.pathsep)
+                if os.path.isabs(part) and (found := shutil.which(os.path.join(part, "uv")))
+            ),
+            None,
+        )
+        if isolated
+        else shutil.which("uv")
+    )
     if uv:
-        return [uv, "pip", "install", "--python", sys.executable]
+        return [uv, *(["--no-config"] if isolated else []), "pip", "install", "--python", sys.executable]
     safe = ["-P"] if sys.version_info >= (3, 11) else []
     return [sys.executable, *safe, "-m", "pip", "install"]
 
@@ -1712,7 +1723,7 @@ def install_llm() -> None:
     """
     try:
         with tempfile.TemporaryDirectory() as neutral:
-            subprocess.run([*_pip_command(), "selfgraph[llm]"], check=True, cwd=neutral)
+            subprocess.run([*_pip_command(isolated=True), "selfgraph[llm]"], check=True, cwd=neutral)
     except (OSError, subprocess.CalledProcessError):
         raise ValidationError(
             "could not install the LLM extra; check the package installer and retry", code="missing_package"
