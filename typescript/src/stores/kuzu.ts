@@ -1251,7 +1251,8 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
    */
   async catalog(ns: string): Promise<[string[], string[]]> {
     const entities = await this._run(
-      "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label RETURN DISTINCT json_extract(n.doc, 'type') AS t",
+      "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label AND starts_with(n.doc, '{') " +
+        "RETURN DISTINCT CAST(json_extract(n.doc, 'type') AS STRING) AS t",
       { ns, label: L_ENTITY },
     );
     const relations = await this._run(
@@ -1262,7 +1263,8 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     const types = entities.rows.flatMap((row) => {
       const value = row.t;
       if (typeof value !== "string") return [];
-      return [value.startsWith('"') ? value.slice(1, -1) : value];
+      const unquoted = value.startsWith('"') ? value.slice(1, -1) : value;
+      return unquoted ? [unquoted] : [];
     });
     return [types, relations.rows.flatMap((row) => (typeof row.t === "string" ? [row.t] : []))];
   }

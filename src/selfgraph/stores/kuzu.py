@@ -1215,7 +1215,8 @@ class KuzuStore(AutoCommitStore):
         @return (tuple[list[str], list[str]]): the entity types, and the current relation types between entities.
         """
         entities = await self._run(
-            "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label RETURN DISTINCT json_extract(n.doc, 'type') AS t",
+            "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label AND starts_with(n.doc, '{') "
+            "RETURN DISTINCT json_extract(n.doc, 'type') AS t",
             {"ns": ns, "label": L_ENTITY},
         )
         relations = await self._run(

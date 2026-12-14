@@ -26,8 +26,6 @@ def test_malformed_stored_document_is_coded(doc, edge):
     if doc == "missing_fields":
         doc = json.dumps({"id": id, "ns": g.namespace})
     run(g.run_cypher(query, {"ns": g.namespace, "id": id, "doc": doc}))
-    if getattr(g.store, "catalog", None) is None:
-        reads.append(lambda: checked_cypher(g, "MATCH (n:N) WHERE false RETURN n", None))
     for read in reads:
         with pytest.raises(StoreError) as raised:
             run(read())
@@ -35,6 +33,7 @@ def test_malformed_stored_document_is_coded(doc, edge):
         assert raised.value.field == "doc"
         assert id in str(raised.value)
         assert g.namespace in str(raised.value)
+    assert run(checked_cypher(g, "MATCH (n:N) WHERE false RETURN n", None)).warnings == []
 
 
 @pytest.mark.skipif(not (KUZU or HYDRADB), reason="regression backends")

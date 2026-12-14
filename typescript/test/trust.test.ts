@@ -940,9 +940,9 @@ function suite(spec: StoreSpec): void {
     }
   });
 
-  it("does not read every entity to build cypher notes", async () => {
+  it("does not read every entity to build cypher notes", async ({ skip }) => {
     const g = await employment();
-    if (!("catalog" in g.store)) return;
+    if (!("catalog" in g.store)) skip();
     await g.insert.facts({
       entities: Array.from({ length: 200 }, (_, i) => ({ type: "Person", name: `filler${i}` })),
       relations: [worksAt("person:ann", "company:acme")],
