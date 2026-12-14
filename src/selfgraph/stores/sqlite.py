@@ -135,7 +135,8 @@ def _where_equals(alias: str, equals: dict | None, where: list[str], params: lis
 
 
 def _nodes_from(indexed: frozenset[str], equals: dict | None, any_of: dict | None) -> str:
-    """The FROM clause of a node read, pinned to the property index of the first indexed key it filters on.
+    """The FROM clause of a node read, pinned to the property index of the first indexed key it filters on,
+    else to the label index unless it filters on ids.
 
     @param indexed (frozenset[str]): the keys whose property index exists in the file.
     @param equals (dict | None): property name to required value.
@@ -145,7 +146,11 @@ def _nodes_from(indexed: frozenset[str], equals: dict | None, any_of: dict | Non
     filtered = {k for k, v in (equals or {}).items() if v is not None and not isinstance(v, dict | list)}
     filtered.update(k for k, v in (any_of or {}).items() if v)
     key = next((k for k in _INDEXED if k in filtered and k in indexed), None)
-    return "nodes n" if key is None else f"nodes n INDEXED BY nodes_{key}"
+    if key is not None:
+        return f"nodes n INDEXED BY nodes_{key}"
+    if "id" in filtered:
+        return "nodes n"
+    return "nodes n INDEXED BY nodes_label"
 
 
 def _while_locked(call: Callable[[], Any]) -> Any:
