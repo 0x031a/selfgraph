@@ -1990,6 +1990,50 @@ function suite(spec: StoreSpec): void {
     expect((await g.relations.get(ACME))!.is_current).toBe(true);
   });
 
+  it("an insert that restates a corrected start keeps the correction", async () => {
+    const g = await graph("supersede");
+    await insert(g, [annAt("acme", 2020)]);
+    const state = async (start: string, source_id = "crm", properties = {}) => {
+      const ends = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:globex" };
+      return (await g.insert.facts({ relations: [{ ...ends, properties, event_time: start }] }, { source_id }))
+        .relations[0]!;
+    };
+    await state("2022-01-01");
+    await g.relations.correct(GLOBEX, { event_time: "2025-01-01" });
+    const again = await state("2022-01-01");
+    expect([again.revision, again.event_time, again.outcome]).toEqual([1, at(2025), "unchanged"]);
+    expect((await state("2022-01-01", "hr")).source_count).toBe(2);
+    const changed = await state("2022-01-01", "crm", { role: "cto" });
+    expect([changed.revision, changed.event_time, changed.properties]).toEqual([2, at(2025), { role: "cto" }]);
+    expect((await state("2022-01-01")).revision).toBe(2);
+    const years = [];
+    for (const year of [2021, 2023, 2026]) years.push(await employers(g, `${year}-06-01`));
+    expect(years).toEqual([["company:acme"], ["company:acme"], ["company:globex"]]);
+    expect((await state("2023-01-01")).event_time).toEqual(at(2023));
+    expect(await employers(g, "2023-06-01")).toEqual(["company:globex"]);
+    await g.relations.correct(GLOBEX, { event_time: "2024-01-01" });
+    expect((await state("2023-01-01")).event_time).toEqual(at(2024));
+    expect((await state("2022-01-01")).event_time).toEqual(at(2024));
+    await g.relations.update(GLOBEX, { event_time: "2022-01-01" });
+    await g.relations.update(GLOBEX, { event_time: "2026-01-01" });
+    expect((await state("2022-01-01")).event_time).toEqual(at(2022));
+  });
+
+  it("an insert keeps a start corrected on a version after the first", async () => {
+    const g = await graph("supersede");
+    const row = {
+      from_entity: "person:ann",
+      type: "WORKS_AT",
+      to_entity: "company:globex",
+      event_time: "2022-01-01",
+    };
+    await g.insert.facts({ relations: [row] });
+    await g.insert.facts({ relations: [{ ...row, properties: { role: "cto" } }] });
+    await g.relations.correct(GLOBEX, { event_time: "2025-01-01" });
+    const again = (await g.insert.facts({ relations: [row] })).relations[0]!;
+    expect([again.revision, again.event_time, again.outcome]).toEqual([2, at(2025), "unchanged"]);
+  });
+
   it("correct targets a revision and rejects bad input", async () => {
     const g = await graph("supersede");
     await insert(g, [annAt("acme", 2020)]);

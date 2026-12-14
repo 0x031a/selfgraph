@@ -3881,6 +3881,41 @@ def _fold_relations(
     return list(folded.values())
 
 
+def _corrected_away(named: datetime, versions: Iterable[Relation | Preference]) -> bool:
+    """Report whether the newest version that ever had a start had it corrected away.
+
+    @param named (datetime): the start an insert gives.
+    @param versions (Iterable[Relation | Preference]): every version of the relation or preference.
+    @return (bool): True when the insert restates a start known to be wrong.
+    """
+    start = to_iso(named)
+    for version in sorted(versions, key=lambda v: v.revision, reverse=True):
+        if to_iso(version.event_time) == start:
+            return False
+        if any(to_iso(c.event_time) == start for c in version.corrections):
+            return True
+    return False
+
+
+async def _corrected_relations(
+    runner: Any, ns: str, stored: Mapping[str, dict], starts: Mapping[str, datetime | None]
+) -> dict[str, datetime | None]:
+    """Find the stored relations an insert restates with a start that was corrected away.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param stored (Mapping[str, dict]): the newest edge of each stored relation by id.
+    @param starts (Mapping[str, datetime | None]): the start the insert gives each relation.
+    @return (dict[str, datetime | None]): the stored start each of those relations keeps, by id.
+    """
+    held = {rid: _relation_of(edge).event_time for rid, edge in stored.items()}
+    differ = {
+        rid: at for rid, at in starts.items() if rid in held and at is not None and to_iso(at) != to_iso(held[rid])
+    }
+    versions = await _relation_versions(runner, ns, list(differ)) if differ else {}
+    return {rid: held[rid] for rid, edges in versions.items() if _corrected_away(differ[rid], map(_relation_of, edges))}
+
+
 async def upsert_relations(
     runner: Any,
     ns: str,
@@ -3899,7 +3934,8 @@ async def upsert_relations(
     Relations are read and written in batches; inputs that share an id are folded into one input first, so a
     repeated id writes at most one new revision, and replaying the same inputs writes none. A relation invalidated
     by a contradiction is reasserted, as a new current revision, by an input whose effective time is at or after its
-    invalidation; an earlier input restates history and leaves it retired.
+    invalidation; an earlier input restates history and leaves it retired. An input that gives a start a correction
+    replaced keeps the corrected one (see correct_relation).
     A superseded relation is retired in place: its version keeps its revision and gains invalidated_at and
     invalidated_by, so the version list shows exactly the writes that happened. In supersede mode each constrained
     endpoint the batch touches is settled once after the whole batch (see Contradictions.settle): an input older than
@@ -3961,8 +3997,10 @@ async def upsert_relations(
     retires: dict[tuple[str, int], dict] = {}
     out: list[tuple[str, int, Relation]] = []
     moved: dict[str, None] = {}
+    starts = {rid: default_event_time if rel.event_time is None else rel.event_time for rid, _, rel, _ in keyed}
+    starts.update(await _corrected_relations(runner, ns, stored, starts))
     for rid, rtype, rel, _ in keyed:
-        named = rel.event_time if rel.event_time is not None else default_event_time
+        named = starts[rid]
         edge = current.get(rid)
         write = True
         if edge is None:
@@ -6462,6 +6500,7 @@ async def upsert_preference(
     A preference an interrupted update left with no current version is written again from its newest version. One an
     opposite stance retired stays retired unless the write changes it or names an event time after its retirement,
     one a replaced source retired is current again, and a reasserted one does not inherit the retired event time.
+    One given a start a correction replaced keeps the corrected one (see correct_preference).
     With settle, a preference that becomes current settles with its opposite stance by effective time (see
     _settle_preference).
 
@@ -6494,6 +6533,9 @@ async def upsert_preference(
         event_time, strength, about_entity = named, pref.strength, pref.about_entity
     else:
         _require_same_preference(pid, _preference_identity(base), _preference_identity(pref))
+        if named is not None and to_iso(named) != to_iso(base.event_time):
+            versions = await _typed_edge_versions(runner, ns, pid, _is_preference_type)
+            named = base.event_time if _corrected_away(named, map(_preference_of, versions)) else named
         event_time = named if named is not None or base.invalidated_at is not None else base.event_time
         strength = base.strength if pref.strength is None else pref.strength
         about_entity = base.about_entity if pref.about_entity is None else pref.about_entity

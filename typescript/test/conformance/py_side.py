@@ -5171,6 +5171,8 @@ async def supersede(graph):
     first = await fixing.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01")
     later = await fixing.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2022-01-01")
     fixed = await fixing.relations.correct(later.id, event_time="2025-01-01")
+    restated = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex"}
+    await fixing.insert.facts({"relations": [{**restated, "properties": {"role": "cfo"}, "event_time": "2022-01-01"}]})
     out["corrected_start"] = [fixed.changed] + [
         [
             [
