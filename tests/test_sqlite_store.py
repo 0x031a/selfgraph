@@ -497,3 +497,19 @@ def test_sqlite_read_only_setting_refuses_writes_and_keeps_reads(tmp_path):
     assert err.code == "read_only_store"
     assert str(err) == "SQLite statement failed: this SQLite database is open read-only and refuses writes"
     assert bob is None
+
+
+def test_sqlite_store_reads_the_edges_of_one_entity_through_the_endpoint_indexes():
+    store = SQLiteStore(":memory:")
+    g = SelfGraph(store=store, namespace="sq")
+    run(g.initialize())
+    run(g.insert.facts(AB_FACTS))
+    with _recorded(store) as seen:
+        for filters in ({"from_id": "t:a"}, {"to_id": "t:b"}, {"from_in": ["t:a"]}, {"to_in": ["t:b"]}):
+            assert run(store.match_edges("sq", from_label="Entity", **filters))
+    reads = [(sql, params) for sql, params in seen if "FROM edges r JOIN nodes a" in sql]
+    assert len(reads) == 4
+    for sql, params in reads:
+        plan = " ".join(row[3] for row in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params))
+        assert re.search(r"INDEX edges_(from|to) ", plan), (sql, plan)
+    run(g.close())

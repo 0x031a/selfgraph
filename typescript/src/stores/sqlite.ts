@@ -877,9 +877,10 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     }
     if (options.current_only) where.push("r.is_current = 1");
     whereEquals("r", options.equals, where, params);
+    const anchored = [options.from_id, options.to_id, options.from_in, options.to_in].some((v) => v != null);
     const sql =
       `${EDGES} FROM ${JOIN} WHERE ${where.join(" AND ")} ` +
-      "ORDER BY r.sid, r.revision, r.from_id, r.to_id, r.etype, r.seq LIMIT ? OFFSET ?";
+      `ORDER BY ${anchored ? "+r.sid" : "r.sid"}, r.revision, r.from_id, r.to_id, r.etype, r.seq LIMIT ? OFFSET ?`;
     return (await this.read(sql, [...params, options.limit ?? DEFAULT_MATCH_LIMIT, options.skip ?? 0])).map(edgeRow);
   }
 
