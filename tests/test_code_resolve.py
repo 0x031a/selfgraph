@@ -171,7 +171,8 @@ SHADOWED = {
     "export const single = save => save();\nexport function* yielded(save: any) {\n  save();\n}\n"
     "export function caught() {\n  try {\n  } catch (save) {\n    save();\n  }\n  save();\n}\n",
     "c.go": "package c\n\nfunc load() {}\n\nfunc used() { load() }\n\n"
-    "func picked(v any) {\n\tswitch load := v.(type) {\n\tcase func():\n\t\tload()\n\t}\n}\n\nfunc received(c chan func()) {\n\tselect {\n\tcase load := <-c:\n\t\tload()\n\t}\n}\n",
+    "func picked(v any) {\n\tswitch load := v.(type) {\n\tcase func():\n\t\tload()\n\t}\n}\n\nfunc received(c chan func()) {\n\tselect {\n\tcase load := <-c:\n\t\tload()\n\t}\n}\n"
+    "\ntype Worker struct{}\n\nfunc (w Worker) Run() {}\n\nfunc assigned(c chan Worker) {\n\tvar w Worker\n\tselect {\n\tcase w = <-c:\n\t\tw.Run()\n\t}\n}\n",
     "d.rs": "fn load() {}\nfn used() { load(); }\nfn some(f: X) { if let Some(load) = f { load(); } }\n"
     "fn each(f: X) { while let Some(load) = f { load(); } }\nfn arm(f: X) { match f { Some(load) => load(), _ => {} } }\n"
     "fn closure() { let z = |load| load(); }\n",
@@ -663,6 +664,7 @@ def test_a_local_name_that_hides_a_function_keeps_its_calls_as_call_sites(tmp_pa
         "CALLS function:b.ts:used function:b.ts:save scope",
         "CALLS function:b.ts:caught function:b.ts:save scope",
         "CALLS function:c.go:used function:c.go:load scope",
+        "CALLS function:c.go:assigned method:c.go:worker.run member",
         "CALLS function:d.rs:used function:d.rs:load scope",
     }
 

@@ -22,7 +22,7 @@
   value: (expression_list . (call_expression function: (identifier) @_new arguments: (argument_list . (_) @local.type .))))
   (#eq? @_new "new"))
 (type_switch_statement alias: (expression_list (identifier) @local.definition))
-(receive_statement left: (expression_list (identifier) @local.definition))
+(receive_statement left: (expression_list (identifier) @local.definition) ":=")
 (field_declaration name: (field_identifier) @local.definition.field type: (_) @local.type)
 (field_declaration !name type: [(type_identifier) @local.definition.field
   (generic_type type: (type_identifier) @local.definition.field)] @local.type)

@@ -33,7 +33,7 @@ const SHADOWED = {
   "b.ts":
     "export function save() {}\nexport function used() {\n  save();\n}\nexport function props({ save }: any) {\n  save();\n}\nexport function rest(...save: any[]) {\n  save();\n}\nexport const single = save => save();\nexport function* yielded(save: any) {\n  save();\n}\nexport function caught() {\n  try {\n  } catch (save) {\n    save();\n  }\n  save();\n}\n",
   "c.go":
-    "package c\n\nfunc load() {}\n\nfunc used() { load() }\n\nfunc picked(v any) {\n\tswitch load := v.(type) {\n\tcase func():\n\t\tload()\n\t}\n}\n\nfunc received(c chan func()) {\n\tselect {\n\tcase load := <-c:\n\t\tload()\n\t}\n}\n",
+    "package c\n\nfunc load() {}\n\nfunc used() { load() }\n\nfunc picked(v any) {\n\tswitch load := v.(type) {\n\tcase func():\n\t\tload()\n\t}\n}\n\nfunc received(c chan func()) {\n\tselect {\n\tcase load := <-c:\n\t\tload()\n\t}\n}\n\ntype Worker struct{}\n\nfunc (w Worker) Run() {}\n\nfunc assigned(c chan Worker) {\n\tvar w Worker\n\tselect {\n\tcase w = <-c:\n\t\tw.Run()\n\t}\n}\n",
   "d.rs":
     "fn load() {}\nfn used() { load(); }\nfn some(f: X) { if let Some(load) = f { load(); } }\nfn each(f: X) { while let Some(load) = f { load(); } }\nfn arm(f: X) { match f { Some(load) => load(), _ => {} } }\nfn closure() { let z = |load| load(); }\n",
 };
@@ -849,6 +849,7 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
       "CALLS function:a.py:used function:a.py:load scope",
       "CALLS function:b.ts:caught function:b.ts:save scope",
       "CALLS function:b.ts:used function:b.ts:save scope",
+      "CALLS function:c.go:assigned method:c.go:worker.run member",
       "CALLS function:c.go:used function:c.go:load scope",
       "CALLS function:d.rs:used function:d.rs:load scope",
     ]);
