@@ -785,3 +785,38 @@ def test_diff_reports_a_preference_retired_by_its_opposite_stance(capsys):
     summary = capsys.readouterr().out
     assert f"- preference {old.id}: person:jane database -> tool:postgres invalidated_by={new.id}" in summary
     assert "1 preferences added, 0 revised, 1 retired, " in summary
+
+
+def test_diff_keeps_the_history_of_a_deleted_relation():
+    g = fresh_graph("diff-deleted-history")
+    create_entities(g, "Person:Ann", "Person:Bo", "Company:Acme")
+    start = instant()
+    knows = run(g.relations.create("person:ann", "KNOWS", "person:bo"))
+    run(g.relations.update(knows.id, set_properties={"since": "2019"}))
+    works = run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))
+    edited = instant()
+    run(g.relations.delete(knows.id))
+    run(g.entities.delete("company:acme"))
+    end = instant()
+    d = run(g.diff(start, end))
+    assert [(r.id, r.revision) for r in d.relations_added] == sorted([(knows.id, 1), (works.id, 1)])
+    assert [(r.id, r.revision, r.properties) for r in d.relations_revised] == [(knows.id, 2, {"since": "2019"})]
+    assert {t.id for t in d.relations_deleted} == {knows.id, works.id}
+    assert [e.change for e in d.timeline()] == [
+        "relation_added",
+        "relation_revised",
+        "relation_added",
+        "relation_deleted",
+        "entity_deleted",
+        "relation_deleted",
+    ]
+    before = run(g.diff(start, edited))
+    assert [(r.id, r.revision) for r in before.relations_revised] == [(knows.id, 2)]
+    assert before.relations_deleted == []
+    after = run(g.diff(edited, end))
+    assert after.relations_added == after.relations_revised == []
+    bo = run(g.diff(start, end, entity="person:bo"))
+    assert [(r.id, r.revision) for r in [*bo.relations_added, *bo.relations_revised]] == [(knows.id, 1), (knows.id, 2)]
+    again = run(g.relations.create("person:ann", "KNOWS", "person:bo"))
+    assert again.id == knows.id
+    assert [r.revision for r in run(g.diff(start)).relations_added if r.id == knows.id] == [1, 1]

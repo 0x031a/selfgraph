@@ -1090,6 +1090,18 @@ export async function renameRelationType(
   apply: boolean,
 ): Promise<RenameTypeResult> {
   const rtype = normalizeRelType(old);
+  const result: RenameTypeResult = {
+    dry_run: !apply,
+    old: rtype,
+    new: type,
+    entities: 0,
+    relations: 0,
+    preferences: 0,
+    decisions: 0,
+    conflicts: [],
+    warnings: [],
+  };
+  if (rtype === type) return result;
   const edges = await ops.allEdges(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY, type: rtype });
   const sources = [...new Set(edges.map((e) => e.from_id))].sort(comparePy);
   await ops.lockNodes(runner, ns, L_ENTITY, apply ? sources : []);
@@ -1097,18 +1109,9 @@ export async function renameRelationType(
   const changed = [...rids].filter(([rid, nid]) => rid !== nid).map(([rid]) => rid);
   const tids = await ops.tracesTouchingRelations(runner, ns, changed);
   const fresh = new Set(changed.map((rid) => rids.get(rid)!));
-  const conflicts = await takenRelations(runner, ns, movedRows(edges, new Map(), type, rids), fresh);
-  const result: RenameTypeResult = {
-    dry_run: !apply,
-    old: rtype,
-    new: type,
-    entities: 0,
-    relations: rids.size,
-    preferences: 0,
-    decisions: tids.size,
-    conflicts,
-    warnings: [],
-  };
+  result.relations = rids.size;
+  result.decisions = tids.size;
+  result.conflicts = await takenRelations(runner, ns, movedRows(edges, new Map(), type, rids), fresh);
   if (!apply) return result;
   if (result.conflicts.length) throw new ConflictError("Relation", result.conflicts[0]!);
   await ops.repointSteps(runner, ns, tids.keys(), await moveRelations(runner, ns, edges, new Map(), type));

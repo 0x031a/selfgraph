@@ -122,6 +122,7 @@ __all__ = [
     "blank_lexical_tokens",
     "bind_params",
     "ignored_settings",
+    "cypher_etypes",
     "cypher_names",
     "checked_cypher",
     "namespace_listing",
@@ -167,6 +168,7 @@ class GraphSettings:
     llm_base_url: str | None = None
     llm_timeout: float | str | None = None
     llm_concurrency: int | str | None = None
+    llm_max_tokens: int | str | None = None
     schema: str | Schema | Mapping[str, Any] | None = None
     instructions: str | ExtractionInstructions | Mapping[str, Any] | None = None
     prompts: str | ExtractionPrompts | Mapping[str, Any] | None = None
@@ -252,7 +254,7 @@ def misspelt_env_text(name: str, meant: str) -> str:
 
 
 def _stdin_utf8() -> str:
-    """Read stdin as strict UTF-8, whatever error handler the locale chose.
+    """Read stdin as strict UTF-8, dropping a leading byte order mark, whatever error handler the locale chose.
 
     `sys.stdin` decodes with the locale's handler, which is surrogateescape on
     macOS, so invalid bytes would arrive as lone surrogates instead of raising
@@ -262,12 +264,12 @@ def _stdin_utf8() -> str:
     """
     buffer = getattr(sys.stdin, "buffer", None)
     if buffer is None:
-        return sys.stdin.read().encode("utf-8", "surrogateescape").decode("utf-8")
-    return buffer.read().decode("utf-8")
+        return sys.stdin.read().encode("utf-8", "surrogateescape").decode("utf-8-sig")
+    return buffer.read().decode("utf-8-sig")
 
 
 def read_text(path: str) -> str:
-    """Read a UTF-8 text file, or stdin when the path is '-'.
+    """Read a UTF-8 text file, or stdin when the path is '-'. A leading byte order mark is dropped.
 
     @param path (str): the file path, or '-'.
     @return (str): the text.
@@ -275,7 +277,7 @@ def read_text(path: str) -> str:
     try:
         if path == "-":
             return _stdin_utf8()
-        return Path(path).read_text(encoding="utf-8")
+        return Path(path).read_text(encoding="utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ValidationError(
             f"cannot read {path!r}: not valid UTF-8; save the file as UTF-8 and try again",
@@ -350,6 +352,12 @@ _PATTERN_NAMES = re.compile(
 )
 _NAME_PART = re.compile(r"`([^`]+)`|(\w+)")
 _NAME_LITERAL = re.compile(r"""(?:\.\s*name\s*=|\bname\s*:)\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")""")
+_QUOTED = r"""(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")"""
+_QUOTED_RAW = r"""(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
+_ETYPE_FILTER = re.compile(
+    rf"""(?:\.\s*etype\s*=|\betype\s*:)\s*{_QUOTED}|\.\s*etype\s+[Ii][Nn]\s*\[((?:[^\]'"]|{_QUOTED_RAW})*)\]"""
+)
+_QUOTED_ITEM = re.compile(_QUOTED)
 _LISTED_NAMES = 20
 
 
@@ -371,6 +379,22 @@ def cypher_names(query: str) -> tuple[list[str], list[str], list[str]]:
     return list(labels), list(types), list(literals)
 
 
+def cypher_etypes(query: str) -> list[str]:
+    """Read the relation types a Cypher query compares to r.etype, as = 'x', {etype: 'x'}, or IN ['x', 'y'].
+
+    @param query (str): the Cypher query.
+    @return (list[str]): the distinct relation types, in order.
+    """
+    found: dict[str, None] = {}
+    for match in _ETYPE_FILTER.finditer(query):
+        single, double, items = match.groups()
+        if items is None:
+            found[single if single is not None else double] = None
+        for one, two in _QUOTED_ITEM.findall(items or ""):
+            found[one or two] = None
+    return list(found)
+
+
 def _squash(text: str) -> str:
     """Collapse whitespace and casefold, so a literal matches a stored name that differs only in case or spacing.
 
@@ -388,12 +412,13 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
     @return (list[str]): one note per suspect label, relationship type, or name literal.
     """
     labels, types, literals = cypher_names(query)
-    if not (labels or types or literals):
+    edge = getattr(graph.store, "relation_edge", None)
+    etypes = cypher_etypes(query) if edge else []
+    if not (labels or types or literals or etypes):
         return []
     ns = graph.namespace
     entities = await scan_entities(graph.store, ns)
     relations = await scan_relations(graph.store, ns, await read_at(graph.store, ns))
-    edge = getattr(graph.store, "relation_edge", None)
     advice = f"match [r:{edge}] and filter on r.etype"
     physical = {*LABELS, *EDGE_TYPES, *PREFERENCE_EDGE_TYPES, *getattr(graph.store, "query_labels", ())}
     type_match = getattr(graph.store, "type_match", None) or ""
@@ -403,9 +428,10 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
         t for t in entity_types if type_match and t not in physical and not (type_label and type_label.fullmatch(t))
     }
     notes = []
+    stored_types = sorted({r.type for r in relations})
     for kind, used, stored in (
         ("label", labels, entity_types),
-        ("relationship type", types, sorted({r.type for r in relations})),
+        ("relationship type", types, stored_types),
     ):
         listed = ", ".join(stored[:_LISTED_NAMES]) or "none"
         for name in used:
@@ -421,6 +447,10 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
                 continue
             note = f"{kind} {name!r} is not stored in namespace {ns!r}; stored: {listed}"
             notes.append(f"{note}; {advice}" if on_edge else note)
+    listed = ", ".join(stored_types[:_LISTED_NAMES]) or "none"
+    for name in etypes:
+        if name not in physical and name not in stored_types and name not in types:
+            notes.append(f"relationship type {name!r} is not stored in namespace {ns!r}; stored: {listed}")
     names = {e.name for e in entities}
     squashed: dict[str, str] = {}
     for name in sorted(names):
@@ -439,8 +469,9 @@ async def checked_cypher(graph: SelfGraph, query: str, params: Mapping[str, Any]
     physical names count as stored) and each name literal no entity has exactly while one differs only by letter
     case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to
     match that type and filter on r.etype, and on a store that keeps an entity type out of labels, such as Kuzu, a
-    note says how to match that type. Notes go in the result's warnings, or are appended to the StoreError of a
-    failed query. The checks read every entity and relation, so they run only then.
+    note says how to match that type. A note also names each r.etype value in a filter that the namespace never
+    stored. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read
+    every entity and relation, so they run only then.
 
     @param graph (SelfGraph): the open graph.
     @param query (str): the Cypher query.
@@ -1143,26 +1174,42 @@ def _llm_timeout(value: float | str | None) -> float:
     return seconds
 
 
-def _llm_concurrency(value: int | str | None) -> int:
-    """Parse the LLM concurrency setting: how many chunks extract at once, a positive integer, default 4.
+def _positive_integer(value: int | str | None, field: str) -> int | None:
+    """Parse a positive integer setting such as llm_concurrency.
 
-    @param value (int | str | None): the setting, or None for the default.
-    @return (int): the number of chunks.
+    @param value (int | str | None): the setting, or None or empty when unset.
+    @param field (str): the setting's name for the error.
+    @return (int | None): the integer, or None when unset.
     """
     if value is None or value == "":
-        return LLM_CONCURRENCY
+        return None
     text = value.strip() if isinstance(value, str) else value
     if isinstance(text, str):
         match = _LLM_CONCURRENCY_NUMBER.fullmatch(text)
         digits = match[1].lstrip("0") if match else None
         text = int(digits or "0") if digits is not None and len(digits) <= len(str(MAX_SAFE_INTEGER)) else None
     if type(text) is not int or not 1 <= text <= MAX_SAFE_INTEGER:
-        raise ValidationError(
-            f"llm_concurrency must be a positive integer, got {value!r}",
-            code="invalid_setting",
-            field="llm_concurrency",
-        )
+        raise ValidationError(f"{field} must be a positive integer, got {value!r}", code="invalid_setting", field=field)
     return text
+
+
+def _llm_concurrency(value: int | str | None) -> int:
+    """Parse the LLM concurrency setting: how many chunks extract at once, a positive integer, default 4.
+
+    @param value (int | str | None): the setting, or None for the default.
+    @return (int): the number of chunks.
+    """
+    parsed = _positive_integer(value, "llm_concurrency")
+    return LLM_CONCURRENCY if parsed is None else parsed
+
+
+def _llm_max_tokens(value: int | str | None) -> int | None:
+    """Parse the LLM max_tokens setting: the most output tokens per call, a positive integer.
+
+    @param value (int | str | None): the setting, or None when unset.
+    @return (int | None): the limit, or None for the default.
+    """
+    return _positive_integer(value, "llm_max_tokens")
 
 
 def _redact_setting(value: bool | str | Sequence[str] | None) -> bool | list[str]:
@@ -1287,6 +1334,7 @@ def _build_llm(settings: GraphSettings) -> LLMConfig | None:
         base_url=settings.llm_base_url,
         timeout=_llm_timeout(settings.llm_timeout),
         concurrency=_llm_concurrency(settings.llm_concurrency),
+        max_tokens=_llm_max_tokens(settings.llm_max_tokens),
     )
 
 
@@ -1351,6 +1399,7 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
         require_resolver(settings.resolver)
     _llm_timeout(settings.llm_timeout)
     _llm_concurrency(settings.llm_concurrency)
+    _llm_max_tokens(settings.llm_max_tokens)
     read_only = _switch(settings.read_only)
     pin_namespace = _pinned_namespace(settings)
     allow_remote_code = _switch(settings.allow_remote_code, "allow_remote_code")

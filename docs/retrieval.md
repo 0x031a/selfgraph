@@ -194,6 +194,7 @@ marked.
 ## Parameters
 
 ```python
+query = "who runs Acme"
 await graph.retrieve(
     query,               # or None with entity_ids
     entity_ids=None,     # start from these entities instead of a query
@@ -275,6 +276,7 @@ Ask the model to cite records as `[n]` or `[n, m]`, then check its answer:
 
 ```python
 result = await graph.retrieve("who runs Acme", numbered=True)
+answer = "Jane Doe runs Acme [1]."
 report = await graph.check_citations(answer, result)  # or check_citations(answer, result)
 ```
 
@@ -292,11 +294,19 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
   `numbered`, raises a `ValidationError` on `evidence`.
 - Sentences end at a line break, or after `.`, `!`, or `?` and any markers
   that follow it and then a space. A line of only markers is no sentence.
-- The terms checked are words with a digit and capitalized words other than
-  common ones such as `The` or `She`. They match the cited texts as words,
-  ignoring case and a plain plural ending.
-- It checks names and numbers, not meaning: `Ann left Acme [1]` passes against
-  `Ann -[CEO_OF]-> Acme`. Abbreviations such as `Dr.` end a sentence.
+- The terms checked are every word other than common ones such as `the`,
+  `is`, or `she`, in any case. They match the cited texts as words, ignoring
+  case, a plain plural ending, and endings such as `'s` or `n't`, so
+  `stored in mysql [1]` fails against a record that says Postgres, and so
+  does a paraphrase: `Ann leads Acme [1]` fails against `Ann -[CEO_OF]-> Acme`,
+  while `Ann is the CEO of Acme [1]` and `Ann is Acme's CEO [1]` pass.
+- An entity record holds only a name and type. When every cited record is an
+  entity record, only the cited one holding the most checked words supports
+  the sentence, whatever the citation order, so `Ann is in Acme [1, 2]` citing
+  the `Ann` and `Acme` entity records reports `Acme` missing. Cite the relation
+  or passage that links them.
+- It checks words, not meaning: `Ann is not the CEO of Acme [1]` passes
+  against `Ann -[CEO_OF]-> Acme`. Abbreviations such as `Dr.` end a sentence.
 
 TypeScript uses `graph.checkCitations(answer, result)` and `checkCitations`.
 
@@ -324,6 +334,11 @@ vector per text. SelfGraph ships no embedder. It stores each entity's vector in
 the graph so a new process does not embed the graph again.
 
 ```python
+from selfgraph import SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
+
+
 class MyEmbedder:
     async def embed(self, texts: list[str]) -> list[list[float]]:
         ...
@@ -361,6 +376,10 @@ before `budget_tokens` cuts them, so the best records survive a tight budget.
 | `embeddings` | Cosine similarity of the query and the record, by your `embedder=`. |
 
 ```python
+class MyReranker:
+    async def score(self, query: str, texts: list[str]) -> list[float]:
+        return [float(query.lower() in text.lower()) for text in texts]
+
 graph = SelfGraph(store=store, reranker=MyReranker())  # tiers["rerank"] is "custom"
 await graph.retrieve("where does Ann live", rerank="lexical")
 ```
@@ -419,8 +438,10 @@ found.hits[0].id  # "function:billing.chargecard"
   `source_version`, and `text`.
 - Matching ignores letter case and accents on Latin letters, so `cafe` finds
   `Café`; other scripts keep their marks, so Cyrillic `мой` and `мои` differ. Chinese,
-  Japanese, and Korean text is matched by overlapping character pairs, so `火箭`
-  finds a passage that holds it inside a longer run.
+  Japanese, Korean, Thai, Lao, Khmer, and Burmese text is matched by overlapping
+  character pairs, combining marks counted as characters, so `火箭` and `ธนาคาร`
+  find a passage that holds them inside a longer run. Tokens are computed when a
+  query runs and never stored, so nothing needs reindexing.
 - Matching is code aware: a query word with an inner case change also counts
   as its parts, so `chargeCard` finds `charge_card`, and `charge card` finds
   `chargeCard` as a substring. Passages and the `lexical` rerank split both
@@ -481,6 +502,7 @@ returns `None` (`null`) when `retrieve` would not show it then.
 
 ```python
 await graph.entities.get("person:ann", as_of="2020-01-01")   # None: stored later
+rid = (await graph.relations.list(from_entity="person:ann")).items[0].id
 await graph.relations.get(rid, known_at="2024-06-01")        # the version the graph held then
 ```
 
@@ -751,6 +773,7 @@ empty namespace.
 ## Export as facts
 
 ```python
+other_graph = SelfGraph(SQLiteStore("copy.sqlite"))
 facts = await graph.export_facts()  # TypeScript: await graph.exportFacts()
 await other_graph.insert.facts(facts, placeholders=True)
 ```
@@ -916,6 +939,14 @@ deleted entity and relation, including the relations an entity delete takes with
 it. A deleted relation is listed once, not once per version. Tombstones are kept,
 so an id deleted, recreated, and deleted again has one per delete.
 
+A relation's tombstone keeps every version the delete removed, so a diff still
+lists the deleted relation's earlier adds, revisions, retirements, and
+certifications in the windows that hold them, followed by the delete. This holds
+for `relations.delete`, entity deletes, and prunes. `dedupe_relations` keeps no
+versions of a duplicate, whose facts live on in the relation it was folded into.
+So deleting a relation does not erase its text or properties: they stay on the
+tombstone until [`drop_namespace`](#dropping-a-namespace) deletes the namespace.
+
 ### One entity
 
 `entity="service:auth"` keeps only the changes that involve that entity, for
@@ -994,9 +1025,9 @@ the others by id.
 
 This scans the namespace's stored records, not an isolated snapshot or an audit
 log. Entity edits and event time corrections are not visible. The result includes
-`limitations: ["Entity edits are not visible.", "Event time corrections are not visible."]`. A delete is listed as a
-tombstone, but the deleted record and overwritten retirement history cannot be
-recovered. A delete-triggered restoration is visible as a new relation revision.
+`limitations: ["Entity edits are not visible.", "Event time corrections are not visible."]`. A deleted entity is listed only as a
+tombstone, so its record cannot be recovered, and overwritten retirement history
+is not kept. A delete-triggered restoration is visible as a new relation revision.
 Deleted preferences and decisions are not listed.
 Returned records reflect their stored values, not their historical values.
 TypeScript uses `await graph.diff(since, until, { entity })`. Both SDKs return the same fields.

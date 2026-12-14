@@ -452,6 +452,8 @@ class _Resolver:
         self.by_path = {(f.root, f.path): f for f in self.files}
         self.cache: dict[Any, Any] = {}
         self.active: set[Any] = set()
+        self.starred: dict[Any, Any] = {}
+        self.cut = False
         self.deep = False
         self.packages: dict[tuple[str, str], dict[str, list[_Sym]]] = {}
         self.package_files: dict[tuple[str, str], list[_File]] = {}
@@ -1031,7 +1033,7 @@ class _Resolver:
             self.active.discard(key)
             self.cache[key] = None
             return None
-        if not member and not b.name and f.m.get("local") == "first":
+        if not member and not b.name and b.kind != "star" and f.m.get("local") == "first":
             module = module.split(sep)[0]
         result = self._module(f, module)
         if member:
@@ -1048,7 +1050,8 @@ class _Resolver:
                 if not member and result is None and pkg:
                     result = self._module(f, pkg + sep + module)
         self.active.discard(key)
-        self.cache[key] = result
+        if not self.cut:
+            self.cache[key] = result
         return result
 
     def _qualified(self, f: _File, segs: list[str]) -> tuple[str, Any] | None:
@@ -1128,7 +1131,8 @@ class _Resolver:
         for m in files:
             if name == "default":
                 exported = [b.name for b in m.model.bindings if b.kind == "default"]
-                hit = self._top(m, exported[0], types) if exported else None
+                held = exported[0] if exported else name if name in m.top.names else None
+                hit = self._top(m, held, types) if held is not None else None
             else:
                 hit = self._top(m, name, types)
             if hit is not None and hit not in found:
@@ -1161,11 +1165,34 @@ class _Resolver:
                     hit = self._top_sym(m, b.name + sep + name)
                     if hit is not None:
                         return "sym", hit
+        return self._starred(m, name, types) if m.top.stars else None
+
+    def _starred(self, m: _File, name: str, types: bool) -> tuple[str, Any] | None:
+        """Look a name up through a file's star imports, reading each file once per search so a cycle of them ends.
+
+        @param m (_File): the file.
+        @param name (str): the name.
+        @param types (bool): whether the name is in a type position.
+        @return (tuple[str, Any] | None): the binding, or None.
+        """
+        key = (m.sid, name, types)
+        if key in self.starred:
+            done, hit = self.starred[key]
+            self.cut = self.cut or not done
+            return hit
+        outermost = not self.starred
+        self.starred[key] = (False, None)
+        found = None
         for star in m.top.stars:
             hit = self._member(self._import(m, star), name, types)
             if hit is not None and hit[0] != "mod":
-                return hit
-        return None
+                found = hit
+                break
+        self.starred[key] = (True, found)
+        if outermost:
+            self.starred.clear()
+            self.cut = False
+        return found
 
     def _files(self, f: _File, text: str, relative: bool) -> list[_File]:
         """The indexed files a module name or path stands for, through the language's module table.
@@ -1661,7 +1688,12 @@ class _Resolver:
                 continue
             held = current.fields.get(name)
             if held:
+                key = ("method", current.id, name)
+                if key in self.active:
+                    return None
+                self.active.add(key)
                 outcomes = [self._eval(f, b.span.start, b.value, 1) for f, b in held]
+                self.active.discard(key)
                 found = self._declared([b for _, b in held], outcomes) or self._agree(outcomes)
                 return found[1] if found is not None and found[0] == "sym" and found[1].kind in FUNC_KINDS else None
             pending.extend([*(base[0] for base in bases), *self._reopened(current)])

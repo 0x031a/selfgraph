@@ -443,6 +443,8 @@ describe("built CLI against Kuzu", () => {
         "error[invalid_setting]: llm_concurrency must be a positive integer, got '++5'",
       ],
       [[], { SELFGRAPH_LLM_CONCURRENCY: "++5" }, "llm_concurrency must be a positive integer, got '++5'"],
+      [["--llm-max-tokens", "0"], {}, "error[invalid_setting]: llm_max_tokens must be a positive integer, got '0'"],
+      [[], { SELFGRAPH_LLM_MAX_TOKENS: "lots" }, "llm_max_tokens must be a positive integer, got 'lots'"],
       [["--llm-concurrency", "\u0665"], {}, "llm_concurrency must be a positive integer"],
       [[], { SELFGRAPH_LLM_CONCURRENCY: "99999999999999999999" }, "llm_concurrency must be a positive integer"],
       [["--llm-timeout", "1_0"], {}, "llm_timeout must be a positive number"],
@@ -499,6 +501,34 @@ describe("built CLI against Kuzu", () => {
     const settings = { ...DEFAULT_SETTINGS, llm_model: "openai/m", llm_timeout: value };
     expect(() => checkSettings(settings)).not.toThrow();
     expect(buildLlm(settings)?.timeout).toBe(seconds);
+  });
+
+  it("checks max_tokens the same on config, settings and tasks", () => {
+    expect(checkLlmConfig({ provider: "openai", model: "m" }).max_tokens).toBeNull();
+    expect(buildLlm({ ...DEFAULT_SETTINGS, llm_model: "openai/m", llm_max_tokens: " 300 " })?.max_tokens).toBe(300);
+    for (const value of [0, -1, true, "5", 2.5, 2 ** 53]) {
+      expect(() => checkLlmConfig({ provider: "openai", model: "m", max_tokens: value as number })).toThrow(
+        expect.objectContaining({ code: "invalid_argument", field: "max_tokens" }),
+      );
+    }
+    expect(() => checkSettings({ ...DEFAULT_SETTINGS, llm_max_tokens: "0" })).toThrow(
+      "llm_max_tokens must be a positive integer, got '0'",
+    );
+    expect(checkSettings({ ...DEFAULT_SETTINGS, llm_tasks: '{"entities":{"max_tokens":4000}}' }).llm_tasks).toEqual({
+      entities: { max_tokens: 4000 },
+    });
+    for (const task of [
+      '{"entities":{"max_tokens":0}}',
+      '{"relations":{"max_tokens":true}}',
+      '{"seeds":{"max_tokens":5}}',
+    ]) {
+      expect(() => checkSettings({ ...DEFAULT_SETTINGS, llm_tasks: task })).toThrow(
+        expect.objectContaining({
+          code: "invalid_setting",
+          message: expect.stringContaining("must be an object with optional enabled"),
+        }),
+      );
+    }
   });
 
   it.each([

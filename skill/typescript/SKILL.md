@@ -61,7 +61,8 @@ With no LLM configured, extract the facts yourself instead of relying on the heu
 extractor: give entities real types, name the relations, and pass them with the text.
 
 ```ts
-await graph.insert.text(text, { source_id: "note", facts: { entities: [...], relations: [...] } });
+const text = "Ann works at Acme.";
+await graph.insert.text(text, { source_id: "note", facts: { entities: [{ type: "Person", name: "Ann" }], relations: [] } });
 ```
 
 Nothing is extracted. The text is still stored as the source, so passages, citations, and

@@ -143,6 +143,8 @@ def _subcommands(parser):
             "error[invalid_setting]: llm_concurrency must be a positive integer, got '++5'",
         ),
         ([], {"SELFGRAPH_LLM_CONCURRENCY": "++5"}, "llm_concurrency must be a positive integer, got '++5'"),
+        (["--llm-max-tokens", "0"], {}, "error[invalid_setting]: llm_max_tokens must be a positive integer, got '0'"),
+        ([], {"SELFGRAPH_LLM_MAX_TOKENS": "lots"}, "llm_max_tokens must be a positive integer, got 'lots'"),
         (["--llm-concurrency", "\u0665"], {}, "llm_concurrency must be a positive integer"),
         ([], {"SELFGRAPH_LLM_CONCURRENCY": "99999999999999999999"}, "llm_concurrency must be a positive integer"),
         (["--llm-timeout", "1_0"], {}, "llm_timeout must be a positive number"),
@@ -520,6 +522,14 @@ def test_a_subcommand_parse_error_names_the_full_command(capsys):
     err = capsys.readouterr().err
     assert "command: selfgraph entity list" in err
     assert "--limit expects an integer, got 'x'" in err
+
+
+def test_an_empty_relation_type_filter_is_rejected_instead_of_listing_every_relation(capsys):
+    g = new_graph()
+    run(g.insert.facts(AB_FACTS))
+    assert len(cli(g, ["relation", "list"], capsys)["items"]) == 1
+    with pytest.raises(ValidationError, match="^relation type cannot be empty$"):
+        cli(g, ["relation", "list", "--type", ""], capsys)
 
 
 def test_time_flags_share_one_parser(capsys):
