@@ -658,6 +658,9 @@ def test_calls_and_imports_resolve_across_files_through_imports():
 
 
 def test_a_local_name_that_hides_a_function_keeps_its_calls_as_call_sites(tmp_path):
+    from selfgraph.code._model import SourceFile
+    from selfgraph.code._parse import parse_file
+
     for name, text in SHADOWED.items():
         (tmp_path / name).write_text(text, "utf-8")
     g = fresh_graph("code-shadowed")
@@ -671,6 +674,9 @@ def test_a_local_name_that_hides_a_function_keeps_its_calls_as_call_sites(tmp_pa
         "CALLS function:c.go:assigned method:c.go:worker.run member",
         "CALLS function:d.rs:used function:d.rs:load scope",
     }
+    for rebound in ("if router := make():", "if [(router := r) for r in made]:"):
+        text = f'router = APIRouter(prefix="/a")\n{rebound}\n    @router.get("/b")\n    def b(): ...\n'
+        assert [r.path for r in parse_file(SourceFile(0, "r.py", "r.py", "python", text)).routes] == ["/b"]
 
 
 def test_nested_names_win_and_variables_or_receivers_stay_call_sites(tmp_path):

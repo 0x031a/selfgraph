@@ -854,6 +854,11 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
       "CALLS function:c.go:used function:c.go:load scope",
       "CALLS function:d.rs:used function:d.rs:load scope",
     ]);
+    for (const rebound of ["if router := make():", "if [(router := r) for r in made]:"]) {
+      const text = `router = APIRouter(prefix="/a")\n${rebound}\n    @router.get("/b")\n    def b(): ...\n`;
+      const model = await parseFile({ root: 0, path: "r.py", source_id: "r.py", language: "python", text });
+      expect(model.routes.map((r) => r.path)).toEqual(["/b"]);
+    }
   });
 
   it("re-resolves callers when a callee changes and retires their edges when it is deleted", async () => {

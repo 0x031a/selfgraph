@@ -944,7 +944,7 @@ function mountedPrefix(
       .reduce((a, b) => (b[0] > a[0] || (b[0] === a[0] && b[1] < a[1]) ? b : a));
   const here = innermost(at);
   const starts = bindings
-    .filter((b) => b.kind === "var" && b.name === name && b.span.start < at)
+    .filter((b) => ["var", "walrus"].includes(b.kind) && b.name === name && b.span.start < at)
     .map((b) => b.span.start)
     .filter((begin) => {
       const scope = innermost(begin);
@@ -1242,7 +1242,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     text,
     decls,
     new Set(apps.filter(([, factory]) => express.has(factory)).map(([name]) => name)),
-    (router) => mountedPrefix(router, mounts, out, model.scopes, classes, text),
+    (router) => mountedPrefix(router, mounts, out, [...scopes.values()], classes, text),
   );
   model.requests = requestsOf(requests, text);
   model.bindings = [...model.bindings, ...out].sort(
