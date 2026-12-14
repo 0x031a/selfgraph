@@ -2,11 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { errorMessage, maskUri, STORE_KUZU_HINT, StoreError, splitScheme, TransientError } from "../errors.js";
-<<<<<<< HEAD
-import { comparePy, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
-=======
-import { pyFloatRepr, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
->>>>>>> fc2d74ec (Add a busy_timeout setting to the SQLite store)
+import { comparePy, pyFloatRepr, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
 import { L_ENTITY } from "../labels.js";
 import type { CypherResult, CypherRow } from "../models.js";
