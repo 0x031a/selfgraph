@@ -1,3 +1,9 @@
+[(catch_clause) (generator_function) (generator_function_declaration)] @local.scope
+
+(catch_clause parameter: (identifier) @local.definition)
+(shorthand_property_identifier_pattern) @local.definition
+(rest_pattern (identifier) @local.definition)
+(arrow_function parameter: (identifier) @local.definition)
 (method_definition "get" name: (property_identifier) @local.definition.field)
 
 (variable_declarator name: (identifier) @local.definition value: (_) @local.value)

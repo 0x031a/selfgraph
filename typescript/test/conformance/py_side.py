@@ -1745,6 +1745,7 @@ CODE_PARSE_SOURCES = [
     "def long(a='" + "\U0001f600" * 600 + "'):\n    return '" + "\u00e9" * 2500 + "'\n",
     "def broken(:\n    pass\nclass Ok:\n    def m(self): pass\nlam = lambda: 0\n",
     'class Acct:\n    __tablename__ = "accounts"\n    __tablename__\u00e9 = "other"\n',
+    "def load(): ...\ndef walrus(xs):\n    ys = [(load := x) for x in xs]\n    return load()\n",
 ]
 CODE_PARSE_FILES = [
     (
@@ -1836,6 +1837,7 @@ def code_parse():
                 "calls": [asdict(c) for c in f.calls],
                 "bindings": [asdict(b) for b in f.bindings],
                 "scopes": f.scopes,
+                "comprehensions": f.comprehensions,
                 "routes": [asdict(r) for r in f.routes],
                 "requests": [asdict(r) for r in f.requests],
                 "notices": [n.model_dump() for n in f.notices],

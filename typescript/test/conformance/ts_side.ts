@@ -1993,6 +1993,7 @@ const CODE_PARSE_SOURCES = [
   `def long(a='${"\u{1f600}".repeat(600)}'):\n    return '${"\u00e9".repeat(2500)}'\n`,
   "def broken(:\n    pass\nclass Ok:\n    def m(self): pass\nlam = lambda: 0\n",
   'class Acct:\n    __tablename__ = "accounts"\n    __tablename__\u00e9 = "other"\n',
+  "def load(): ...\ndef walrus(xs):\n    ys = [(load := x) for x in xs]\n    return load()\n",
 ];
 const CODE_PARSE_FILES: [string, string][] = [
   [
