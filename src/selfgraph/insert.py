@@ -321,8 +321,9 @@ class Insert:
         """
         reader = await self._c._reader()
         ns = self._c.namespace
-        targets = sorted(await _ops.source_targets(reader, ns, source_id))
-        return SourceDiff(kept=[t for t in targets if await _ops.get_relation_current(reader, ns, t) is not None])
+        targets = await _ops.source_targets(reader, ns, source_id)
+        relations = sorted(t for t in targets if t.lower().startswith("relation:"))
+        return SourceDiff(kept=[t for t in relations if await _ops.get_relation_current(reader, ns, t) is not None])
 
     def _tier(self, extractor: Any) -> str:
         """Name the extraction tier an extractor runs: custom for a caller's own, llm, or the NER engine.
