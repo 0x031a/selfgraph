@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1334,7 +1335,7 @@ describe("selfgraph install", () => {
     const res = install(where, []);
     expect([res.code, res.err[0]]).toEqual([
       2,
-      "error[invalid_argument]: found no agent config folder in this folder; name one or more of: claude, cursor, vscode, gemini, windsurf, codex",
+      "error[invalid_argument]: found no agent config folder in this folder or your home folder; name one or more of: claude, cursor, vscode, gemini, windsurf, codex",
     ]);
     for (const folder of [
       join(where.project, ".vscode"),
@@ -1357,6 +1358,21 @@ describe("selfgraph install", () => {
       "windsurf: would write ~/.codeium/windsurf/mcp_config.json",
       "windsurf: would write ~/.codeium/windsurf/memories/global_rules.md",
     ]);
+  });
+
+  it("uses the one agent in the home folder for a bare install in a fresh project", () => {
+    const where = dirs();
+    mkdirSync(join(where.home, ".claude"));
+    mkdirSync(join(where.home, ".cursor"));
+    const res = install(where, []);
+    expect([res.code, res.err[0]]).toEqual([
+      2,
+      "error[invalid_argument]: found several agents in your home folder: claude, cursor; run: selfgraph install <agent>",
+    ]);
+    expect(snapshot(where.project)).toEqual({});
+    rmdirSync(join(where.home, ".cursor"));
+    const done = install(where, []);
+    expect([done.code, done.out[0]]).toEqual([0, "claude: wrote .mcp.json"]);
   });
 
   it("fails on an unsupported scope or an unknown agent", () => {

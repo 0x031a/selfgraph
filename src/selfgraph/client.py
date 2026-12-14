@@ -22,6 +22,7 @@ from ._cypher_guard import (
     cypher_rows_error,
 )
 from ._diff import about_entity, decode_diff_cursor, graph_diff, page
+from ._embedding_cache import EmbeddingCache
 from ._execution import _WRITE_WARNINGS, _WRITING, _store_call
 from ._export import facts_document, obsidian_vault
 from ._maintenance import index_lint, inspect, scan_entities, scan_relations
@@ -411,7 +412,7 @@ class SelfGraph:
         self._score_context = (
             reranker.score if reranker is not None else provider.rerank if provider is not None else None
         )
-        self._embeddings: dict[tuple[str, str], tuple[str, list[float]]] = {}
+        self._embeddings = EmbeddingCache()
         self._seed_index: dict[str, tuple[str | None, list | None]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
@@ -1830,7 +1831,7 @@ class SelfGraph:
                     ([], [])
                     if incomplete and held is None
                     else await _ops.replace_source(
-                        tx, ns, source_id, source_version, stale - kept, at, created_at, restates
+                        tx, ns, source_id, source_version, stale - kept, at, created_at, restates, source_version in had
                     )
                 )
                 found.extend(notes)
