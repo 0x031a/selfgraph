@@ -2,14 +2,21 @@
   (decorated_definition definition: (function_definition name: (identifier) @local.definition.field))))
 
 [(module) (function_definition) (class_definition) (lambda)] @local.scope
+[(list_comprehension) (set_comprehension) (dictionary_comprehension) (generator_expression)] @local.scope.comprehension
 
 (parameters (identifier) @local.definition)
+(lambda_parameters (identifier) @local.definition)
+[(list_splat_pattern (identifier) @local.definition) (dictionary_splat_pattern (identifier) @local.definition)]
+(case_pattern (dotted_name . (identifier) @local.definition .))
+(case_pattern (as_pattern (identifier) @local.definition .))
+(keyword_pattern (identifier) (dotted_name . (identifier) @local.definition .))
+(splat_pattern (identifier) @local.definition)
 (typed_parameter (identifier) @local.definition type: (type) @local.type)
 (typed_default_parameter name: (identifier) @local.definition type: (type) @local.type)
 (default_parameter name: (identifier) @local.definition value: (_) @local.value)
 (assignment left: (identifier) @local.definition type: (type)? @local.type right: (_)? @local.value)
 (assignment left: (identifier) @local.definition right: (await (_) @local.value))
-(named_expression name: (identifier) @local.definition value: (_) @local.value)
+(named_expression name: (identifier) @local.definition.walrus value: (_) @local.value)
 ((assignment left: (identifier) @local.definition right: (call function: [(identifier) (attribute)] @_cast
   arguments: (argument_list . [(identifier) (attribute) (string)] @local.type)))
   (#match? @_cast "^(typing[.])?cast$"))
@@ -27,6 +34,8 @@
   right: (conditional_expression (_) @local.value .))
   (#any-of? @_self "self" "cls"))
 (for_statement left: (identifier) @local.definition.loop right: (_) @local.value)
+(for_in_clause left: (identifier) @local.definition.loop right: (_) @local.value)
+(for_in_clause left: [(pattern_list (identifier) @local.definition) (tuple_pattern (identifier) @local.definition)])
 (assignment left: (identifier) @local.definition.loop right: (subscript value: (_) @local.value))
 (as_pattern (_) @local.value alias: (as_pattern_target (identifier) @local.definition.enter))
 ((call function: (identifier) @_isinstance

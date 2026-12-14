@@ -609,6 +609,7 @@ export class Insert {
                 at,
                 createdAt,
                 restates,
+                had.includes(sourceVersion),
               );
         found.push(...notes);
         if (conflicts === "supersede" && caps.size)
@@ -737,7 +738,9 @@ export class Insert {
   private kept(sourceId: string): Promise<SourceDiff> {
     return this.graph.read(async (store, ns) => {
       const kept: string[] = [];
-      for (const target of [...(await ops.sourceTargets(store, ns, sourceId))].sort(comparePy)) {
+      const targets = await ops.sourceTargets(store, ns, sourceId);
+      const relations = [...targets].filter((id) => id.toLowerCase().startsWith("relation:"));
+      for (const target of relations.sort(comparePy)) {
         if ((await ops.getRelationCurrent(store, ns, target)) !== null) kept.push(target);
       }
       return { kept, added: [], retired: [] };

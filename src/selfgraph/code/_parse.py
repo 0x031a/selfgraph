@@ -680,7 +680,7 @@ def _mounted(
     here = innermost(at)
     starts = []
     for b in bindings:
-        if b.kind == "var" and b.name == name and b.span.start < at:
+        if b.kind in ("var", "walrus") and b.name == name and b.span.start < at:
             scope = innermost(b.span.start)
             if scope == here or (scope[0] <= at < scope[1] and scope not in classes):
                 starts.append(b.span.start)
@@ -997,6 +997,7 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
         return
     decls = {(d.span.start, d.span.end): i for i, d in enumerate(model.declarations)}
     scopes: set[tuple[int, int]] = set()
+    comprehensions: set[tuple[int, int]] = set()
     out: list[Binding] = []
     routes: dict[int, dict[str, Any]] = {}
     owners: dict[int, dict[str, Any]] = {}
@@ -1020,6 +1021,9 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
         for node in caps.get("local.scope", []):
             span = text.span(node)
             scopes.add((span.start, span.end))
+        for node in caps.get("local.scope.comprehension", []):
+            span = text.span(node)
+            comprehensions.add((span.start, span.end))
         body = one("route.class")
         if body is not None:
             classes.add((text.span(body).start, text.span(body).end))
@@ -1094,7 +1098,7 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
             if not key.startswith("local.definition") or key == "local.definition.import":
                 continue
             kind = key[len("local.definition.") :] if key != "local.definition" else "var"
-            kind = kind if kind in ("field", "loop", "enter", "write") else "var"
+            kind = kind if kind in ("field", "loop", "enter", "write", "walrus") else "var"
             declared = one("local.type") or one("local.elems")
             value = one("local.value")
             desc = clean_type(text.node(declared)) if declared is not None else ""
@@ -1173,7 +1177,8 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
             node = one(key)
             if node is not None:
                 out.append(Binding(key[7:], text.node(node), "", text.span(node)))
-    model.scopes = sorted(scopes)
+    model.scopes = sorted(scopes | comprehensions)
+    model.comprehensions = sorted(comprehensions)
     express = {
         b.name or b.value.partition("#")[2]
         for b in out

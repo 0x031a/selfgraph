@@ -1745,6 +1745,7 @@ CODE_PARSE_SOURCES = [
     "def long(a='" + "\U0001f600" * 600 + "'):\n    return '" + "\u00e9" * 2500 + "'\n",
     "def broken(:\n    pass\nclass Ok:\n    def m(self): pass\nlam = lambda: 0\n",
     'class Acct:\n    __tablename__ = "accounts"\n    __tablename__\u00e9 = "other"\n',
+    "def load(): ...\ndef walrus(xs):\n    ys = [(load := x) for x in xs]\n    return load()\n",
 ]
 CODE_PARSE_FILES = [
     (
@@ -1851,6 +1852,7 @@ def code_parse():
                 "calls": [asdict(c) for c in f.calls],
                 "bindings": [asdict(b) for b in f.bindings],
                 "scopes": f.scopes,
+                "comprehensions": f.comprehensions,
                 "routes": [asdict(r) for r in f.routes],
                 "requests": [asdict(r) for r in f.requests],
                 "notices": [n.model_dump() for n in f.notices],
@@ -3628,6 +3630,32 @@ async def symbol_entity_ids(graph):
     }
 
 
+async def _source_restore_boundaries(graph):
+    """Read repeated and backfilled source restores from the SDK.
+
+    @param graph (SelfGraph): the graph under test.
+    @return (list): the quoted passages at and after each restore.
+    """
+    paris, rome = "Ann lives in Paris.", "Ann lives in Rome."
+    acme, globex = "Ann works at Acme.", "Ann works at Globex."
+    cases = (
+        (((paris, 2000), (rome, 2004), (paris, 2008), (paris, 2008)), (2006, 2009, None)),
+        (((acme, 2000), (globex, 2004), (acme, 2002)), (2001, 2003, 2005, None)),
+    )
+    result = []
+    for i, (writes, years) in enumerate(cases):
+        g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_restores_{i}", extraction="regex")
+        for text, year in writes:
+            await g.insert.text(text, source_id="note", event_time=f"{year}-01-01T00:00:00Z", replace_source=True)
+        quoted = []
+        for year in years:
+            date = None if year is None else f"{year}-01-01T00:00:00Z"
+            hits = (await g.search("Ann", kinds=["passage"], as_of=date)).hits
+            quoted.append([hit.passage.text for hit in hits])
+        result.append(quoted)
+    return result
+
+
 async def write(graph):
     from selfgraph.models import CypherResult
 
@@ -4233,6 +4261,18 @@ async def write(graph):
         await quoted(as_of="2099-01-01T00:00:00Z"),
     ]
     assert out["restore_source"] == [[berlin], [paris], [paris], [paris], [berlin]], out["restore_source"]
+    backfill = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_backfill", extraction="regex")
+    versions = ["Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."]
+    for index, year in ((2, 2004), (0, 2000), (1, 2002), (1, 2002)):
+        await backfill.insert.text(
+            versions[index], source_id="note", event_time=f"{year}-01-01T00:00:00Z", replace_source=True
+        )
+    out["backfilled_source"] = []
+    for date in ("2001-01-01T00:00:00Z", "2002-01-01T00:00:00Z", "2004-01-01T00:00:00Z", None):
+        result = await backfill.search("Ann lives", kinds=["passage"], as_of=date)
+        out["backfilled_source"].append([hit.passage.text for hit in result.hits])
+    assert out["backfilled_source"] == [[versions[0]], [versions[1]], [versions[2]], [versions[2]]]
+    out["source_restore_boundaries"] = await _source_restore_boundaries(graph)
     synced = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_sync", extraction="regex")
     folder = {"a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin."}
     sync_first = await synced.insert.sync(folder)
@@ -5148,6 +5188,8 @@ async def supersede(graph):
     first = await fixing.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01")
     later = await fixing.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2022-01-01")
     fixed = await fixing.relations.correct(later.id, event_time="2025-01-01")
+    restated = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex"}
+    await fixing.insert.facts({"relations": [{**restated, "properties": {"role": "cfo"}, "event_time": "2022-01-01"}]})
     out["corrected_start"] = [fixed.changed] + [
         [
             [
@@ -5951,6 +5993,10 @@ async def citations(graph):
         "Zoë lives in Århus [2]. She moved in 2021 [1]!\r\nShe teaches 3 classes.[1][3]",
         "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
         "Dr. Zoë, Ph.D. [1] Árhus 2021 [2].",
+        "Acme Corp. She teaches 3 classes [1].",
+        "Zoë Corp. moved in 2021 [1].",
+        "U.S. schools expanded. Zoë lives in Århus [2].",
+        "Oslo Inc. and Århus Ltd. teach 3 classes in the U.S. [1].",
         "Oslo hosts 9 schools [40, 41].",
         "She teaches 3 robots in oslo [1].",
         "Zoë is in Århus [4, 5].",
