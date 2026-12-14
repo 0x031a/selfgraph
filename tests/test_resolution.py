@@ -1876,6 +1876,45 @@ def test_unmerge_retires_a_survivor_relation_only_the_merge_kept_current():
     assert merged == plain
 
 
+def test_1603_unmerge_keeps_a_relation_stated_by_hand_after_its_source_withdrew_it():
+    globex, initech, partner = (
+        ("person:ann", "company:globex"),
+        ("person:ann", "company:initech"),
+        ("company:globex", "company:initech"),
+    )
+    cases = (
+        ("note:initech note: hand:initech merge", {initech}),
+        ("note:globex note: hand:globex other:initech merge", {globex, initech}),
+        ("note:partner note: hand:partner merge", {partner}),
+        ("note:initech merge note: hand:globex", {initech}),
+        ("note:initech merge note:", set()),
+        ("other:globex note:initech merge note:", {globex}),
+        ("note:globex note: other:initech merge", {initech}),
+    )
+    ends = {"globex": globex, "initech": initech, "partner": partner}
+    names = [{"type": "Person", "name": "Ann"}, *({"type": "Company", "name": n} for n in ("Globex", "Initech"))]
+    seen = {}
+    for steps, _ in cases:
+        g = fresh_graph("res")
+        run(g.insert.facts({"entities": names}))
+        for step in steps.split():
+            source, _, fact = step.partition(":")
+            if source == "merge":
+                [merge] = run(g.entities.merge("company:globex", "company:initech")).merges
+                continue
+            facts = {"relations": []}
+            if fact:
+                start, end = ends[fact]
+                facts["relations"] = [{"from_entity": start, "type": "TIED_TO", "to_entity": end}]
+            if source == "hand":
+                run(g.insert.facts(facts))
+            else:
+                run(g.insert.text(f"{step} text", source_id=source, facts=facts, replace_source=True))
+        run(g.entities.unmerge(merge.id))
+        seen[steps] = {(r.from_entity, r.to_entity) for r in run(g.relations.list()).items}
+    assert seen == dict(cases)
+
+
 def test_unmerge_restores_a_relation_that_existed_unless_it_was_certified():
     seen = {}
     for certified in (False, True):

@@ -3495,6 +3495,33 @@ export async function kuzuReadOnly(): Promise<object> {
 }
 
 /**
+ * Unmerge a relation a source withdrew, once when it was stated by hand before the merge and once when it was not.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated cases.
+ * @return (Promise<unknown>): the current relations after each unmerge.
+ */
+async function unmergedByHand(graph: SelfGraph): Promise<unknown> {
+  const out: unknown[] = [];
+  const names = ["Globex", "Initech"].map((name) => ({ type: "Company", name }));
+  const job = { relations: [{ from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:initech" }] };
+  const replaced = { source_id: "note", replace_source: true };
+  for (const hand of [true, false]) {
+    const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_by_hand_${Number(hand)}` });
+    await g.insert.facts({ entities: [{ type: "Person", name: "Ann" }, ...names] });
+    await g.insert.text("v1", { ...replaced, facts: job });
+    if (hand) {
+      await g.insert.text("v2", { ...replaced, facts: {} });
+      await g.insert.facts(job);
+    }
+    const [merge] = (await g.entities.merge("company:globex", "company:initech")).merges;
+    if (!hand) await g.insert.text("v2", { ...replaced, facts: {} });
+    await g.entities.unmerge(merge!.id);
+    out.push((await g.relations.list()).items.map((r) => [r.from_entity, r.to_entity]));
+  }
+  return out;
+}
+
+/**
  * Read back a merge whose rewrite carries evidence and list the keys in the order each SDK prints them.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
@@ -4594,6 +4621,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.failed_sync = await failedSync(graph);
   out.line_ending_sync = await lineEndingSync(graph);
   out.sources_retire = await sourcesRetire(graph);
+  out.unmerged_by_hand = await unmergedByHand(graph);
   out.merge_key_order = await mergeKeyOrder(graph);
   const externalIdErrors: unknown[] = [];
   for (const bad of [{ crm: "" }, { crm: " \t" }]) {

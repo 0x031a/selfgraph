@@ -2947,6 +2947,21 @@ async function withdrawal(runner: Runner, ns: string, rows: Props[]): Promise<[s
 }
 
 /**
+ * The given time, when a relation was current just before it.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rid (string): the relation id.
+ * @param at (string): when a merge was stored.
+ * @return (string | undefined): at, or undefined when the relation was retired or not stored then.
+ */
+async function stoodBefore(runner: Runner, ns: string, rid: string, at: string): Promise<string | undefined> {
+  const versions = await ops.listRelationVersions(runner, ns, rid, true);
+  const before = versions.find((v) => toIso(v.created_at)! < at);
+  return before === undefined || before.invalidated_at != null ? undefined : at;
+}
+
+/**
  * List what the other live merges rewrote onto each object, so an unmerge keeps one another merge still backs.
  *
  * @param runner (Runner): the graph runner.
@@ -3069,7 +3084,7 @@ function laterMerges(rec: MergeRecord, live: Props[], entries: Map<string, Props
  *
  * The record is replayed exactly: the absorbed entity gets back the created_at of the merge and the evidence the merge wrote on the survivor, which restores its source_count and leaves the survivor the evidence it had without the merge, a relation the merge dropped as a self-loop is restored with the evidence its rewrite recorded, and a relation the merge created on the survivor is removed with all its
  * versions, and its original is written back as the current relation of the absorbed entity, or retired again when a
- * replaced source retired its last version, so an unmerge never reasserts a withdrawn fact; one a contradiction retired comes back current, since the conflict came from the merged identity. Each evidence row records the merges whose
+ * replaced source retired its last version, so an unmerge never reasserts a withdrawn fact, while one stated by hand after its source withdrew it stays current; one a contradiction retired comes back current, since the conflict came from the merged identity. Each evidence row records the merges whose
  * rewrite wrote it, so the restored relation takes exactly the rows this merge carried, and a survivor relation that a
  * direct statement or another live merge still backs stays, with its other evidence, its recounted source_count, and
  * its decision steps. A relation that existed before the merge goes back to the revision it had when only the merge wrote after it, and a survivor relation or preference a removed one retired is current again. An object an earlier rewrite of this merge created is this merge's to undo even where a repeat
@@ -3181,6 +3196,8 @@ export async function unmerge(
   const gone: EdgeRow[] = [];
   const undone: EdgeRow[] = [];
   const superseded: Array<[Relation, Relation]> = [];
+  const mergedAt = toIso(rec.created_at)!;
+  const stood = new Map<string, string>();
   let relations: Relation[] = [];
   for (const rw of rec.rewrites.filter((r) => r.kind === "relation")) {
     const original = parseOrThrow(RelationInput, rw.original, "relation");
@@ -3252,6 +3269,8 @@ export async function unmerge(
       [rel] = await ops.retireRelations(runner, ns, [[edge!, latest.invalidated_by!, latest.invalidated_at!]], at);
     }
     if (withdrawn) superseded.push([rel!, latest]);
+    const rewrote = latest?.is_current && !keep ? toIso(latest.created_at)! : mergedAt;
+    stood.set(rel!.id, [rewrote, stood.get(rel!.id) ?? mergedAt].sort().at(-1)!);
     restored.set(rw.id, rel!.id);
     origRestored.set(ridOf(original), rel!.id);
     relations.push(rel!);
@@ -3274,6 +3293,8 @@ export async function unmerge(
     if (edge === null || (edge.props.certified_at ?? null) !== null) continue;
     const cut = await withdrawal(runner, ns, await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [rid]));
     if (cut === undefined) continue;
+    const since = stood.get(rid) ?? (await stoodBefore(runner, ns, rid, mergedAt));
+    if (since !== undefined && toIso(cut[1])! < since) continue;
     const [ended] = await ops.retireRelations(runner, ns, [[edge, ...cut]], at);
     relations = relations.map((r) => (r.id === rid ? ended! : r));
   }

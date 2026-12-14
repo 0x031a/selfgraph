@@ -2667,6 +2667,30 @@ SYNC_TREE = {
 }
 
 
+async def unmerged_by_hand(graph):
+    """Unmerge a relation a source withdrew, once when it was stated by hand before the merge and once when it was not.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated cases.
+    @return (list): the current relations after each unmerge.
+    """
+    out = []
+    names = [{"type": "Company", "name": n} for n in ("Globex", "Initech")]
+    job = {"relations": [{"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:initech"}]}
+    for hand in (True, False):
+        g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_by_hand_{int(hand)}")
+        await g.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, *names]})
+        await g.insert.text("v1", source_id="note", facts=job, replace_source=True)
+        if hand:
+            await g.insert.text("v2", source_id="note", facts={}, replace_source=True)
+            await g.insert.facts(job)
+        [merge] = (await g.entities.merge("company:globex", "company:initech")).merges
+        if not hand:
+            await g.insert.text("v2", source_id="note", facts={}, replace_source=True)
+        await g.entities.unmerge(merge.id)
+        out.append([[r.from_entity, r.to_entity] for r in (await g.relations.list()).items])
+    return out
+
+
 async def merge_key_order(graph):
     """Read back a merge whose rewrite carries evidence and list the keys in the order each SDK prints them.
 
@@ -3870,6 +3894,7 @@ async def write(graph):
     out["failed_sync"] = await failed_sync(graph)
     out["line_ending_sync"] = await line_ending_sync(graph)
     out["sources_retire"] = await sources_retire(graph)
+    out["unmerged_by_hand"] = await unmerged_by_hand(graph)
     out["merge_key_order"] = await merge_key_order(graph)
     out["external_id_errors"] = []
     for bad in ({"crm": ""}, {"crm": " \t"}):
