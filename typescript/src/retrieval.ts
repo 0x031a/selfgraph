@@ -3453,6 +3453,23 @@ export async function findPath(
  * @param text (string): the question, name, or synonym.
  * @return (string[]): the content tokens, repeats kept.
  */
+/**
+ * Split text into content runs like termWords, but keep a number with . or , between digits whole.
+ *
+ * @param text (string): the question, name, or synonym.
+ * @return (string[]): the content tokens, repeats kept.
+ */
+function figureWords(text: string): string[] {
+  const words: string[] = [];
+  let last = 0;
+  for (const m of text.matchAll(FIGURE)) {
+    words.push(...termWords(text.slice(last, m.index)));
+    words.push(plain(fold(m[0])));
+    last = m.index + m[0].length;
+  }
+  return words.concat(termWords(text.slice(last)));
+}
+
 function termWords(text: string): string[] {
   const folded = fold(text);
   const words: string[] = [];
@@ -3572,13 +3589,14 @@ function holds(need: Iterable<string>, said: ReadonlySet<string> | ReadonlyMap<s
  *
  * @param question (string): the question.
  * @param names (Iterable<string>): the entity names, aliases, and schema term forms to split unspaced words at.
+ * @param figures (boolean): keep a number with . or , between digits as one word.
  * @return (string[]): the words, in question order.
  */
-function questionWords(question: string, names: Iterable<string>): string[] {
+function questionWords(question: string, names: Iterable<string>, figures = false): string[] {
   const inside = new Set([...names].map((n) => termWords(n).join("")).filter((joined) => UNSPACED.test(joined)));
   let reach = FILLER_LONGEST;
   for (const n of inside) reach = Math.max(reach, cpLen(n));
-  return termWords(question)
+  return (figures ? figureWords : termWords)(question)
     .flatMap((w) => segments(w, inside, reach))
     .filter((w) => !FILLER.has(w));
 }
@@ -3604,12 +3622,12 @@ function heads(word: string): string[] {
  */
 function questionTerms(question: string, names: Iterable<string>): string[] {
   const listed = [...names];
-  const words = questionWords(question, listed);
+  const words = questionWords(question, listed, true);
   const stems = words.map(stem);
   const spelled = new Set<string>();
   let longest = 1;
   for (const name of listed) {
-    const phrase = termWords(name).map(stem);
+    const phrase = figureWords(name).map(stem);
     if (phrase.length > 1) {
       spelled.add(JSON.stringify(phrase));
       longest = Math.max(longest, phrase.length);

@@ -1249,3 +1249,25 @@ def test_check_answerable_keeps_a_number_with_a_decimal_or_group_separator_whole
     run(named.insert.facts({"entities": [{"type": "Product", "name": "Windows 3.1"}]}))
     assert run(named.check_answerable("x", terms=["Windows 3.1"])).verdict == "answerable"
     assert run(named.check_answerable("x", terms=["Windows 1.3"])).missing == ["Windows 1.3"]
+
+
+def test_check_answerable_keeps_a_number_whole_in_a_question_without_terms():
+    g = fresh_graph("trust")
+    none = {"entities": [], "relations": []}
+    run(g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", source_id="ar", facts=none))
+    for question, number in (
+        ("Did Acme have 1,250 employees?", None),
+        ("Acme revenue rose 3.5%?", None),
+        ("Did Acme have 250,1 employees?", "250,1"),
+        ("Acme revenue rose 5.3%?", "5.3"),
+        ("Was Acme revenue $2.1 billion?", "2.1"),
+    ):
+        result = run(g.check_answerable(question))
+        if number is None:
+            assert result.verdict == "answerable", question
+        else:
+            assert result.verdict != "answerable" and number in result.missing, (question, result.missing)
+    named = fresh_graph("trust")
+    run(named.insert.facts({"entities": [{"type": "Product", "name": "Windows 3.1"}]}))
+    assert run(named.check_answerable("What is Windows 3.1?")).verdict == "answerable"
+    assert "1.3" in run(named.check_answerable("What is Windows 1.3?")).missing

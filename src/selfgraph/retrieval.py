@@ -2934,16 +2934,33 @@ def _holds(need: Iterable[str], said: Collection[str], text: str) -> bool:
     )
 
 
-def _question_words(question: str, names: Iterable[str]) -> list[str]:
+def _figure_words(text: str) -> list[str]:
+    """Split text into content runs like _term_words, but keep a number with . or , between digits whole.
+
+    @param text (str): the question, name, or synonym.
+    @return (list[str]): the content tokens, repeats kept.
+    """
+    words: list[str] = []
+    last = 0
+    for m in _FIGURE.finditer(text):
+        words += _term_words(text[last : m.start()])
+        words.append(_plain(_fold(m[0])))
+        last = m.end()
+    return words + _term_words(text[last:])
+
+
+def _question_words(question: str, names: Iterable[str], figures: bool = False) -> list[str]:
     """Split a question into its content words, each unspaced-script word split at the names it holds, filler left out.
 
     @param question (str): the question.
     @param names (Iterable[str]): the entity names, aliases, and schema term forms to split unspaced words at.
+    @param figures (bool): keep a number with . or , between digits as one word.
     @return (list[str]): the words, in question order.
     """
     inside = {joined for joined in ("".join(_term_words(n)) for n in names) if _UNSPACED.search(joined)}
     reach = max([_FILLER_LONGEST, *map(len, inside)])
-    return [s for w in _term_words(question) for s in _segments(w, inside, reach) if s not in _FILLER]
+    split = _figure_words if figures else _term_words
+    return [s for w in split(question) for s in _segments(w, inside, reach) if s not in _FILLER]
 
 
 def _heads(word: str) -> list[str]:
@@ -2966,9 +2983,9 @@ def _question_terms(question: str, names: Iterable[str]) -> list[str]:
     @return (list[str]): the distinct terms, in question order.
     """
     names = list(names)
-    words = _question_words(question, names)
+    words = _question_words(question, names, figures=True)
     stems = [stem(w) for w in words]
-    spelled = {phrase for phrase in (tuple(map(stem, _term_words(n))) for n in names) if len(phrase) > 1}
+    spelled = {phrase for phrase in (tuple(map(stem, _figure_words(n))) for n in names) if len(phrase) > 1}
     longest = max(map(len, spelled), default=1)
     terms: list[str] = []
     i = 0
