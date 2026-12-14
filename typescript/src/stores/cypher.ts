@@ -340,7 +340,15 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
     }
     if (this.memgraph) await this.initializeIndexes();
     else await this.initializeEvidenceIndex();
-    await this.backfillEdgeKeys();
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.backfillEdgeKeys();
+        return;
+      } catch (exc) {
+        if (!(exc instanceof TransientError) || attempt === INIT_ATTEMPTS - 1) throw exc;
+        await sleep(INIT_BASE_DELAY_MS * 2 ** attempt);
+      }
+    }
   }
 
   /**
