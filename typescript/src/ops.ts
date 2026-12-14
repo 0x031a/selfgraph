@@ -97,6 +97,7 @@ import {
   hasControl,
   hasSurrogate,
   isRelativeTime,
+  isUnstorable,
   keysOf,
   parseTime,
   requireBool,
@@ -369,8 +370,8 @@ function requireCleanEvidence(ev: unknown): void {
   if (ev.quote != null) {
     if (typeof ev.quote !== "string")
       throw new ValidationError(`evidence quote must be a string, got ${typeName(ev.quote)}`);
-    if (hasSurrogate(ev.quote))
-      throw new ValidationError("evidence quote cannot contain unpaired surrogate characters");
+    if (isUnstorable(ev.quote))
+      throw new ValidationError("evidence quote cannot contain NUL or unpaired surrogate characters");
   }
   if (ev.confidence != null) requireUnit("evidence confidence", ev.confidence, true);
   for (const [name, offset] of [

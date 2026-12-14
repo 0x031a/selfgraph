@@ -64,7 +64,7 @@ from ._serde import (
 )
 from ._unicode import ALNUM_CLASS, LazyPattern, casefold, lower
 from .errors import RETYPE_HINT, ConflictError, NotFoundError, StoreError, TransientError, ValidationError
-from .ids import _has_control, _has_surrogate, type_name
+from .ids import _has_control, _unstorable, type_name
 from .models import (
     CorrectedPreference,
     CorrectedRelation,
@@ -571,8 +571,8 @@ def _require_clean_evidence(ev: EvidenceInput) -> None:
     if ev.quote is not None:
         if not isinstance(ev.quote, str):
             raise ValidationError(f"evidence quote must be a string, got {type_name(ev.quote)}")
-        if _has_surrogate(ev.quote):
-            raise ValidationError("evidence quote cannot contain unpaired surrogate characters")
+        if _unstorable(ev.quote):
+            raise ValidationError("evidence quote cannot contain NUL or unpaired surrogate characters")
     if ev.confidence is not None:
         _ids._require_unit("evidence confidence", ev.confidence, finite=True)
     for name, offset in (("evidence start_offset", ev.start_offset), ("evidence end_offset", ev.end_offset)):
