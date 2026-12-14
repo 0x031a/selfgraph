@@ -1621,6 +1621,15 @@ const CODE_IGNORE_CASES: Array<[Array<[string, string]>, string[]]> = [
     [[`[a-c-e]x\n[a-b--c]y\n[\\--a]z\n[!]]w\na**/b\n${"*a".repeat(10)}b`, ""]],
     ["dx", "-x", "-y", ".y", "Zz", "]w", "aw", "ab", "ax/b", "a".repeat(40), `${"a".repeat(10)}b`],
   ],
+  [
+    [
+      [
+        "_[[:digit:]]\n[[:lower:]][![:alpha:]]\n[[:upper:]][[:xdigit:]]\n[[:punct:]]b\n[[:digit:]-z]c\n[[:alpha:]]\n[a-[:digit:]]\n[[:blank:]]e\n[[:nope:]]c",
+        "",
+      ],
+    ],
+    ["_5", "a1", "AF", "Ag", "!b", "-c", "bc", "é", "0d]", " e", "\te"],
+  ],
 ];
 const SYNC_GLOB_CASES: Array<[string, string[]]> = [
   ["**/*.md", ["a.md", "x/y/a.md", "a.mdx"]],

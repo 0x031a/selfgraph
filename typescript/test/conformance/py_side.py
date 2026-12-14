@@ -1416,6 +1416,15 @@ CODE_IGNORE_CASES = [
         [["[a-c-e]x\n[a-b--c]y\n[\\--a]z\n[!]]w\na**/b\n" + "*a" * 10 + "b", ""]],
         ["dx", "-x", "-y", ".y", "Zz", "]w", "aw", "ab", "ax/b", "a" * 40, "a" * 10 + "b"],
     ],
+    [
+        [
+            [
+                "_[[:digit:]]\n[[:lower:]][![:alpha:]]\n[[:upper:]][[:xdigit:]]\n[[:punct:]]b\n[[:digit:]-z]c\n[[:alpha:]]\n[a-[:digit:]]\n[[:blank:]]e\n[[:nope:]]c",
+                "",
+            ]
+        ],
+        ["_5", "a1", "AF", "Ag", "!b", "-c", "bc", "é", "0d]", " e", "\te"],
+    ],
 ]
 SYNC_GLOB_CASES = [
     ["**/*.md", ["a.md", "x/y/a.md", "a.mdx"]],
