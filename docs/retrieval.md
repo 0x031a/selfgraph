@@ -855,7 +855,8 @@ for moving a namespace to another store.
   writes them again as it writes the edges.
 - The namespace's write tokens (`WriteGeneration` nodes, which the seed index
   checks) are not exported either; every write stores a new one, and
-  `drop_namespace` deletes them.
+  `drop_namespace` deletes them. The same holds for `SourceCountWitness` nodes
+  (see [evidence](resources.md)); a write that finds none counts again.
 - The stored schema travels as a `GraphSchema` node row. A namespace that
   stores only its schema counts as empty. When the importing graph has a schema,
   passed or stored, it keeps that one and skips the snapshot's; otherwise it
