@@ -81,9 +81,57 @@ def test_a_retire_that_fails_partway_finishes_on_retry(monkeypatch):
     assert run(g.sources.get("crm")).source_version is None
 
 
+def _replace_without_repeating_retirement(g, globex):
+    initech = {"type": "Company", "name": "Initech"}
+    initech_rel = {"from_entity": "person:ann", "type": "ADVISES", "to_entity": "company:initech"}
+    initech_id = relation_id(**initech_rel)
+
+    first = run(
+        g.insert.text(
+            "Ann works at Globex and advises Initech.",
+            source_id="doc2",
+            replace_source=True,
+            event_time="2024-01-01",
+            facts={"entities": [PEOPLE[0], PEOPLE[2], initech], "relations": [globex, initech_rel]},
+        )
+    )
+    second = run(
+        g.insert.text(
+            "Ann works at Globex and advises Initech.",
+            source_id="doc2",
+            replace_source=True,
+            event_time="2024-06-01",
+            facts={"entities": [PEOPLE[0], PEOPLE[2]], "relations": [globex]},
+        )
+    )
+    assert second.source_diff.retired == [initech_id]
+    versions_after_second = run(g.relations.versions(initech_id))
+    assert len(versions_after_second) == 1
+    retired_at = versions_after_second[0].invalidated_at
+    assert retired_at is not None
+    assert versions_after_second[0].invalidated_by == first.source_version
+
+    third = run(
+        g.insert.text(
+            "Ann works at Globex.",
+            source_id="doc2",
+            replace_source=True,
+            event_time="2024-09-01",
+            facts={"entities": [PEOPLE[0], PEOPLE[2]], "relations": [globex]},
+        )
+    )
+    assert third.source_diff.retired == []
+    assert [w for w in third.warnings if w.code == "fact_retired_by_source"] == []
+    versions_after_third = run(g.relations.versions(initech_id))
+    assert len(versions_after_third) == 1
+    assert versions_after_third[0].invalidated_at == retired_at
+    assert versions_after_third[0].invalidated_by == first.source_version
+
+
 @pytest.mark.parametrize("mode", ["retire", "replace", "restated"])
 def test_a_retire_or_replace_cut_off_before_restore_finishes_on_retry(monkeypatch, mode):
-    g = fresh_graph(f"sources-restore-{mode}", schema=WORKS_AT_SPEC, contradiction="supersede")
+    schema = {**WORKS_AT_SPEC, "relations": [*WORKS_AT_SPEC["relations"], {"type": "ADVISES"}]}
+    g = fresh_graph(f"sources-restore-{mode}", schema=schema, contradiction="supersede")
     acme = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
     globex = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex"}
     run(
@@ -94,14 +142,17 @@ def test_a_retire_or_replace_cut_off_before_restore_finishes_on_retry(monkeypatc
             facts={"entities": PEOPLE[:2], "relations": [acme]},
         )
     )
-    run(
-        g.insert.text(
-            "Ann works at Globex.",
-            source_id="doc2",
-            event_time="2024-01-01",
-            facts={"entities": [PEOPLE[0], PEOPLE[2]], "relations": [globex]},
+    if mode == "restated":
+        _replace_without_repeating_retirement(g, globex)
+    else:
+        run(
+            g.insert.text(
+                "Ann works at Globex.",
+                source_id="doc2",
+                event_time="2024-01-01",
+                facts={"entities": [PEOPLE[0], PEOPLE[2]], "relations": [globex]},
+            )
         )
-    )
     text = "Ann works at Globex." if mode == "restated" else "Ann moved on."
 
     def replace():
@@ -180,52 +231,3 @@ def test_a_preference_retire_cut_off_before_restore_keeps_retirement_time(monkey
     assert restored is not None
     assert restored.event_time == t1
     assert "prefers Acme" in run(g.retrieve("Ann", as_of=between)).context
-
-
-def test_replace_source_with_new_text_does_not_re_report_earlier_retired_fact():
-    g = fresh_graph("sources-replace-history")
-    initech = {"type": "Company", "name": "Initech"}
-    globex_rel = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex"}
-    initech_rel = {"from_entity": "person:ann", "type": "ADVISES", "to_entity": "company:initech"}
-    initech_id = relation_id(**initech_rel)
-
-    first = run(
-        g.insert.text(
-            "Ann works at Globex and advises Initech.",
-            source_id="note",
-            replace_source=True,
-            event_time="2024-01-01",
-            facts={"entities": [PEOPLE[0], PEOPLE[2], initech], "relations": [globex_rel, initech_rel]},
-        )
-    )
-    second = run(
-        g.insert.text(
-            "Ann works at Globex and advises Initech.",
-            source_id="note",
-            replace_source=True,
-            event_time="2024-06-01",
-            facts={"entities": [PEOPLE[0], PEOPLE[2]], "relations": [globex_rel]},
-        )
-    )
-    assert second.source_diff.retired == [initech_id]
-    versions_after_second = run(g.relations.versions(initech_id))
-    assert len(versions_after_second) == 1
-    retired_at = versions_after_second[0].invalidated_at
-    assert retired_at is not None
-    assert versions_after_second[0].invalidated_by == first.source_version
-
-    third = run(
-        g.insert.text(
-            "Ann works at Globex.",
-            source_id="note",
-            replace_source=True,
-            event_time="2024-09-01",
-            facts={"entities": [PEOPLE[0], PEOPLE[2]], "relations": [globex_rel]},
-        )
-    )
-    assert third.source_diff.retired == []
-    assert [w for w in third.warnings if w.code == "fact_retired_by_source"] == []
-    versions_after_third = run(g.relations.versions(initech_id))
-    assert len(versions_after_third) == 1
-    assert versions_after_third[0].invalidated_at == retired_at
-    assert versions_after_third[0].invalidated_by == first.source_version

@@ -6839,7 +6839,6 @@ async function supersedeSource(
           newest !== null &&
           !newest.props.is_current &&
           newest.props.invalidated_by === by &&
-          // Same-text replacements reuse the version id even after a successful restore.
           (!(restated && wasCurrent) ||
             (isRelationType(newest.type) && (await retiredBy(runner, ns, [newest], new Set([rid]))).length > 0))
         ) {

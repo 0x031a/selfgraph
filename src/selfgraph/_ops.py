@@ -6339,7 +6339,6 @@ async def _supersede_source(
                     newest is not None
                     and not newest["props"]["is_current"]
                     and newest["props"].get("invalidated_by") == by
-                    # Same-text replacements reuse the version id even after a successful restore.
                     and (
                         not (restated and was_current)
                         or (_is_relation_type(newest["type"]) and await retired_by(runner, ns, [newest], {rid}))

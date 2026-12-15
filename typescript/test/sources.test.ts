@@ -83,7 +83,7 @@ function suite(spec: StoreSpec): void {
   it("finishes restoring displaced facts on retire or replace retry", async () => {
     const schema = {
       entities: [{ name: "Person" }, { name: "Company" }],
-      relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 } }],
+      relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 } }, { type: "ADVISES" }],
     };
     const globex = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:globex" };
     const acmeId = relationId(WORKS.from_entity, WORKS.type, WORKS.to_entity);
@@ -95,11 +95,49 @@ function suite(spec: StoreSpec): void {
         event_time: "2020-01-01",
         facts: { entities: PEOPLE.slice(0, 2), relations: [WORKS] },
       });
-      await g.insert.text("Ann works at Globex.", {
-        source_id: "doc2",
-        event_time: "2024-01-01",
-        facts: { entities: [PEOPLE[0]!, PEOPLE[2]!], relations: [globex] },
-      });
+      if (mode === "restated") {
+        const initech = { type: "Company", name: "Initech" };
+        const initechRel = { from_entity: "person:ann", type: "ADVISES", to_entity: "company:initech" };
+        const initechId = relationId(initechRel.from_entity, initechRel.type, initechRel.to_entity);
+
+        const first = await g.insert.text("Ann works at Globex and advises Initech.", {
+          source_id: "doc2",
+          replace_source: true,
+          event_time: "2024-01-01",
+          facts: { entities: [PEOPLE[0]!, PEOPLE[2]!, initech], relations: [globex, initechRel] },
+        });
+        const second = await g.insert.text("Ann works at Globex and advises Initech.", {
+          source_id: "doc2",
+          replace_source: true,
+          event_time: "2024-06-01",
+          facts: { entities: [PEOPLE[0]!, PEOPLE[2]!], relations: [globex] },
+        });
+        expect(second.source_diff?.retired).toEqual([initechId]);
+        const versionsAfterSecond = await g.relations.versions(initechId);
+        expect(versionsAfterSecond).toHaveLength(1);
+        const retiredAt = versionsAfterSecond[0]!.invalidated_at;
+        expect(retiredAt).not.toBeNull();
+        expect(versionsAfterSecond[0]!.invalidated_by).toBe(first.source_version);
+
+        const third = await g.insert.text("Ann works at Globex.", {
+          source_id: "doc2",
+          replace_source: true,
+          event_time: "2024-09-01",
+          facts: { entities: [PEOPLE[0]!, PEOPLE[2]!], relations: [globex] },
+        });
+        expect(third.source_diff?.retired).toEqual([]);
+        expect(third.warnings.filter((w) => w.code === "fact_retired_by_source")).toEqual([]);
+        const versionsAfterThird = await g.relations.versions(initechId);
+        expect(versionsAfterThird).toHaveLength(1);
+        expect(versionsAfterThird[0]!.invalidated_at?.getTime()).toBe(retiredAt!.getTime());
+        expect(versionsAfterThird[0]!.invalidated_by).toBe(first.source_version);
+      } else {
+        await g.insert.text("Ann works at Globex.", {
+          source_id: "doc2",
+          event_time: "2024-01-01",
+          facts: { entities: [PEOPLE[0]!, PEOPLE[2]!], relations: [globex] },
+        });
+      }
       const act = () =>
         mode === "retire"
           ? g.sources.retire("doc2")
@@ -174,45 +212,6 @@ function suite(spec: StoreSpec): void {
       }
     },
   );
-  it("does not re-report an earlier retired fact when replace_source later writes new text", async () => {
-    const g = open();
-    const initech = { type: "Company", name: "Initech" };
-    const globexRel = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:globex" };
-    const initechRel = { from_entity: "person:ann", type: "ADVISES", to_entity: "company:initech" };
-    const initechId = relationId(initechRel.from_entity, initechRel.type, initechRel.to_entity);
-
-    const first = await g.insert.text("Ann works at Globex and advises Initech.", {
-      source_id: "note",
-      replace_source: true,
-      event_time: "2024-01-01",
-      facts: { entities: [PEOPLE[0]!, PEOPLE[2]!, initech], relations: [globexRel, initechRel] },
-    });
-    const second = await g.insert.text("Ann works at Globex and advises Initech.", {
-      source_id: "note",
-      replace_source: true,
-      event_time: "2024-06-01",
-      facts: { entities: [PEOPLE[0]!, PEOPLE[2]!], relations: [globexRel] },
-    });
-    expect(second.source_diff?.retired).toEqual([initechId]);
-    const versionsAfterSecond = await g.relations.versions(initechId);
-    expect(versionsAfterSecond).toHaveLength(1);
-    const retiredAt = versionsAfterSecond[0]!.invalidated_at;
-    expect(retiredAt).not.toBeNull();
-    expect(versionsAfterSecond[0]!.invalidated_by).toBe(first.source_version);
-
-    const third = await g.insert.text("Ann works at Globex.", {
-      source_id: "note",
-      replace_source: true,
-      event_time: "2024-09-01",
-      facts: { entities: [PEOPLE[0]!, PEOPLE[2]!], relations: [globexRel] },
-    });
-    expect(third.source_diff?.retired).toEqual([]);
-    expect(third.warnings.filter((w) => w.code === "fact_retired_by_source")).toEqual([]);
-    const versionsAfterThird = await g.relations.versions(initechId);
-    expect(versionsAfterThird).toHaveLength(1);
-    expect(versionsAfterThird[0]!.invalidated_at?.getTime()).toBe(retiredAt!.getTime());
-    expect(versionsAfterThird[0]!.invalidated_by).toBe(first.source_version);
-  });
 }
 
 await forEachStore("sources", suite);
