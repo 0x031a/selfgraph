@@ -364,6 +364,7 @@ relation answers only from T.
 
 ```python
 # Ann's move to Globex was recorded as 2022, but she joined in 2025
+globex = await graph.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2022-01-01")
 fixed = await graph.relations.correct(globex.id, event_time="2025-01-01")
 fixed.relation   # the corrected version
 fixed.changed    # ids whose validity changed, such as the Acme relation
@@ -384,6 +385,10 @@ fixed.changed    # ids whose validity changed, such as the Acme relation
 - The old time is kept in the version's `corrections` (`event_time`, `at`), so
   a [`known_at`](retrieval.md#as-the-graph-knew-it) read from before the
   correction still sees it.
+- An insert that gives the old time again, such as the next import of the source
+  that had it wrong, keeps the corrected start. An insert with any other
+  `event_time` [moves the relation](schema.md#contradictions) as before. To go back to the old
+  time, call `correct` with it.
 - TypeScript: `graph.relations.correct(id, { event_time, revision })`. CLI:
   `selfgraph relation correct ID --event-time T [--revision N]`. MCP:
   `correct_relation` (write profile).

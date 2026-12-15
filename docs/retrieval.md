@@ -349,13 +349,14 @@ graph = SelfGraph(store=store, embedder=MyEmbedder(), seeds="embeddings")
 - Each entity's vector is stored in an `EntityEmbedding` node with a digest of
   the embedder's `model` name (when it has a string `model` attribute) and the
   entity's text. It is reused, by any process, until either changes, so an edit
-  re-embeds only the edited entities. Vectors read are also kept in memory on
-  the graph object. Deleting an entity deletes its vector.
+  re-embeds only the edited entities. Each graph caches vectors in memory under
+  a 64 MiB budget that accounts for vector width. It reloads evicted vectors
+  from the store. Deleting an entity deletes its stored vector.
 - A stored vector whose length differs from the query vector is embedded again.
   Give a custom embedder a `model` attribute so that switching to another model
   of the same length re-embeds the graph.
 - A store that refuses the write, such as the read-only `PgHydraDBStore`, keeps
-  the vectors in memory only.
+  vectors only while they fit in the memory cache.
 - Every entity is scored by cosine similarity to the query, and the top `k`
   join the BM25 seeds by reciprocal rank fusion.
 - The first query embeds every entity without a stored vector. Every query
@@ -502,6 +503,7 @@ returns `None` (`null`) when `retrieve` would not show it then.
 
 ```python
 await graph.entities.get("person:ann", as_of="2020-01-01")   # None: stored later
+rid = (await graph.relations.list(from_entity="person:ann")).items[0].id
 await graph.relations.get(rid, known_at="2024-06-01")        # the version the graph held then
 ```
 

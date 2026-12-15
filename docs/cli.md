@@ -199,7 +199,7 @@ instructions file.
 
 | Argument | Meaning |
 |----------|---------|
-| `AGENT` | `claude`, `cursor`, `vscode`, `gemini`, `windsurf`, or `codex`. Default: every agent whose config folder exists in the scope. |
+| `AGENT` | `claude`, `cursor`, `vscode`, `gemini`, `windsurf`, or `codex`. Default: every agent whose config folder exists in the scope; in a project with none, the one agent set up in the home folder. |
 | `--global` | Write the user-level file instead of the project's. `vscode` has none. |
 | `--dry-run` | Print what would change and write nothing. |
 | `--remove` | Delete the `selfgraph` entry, the Claude Code skill, and the memory block, keeping the rest. A file left with nothing else is deleted, unless it is a symlink. Only the skill files install wrote are deleted, then the skill folder and `.claude/skills/` if left empty. |
@@ -742,7 +742,7 @@ See [diff semantics and limits](retrieval.md#changes-between-known-times).
 
 
 `selfgraph llm enable provider/model [AGENT...] --api-key-env MY_KEY` installs the
-extraction extra and merges LLM settings into existing server entries. Add `--dry-run`
+extraction extra (TypeScript: into `~/.selfgraph/mcp`) and merges LLM settings into existing entries. Add `--dry-run`
 to print the diff without installing or writing, or `--global` for user entries.
 Without `--api-key-env`, the provider's own key variable, such as `OPENAI_API_KEY`, is used.
 `selfgraph install --llm-api-key-env MY_KEY` also accepts a named key reference.

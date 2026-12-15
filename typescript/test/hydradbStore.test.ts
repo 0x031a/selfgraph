@@ -493,6 +493,29 @@ await other.close();`;
       await store.close();
     }
   });
+
+  it.runIf(spec.name === "hydradb")("handles empty list filters against HydraDB without query_failed", async () => {
+    const ns = uniqueNs("empty");
+    const g = new SelfGraph(spec.make(), { namespace: ns });
+    try {
+      await g.initialize();
+      await g.entities.create("Ann", "Person");
+      const rel = await g.relations.create("person:ann", "LINKS", "person:ann");
+      const store = g.store as HydraDBStore;
+      expect(await store.matchNodes(ns, "Entity", { any_of: { id: [] } })).toEqual([]);
+      expect(await store.matchNodes(ns, "Entity", { any_of: { type: [] } })).toEqual([]);
+      expect(await store.matchNodes(ns, "Entity", { any_of: { id: ["person:ann"], type: [] } })).toEqual([]);
+      expect(await store.matchEdges(ns, { from_label: "Entity", from_in: [] })).toEqual([]);
+      expect(await store.matchEdges(ns, { from_label: "Entity", to_in: [] })).toEqual([]);
+      expect(await store.matchEdges(ns, { from_label: "Entity", from_id: "person:ann", to_in: [] })).toEqual([]);
+      expect(await store.deleteEdgesFrom(ns, [], ["person:ann"])).toBe(0);
+      expect(await store.deleteEdgesFrom(ns, ["r:1"], [])).toBe(0);
+      expect((await g.entities.get("person:ann"))?.id).toBe("person:ann");
+      expect((await g.relations.get(rel.id))?.id).toBe(rel.id);
+    } finally {
+      await g.close();
+    }
+  });
 }
 
 await forEachStore("HydraDB write queue", suite);
@@ -647,5 +670,29 @@ describe("HydraDB write queue failure", () => {
       process.off("unhandledRejection", record);
       await store.close();
     }
+  });
+});
+describe("empty list filters", () => {
+  it("returns without running a query when a list filter is empty", async () => {
+    const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
+    const queries: string[] = [];
+    const queue = store as unknown as { exec: (query: string, params?: unknown) => Promise<unknown> };
+    queue.exec = (query) => {
+      queries.push(query);
+      return Promise.resolve({ rows: [] });
+    };
+    try {
+      expect(await store.matchNodes("ns", "Entity", { any_of: { id: [] } })).toEqual([]);
+      expect(await store.matchNodes("ns", "Entity", { any_of: { type: [] } })).toEqual([]);
+      expect(await store.matchNodes("ns", "Entity", { any_of: { id: ["x:a"], type: [] } })).toEqual([]);
+      expect(await store.matchEdges("ns", { from_label: "Entity", from_in: [] })).toEqual([]);
+      expect(await store.matchEdges("ns", { from_label: "Entity", to_in: [] })).toEqual([]);
+      expect(await store.matchEdges("ns", { from_label: "Entity", from_id: "x:a", to_in: [] })).toEqual([]);
+      expect(await store.deleteEdgesFrom("ns", [], ["x:a"])).toBe(0);
+      expect(await store.deleteEdgesFrom("ns", ["r:1"], [])).toBe(0);
+    } finally {
+      await store.close();
+    }
+    expect(queries).toEqual([]);
   });
 });

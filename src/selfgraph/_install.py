@@ -465,13 +465,16 @@ def server_command(bare: bool = True) -> tuple[str, list[str]]:
     """The command an agent runs to start this install's MCP server.
 
     @param bare (bool): allow the bare `selfgraph` on PATH; a git hook passes False, as it may run without that PATH.
-    @return (tuple[str, list[str]]): `selfgraph` when allowed and the one on PATH belongs to this install, else this
-        interpreter with the working folder kept off sys.path.
+    @return (tuple[str, list[str]]): `selfgraph` when allowed and the one on PATH belongs to this install, its absolute
+        path when that PATH entry is a virtual environment's own bin folder, else this interpreter with the working
+        folder kept off sys.path.
     """
     found = shutil.which(_SERVER) if bare else None
     if found:
         script = Path(sysconfig.get_path("scripts")) / Path(found).name
         if script.exists() and Path(found).resolve() == script.resolve():
+            if sys.prefix != sys.base_prefix and Path(found).parent.resolve() == script.parent.resolve():
+                return str(Path(found).absolute()), ["mcp"]
             return _SERVER, ["mcp"]
     return sys.executable, ["-P" if sys.version_info >= (3, 11) else "-I", "-m", "selfgraph", "mcp"]
 
@@ -538,12 +541,13 @@ def _masked(value: str) -> str:
 
 
 def _skill_files() -> dict[str, str]:
-    """Read the packaged skill directory. @return (dict[str, str]): relative paths and text."""
+    """Read the packaged skill directory, skipping bytecode. @return (dict[str, str]): relative paths and text."""
 
     def collect(root, prefix=""):
         return {
             key: value
             for path in sorted(root.iterdir(), key=lambda p: p.name)
+            if path.name != "__pycache__"
             for key, value in (
                 collect(path, prefix + path.name + "/").items()
                 if path.is_dir()
@@ -1047,12 +1051,24 @@ def _agents(names: Sequence[str], user: bool, roots: Mapping[str, Path]) -> list
             raise ValidationError(f"unknown agent {name!r}; choose from {', '.join(AGENTS)}", field="agents")
     if names:
         return list(dict.fromkeys(names))
-    scope = "user" if user else "project"
-    found = [name for name, a in _AGENTS.items() if scope in a.files and (roots[scope] / a.folder).is_dir()]
-    if not found:
-        place = "your home folder" if user else "this folder"
+
+    def found(scope: str) -> list[str]:
+        return [name for name, a in _AGENTS.items() if scope in a.files and (roots[scope] / a.folder).is_dir()]
+
+    if user:
+        place, agents = "your home folder", found("user")
+    else:
+        place, agents = "this folder or your home folder", found("project")
+        if not agents:
+            agents = found("user")
+            if len(agents) > 1:
+                raise ValidationError(
+                    f"found several agents in your home folder: {', '.join(agents)}; run: selfgraph install <agent>",
+                    field="agents",
+                )
+    if not agents:
         raise ValidationError(f"found no agent config folder in {place}; name one or more of: {', '.join(AGENTS)}")
-    return found
+    return agents
 
 
 def plan_install(
