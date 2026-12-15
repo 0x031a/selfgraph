@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { StoreError, ValidationError } from "./errors.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
 import {
@@ -251,6 +253,52 @@ export async function holdsRows(runner: GraphPrimitives, ns: string): Promise<bo
   return false;
 }
 
+/** Identify a stored row independently of property order. */
+function fingerprint(...parts: unknown[]): string {
+  const value = JSON.stringify(parts, (_, item) =>
+    isPlainObject(item) ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item,
+  );
+  return createHash("sha256").update(value).digest("hex");
+}
+
+/** Track completed restore batches so cleanup leaves other writers' rows alone. */
+export class ImportReceipt {
+  readonly nodes = new Set<string>();
+  readonly edges = new Set<string>();
+
+  /** Remove unchanged imported rows without detaching another writer's edges. */
+  async undo(tx: GraphPrimitives, ns: string): Promise<void> {
+    if (!this.nodes.size) return;
+    const nodes = new Map<string, string>();
+    const protectedIds = new Set<string>();
+    const versions: [string, number][] = [];
+    for (const row of await snapshotRows(tx, ns)) {
+      if (row.kind === "node" && this.nodes.has(fingerprint(row.label, row.props))) {
+        nodes.set(row.props.id as string, row.label);
+      } else if (row.kind === "edge") {
+        const key = fingerprint(row.from_label, row.to_label, row.type, row.from_id, row.to_id, row.props);
+        if (!this.edges.has(key)) {
+          protectedIds.add(row.from_id);
+          protectedIds.add(row.to_id);
+        } else if (typeof row.props.id === "string" && typeof row.props.revision === "number") {
+          versions.push([row.props.id, row.props.revision]);
+        }
+      }
+    }
+    for (const [id, revision] of versions) await tx.deleteEdges(ns, id, [revision]);
+    const batches = new Map<string, string[]>();
+    for (const [id, label] of nodes) {
+      if (protectedIds.has(id)) continue;
+      if (!batches.has(label)) batches.set(label, []);
+      batches.get(label)!.push(id);
+    }
+    for (const [label, ids] of batches) await tx.deleteNodes(ns, label, ids);
+    await ops.bumpWriteGeneration(tx, ns);
+  }
+}
+
+export const migrationReceipt = new AsyncLocalStorage<ImportReceipt>();
+
 /**
  * Write checked snapshot rows into an empty namespace as stored, keeping a schema the namespace already stores.
  *
@@ -291,9 +339,21 @@ export async function restoreRows(
   }
   for (const group of nodes.values()) ops.precheckNodes(runner, ns, group.label, group.rows);
   for (const group of edges.values()) ops.precheckEdges(runner, ns, group.from, group.to, group.rows);
-  for (const group of nodes.values())
+  const receipt = migrationReceipt.getStore();
+  for (const group of nodes.values()) {
     await runner.upsertNodes(ns, group.label, group.rows, { extra_label: group.extra });
-  for (const group of edges.values()) await runner.createEdges(ns, group.from, group.to, group.rows);
+    if (receipt) {
+      for (const [, props] of group.rows) receipt.nodes.add(fingerprint(group.label, local(props)));
+    }
+  }
+  for (const group of edges.values()) {
+    await runner.createEdges(ns, group.from, group.to, group.rows);
+    if (receipt) {
+      for (const [type, src, dst, props] of group.rows) {
+        receipt.edges.add(fingerprint(group.from, group.to, type, src, dst, local(props)));
+      }
+    }
+  }
   const count = (groups: Map<string, { rows: unknown[] }>) =>
     [...groups.values()].reduce((n, g) => n + g.rows.length, 0);
   return { nodes: count(nodes), edges: count(edges) };

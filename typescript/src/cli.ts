@@ -135,7 +135,7 @@ import {
 } from "./runtime.js";
 import { CONTRADICTION_MODES, type ContradictionMode, SCHEMA_MODES, type Schema } from "./schema.js";
 import { generateSchemaTypes } from "./schemaCodegen.js";
-import { holdsRows } from "./snapshot.js";
+import { holdsRows, ImportReceipt, migrationReceipt } from "./snapshot.js";
 import { parseAuth } from "./stores/bolt.js";
 import { databasePath, KuzuStore } from "./stores/kuzu.js";
 import { LadybugStore } from "./stores/ladybug.js";
@@ -788,14 +788,14 @@ async function inNamespace<T>(store: GraphStore, namespace: string, call: (g: Se
  * Copy every namespace of one store, history included, into another that holds none, through snapshots.
  *
  * @param source (GraphStore): the store to read.
- * @param target (GraphStore): the store to write; the namespaces this call wrote are dropped when it fails or SIGINT stops it.
+ * @param target (GraphStore): the store to write; only unchanged imported rows are removed on failure or SIGINT.
  * @param to (string): the target's path or URI, for the error when it already holds data.
  * @param hint (string): how to proceed when the target already holds data.
  * @param only (string | undefined): the one namespace to copy, else every one.
  * @param shared (boolean): refuse only the copied namespaces the target holds, not every one it holds.
  * @return (Promise<Record<string, unknown>[]>): the nodes and edges written per namespace.
  */
-async function copyGraph(
+export async function copyGraph(
   source: GraphStore,
   target: GraphStore,
   to: string,
@@ -810,7 +810,7 @@ async function copyGraph(
     signal = got;
     process.off("SIGINT", stop);
   };
-  const written: string[] = [];
+  const written = new Map<string, ImportReceipt>();
   try {
     await reader.initialize();
     let names = (await reader.namespaces()).map((info) => info.namespace);
@@ -842,7 +842,9 @@ async function copyGraph(
       });
     }
     const undo = async () => {
-      for (const ns of written) await inNamespace(target, ns, (g) => g.dropNamespace()).catch(() => {});
+      for (const [ns, receipt] of written) {
+        if (receipt.nodes.size) await target.transaction((tx) => receipt.undo(tx, ns)).catch(() => {});
+      }
     };
     const copied: Record<string, unknown>[] = [];
     process.on("SIGINT", stop);
@@ -850,8 +852,12 @@ async function copyGraph(
       for (const ns of names) {
         if (signal) break;
         const rows = await inNamespace(source, ns, (g) => g.exportSnapshot());
-        written.push(ns);
-        copied.push({ namespace: ns, ...(await inNamespace(target, ns, (g) => g.importSnapshot(rows))) });
+        const receipt = new ImportReceipt();
+        written.set(ns, receipt);
+        const counts = await migrationReceipt.run(receipt, () =>
+          inNamespace(target, ns, (g) => g.importSnapshot(rows)),
+        );
+        copied.push({ namespace: ns, ...counts });
       }
     } catch (exc) {
       process.off("SIGINT", stop);

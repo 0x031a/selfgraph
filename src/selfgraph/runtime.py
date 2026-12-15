@@ -36,7 +36,7 @@ from ._ops import (
 )
 from ._redact import redactor
 from ._serde import EDGE_TYPES, L_TOMBSTONE, LABELS, PREFERENCE_EDGE_TYPES, json_iso
-from ._snapshot import holds_rows
+from ._snapshot import ImportReceipt, holds_rows, migration_receipt
 from ._unicode import casefold
 from .client import SelfGraph
 from .code._files import ignore_rules, outer_rules
@@ -1013,7 +1013,7 @@ async def _copy_graph(
     """Copy every namespace of one store, history included, into another that holds none, through snapshots.
 
     @param source (GraphStore | str): the store to read, or a Kuzu file to read in a child process.
-    @param target (GraphStore): the store to write; the namespaces this call wrote are dropped when it fails.
+    @param target (GraphStore): the store to write; only unchanged imported rows are removed on failure.
     @param to (str): the target's path or URI, for the error when it already holds data.
     @param hint (str): how to proceed when the target already holds data.
     @param only (str | None): the one namespace to copy, else every one.
@@ -1038,17 +1038,24 @@ async def _copy_graph(
                 f"cannot migrate into {to!r}: it already holds data in {', '.join(map(repr, sorted(held)))}; {hint}",
                 field="to",
             )
-        copied, written = [], []
+        copied = []
+        written: dict[str, ImportReceipt] = {}
         try:
             for ns in names:
                 rows = await export(ns)
-                written.append(ns)
-                counts = await _in_namespace(target, ns, SelfGraph.import_snapshot, rows)
+                written[ns] = ImportReceipt()
+                token = migration_receipt.set(written[ns])
+                try:
+                    counts = await _in_namespace(target, ns, SelfGraph.import_snapshot, rows)
+                finally:
+                    migration_receipt.reset(token)
                 copied.append({"namespace": ns, **counts.model_dump()})
         except BaseException:
-            for ns in written:
-                with suppress(Exception):
-                    await _in_namespace(target, ns, SelfGraph.drop_namespace)
+            for ns, receipt in written.items():
+                if receipt.nodes:
+                    with suppress(Exception):
+                        async with target.transaction() as tx:
+                            await receipt.undo(tx, ns)
             raise
     return copied
 

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from functools import partial
+from hashlib import sha256
+from json import dumps
 from typing import Any
 
 from pydantic import BaseModel
@@ -219,6 +222,48 @@ async def holds_rows(runner: Any, ns: str) -> bool:
     return False
 
 
+def _fingerprint(*parts: Any) -> bytes:
+    """Identify a stored row independently of property order."""
+    return sha256(dumps(parts, sort_keys=True).encode()).digest()
+
+
+class ImportReceipt:
+    """Track completed restore batches so cleanup leaves other writers' rows alone."""
+
+    def __init__(self) -> None:
+        self.nodes: set[bytes] = set()
+        self.edges: set[bytes] = set()
+
+    async def undo(self, tx: Any, ns: str) -> None:
+        """Remove unchanged imported rows without detaching another writer's edges."""
+        if not self.nodes:
+            return
+        nodes: dict[str, str] = {}
+        protected: set[str] = set()
+        versions: list[tuple[str, int]] = []
+        for row in await snapshot_rows(tx, ns):
+            if isinstance(row, SnapshotNode) and _fingerprint(row.label, row.props) in self.nodes:
+                nodes[row.props["id"]] = row.label
+            elif isinstance(row, SnapshotEdge):
+                key = _fingerprint(row.from_label, row.to_label, row.type, row.from_id, row.to_id, row.props)
+                if key not in self.edges:
+                    protected.update((row.from_id, row.to_id))
+                elif "id" in row.props and "revision" in row.props:
+                    versions.append((row.props["id"], row.props["revision"]))
+        for edge_id, revision in versions:
+            await tx.delete_edges(ns, edge_id, [revision])
+        batches: dict[str, list[str]] = {}
+        for oid, label in nodes.items():
+            if oid not in protected:
+                batches.setdefault(label, []).append(oid)
+        for label, ids in batches.items():
+            await tx.delete_nodes(ns, label, ids)
+        await _ops.bump_write_generation(tx, ns)
+
+
+migration_receipt: ContextVar[ImportReceipt | None] = ContextVar("migration_receipt", default=None)
+
+
 async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> SnapshotImport:
     """Write checked snapshot rows into an empty namespace as stored, keeping a schema the namespace already stores.
 
@@ -248,10 +293,17 @@ async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> Snap
         await _ops._precheck_nodes(runner, ns, label, batch)
     for (from_label, to_label), batch in edges.items():
         await _ops._precheck_edges(runner, ns, from_label, to_label, batch)
+    receipt = migration_receipt.get()
     for (label, extra), batch in nodes.items():
         await runner.upsert_nodes(ns, label, batch, extra_label=extra)
+        if receipt is not None:
+            receipt.nodes.update(_fingerprint(label, _local(props)) for _, props in batch)
     for (from_label, to_label), batch in edges.items():
         await runner.create_edges(ns, from_label, to_label, batch)
+        if receipt is not None:
+            receipt.edges.update(
+                _fingerprint(from_label, to_label, kind, src, dst, _local(props)) for kind, src, dst, props in batch
+            )
     return SnapshotImport(nodes=sum(map(len, nodes.values())), edges=sum(map(len, edges.values())))
 
 
