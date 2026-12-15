@@ -526,8 +526,11 @@ def test_sqlite_label_scans_read_the_label_index():
     scans = [
         (sql, params)
         for sql, params in seen
-        if "FROM nodes n" in sql and "n.label = ?" in sql and "n.id IN" not in sql
-        and "nodes_target_id" not in sql and "nodes_source_id" not in sql
+        if "FROM nodes n" in sql
+        and "n.label = ?" in sql
+        and "n.id IN" not in sql
+        and "nodes_target_id" not in sql
+        and "nodes_source_id" not in sql
     ]
     assert scans
     for sql, params in scans:
