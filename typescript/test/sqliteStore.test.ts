@@ -699,6 +699,19 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     }
   });
 
+  it("clamps a large busyTimeout to the SQLite maximum", async () => {
+    const path = join(dir, "busy-clamp.sqlite");
+    const store = new SQLiteStore(path, { busyTimeout: 3000000 });
+    await store.initialize();
+    const busyMs = (store as unknown as { busyMs: number }).busyMs;
+    expect(busyMs).toBe(2147483647);
+    const probe = new sqlite!.DatabaseSync(path);
+    probe.exec(`PRAGMA busy_timeout = ${busyMs}`);
+    expect(probe.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 2147483647 });
+    probe.close();
+    await store.close();
+  });
+
   it("passes the sqlite_busy_timeout setting to the store", async () => {
     const path = join(dir, "busy-setting.sqlite");
     const store = buildStore({

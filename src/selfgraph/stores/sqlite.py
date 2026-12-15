@@ -18,7 +18,7 @@ from typing import Any
 
 from .._serde import L_ENTITY
 from ..errors import StoreError, TransientError, mask_uri, split_scheme
-from ..ids import MAX_SAFE_INTEGER, quote_label, require_identifier
+from ..ids import quote_label, require_identifier
 from ..models import CypherResult, JsonValue
 from ..retrieval import answer_keys
 from ._cypher import AutoCommitStore, entity_keys, require_keys
@@ -192,7 +192,7 @@ def _busy_ms(busy_timeout: float) -> int:
     @param busy_timeout (float): seconds a writer waits for the file lock; 0 waits not at all.
     @return (int): the timeout in milliseconds.
     """
-    return MAX_SAFE_INTEGER if busy_timeout > MAX_SAFE_INTEGER / 1000 else int(round(busy_timeout * 1000))
+    return 2_147_483_647 if busy_timeout > 2_147_483.647 else int(round(busy_timeout * 1000))
 
 
 def _connect(path: str, read_only: bool = False, busy_ms: int = 5000) -> sqlite3.Connection:

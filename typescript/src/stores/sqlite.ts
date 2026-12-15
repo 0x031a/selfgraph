@@ -93,7 +93,6 @@ const SCHEMA_NAMES = Array.from(
 const READONLY = "attempt to write a readonly database";
 const BATCH = 500;
 const BUSY_MS = 5000;
-const MAX_SAFE_INTEGER = 9007199254740991;
 const MAX_BACKOFF_MS = 100;
 const NO_CYPHER = "the sqlite store cannot run Cypher; it has no Cypher engine, so read through the typed calls";
 const NO_SQLITE = `SQLiteStore needs node:sqlite, built into Node 22.13 and later; upgrade Node to use it, or ${STORE_KUZU_HINT}`;
@@ -240,7 +239,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       });
     }
     this.busyTimeout = busyGiven;
-    this.busyMs = busyGiven > MAX_SAFE_INTEGER / 1000 ? MAX_SAFE_INTEGER : Math.round(busyGiven * 1000);
+    this.busyMs = busyGiven > 2_147_483.647 ? 2_147_483_647 : Math.round(busyGiven * 1000);
     if (splitScheme(file)[0]) {
       throw new StoreError(
         `SQLiteStore takes a local path, not the server URI ${pyRepr(maskUri(file))}; pass a file path for SQLite`,

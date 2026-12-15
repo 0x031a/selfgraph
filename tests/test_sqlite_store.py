@@ -159,6 +159,13 @@ def test_sqlite_busy_timeout_must_be_a_non_negative_number_of_seconds():
         assert str(exc.value) == f"busy_timeout must be a non-negative number of seconds, got {given!r}"
 
 
+def test_a_large_busy_timeout_reads_back_clamped_to_the_sqlite_maximum(tmp_path):
+    store = SQLiteStore(str(tmp_path / "graph.sqlite"), busy_timeout=3000000)
+    run(store.initialize())
+    assert store._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 2147483647
+    run(store.close())
+
+
 def test_the_sqlite_busy_timeout_setting_reaches_the_store(tmp_path):
     from selfgraph.errors import ValidationError
     from selfgraph.runtime import GraphSettings, _build_store, check_settings
