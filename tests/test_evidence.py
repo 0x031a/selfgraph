@@ -276,6 +276,17 @@ def test_a_relation_update_retried_after_its_evidence_write_failed_counts_each_s
     assert len(_all(g.relations.evidence, REL)) == 2
 
 
+def _witness_count(g, target):
+    """The count a target's source count witness holds.
+
+    @param g (SelfGraph): the graph.
+    @param target (str): the entity or relation id.
+    @return (int | None): the witness count, or None without a witness.
+    """
+    rows = run(g.store.match_nodes(g.namespace, "SourceCountWitness", equals={"target_id": target}))
+    return rows[0]["count"] if rows else None
+
+
 def _evidence_rows_read(g, monkeypatch, write):
     """Run one write and count the Evidence rows it reads.
 
@@ -350,6 +361,7 @@ def test_a_widely_stated_relation_retired_then_stated_again_counts_only_its_live
     run(g.insert.facts(works("acme"), source_id="back", event_time="2022-01-01"))
     current = run(g.relations.get(rid))
     assert (current.is_current, current.source_count) == (True, 17)
+    assert _witness_count(g, rid) == 17
 
 
 def test_a_write_that_adds_many_evidence_records_stores_no_witness_and_the_next_count_is_exact():
@@ -361,3 +373,4 @@ def test_a_write_that_adds_many_evidence_records_stores_no_witness_and_the_next_
     assert run(g.store.match_nodes(g.namespace, "SourceCountWitness")) == []
     run(g.insert.facts(FACTS, source_id="later"))
     assert run(g.relations.get(REL)).source_count == 21
+    assert _witness_count(g, REL) == 21

@@ -248,6 +248,8 @@ function suite(spec: StoreSpec): void {
     expect(await current()).toEqual([16, 16]);
     await g.insert.sync({ "new.md": "ann KNOWS bob" });
     expect(await current()).toEqual([17, 17]);
+    const witness = await g.store.matchNodes(g.namespace, "SourceCountWitness", { equals: { target_id: "thing:ann" } });
+    expect(witness.map((w) => w.count)).toEqual([17]);
     await g.insert.sync({ "0.md": "ann KNOWS bob" });
     expect(await current()).toEqual([18, 18]);
   });
@@ -270,6 +272,8 @@ function suite(spec: StoreSpec): void {
     spy.mockRestore();
     await g.insert.sync({ "other.md": "ann KNOWS bob" });
     expect((await g.entities.get("thing:ann"))!.source_count).toBe(20);
+    const witness = await g.store.matchNodes(g.namespace, "SourceCountWitness", { equals: { target_id: "thing:ann" } });
+    expect(witness.map((w) => w.count)).toEqual([20]);
   });
 
   it("still quotes a removed source in an as_of read from before the removal", async () => {

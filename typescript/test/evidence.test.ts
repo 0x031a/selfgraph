@@ -48,6 +48,18 @@ function failNextEvidenceWrite(g: SelfGraph): void {
   });
 }
 
+/**
+ * The count a target's source count witness holds.
+ *
+ * @param g (SelfGraph): the graph.
+ * @param target (string): the entity or relation id.
+ * @return (Promise<number | null>): the witness count, or null without a witness.
+ */
+async function witnessCount(g: SelfGraph, target: string): Promise<number | null> {
+  const rows = await g.store.matchNodes(g.namespace, "SourceCountWitness", { equals: { target_id: target } });
+  return rows.length ? (rows[0]!.count as number) : null;
+}
+
 function suite(spec: StoreSpec) {
   const open = freshGraphs(spec, "ev");
   const records = (g: SelfGraph) => g.store.matchNodes(g.namespace, "Evidence");
@@ -259,6 +271,7 @@ function suite(spec: StoreSpec) {
     await g.insert.facts(works("acme", "2022-01-01"), { source_id: "back" });
     const current = (await g.relations.get(rid))!;
     expect([current.is_current, current.source_count]).toEqual([true, 17]);
+    expect(await witnessCount(g, rid)).toBe(17);
   });
 
   it("stores no witness for a write that adds many evidence records and counts the next write exactly", async () => {
@@ -271,6 +284,7 @@ function suite(spec: StoreSpec) {
     expect(await g.store.matchNodes(g.namespace, "SourceCountWitness")).toEqual([]);
     await g.insert.facts(FACTS, { source_id: "later" });
     expect((await g.relations.get(REL))!.source_count).toBe(21);
+    expect(await witnessCount(g, REL)).toBe(21);
   });
 
   describe.skipIf(spec.transactional)("a write retried after its evidence write failed", () => {

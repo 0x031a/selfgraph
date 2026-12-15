@@ -156,6 +156,8 @@ def test_a_source_removed_from_a_widely_stated_fact_stops_counting_before_the_ne
     assert current() == (16, 16)
     run(g.insert.sync({"new.md": "ann KNOWS bob"}))
     assert current() == (17, 17)
+    witness = run(g.store.match_nodes(g.namespace, "SourceCountWitness", equals={"target_id": "thing:ann"}))
+    assert [w["count"] for w in witness] == [17]
     run(g.insert.sync({"0.md": "ann KNOWS bob"}))
     assert current() == (18, 18)
 
@@ -187,6 +189,8 @@ def test_a_restore_stopped_after_its_version_marks_leaves_the_next_insert_counti
         pass
     run(g.insert.sync({"other.md": "ann KNOWS bob"}))
     assert run(g.entities.get("thing:ann")).source_count == 20
+    witness = run(g.store.match_nodes(g.namespace, "SourceCountWitness", equals={"target_id": "thing:ann"}))
+    assert [w["count"] for w in witness] == [20]
 
 
 def test_an_as_of_read_before_a_removal_still_quotes_the_removed_source():
