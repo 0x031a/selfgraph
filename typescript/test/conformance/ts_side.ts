@@ -4928,10 +4928,27 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   const keptMerge = (await keeps.entities.merge("person:robert", "person:rob")).merges[0]!;
   const keptMerged = await keptHistory();
   await keeps.entities.unmerge(keptMerge.id);
+  const keptUnmerged = await keptHistory();
+  const again = { from_entity: "person:robert", type: "USES", to_entity: "tool:a", event_time: "2023-01-01" };
+  const second = (await keeps.entities.merge("person:robert", "person:rob")).merges[0]!;
+  await keeps.insert.facts({ relations: [again] }, { source_id: "later" });
+  await keeps.entities.unmerge(second.id);
+  const keptEvidence = await keeps.store.matchNodes(keeps.namespace, "Evidence", { limit: 100 });
+  const statedSince: unknown[][] = [];
+  for (const r of (await keeps.relations.list({ include_invalidated: true, limit: 100 })).items) {
+    for (const v of await keeps.relations.versions(r.id)) {
+      statedSince.push([v.id, v.revision, v.is_current, v.source_count, v.invalidated_by]);
+    }
+  }
+  const byId = (a: unknown[], b: unknown[]): number =>
+    comparePy(a[0] as string, b[0] as string) || Number(a[1]) - Number(b[1]);
   out.merge_retired_history = {
     rewrites: keptMerge.rewrites.map((rw) => `${rw.kind} ${Number(rw.retired)}`).sort(comparePy),
     merged: keptMerged,
-    unmerged: await keptHistory(),
+    unmerged: keptUnmerged,
+    carried: second.rewrites.map((rw) => [rw.id, rw.carried]).sort(byId),
+    stated_since: statedSince.sort(byId),
+    evidence: keptEvidence.map((e) => [e.target_id, e.source_id === "later", e.via ?? null]).sort(byId),
   };
   const mixed = new SelfGraph(graph.store, { namespace: `${graph.namespace}_mixed_case`, resolver: "fuzzy" });
   await mixed.insert.facts({ entities: [{ type: "Person", name: "Jane Doe", aliases: ["JD"] }] });

@@ -133,9 +133,14 @@ function suite(spec: StoreSpec) {
     600_000,
   );
 
-  it.each([GLOBEX, ACME])(
-    "keeps a retired relation through a merge and an unmerge cut at any write (%s)",
-    async (to) => {
+  it.each([
+    [GLOBEX, false],
+    [ACME, false],
+    [GLOBEX, true],
+    [ACME, true],
+  ])(
+    "keeps a retired relation through a merge and an unmerge cut at any write (%s, stated again since: %s)",
+    async (to, again) => {
       const build = async (): Promise<SelfGraph> => {
         const g = open();
         const entities = ["Acme", "Acme Widgets", "Globex"].map((name) => ({ type: "Company", name }));
@@ -147,6 +152,14 @@ function suite(spec: StoreSpec) {
         return g;
       };
       const merge = async (g: SelfGraph) => (await g.entities.merge(ACME, WIDGETS)).merges[0]!.id;
+      const restate = async (g: SelfGraph): Promise<void> => {
+        if (!again) return;
+        const old = (await g.relations.list({ from_entity: ADA, include_invalidated: true })).items.find(
+          (r) => !r.is_current,
+        )!;
+        const fact = { id: old.id, from_entity: ADA, type: "KNOWS", to_entity: old.to_entity };
+        await g.insert.facts({ relations: [fact] }, { source_id: "s3" });
+      };
       const relations = async (g: SelfGraph) => ((await state(g)) as unknown[])[0];
       const g = await build();
       const before = await relations(g);
@@ -154,10 +167,13 @@ function suite(spec: StoreSpec) {
       const id = await merge(g);
       merging.restore();
       const merged = await state(g);
+      await restate(g);
       const undoing = cutAt(g, 0);
       await g.entities.unmerge(id);
       undoing.restore();
-      expect(await relations(g)).toEqual(before);
+      const whole = await relations(g);
+      if (again) expect(whole).not.toEqual(before);
+      else expect(whole).toEqual(before);
       for (let k = 1; k <= merging.count; k++) {
         const cut = await build();
         const counted = cutAt(cut, k);
@@ -169,11 +185,12 @@ function suite(spec: StoreSpec) {
       for (let k = 1; k <= undoing.count; k++) {
         const cut = await build();
         const mid = await merge(cut);
+        await restate(cut);
         const counted = cutAt(cut, k);
         await expect(cut.entities.unmerge(mid)).rejects.toThrow("connection lost");
         counted.restore();
         await cut.entities.unmerge(mid).catch((e: unknown) => expect(e).toMatchObject({ code: "merge_reverted" }));
-        expect([k, await relations(cut)]).toEqual([k, before]);
+        expect([k, await relations(cut)]).toEqual([k, whole]);
       }
     },
     600_000,
