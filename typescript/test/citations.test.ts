@@ -233,7 +233,7 @@ it("keeps abbreviations inside cited sentences while splitting real sentence end
 await forEachStore("invisible format characters", (spec: StoreSpec) => {
   const open = freshGraphs(spec, "cite_format");
   it("finds and cites a word split by an invisible format character", async () => {
-    for (const hidden of ["\u00ad", "\u200b"]) {
+    for (const hidden of ["\u00ad", "\u2060"]) {
       const text = `The sur${hidden}charge on high in${hidden}comes is due.`;
       const g = open();
       await g.insert.text(text, { source_id: "doc", facts: { entities: [], relations: [] } });
@@ -243,6 +243,9 @@ await forEachStore("invisible format characters", (spec: StoreSpec) => {
       const plain = [{ n: 1, kind: "passage", id: "p", text: text.replaceAll(hidden, "") }];
       expect(checkCitations(`${text.slice(0, -1)} [1].`, plain).ok).toBe(true);
     }
+    const bought = "บริษัทแอคมี\u200bซื้อ\u200bบริษัทโกลเบ็กซ์";
+    const thai = [{ n: 1, kind: "passage", id: "p", text: `${bought}\u200bในปี 2021` }];
+    expect(checkCitations(`${bought} [1].`, thai).ok).toBe(true);
   });
 });
 

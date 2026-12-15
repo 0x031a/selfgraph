@@ -210,7 +210,7 @@ def test_check_citations_keeps_abbreviations_inside_cited_sentences():
     assert (uncited.ok, uncited.uncited) == (False, ["Duke Energy Corp. operates in the U.S."])
 
 
-@pytest.mark.parametrize("hidden", ["\u00ad", "\u200b"], ids=["soft hyphen", "zero-width space"])
+@pytest.mark.parametrize("hidden", ["\u00ad", "\u2060"], ids=["soft hyphen", "word joiner"])
 def test_a_word_split_by_an_invisible_format_character_is_still_found_and_cited(hidden):
     text = f"The sur{hidden}charge on high in{hidden}comes is due."
     g = fresh_graph("cite_format")
@@ -220,3 +220,6 @@ def test_a_word_split_by_an_invisible_format_character_is_still_found_and_cited(
     assert check_citations("The surcharge on high incomes is due [1].", passage).ok
     plain = [{"n": 1, "kind": "passage", "id": "p", "text": text.replace(hidden, "")}]
     assert check_citations(f"{text[:-1]} [1].", plain).ok
+    bought = "บริษัทแอคมี\u200bซื้อ\u200bบริษัทโกลเบ็กซ์"
+    thai = [{"n": 1, "kind": "passage", "id": "p", "text": f"{bought}\u200bในปี 2021"}]
+    assert check_citations(f"{bought} [1].", thai).ok
