@@ -4481,6 +4481,7 @@ async def write(graph):
     out["stated_again"] = await stated_again(graph)
     out["restated_facts"] = await restated_facts(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
+    out["retrieval_phrase_ranking"] = await phrase_ranking(graph)
     out["retrieval_rerank"] = await rerank_tiers(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
     out["search"] = await search_hits(graph)
@@ -5539,6 +5540,36 @@ async def passage_ranking(graph):
         "tied": (await g.retrieve("Ann")).context,
         "ranked": {word: (await g.retrieve(f"Ann {word}")).context for word in ("word3", "word4", "word9")},
     }
+
+
+async def phrase_ranking(graph):
+    """Search and retrieve passages that hold the query words next to each other, in order, reversed, or apart.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): the passage hits of each query, as source id and score, and the context of a phrase question.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_phrase")
+    long = "Ann keeps the API docs in the wiki. The key for the vault is with Bob. Linear holds the tickets. " * 3
+    for i in range(3):
+        await g.insert.text(f"Note {i}. {long}", source_id=f"long-{i}")
+    await g.insert.text("The Linear API key is in the vault.", source_id="phrase")
+    await g.insert.text("The key API of Linear is old.", source_id="reversed")
+    await g.insert.text("Linear API keys and the API key list.", source_id="repeated")
+    await g.insert.text("Linear. API key rotation.", source_id="break")
+    await g.insert.text("apiKey unrelated vaultToken.", source_id="camel")
+    hits = {}
+    queries = (
+        "linear api key",
+        "the API keys for Linear",
+        "key key api",
+        "linearApiKey",
+        "apiKey rotation",
+        "key vault",
+    )
+    for query in queries:
+        found = (await g.search(query, kinds=["passage"])).hits
+        hits[query] = [[h.passage.source_id, h.score] for h in found]
+    return {"hits": hits, "context": (await g.retrieve("where is the linear api key")).context}
 
 
 async def rerank_tiers(graph):

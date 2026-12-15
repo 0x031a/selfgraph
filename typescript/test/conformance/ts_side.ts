@@ -5296,6 +5296,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.stated_again = await statedAgain(graph);
   out.restated_facts = await restatedFacts(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
+  out.retrieval_phrase_ranking = await phraseRanking(graph);
   out.retrieval_rerank = await rerankTiers(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
   out.search = await searchHits(graph);
@@ -5878,6 +5879,40 @@ async function passageRanking(graph: SelfGraph): Promise<{ tied: string; ranked:
   const ranked: Record<string, string> = {};
   for (const word of ["word3", "word4", "word9"]) ranked[word] = (await g.retrieve(`Ann ${word}`)).context;
   return { tied: (await g.retrieve("Ann")).context, ranked };
+}
+
+/**
+ * Search and retrieve passages that hold the query words next to each other, in order, reversed, or apart.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<{ hits: Record<string, Array<[string, number]>>; context: string }>): the passage hits of each query, as source id and score, and the context of a phrase question.
+ */
+async function phraseRanking(
+  graph: SelfGraph,
+): Promise<{ hits: Record<string, Array<[string, number]>>; context: string }> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_phrase` });
+  const long =
+    "Ann keeps the API docs in the wiki. The key for the vault is with Bob. Linear holds the tickets. ".repeat(3);
+  for (let i = 0; i < 3; i++) await g.insert.text(`Note ${i}. ${long}`, { source_id: `long-${i}` });
+  await g.insert.text("The Linear API key is in the vault.", { source_id: "phrase" });
+  await g.insert.text("The key API of Linear is old.", { source_id: "reversed" });
+  await g.insert.text("Linear API keys and the API key list.", { source_id: "repeated" });
+  await g.insert.text("Linear. API key rotation.", { source_id: "break" });
+  await g.insert.text("apiKey unrelated vaultToken.", { source_id: "camel" });
+  const hits: Record<string, Array<[string, number]>> = {};
+  const queries = [
+    "linear api key",
+    "the API keys for Linear",
+    "key key api",
+    "linearApiKey",
+    "apiKey rotation",
+    "key vault",
+  ];
+  for (const query of queries) {
+    const found = (await g.search(query, { kinds: ["passage"] })).hits;
+    hits[query] = found.map((h): [string, number] => [h.passage!.source_id, h.score]);
+  }
+  return { hits, context: (await g.retrieve("where is the linear api key")).context };
 }
 
 /**
