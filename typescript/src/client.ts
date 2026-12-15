@@ -14,6 +14,7 @@ import {
   checkCypherLimits,
   checkRunLimits,
   cypherRowsError,
+  cypherWrites,
 } from "./internal/cypherGuard.js";
 import { EmbeddingCache } from "./internal/embeddingCache.js";
 import { isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
@@ -463,7 +464,7 @@ export class SelfGraph {
   }
 
   /**
-   * Run one raw Cypher statement subject to size, nesting, time, and row limits, without restricting writes or namespaces; a query that runs past timeout or returns more than max_rows rows throws StoreError with code cypher_run_limit.
+   * Run one raw Cypher statement subject to size, nesting, time, and row limits, without restricting writes or namespaces; a query that runs past timeout or returns more than max_rows rows throws StoreError with code cypher_run_limit. A query that writes stores a new write token for this graph's namespace, so other graphs on the store drop what they cached.
    *
    * @param query (string): the Cypher statement.
    * @param params (Record<string, JsonValue> | null): the query parameters.
@@ -484,11 +485,14 @@ export class SelfGraph {
     const max_rows = options.max_rows ?? this.cypherLimits[1];
     checkRunLimits(timeout, max_rows);
     let result: CypherResult;
+    let writes = cypherWrites(query);
     try {
       result = await this.graph.read((store) => store.runCypher(query, params, { timeout, max_rows }));
+      writes ||= Object.keys(result.counters).length > 0;
     } finally {
       this.graph.seedIndex.clear();
       this.graph.schedule.clear();
+      if (writes) await this.graph.write(async () => undefined);
     }
     if (result.rows.length > max_rows) throw cypherRowsError(max_rows);
     return result;

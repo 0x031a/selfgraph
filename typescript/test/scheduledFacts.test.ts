@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 
-import type { SelfGraph } from "../src/index.js";
+import { SelfGraph } from "../src/index.js";
+import { cypherWrites } from "../src/internal/cypherGuard.js";
 import { now } from "../src/internal/time.js";
 import * as ops from "../src/ops.js";
 import { ANN_AT_ACME, forEachStore, freshGraphs, SINGLE_EMPLOYER, type StoreSpec, worksAt } from "./helpers.js";
@@ -75,6 +76,24 @@ function suite(spec: StoreSpec) {
     first.to_entity = "company:edited";
     const again = (await g2.relations.list({ from_entity: "person:ann" })).items[0]!;
     expect([again.to_entity, again.properties.note]).toEqual(["company:acme", undefined]);
+  });
+
+  it.skipIf(spec.name === "sqlite")("drops the schedule another graph kept after a raw Cypher write", async () => {
+    const g1 = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+    await scheduled(g1, ahead());
+    const ns = g1.namespace;
+    const g2 = new SelfGraph(g1.store, { namespace: ns });
+    const listed = async (g: SelfGraph) =>
+      (await g.relations.list({ from_entity: "person:ann" })).items.map((r) => r.to_entity);
+    expect(await listed(g1)).toEqual(["company:acme"]);
+    const count = "MATCH (a)-[r]->(b) WHERE r.ns = $ns RETURN count(*) AS n";
+    const drop = "MATCH (a)-[r]->(b) WHERE r.ns = $ns DELETE r";
+    expect([cypherWrites(count), cypherWrites(drop)]).toEqual([false, true]);
+    const token = await ops.writeGeneration(g1.store, ns);
+    await g2.runCypher(count, { ns });
+    expect(await ops.writeGeneration(g1.store, ns)).toBe(token);
+    await g2.runCypher(drop, { ns });
+    expect([await listed(g2), await listed(g1)]).toEqual([[], []]);
   });
 
   it("exports the stored timeline, so an insert schedules it again", async () => {
@@ -269,3 +288,17 @@ function timed(spec: StoreSpec) {
 }
 
 await forEachStore("scheduled facts over time", timed);
+
+it("reads write clauses in raw Cypher, not names", () => {
+  for (const query of ["CREATE (n)", "match (n) set n.a = 1", "MATCH (n)DETACH DELETE n", "MERGE (n) RETURN n"]) {
+    expect(cypherWrites(query)).toBe(true);
+  }
+  for (const query of [
+    "MATCH (n:Set) RETURN n.delete, $create",
+    "MATCH (n {set: 1}) RETURN 'DELETE' // DROP",
+    "RETURN 1 AS `merge`",
+    "MATCH (n) RETURN n.created",
+  ]) {
+    expect(cypherWrites(query)).toBe(false);
+  }
+});

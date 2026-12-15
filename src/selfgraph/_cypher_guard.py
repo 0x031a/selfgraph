@@ -1,4 +1,5 @@
 import math
+import re
 
 from .errors import StoreError, ValidationError
 from .ids import MAX_SAFE_INTEGER
@@ -11,6 +12,7 @@ __all__ = [
     "check_run_limits",
     "cypher_rows_error",
     "cypher_timeout_error",
+    "cypher_writes",
     "timeout_ms",
 ]
 
@@ -19,6 +21,7 @@ CYPHER_MAX_ROWS = 10_000
 
 _LINE_TERMINATORS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 _BLANK = "\x00"
+_WRITE = re.compile(r"(?i)(?<![\w.:$])(?:CREATE|INSERT|MERGE|DELETE|SET|REMOVE|DROP|COPY|IMPORT)(?!\w|\s*:)")
 _MAX_QUERY_BYTES = 65_536
 _MAX_QUERY_DEPTH = 32
 _OPENERS = {"(": ")", "[": "]", "{": "}"}
@@ -80,6 +83,15 @@ def blank_lexical_tokens(query: str) -> str:
     if i < n:
         out.append(query[i:])
     return "".join(out)
+
+
+def cypher_writes(query: str) -> bool:
+    """Tell whether a query names a clause that writes, for backends that report no write counters.
+
+    @param query (str): the raw Cypher statement.
+    @return (bool): True when a write keyword stands outside strings, comments, properties, labels, and parameters.
+    """
+    return _WRITE.search(blank_lexical_tokens(query)) is not None
 
 
 def check_cypher_limits(query: str) -> None:

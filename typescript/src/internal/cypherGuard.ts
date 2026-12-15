@@ -1,8 +1,12 @@
 import { StoreError, ValidationError } from "../errors.js";
-import { pyFloatRepr, pyRepr } from "./py.js";
+import { PY_WORD_CLASS, PY_WS_CLASS, pyFloatRepr, pyRepr } from "./py.js";
 
 const LINE_TERMINATORS = new Set(["\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]);
 export const BLANK = "\x00";
+const WRITE = new RegExp(
+  `(?<![${PY_WORD_CLASS}.:$])(?:CREATE|INSERT|MERGE|DELETE|SET|REMOVE|DROP|COPY|IMPORT)(?![${PY_WORD_CLASS}]|[${PY_WS_CLASS}]*:)`,
+  "iu",
+);
 const MAX_QUERY_BYTES = 65_536;
 const MAX_QUERY_DEPTH = 32;
 export const CYPHER_TIMEOUT = 30;
@@ -83,6 +87,16 @@ export function blankLexicalTokens(query: string): string {
   }
   if (i < n) out.push(query.slice(i));
   return out.join("");
+}
+
+/**
+ * Tell whether a query names a clause that writes, for backends that report no write counters.
+ *
+ * @param query (string): the raw Cypher statement.
+ * @return (boolean): true when a write keyword stands outside strings, comments, properties, labels, and parameters.
+ */
+export function cypherWrites(query: string): boolean {
+  return WRITE.test(blankLexicalTokens(query));
 }
 
 /**
