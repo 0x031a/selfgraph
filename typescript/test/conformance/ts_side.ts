@@ -6034,6 +6034,12 @@ async function citations(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.checkCitations(null as never, [])),
       await errorOf(async () => g.checkCitations("x", await g.retrieve("Zoë"))),
       await errorOf(() => g.checkCitations("x", { evidence: [] })),
+      await errorOf(() =>
+        g.checkCitations("x", [
+          { n: 2, text: "a" },
+          { n: 2, text: "b" },
+        ]),
+      ),
     ],
   });
 }

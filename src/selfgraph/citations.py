@@ -75,6 +75,12 @@ def _evidence_texts(evidence: object) -> dict[int, tuple[bool, str]]:
         n, text = (record.get("n"), record.get("text")) if isinstance(record, Mapping) else (None, None)
         if isinstance(n, bool) or not isinstance(n, int) or not isinstance(text, str):
             raise ValidationError(_BAD_EVIDENCE, field="evidence")
+        if n in texts:
+            raise ValidationError(
+                f"evidence has more than one record numbered {n}; give each record its own number, "
+                "as a numbered retrieve does",
+                field="evidence",
+            )
         texts[n] = (record.get("kind") == "entity", text)
     return texts
 

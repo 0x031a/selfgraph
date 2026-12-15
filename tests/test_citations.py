@@ -117,6 +117,18 @@ def test_concurrent_mcp_retrieves_in_one_session_never_share_a_number():
         assert (report["unknown"], [u["missing"] for u in report["unsupported"]]) == ([], [["runs"]])
 
 
+def test_check_citations_rejects_two_evidence_records_with_one_number_in_either_order():
+    good = {"n": 1, "kind": "passage", "id": "p1", "text": "The fee is 25 dollars."}
+    other = {"n": 1, "kind": "passage", "id": "p2", "text": "Unrelated text about reporting."}
+    for evidence in ([good, other], [other, good], {"evidence": [good, {**good, "n": 2}, other]}):
+        with pytest.raises(ValidationError) as caught:
+            check_citations("The fee is 25 dollars [1].", evidence)
+        assert (str(caught.value), caught.value.field) == (
+            "evidence has more than one record numbered 1; give each record its own number, as a numbered retrieve does",
+            "evidence",
+        )
+
+
 def test_check_citations_exits_1_when_not_ok_and_an_empty_answer_is_not_ok(capsys, tmp_path):
     from selfgraph.cli import main
 

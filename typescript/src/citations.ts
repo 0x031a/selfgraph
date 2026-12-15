@@ -63,6 +63,12 @@ function evidenceTexts(evidence: unknown): Map<number, [boolean, string]> {
     if (typeof n !== "number" || !Number.isInteger(n) || typeof text !== "string") {
       throw new ValidationError(BAD_EVIDENCE, { field: "evidence" });
     }
+    if (texts.has(n)) {
+      throw new ValidationError(
+        `evidence has more than one record numbered ${n}; give each record its own number, as a numbered retrieve does`,
+        { field: "evidence" },
+      );
+    }
     texts.set(n, [kind === "entity", text]);
   }
   return texts;
