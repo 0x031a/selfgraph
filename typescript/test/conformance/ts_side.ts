@@ -5013,7 +5013,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     merged: keptMerged,
     preferences: keptPrefs,
     unmerged: keptUnmerged,
-    carried: second.rewrites.map((rw) => [rw.id, rw.carried]).sort(byId),
+    carried: second.rewrites.map((rw) => [rw.id, rw.carried.map((v) => v.revision)]).sort(byId),
     stated_since: statedSince.sort(byId),
     evidence: keptEvidence.map((e) => [e.target_id, e.source_id === "later", e.via ?? null]).sort(byId),
   };

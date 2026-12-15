@@ -2377,7 +2377,7 @@ async def _retired_moves(
         rewritten = {**original, "id": new, "from_entity": ends.get(e["from_id"], e["from_id"])}
         rewritten["to_entity"] = ends.get(e["to_id"], e["to_id"])
         rw = MergeRewrite(kind="relation", id=new, original=original, rewritten=rewritten, retired=True)
-        rw.carried = [{"revision": _ops._revision(e)} for e in group]
+        rw.carried = [{"revision": _ops._revision(e), "created_at": e["props"]["created_at"]} for e in group]
         moves.append((rw, group))
     return moves
 
@@ -2442,6 +2442,7 @@ async def _retired_preference_moves(
         rw.carried = [
             {
                 "revision": _ops._revision(e),
+                "created_at": e["props"]["created_at"],
                 "subject_entity": e["props"]["subject_entity"],
                 "value_entity": e["to_id"],
                 "about_entity": e["props"].get("about_entity"),
@@ -2737,7 +2738,9 @@ async def _part_retired(runner: Any, ns: str, rw: MergeRewrite, versions: list[d
 
     The evidence rows the merge tagged go back, and every other one stays. The versions the merge recorded go back
     with any later ones that only continue them, and the survivor keeps the versions from the first later statement
-    on, or a copy of the newest one when the later evidence wrote no version.
+    on, or a copy of the newest one when the later evidence wrote no version. A version is one the merge recorded when
+    its revision and its creation time both match, since a relation deleted and stated again starts at revision 1
+    again. When none of them is still stored, nothing moves back.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -2747,7 +2750,14 @@ async def _part_retired(runner: Any, ns: str, rw: MergeRewrite, versions: list[d
     @return (_Parted): what moves back and what stays, under the id it stays at.
     """
     group = sorted({_ops._revision(e): e for e in versions}.values(), key=_ops._revision)
-    if not rw.carried or not group:
+    held = {(int(str(v["revision"])), v.get("created_at")) for v in rw.carried}
+
+    def carried(e: dict) -> bool:
+        return (_ops._revision(e), e["props"]["created_at"]) in held
+
+    if held and not any(carried(e) for e in group):
+        return _Parted(rw, [])
+    if not held:
         return _Parted(rw, group)
     out = _Parted(rw, group, stay_id=rw.id)
     for row in await _evidence_rows(runner, ns, rw.id):
@@ -2758,11 +2768,10 @@ async def _part_retired(runner: Any, ns: str, rw: MergeRewrite, versions: list[d
         for kept, rows in ((back, out.carried), (rest, out.stated)):
             if kept:
                 rows.append({**row, "via": None if kept == [_ops.DIRECT] else kept})
-    held = {int(str(v["revision"])) for v in rw.carried}
     stamps = {row.get("created_at") for row in out.stated}
     cut = None
     for i, e in enumerate(group):
-        if i and _ops._revision(e) not in held:
+        if i and not carried(e):
             stated = e["props"]["created_at"] in stamps
             if stated or not await _brought_back(runner, ns, rw, group[i - 1], e):
                 cut = i
@@ -2772,7 +2781,7 @@ async def _part_retired(runner: Any, ns: str, rw: MergeRewrite, versions: list[d
     out.back, out.stay = (group, group[-1:]) if cut is None else (group[:cut], group[cut:])
     last, newest = out.back[-1], out.stay[-1]
     props = dict(last["props"])
-    if _ops._revision(last) not in held and not props.get("invalidated_at"):
+    if not carried(last) and not props.get("invalidated_at"):
         props["is_current"] = True
     if "source_count" in props:
         props["source_count"] = min(props["source_count"], len({row["source_id"] for row in out.carried}))
@@ -3558,8 +3567,9 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
     for rw in (rw for rw in moved_back if rw.kind == "preference"):
         found[rw.id] = await _stored_versions(runner, ns, rw.kind, rw.id)
     planned = [await _part_retired(runner, ns, rw, found.get(rw.id, []), rec.id) for rw in moved_back]
-    planned = await _planned(runner, ns, props, planned, at)
+    planned = [part for part in await _planned(runner, ns, props, planned, at) if part.back]
     parts = [part for part in planned if part.rw.kind == "relation"]
+    back = [part.rw for part in parts]
     owned = _split_evidence(await _evidence_rows(runner, ns, rec.survivor_id), rec.id, rec.id, earlier)
     exists = partial(runner.node_exists, ns, L_ENTITY)
 

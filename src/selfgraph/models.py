@@ -651,7 +651,7 @@ class MergeRewrite(BaseModel):
     )
     carried: list[dict[str, JsonValue]] = Field(
         default_factory=list,
-        description="For a retired record, each version the merge moved, by its revision and the entities it named.",
+        description="For a retired record, each version the merge moved, by its revision, its creation time and the entities it named.",
     )
 
 

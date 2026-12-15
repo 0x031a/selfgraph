@@ -421,6 +421,15 @@ def test_unmerge_leaves_a_retired_relation_stated_again_since_on_the_survivor():
         assert globex.invalidated_by == (new if kept[0][0][1] else None)
 
 
+def test_unmerge_moves_nothing_back_when_the_moved_relation_was_deleted_and_stated_again():
+    g = _moved_job()
+    merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    run(g.relations.delete(relation_id(ADA, "WORKS_AT", ACME)))
+    run(g.insert.facts({"relations": [{**WORKS, "to_entity": ACME, "event_time": "2020-01-01"}]}, source_id="s3"))
+    run(g.entities.unmerge(merge.id))
+    assert _jobs(g) == [(ACME, True, 2020), (GLOBEX, False, 2015)]
+
+
 def test_unmerge_leaves_a_retired_relation_stated_again_under_its_own_id_on_the_survivor():
     g = fresh_graph("merge", resolver="exact", schema=ONE_EMPLOYER, contradiction="supersede")
     run(g.insert.facts({"entities": FACTS["entities"]}))
