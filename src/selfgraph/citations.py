@@ -28,7 +28,7 @@ __all__ = ["CitationEvidence", "check_citations"]
 
 _MARKER = r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]"
 _MARKERS = re.compile(_MARKER)
-_SENTENCE_END = re.compile(rf"(?<![.!?])[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)")
+_SENTENCE_END = re.compile(rf"""(?<![.!?])([.!?]+)["”'’)»]?((?:\s*{_MARKER})*)(?=\s+(\S)|$)""")
 _ABBREV_TAIL = 64
 _ABBREV = LazyPattern(
     rf"(?:^|[^{WORD_CLASS}.])"
@@ -277,7 +277,7 @@ def _evidence_texts(evidence: object) -> dict[int, tuple[bool, str]]:
 
 
 def _sentences(answer: str) -> Iterator[str]:
-    """Split an answer into sentences: at line breaks, and after ., !, or ? and any markers that follow it.
+    """Split an answer into sentences: at line breaks, and after ., !, or ? and any closing punctuation or markers.
 
     @param answer (str): the answer text.
     @return (Iterator[str]): each sentence, stripped, in order; empty ones included.
@@ -286,11 +286,12 @@ def _sentences(answer: str) -> Iterator[str]:
         line = line.strip()
         start = 0
         for end in _SENTENCE_END.finditer(line):
-            following = end[1] or ""
+            punctuation, markers, following = end.groups(default="")
             if (
-                end[0] == "."
+                punctuation == "."
+                and not markers
                 and (following.islower() or following.isdecimal())
-                and _ABBREV.search(line, max(start, end.end() - _ABBREV_TAIL), end.end())
+                and _ABBREV.search(line, max(start, end.end(1) - _ABBREV_TAIL), end.end(1))
             ):
                 continue
             yield line[start : end.end()].strip()
