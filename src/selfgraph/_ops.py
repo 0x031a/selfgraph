@@ -41,6 +41,7 @@ from ._serde import (
     _dumps,
     _loads,
     _parse_iso,
+    _stored_json,
     aware,
     child_edge_id,
     decode_entity,
@@ -1412,7 +1413,7 @@ async def preserve_entity_writes(
                 ("external_ids", fields.get("external_ids", {})),
             ):
                 column = f"added_{key}_json"
-                props[column] = _dumps([v for v in _loads(props.get(column), []) if v not in values])
+                props[column] = _dumps([v for v in _stored_json(props, column, [], list) if v not in values])
         if props != row:
             await runner.lock_node(ns, L_MERGE, row["id"])
             await runner.upsert_node(ns, L_MERGE, row["id"], props)
@@ -4563,7 +4564,7 @@ def _replaced_by(version: dict | None, known: datetime) -> bool:
     """
     return version is not None and any(
         _known_by(from_iso(r["known_at"]), known) and not (r.get("until") and _known_by(from_iso(r["until"]), known))
-        for r in _loads(version.get("replacements_json"), [])
+        for r in _stored_json(version, "replacements_json", [], list)
     )
 
 
@@ -4579,8 +4580,8 @@ def property_history(
     """
     if stored is None:
         return {}
-    history = _loads(stored.get("history_json"), [])
-    old = _loads(stored.get("properties_json"), {})
+    history = _stored_json(stored, "history_json", [], list)
+    old = _stored_json(stored, "properties_json", {}, dict)
     if properties is not None and at is not None and not _json_equal(old, properties):
         history.append({"properties": old, "until": to_iso(at)})
     return {"history_json": _dumps(history)} if history else {}
@@ -4604,7 +4605,7 @@ async def entities_as_of(runner: Any, ns: str, entities: list[Entity], as_of: As
     stored = await _nodes_by_id(runner, ns, L_ENTITY, [e.id for e in entities])
     out = []
     for e in entities:
-        history = _loads((stored.get(e.id) or {}).get("history_json"), [])
+        history = _stored_json(stored.get(e.id) or {}, "history_json", [], list)
         held = next((h["properties"] for h in history if from_iso(h["until"]) > cutoff), None)
         out.append(e if held is None else e.model_copy(update={"properties": held}))
     return await with_known_sources(runner, ns, out, as_of.known)
@@ -4873,7 +4874,7 @@ async def stored_schema(runner: Any, ns: str) -> dict | None:
     @return (dict | None): the stored schema document, or None when the namespace stores none.
     """
     props = await runner.get_node(ns, L_SCHEMA, L_SCHEMA)
-    return None if props is None else _loads(props.get("schema_json"), None)
+    return None if props is None else _stored_json(props, "schema_json", None, dict)
 
 
 async def store_schema(runner: Any, ns: str, schema: Any) -> None:
@@ -5216,7 +5217,7 @@ async def _supersede_source(
     marks = []
     rows = await _version_nodes(runner, ns, source_id)
     for row in rows:
-        history = _loads(row.get("replacements_json"), [])
+        history = _stored_json(row, "replacements_json", [], list)
         if row["id"] == keep and row.get("replaced_by") is not None:
             history[-1]["until"] = known_at
             history[-1]["valid_until"] = to_iso(at)
