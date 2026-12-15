@@ -5240,6 +5240,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.rename_type = await renamedTypes(graph);
   out.duplicate_entities = await duplicateGroups(graph);
   out.restated_source = await restatedSource(graph);
+  out.stated_again = await statedAgain(graph);
   out.restated_facts = await restatedFacts(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
   out.retrieval_rerank = await rerankTiers(graph);
@@ -6499,6 +6500,45 @@ async function restatedSource(graph: SelfGraph): Promise<unknown> {
     now: (await g.retrieve("ann fay")).context,
     as_of: (await g.retrieve("ann fay", { as_of: "2024-06-01T00:00:00Z" })).context,
   });
+}
+
+/**
+ * Change a note from one job and stance to another source's rival and back, then repeat the rival unchanged.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown>): each insert's warning codes, with the current companies and stances after it.
+ */
+async function statedAgain(graph: SelfGraph): Promise<unknown> {
+  const schema = { relations: [{ type: "WORKS_AT", from: { max_count: 1 } }] };
+  const namespace = `${graph.namespace}_stated_again`;
+  const g = new SelfGraph(graph.store, { namespace, schema, contradiction: "supersede" });
+  const out: unknown[] = [];
+  for (const [source_id, text, company, stance, weight] of [
+    ["hr", "list", "globex", "disinterest", 0.5],
+    ["note", "v1", "initech", "preference", null],
+    ["note", "v2", "globex", "disinterest", 0.9],
+    ["note", "v3", "initech", "preference", null],
+    ["log", "entry", "globex", "disinterest", null],
+  ] as const) {
+    const job = { from_entity: "person:ann", type: "WORKS_AT", to_entity: `company:${company}` };
+    const vendor = { subject_entity: "person:ann", key: "vendor", value_entity: "company:globex" };
+    const facts = {
+      entities: [
+        { type: "Person", name: "Ann" },
+        { type: "Company", name: "Globex" },
+        { type: "Company", name: "Initech" },
+      ],
+      relations: [{ ...job, properties: weight === null ? {} : { weight } }],
+      preferences: [{ ...vendor, stance, strength: weight }],
+    };
+    const result = await g.insert.text(text, { source_id, facts, replace_source: true });
+    out.push([
+      result.warnings.map((w) => w.code),
+      (await g.relations.list()).items.map((r) => r.to_entity),
+      (await g.preferences.list()).items.map((p) => p.stance),
+    ]);
+  }
+  return out;
 }
 
 /**

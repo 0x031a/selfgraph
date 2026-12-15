@@ -1681,6 +1681,9 @@ class SelfGraph:
                 await _ops.require_max_count(tx, ns, caps, resolved.relations, default_event_time, created_at)
             await _ops.require_relation_identities(tx, ns, resolved.relations)
             await _ops.require_preference_identities(tx, ns, resolved.preferences)
+            replaced = source_id if replace_source else None
+            prior = await _ops.source_targets(tx, ns, replaced) if replaced else set()
+            returned = await _ops.returned_targets(tx, ns, replaced, prior, resolved)
             judgment = None
             if judged and self._judge_llm is not None:
                 planned = await _ops.upsert_relations(
@@ -1691,6 +1694,7 @@ class SelfGraph:
                     created_at=created_at,
                     contradiction=conflicts,
                     caps=caps,
+                    returned=returned,
                     dry_run=True,
                 )
                 judgment = await judge_contradictions(
@@ -1704,7 +1708,6 @@ class SelfGraph:
                 )
             source_version: str | None = None
             base_evidence = []
-            prior = await _ops.source_targets(tx, ns, source_id) if replace_source and source_id else set()
             had = await _ops.current_versions(tx, ns, source_id) if source_id is not None else []
             restates = False
             if restated and source_id is not None:
@@ -1773,6 +1776,7 @@ class SelfGraph:
                 caps=caps,
                 warnings=found,
                 via=None if resolution is None else [[resolution.statements(rel)] * len(ev) for rel, ev in items],
+                returned=returned,
             )
             if judgment is not None:
                 found.extend(await judgment(created_at))
@@ -1784,6 +1788,7 @@ class SelfGraph:
                 default_event_time=default_event_time,
                 created_at=created_at,
                 warnings=found,
+                returned=returned,
             )
 
             decisions = []
