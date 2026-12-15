@@ -3392,17 +3392,18 @@ class Contradictions:
             if (rid in group and not recheck) or len(group) + (rid not in group) <= limit:
                 continue
             canonical, side, endpoint = key
+            others = ", ".join(other for other in group if other != rid)
             if self._mode == "strict":
                 raise ValidationError(
                     f"relation {rid} would exceed max_count {limit} for {canonical} at {side} entity {endpoint} "
-                    f"(current: {', '.join(group)}); schema_mode 'strict' rejects it; use "
+                    f"(current: {others}); schema_mode 'strict' rejects it; use "
                     "contradiction='supersede' to retire the older relation instead",
                     code="schema_violation",
                 )
             warnings.append(
                 InsertWarning(
                     code="contradiction",
-                    message=f"relation {rid} contradicts current {canonical} relation(s) {', '.join(group)} "
+                    message=f"relation {rid} contradicts current {canonical} relation(s) {others} "
                     f"at {side} entity {endpoint} (max_count {limit})",
                 )
             )
@@ -5238,7 +5239,9 @@ def _pick_as_of(edges: list[dict], decode: Callable[[dict], Any], as_of: AsOf, r
     @param edges (list[dict]): the edge versions.
     @param decode (Callable[[dict], Any]): turns an edge row into a Relation or Preference.
     @param as_of (AsOf): the valid time, and the time the graph knew it by.
-    @param retired (bool): keep the newest version of one invalidated by then instead of leaving it out.
+    @param retired (bool): keep the newest version of one invalidated by then instead of leaving it out. With
+        as_of.known, only a version written by then whose invalidation was also written by then counts, shown as the
+        graph held it then.
     @return (list[Any]): the valid versions, one per id at most.
     """
     versions: dict[str, list[Any]] = {}
@@ -5247,18 +5250,29 @@ def _pick_as_of(edges: list[dict], decode: Callable[[dict], Any], as_of: AsOf, r
     picked = []
     for group in versions.values():
         version = version_as_of(group, as_of) if as_of.window is None else version_in(group, as_of)
-        newest = max(group, key=lambda v: v.revision)
-        if (
-            version is None
-            and retired
-            and as_of.window is None
-            and newest.invalidated_at
-            and aware(newest.invalidated_at) <= as_of.valid
-        ):
-            version = newest
+        if version is None and retired and as_of.window is None:
+            version = _retired_as_of(group, as_of)
         if version is not None:
             picked.append(version)
     return picked
+
+
+def _retired_as_of(versions: list[Any], as_of: AsOf) -> Any:
+    """The newest version of a relation or preference retired by a point in time, as the graph knew it then.
+
+    @param versions (list[Relation | Preference]): every version of one relation or preference.
+    @param as_of (AsOf): the valid time, and the time the graph knew it by.
+    @return (Relation | Preference | None): the newest version written by as_of.known, when its invalidation was
+        also written by then and happened at or before as_of.valid; None otherwise.
+    """
+    known = [v for v in versions if _known_by(v.created_at, as_of.known)]
+    if not known:
+        return None
+    newest = max(known, key=lambda v: v.revision)
+    ended = newest.invalidated_at
+    if not ended or not _known_by(newest.invalidated_known_at, as_of.known) or aware(ended) > as_of.valid:
+        return None
+    return _as_known(newest, as_of.known)
 
 
 async def relations_as_of(
@@ -5375,14 +5389,22 @@ async def entities_as_of(runner: Any, ns: str, entities: list[Entity], as_of: As
     """
     if not entities:
         return entities
-    cutoff = as_of.valid if as_of.known is None else min(as_of.valid, as_of.known)
     stored = await _nodes_by_id(runner, ns, L_ENTITY, [e.id for e in entities])
-    out = []
-    for e in entities:
-        history = _loads((stored.get(e.id) or {}).get("history_json"), [])
-        held = next((h["properties"] for h in history if from_iso(h["until"]) > cutoff), None)
-        out.append(e if held is None else e.model_copy(update={"properties": held}))
+    out = [entity_at(e, _loads((stored.get(e.id) or {}).get("history_json"), []), as_of) for e in entities]
     return await with_known_sources(runner, ns, out, as_of.known)
+
+
+def entity_at(entity: Entity, history: list[dict[str, Any]], as_of: AsOf) -> Entity:
+    """Give an entity the properties it held at as_of, from its stored property history.
+
+    @param entity (Entity): the entity as stored now.
+    @param history (list[dict[str, Any]]): its decoded history_json.
+    @param as_of (AsOf): the valid time, and the time the graph knew it by.
+    @return (Entity): the entity with the properties stored at the earlier of as_of.valid and as_of.known.
+    """
+    cutoff = as_of.valid if as_of.known is None else min(as_of.valid, as_of.known)
+    held = next((h["properties"] for h in history if from_iso(h["until"]) > cutoff), None)
+    return entity if held is None else entity.model_copy(update={"properties": held})
 
 
 async def preferences_as_of(runner: Any, ns: str, as_of: AsOf | None) -> list[Preference]:

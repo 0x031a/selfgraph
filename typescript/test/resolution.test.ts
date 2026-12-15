@@ -345,6 +345,8 @@ function suite(spec: StoreSpec) {
       "dropped",
       "evidence",
       "evidence_via",
+      "retired",
+      "carried",
     ]);
     expect(rewrite!.evidence.map((ev) => Object.keys(ev))).toEqual([
       ["source_id", "source_version", "chunk_id", "quote", "start_offset", "end_offset", "confidence"],
