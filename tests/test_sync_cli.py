@@ -7,7 +7,7 @@ import sys
 import pytest
 from helpers import cli, fresh_graph, run
 
-from selfgraph import ValidationError
+from selfgraph import InsertWarning, SyncResult, ValidationError
 from selfgraph.cli import _diagnostics, _watch, build_parser, dispatch
 from selfgraph.runtime import sync_glob as _glob
 
@@ -419,3 +419,25 @@ def test_cli_sync_prints_a_warning_many_files_gave_once_with_the_file_count(caps
         assert run(anext(lines)) == "added vault/n3.md (1 added, 0 kept, 0 retired)"
         run(lines.aclose())
     assert _warned(capsys.readouterr().err) == [["basic_extraction", "2 files"]]
+
+
+def test_cli_sync_counts_the_files_that_gave_a_warning_not_its_copies(capsys, monkeypatch, tmp_path):
+    (tmp_path / "a.md").write_text("Ann Lee works at Acme.", encoding="utf-8")
+    g = fresh_graph("sync-cli-warn-files", extraction="regex")
+
+    def warning(message, source_id=None):
+        return InsertWarning(code="unknown_type", message=message, source_id=source_id)
+
+    async def fake(sources, **options):
+        given = [("twice", "vault/a.md"), ("twice", "vault/a.md"), ("shared", "vault/a.md"), ("shared", "vault/b.md")]
+        return SyncResult(sources=[], warnings=[*(warning(*w) for w in given), warning("once"), warning("once")])
+
+    monkeypatch.setattr(g.insert, "sync", fake)
+    args = build_parser().parse_args(["sync", str(tmp_path)])
+    with _diagnostics(args):
+        run(dispatch(g, args))
+    assert _warned(capsys.readouterr().err) == [
+        ["unknown_type", "twice"],
+        ["unknown_type", "2 files"],
+        ["unknown_type", "once"],
+    ]

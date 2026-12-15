@@ -12,7 +12,6 @@ import os
 import re
 import sys
 import time
-from collections import Counter
 from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
 from contextvars import ContextVar
 from operator import attrgetter
@@ -862,8 +861,12 @@ async def _sync_files(graph, args, folder: Path, scan: FolderScan, changed: Coll
         )
     finally:
         _HOLD_LOGGED.reset(held)
-    for (code, message), files in Counter((w.code, w.message) for w in surfaced(result).warnings).items():
-        logging.getLogger("selfgraph").warning("%s: %s", code, message if files == 1 else f"{files} files: {message}")
+    sources: dict[tuple[str, str], set[str | None]] = {}
+    for w in surfaced(result).warnings:
+        sources.setdefault((w.code, w.message), set()).add(w.source_id)
+    for (code, message), given in sources.items():
+        files = len(given - {None})
+        logging.getLogger("selfgraph").warning("%s: %s", code, f"{files} files: {message}" if files > 1 else message)
     return result
 
 

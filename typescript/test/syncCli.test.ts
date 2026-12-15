@@ -47,6 +47,40 @@ it("prints a warning many files gave once, with the file count, and so does each
   }
 });
 
+it("counts the files that gave a warning, not its copies", async () => {
+  const folder = join(dir, "warn-files");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "a.md"), "Ann Lee works at Acme.");
+  const g = open({ extraction: "regex" });
+  const warning = (message: string, source_id: string | null = null) =>
+    ({ code: "unknown_type", message, source_id, chunk_id: null, merge_id: null }) as SyncResult["warnings"][number];
+  const given = [
+    ["twice", "warn-files/a.md"],
+    ["twice", "warn-files/a.md"],
+    ["shared", "warn-files/a.md"],
+    ["shared", "warn-files/b.md"],
+  ] as const;
+  g.insert.sync = async () =>
+    ({
+      sources: [
+        { source_id: "warn-files/a.md", status: "added", source_version: null, source_diff: null, result: null },
+      ],
+      warnings: [...given.map(([m, s]) => warning(m, s)), warning("once"), warning("once")],
+    }) as SyncResult;
+  const lines = watchFolder(g, folder, { glob: [], watch: true, watchInterval: 0.01 });
+  try {
+    const { result, logged } = await captureLog(() => lines.next());
+    expect(result.value).toBe("added warn-files/a.md");
+    expect(logged.filter((line) => line.startsWith("warning: unknown_type: "))).toEqual([
+      "warning: unknown_type: twice",
+      "warning: unknown_type: 2 files: shared",
+      "warning: unknown_type: once",
+    ]);
+  } finally {
+    await lines.return(undefined);
+  }
+});
+
 it("compiles globs where only ** spans directories", () => {
   const [deep, top] = [globPattern("**/*.md"), globPattern("*.md")];
   expect(["a.md", "x/y/a.md", "a.mdx", "a.txt"].map((p) => deep.test(p))).toEqual([true, true, false, false]);

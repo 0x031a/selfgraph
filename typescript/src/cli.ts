@@ -1060,15 +1060,17 @@ async function syncCliFiles(
   } finally {
     holdLogged = false;
   }
-  const seen = new Map<string, { code: string; message: string; files: number }>();
+  const seen = new Map<string, { code: string; message: string; sources: Set<string | null> }>();
   for (const w of surfaced(result).warnings) {
     const key = `${w.code}\0${w.message}`;
-    const entry = seen.get(key);
-    if (entry === undefined) seen.set(key, { code: w.code, message: w.message, files: 1 });
-    else entry.files += 1;
+    const entry = seen.get(key) ?? { code: w.code, message: w.message, sources: new Set<string | null>() };
+    entry.sources.add(w.source_id ?? null);
+    seen.set(key, entry);
   }
-  for (const { code, message, files } of seen.values())
-    log(`${code}: ${files === 1 ? message : `${files} files: ${message}`}`);
+  for (const { code, message, sources } of seen.values()) {
+    const files = [...sources].filter((source) => source !== null).length;
+    log(`${code}: ${files > 1 ? `${files} files: ${message}` : message}`);
+  }
   return result;
 }
 
