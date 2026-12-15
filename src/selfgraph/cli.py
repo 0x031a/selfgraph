@@ -12,7 +12,9 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
+from contextvars import ContextVar
 from operator import attrgetter
 from pathlib import Path
 from typing import Any, NoReturn, get_args
@@ -146,6 +148,7 @@ _CONTRADICTION_HELP = "how to handle a contradicting relation; llm also judges w
 _RETIRED_HINT = "use relation versions or relation list --include-invalidated"
 _NEO4J_KEYS = ("node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes")
 _LOGGED_WARNINGS = ("basic_extraction", "ner_extraction", "caseless_script", "extraction_partial_failure")
+_HOLD_LOGGED: ContextVar[bool] = ContextVar("selfgraph_hold_logged", default=False)
 _SCHEMA_HELP = """schema: print the active schema (--schema FILE), or null
 schema import [--from neo4j] FILE: convert a Neo4j graph schema
 schema codegen FILE: generate Python models from schema JSON
@@ -834,7 +837,8 @@ def _interval(value: str) -> int:
 
 
 async def _sync_files(graph, args, folder: Path, scan: FolderScan, changed: Collection[str]) -> SyncResult:
-    """Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
+    """Sync the changed files of a folder, leaving the others as they are, and print each distinct warning on stderr
+    once, with the number of files that gave it when more than one did.
 
     @param graph (SelfGraph): the open graph.
     @param args (argparse.Namespace): the parsed sync command.
@@ -843,18 +847,24 @@ async def _sync_files(graph, args, folder: Path, scan: FolderScan, changed: Coll
     @param changed (Collection[str]): the files to read and sync.
     @return (SyncResult): the result, with a source_skipped warning per directory or file that could not be read.
     """
-    result = await sync_files(
-        graph,
-        folder,
-        scan,
-        changed,
-        remove_missing=args.remove_missing,
-        resolver=args.call_resolver,
-        contradiction=args.call_contradiction,
-        chunking=args.chunking,
-        force=args.force,
-    )
-    return _inserted(result)
+    held = _HOLD_LOGGED.set(True)
+    try:
+        result = await sync_files(
+            graph,
+            folder,
+            scan,
+            changed,
+            remove_missing=args.remove_missing,
+            resolver=args.call_resolver,
+            contradiction=args.call_contradiction,
+            chunking=args.chunking,
+            force=args.force,
+        )
+    finally:
+        _HOLD_LOGGED.reset(held)
+    for (code, message), files in Counter((w.code, w.message) for w in surfaced(result).warnings).items():
+        logging.getLogger("selfgraph").warning("%s: %s", code, message if files == 1 else f"{files} files: {message}")
+    return result
 
 
 def _changed_line(status: str, name: str, diff: SourceDiff | None) -> str:
@@ -2244,7 +2254,8 @@ def _shown(result: Any, args: argparse.Namespace, seconds: float) -> str:
 
 class _StderrHandler(logging.Handler):
     def __init__(self, level: int) -> None:
-        """A handler that prints library diagnostics, with a warning code's hint the first time the code appears.
+        """A handler that prints library diagnostics, with a warning code's hint the first time the code appears, and
+        holds back the warnings the library logs per file while a sync runs, since the sync prints them once.
 
         @param level (int): the lowest level to print.
         """
@@ -2259,6 +2270,8 @@ class _StderrHandler(logging.Handler):
         """
         message = record.getMessage()
         code = message.partition(": ")[0]
+        if code in _LOGGED_WARNINGS and _HOLD_LOGGED.get():
+            return
         hint = "" if code in self._hinted or code not in WARNING_HINTS else f"\nhint: {WARNING_HINTS[code]}"
         self._hinted.add(code)
         print(f"selfgraph: {surface_hint(message)}{hint}", file=sys.stderr, flush=True)
