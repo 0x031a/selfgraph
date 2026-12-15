@@ -17,7 +17,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from .errors import ValidationError, mask_uri
+from .errors import ValidationError, install_command, mask_uri, pip_command
 from .runtime import _FILE_STORES, SETTING_KEYS, GraphSettings, _switch, _tool_profile, parse_json, store_kind
 
 __all__ = [
@@ -131,23 +131,6 @@ _STORE_PACKAGES = {
 }
 
 
-def _pip_command() -> list[str]:
-    """The command that installs packages into this interpreter, through uv when it is on the path.
-
-    @return (list[str]): the command, before the package specs.
-    """
-    uv = shutil.which("uv")
-    return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
-
-
-def _pip_text() -> str:
-    """Show the install command for this interpreter as a shell line.
-
-    @return (str): the command, quoted.
-    """
-    return " ".join(f'"{part}"' if " " in part else part for part in _pip_command())
-
-
 def _has_package(module: str) -> bool:
     """Report whether this interpreter can import a module from a real package, not a bare namespace folder.
 
@@ -164,12 +147,12 @@ def missing_store_package(store: str) -> str | None:
     @param store (str): the store the entry resolves to, such as kuzu.
     @return (str | None): the install warning, or None when the store needs no package or it is installed.
     """
-    module, extra = _STORE_PACKAGES.get(store, (None, None))
-    if module is None or _has_package(module):
+    if store not in _STORE_PACKAGES or _has_package(_STORE_PACKAGES[store][0]):
         return None
+    module, extra = _STORE_PACKAGES[store]
     return (
         f"The {store} store needs the {module} package, and the Python that runs the server does not have it. "
-        f'Run {_pip_text()} "selfgraph[{extra}]".'
+        f"Run {install_command(extra)}."
     )
 
 
@@ -184,10 +167,9 @@ def missing_server_packages(stores: Sequence[str]) -> str | None:
     if not missing:
         return None
     modules = " and ".join(module for module, _ in missing)
-    extras = ",".join(extra for _, extra in missing)
     return (
         f"the Python that runs the MCP server does not have the {modules} package{'s' if len(missing) > 1 else ''}; "
-        f'run {_pip_text()} "selfgraph[{extras}]", then run install again'
+        f"run {install_command(*(extra for _, extra in missing))}, then run install again"
     )
 
 
@@ -465,13 +447,16 @@ def server_command(bare: bool = True) -> tuple[str, list[str]]:
     """The command an agent runs to start this install's MCP server.
 
     @param bare (bool): allow the bare `selfgraph` on PATH; a git hook passes False, as it may run without that PATH.
-    @return (tuple[str, list[str]]): `selfgraph` when allowed and the one on PATH belongs to this install, else this
-        interpreter with the working folder kept off sys.path.
+    @return (tuple[str, list[str]]): `selfgraph` when allowed and the one on PATH belongs to this install, its absolute
+        path when that PATH entry is a virtual environment's own bin folder, else this interpreter with the working
+        folder kept off sys.path.
     """
     found = shutil.which(_SERVER) if bare else None
     if found:
         script = Path(sysconfig.get_path("scripts")) / Path(found).name
         if script.exists() and Path(found).resolve() == script.resolve():
+            if sys.prefix != sys.base_prefix and Path(found).parent.resolve() == script.parent.resolve():
+                return str(Path(found).absolute()), ["mcp"]
             return _SERVER, ["mcp"]
     return sys.executable, ["-P" if sys.version_info >= (3, 11) else "-I", "-m", "selfgraph", "mcp"]
 
@@ -538,12 +523,13 @@ def _masked(value: str) -> str:
 
 
 def _skill_files() -> dict[str, str]:
-    """Read the packaged skill directory. @return (dict[str, str]): relative paths and text."""
+    """Read the packaged skill directory, skipping bytecode. @return (dict[str, str]): relative paths and text."""
 
     def collect(root, prefix=""):
         return {
             key: value
             for path in sorted(root.iterdir(), key=lambda p: p.name)
+            if path.name != "__pycache__"
             for key, value in (
                 collect(path, prefix + path.name + "/").items()
                 if path.is_dir()
@@ -1047,12 +1033,24 @@ def _agents(names: Sequence[str], user: bool, roots: Mapping[str, Path]) -> list
             raise ValidationError(f"unknown agent {name!r}; choose from {', '.join(AGENTS)}", field="agents")
     if names:
         return list(dict.fromkeys(names))
-    scope = "user" if user else "project"
-    found = [name for name, a in _AGENTS.items() if scope in a.files and (roots[scope] / a.folder).is_dir()]
-    if not found:
-        place = "your home folder" if user else "this folder"
+
+    def found(scope: str) -> list[str]:
+        return [name for name, a in _AGENTS.items() if scope in a.files and (roots[scope] / a.folder).is_dir()]
+
+    if user:
+        place, agents = "your home folder", found("user")
+    else:
+        place, agents = "this folder or your home folder", found("project")
+        if not agents:
+            agents = found("user")
+            if len(agents) > 1:
+                raise ValidationError(
+                    f"found several agents in your home folder: {', '.join(agents)}; run: selfgraph install <agent>",
+                    field="agents",
+                )
+    if not agents:
         raise ValidationError(f"found no agent config folder in {place}; name one or more of: {', '.join(AGENTS)}")
-    return found
+    return agents
 
 
 def plan_install(
@@ -1686,7 +1684,7 @@ def apply_hooks(changes: Sequence[Change]) -> list[str]:
 def install_llm() -> None:
     """Install the LLM extra into this interpreter. @return (None): nothing."""
     try:
-        subprocess.run([*_pip_command(), "selfgraph[llm]"], check=True)
+        subprocess.run([*pip_command(), "selfgraph[llm]"], check=True)
     except (OSError, subprocess.CalledProcessError):
         raise ValidationError(
             "could not install the LLM extra; check the package installer and retry", code="missing_package"

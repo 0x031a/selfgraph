@@ -61,6 +61,7 @@ const LEASE_READ = "MATCH (n:_SgWriteLock {id: $id}) RETURN n.fence AS fence, n.
 const LEASE_WRITE =
   "UNWIND $rows AS row MERGE (n {id: row.id}) SET n:_SgWriteLock, n.fence = row.fence, n.holder = row.holder, " +
   "n.__hydradb_update_if_newer_by = row.fence";
+const INIT_WRITE = "UNWIND $rows AS row MERGE (n {id: row.id}) SET n:_SgInit";
 const WRITES = /\b(?:CREATE|MERGE|SET|DELETE|REMOVE)\b/;
 const SERVER_VERSION =
   /(?:^| )SlateDBGraph\/(([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?$/;
@@ -414,6 +415,7 @@ interface QueuedWrite {
 const overlap = (a: ReadonlySet<bigint>, b: ReadonlySet<bigint>): boolean => [...a].some((x) => b.has(x));
 
 const LEASE_ID = surrogateKey("", "selfgraph:write-lock");
+const INIT_ID = surrogateKey("", "selfgraph:init");
 
 interface Lease {
   fence: number;
@@ -421,6 +423,16 @@ interface Lease {
 }
 
 export type HydraDBStoreOptions = BoltStoreOptions;
+
+/**
+ * Whether a match_edges list filter can match nothing, so the call skips its query.
+ *
+ * @param from_in (readonly string[] | undefined): the from_in filter.
+ * @param to_in (readonly string[] | undefined): the to_in filter.
+ * @return (boolean): true when either filter was given empty.
+ */
+const emptyEdgeFilter = (from_in?: readonly string[] | null, to_in?: readonly string[] | null): boolean =>
+  (from_in != null && from_in.length === 0) || (to_in != null && to_in.length === 0);
 
 export class HydraDBStore extends AutoCommitStore implements GraphStore {
   override readonly isolatesProcesses = true;
@@ -599,6 +611,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     await this.exec(LEASE_WRITE, { rows: [{ id: LEASE_ID, fence, holder }] });
     const lease = await this.lease();
     return lease !== null && lease.fence === fence && lease.holder === holder;
+  }
+
+  /**
+   * Run one idempotent internal write to check that the node accepts writes.
+   *
+   * @return (Promise<void>): resolves once the write lands; throws StoreError when the node refuses writes.
+   */
+  protected async probeWrite(): Promise<void> {
+    await this.exec(INIT_WRITE, { rows: [{ id: INIT_ID }] });
   }
 
   /**
@@ -1088,7 +1109,9 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
 
   async matchNodes(ns: string, label: string, options: MatchNodesOptions = {}): Promise<Props[]> {
     const { equals, any_of, skip = 0, limit = DEFAULT_MATCH_LIMIT, id_gt } = options;
-    if (!sortedEntries(equals).length && !sortedEntries(any_of).length) {
+    const anyOfEntries = sortedEntries(any_of);
+    if (anyOfEntries.some(([, values]) => !(values as readonly unknown[]).length)) return [];
+    if (!sortedEntries(equals).length && !anyOfEntries.length) {
       const key = sortKey(ns, label);
       const params: Props = { skip, limit };
       const where = [`n.\`${key}\` STARTS WITH ''`];
@@ -1117,7 +1140,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       pattern = keyed("n", label, equals, params);
       where = [same("n", "ns", "ns")];
     }
-    sortedEntries(any_of).forEach(([key, values], i) => {
+    anyOfEntries.forEach(([key, values], i) => {
       if (key === "id") return;
       where.push(`n.\`${requireIdentifier(key)}\` IN $in${i}`);
       params[`in${i}`] = [...(values as unknown[])];
@@ -1163,6 +1186,21 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       { from_label: fromLabel, to_label: toLabel },
     );
     return perNamespace(res.rows);
+  }
+
+  /** Count nodes of one label in a namespace. */
+  async countNodesInNs(ns: string, label: string): Promise<number> {
+    const res = await this._run(`MATCH (n:${label}) WHERE n.ns = $ns RETURN count(*) AS c`, { ns }, [labelKey(label)]);
+    return Number(res.rows[0]?.c ?? 0);
+  }
+
+  /** Count edges in a namespace by endpoint labels and current status. */
+  async countEdgeVersionsInNs(ns: string): Promise<[string, string, boolean, number][]> {
+    const res = await this._run(
+      `MATCH ()-[r:${EDGE}]->() WHERE r.ns = $ns RETURN r.fl AS fl, r.tl AS tl, r.is_current AS active, count(*) AS n`,
+      { ns },
+    );
+    return res.rows.map((row) => [String(row.fl), String(row.tl), row.active === true, Number(row.n)]);
   }
 
   async deleteNode(ns: string, label: string, id: string): Promise<void> {
@@ -1412,6 +1450,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    * @return (number): the number of deleted versions.
    */
   async deleteEdgesFrom(ns: string, ids: readonly string[], sources: readonly string[]): Promise<number> {
+    if (!ids.length || !sources.length) return 0;
     const res = await this._run(
       `MATCH (a)-[r:${EDGE}]->() WHERE a.id IN $sources AND ${same("r", "ns", "ns")} AND NOT (NOT r.sid IN $sids) DELETE r RETURN count(r) AS n`,
       { ns, sids: [...ids], sources: [...new Set(sources)].map((s) => surrogateKey(ns, s)) },
@@ -1434,6 +1473,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       limit = DEFAULT_MATCH_LIMIT,
       id_gt,
     } = options;
+    if (emptyEdgeFilter(from_in, to_in)) return [];
     const params: Props = { ns, skip, limit };
     let apat = `a:${from_label}`;
     let bpat = to_label ? `b:${to_label}` : "b";

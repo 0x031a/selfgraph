@@ -6,7 +6,7 @@ import random
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from functools import cache, partial
 from typing import Any, Literal, TypedDict, overload
 
@@ -22,6 +22,7 @@ from ._cypher_guard import (
     cypher_rows_error,
 )
 from ._diff import about_entity, decode_diff_cursor, graph_diff, page
+from ._embedding_cache import EmbeddingCache
 from ._execution import _WRITE_WARNINGS, _WRITING, _store_call
 from ._export import facts_document, obsidian_vault
 from ._maintenance import index_lint, inspect, scan_entities, scan_relations
@@ -411,7 +412,7 @@ class SelfGraph:
         self._score_context = (
             reranker.score if reranker is not None else provider.rerank if provider is not None else None
         )
-        self._embeddings: dict[tuple[str, str], tuple[str, list[float]]] = {}
+        self._embeddings = EmbeddingCache()
         self._seed_index: dict[str, tuple[str | None, list | None]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
@@ -1201,10 +1202,14 @@ class SelfGraph:
         end = _ops.parse_time(until, "until", at)
         if start is None:
             raise ValidationError("since is required")
-        start = aware(start)
+        start = aware(start).astimezone(timezone.utc)
         eid = None if entity is None else canonical_entity_id(entity)
         size = None if limit is None else page_limit(limit)
-        end = None if end is None or (cursor is not None and _ops.is_relative_time(until)) else aware(end)
+        end = (
+            None
+            if end is None or (cursor is not None and _ops.is_relative_time(until))
+            else aware(end).astimezone(timezone.utc)
+        )
         after = decode_diff_cursor(cursor, None if _ops.is_relative_time(since) else start, end, eid)
         start, end = (start, at if end is None else end) if after is None else after[:2]
         if end < start:
@@ -1830,7 +1835,7 @@ class SelfGraph:
                     ([], [])
                     if incomplete and held is None
                     else await _ops.replace_source(
-                        tx, ns, source_id, source_version, stale - kept, at, created_at, restates
+                        tx, ns, source_id, source_version, stale - kept, at, created_at, restates, source_version in had
                     )
                 )
                 found.extend(notes)

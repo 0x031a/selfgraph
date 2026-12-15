@@ -12,7 +12,7 @@ from helpers import mcp_session, run
 
 from selfgraph import SelfGraph, _install
 from selfgraph.cli import check_server_store, main
-from selfgraph.errors import ExtractionError, StoreError, ValidationError, setting_hint
+from selfgraph.errors import ExtractionError, StoreError, ValidationError, install_command, setting_hint
 from selfgraph.runtime import SETTING_KEYS
 from selfgraph.runtime import _default_store_path as default_store_path
 
@@ -781,7 +781,7 @@ def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkey
     err = capsys.readouterr().err.splitlines()
     assert [line for line in err if "package" in line] == [
         "warning: The falkordb store needs the falkordb package, and the Python that runs the server does not have "
-        f'it. Run {_install._pip_command()[0]} -m pip install "selfgraph[falkordb]".'
+        f'it. Run {sys.executable} -m pip install "selfgraph[falkordb]".'
     ]
 
 
@@ -791,15 +791,14 @@ def test_a_bare_folder_in_the_working_directory_does_not_count_as_a_package(monk
         monkeypatch.delitem(sys.modules, name, raising=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "path", [""])
-    pip = _install._pip_text()
 
     assert _install.missing_store_package("kuzu") == (
         "The kuzu store needs the kuzu package, and the Python that runs the server does not have it. "
-        f'Run {pip} "selfgraph[kuzu]".'
+        f"Run {install_command('kuzu')}."
     )
     assert _install.missing_server_packages(["kuzu"]) == (
         "the Python that runs the MCP server does not have the mcp and kuzu packages; "
-        f'run {pip} "selfgraph[mcp,kuzu]", then run install again'
+        f"run {install_command('mcp', 'kuzu')}, then run install again"
     )
 
 
@@ -1154,7 +1153,7 @@ def test_detects_agents_by_config_folder(capsys, dirs):
     code, _, err = install(capsys)
     assert (code, err[0]) == (
         2,
-        "error[invalid_argument]: found no agent config folder in this folder; "
+        "error[invalid_argument]: found no agent config folder in this folder or your home folder; "
         "name one or more of: claude, cursor, vscode, gemini, windsurf, codex",
     )
     for folder in (project / ".vscode", project / ".claude", home / ".codeium/windsurf", home / ".gemini"):
@@ -1519,3 +1518,46 @@ def test_install_never_writes_a_credential_into_the_skill_or_from_the_environmen
     assert "s3cret" in (home / ".claude.json").read_text()
     readiness = (home / ".claude/skills/selfgraph/scripts/readiness.sh").read_text()
     assert "export SELFGRAPH_STORE=neo4j\n" in readiness and "s3cret" not in readiness
+
+
+def test_bare_install_in_a_fresh_project_uses_the_one_agent_in_the_home_folder(capsys, dirs):
+    project, home = dirs
+    (home / ".claude").mkdir()
+    (home / ".cursor").mkdir()
+    code, _, err = install(capsys)
+    assert (code, err[0]) == (
+        2,
+        "error[invalid_argument]: found several agents in your home folder: claude, cursor; "
+        "run: selfgraph install <agent>",
+    )
+    assert snapshot(project) == {}
+    (home / ".cursor").rmdir()
+    code, out, _ = install(capsys)
+    assert code == 0
+    assert out[0] == "claude: wrote .mcp.json"
+    assert "selfgraph" in json.loads((project / ".mcp.json").read_text())["mcpServers"]
+
+
+def test_server_command_writes_the_absolute_path_of_an_activated_venv(monkeypatch, tmp_path):
+    scripts = tmp_path / "venv/bin"
+    scripts.mkdir(parents=True)
+    (scripts / "selfgraph").write_text("")
+    monkeypatch.setattr(_install.sysconfig, "get_path", lambda name: str(scripts))
+    monkeypatch.setattr(_install.shutil, "which", lambda name: str(scripts / "selfgraph"))
+    monkeypatch.setattr(_install.sys, "prefix", str(tmp_path / "venv"))
+    assert _install.server_command() == (str(scripts / "selfgraph"), ["mcp"])
+    linked = tmp_path / "local/bin/selfgraph"
+    linked.parent.mkdir(parents=True)
+    linked.symlink_to(scripts / "selfgraph")
+    monkeypatch.setattr(_install.shutil, "which", lambda name: str(linked))
+    assert _install.server_command() == ("selfgraph", ["mcp"])
+
+
+def test_skill_files_skip_the_bytecode_pip_compiles(monkeypatch, tmp_path):
+    skill = tmp_path / "skill"
+    (skill / "examples/__pycache__").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# skill\n")
+    (skill / "examples/code.py").write_text("print(1)\n")
+    (skill / "examples/__pycache__/code.cpython-312.pyc").write_bytes(b"\xe3\xff\x00")
+    monkeypatch.setattr(_install.resources, "files", lambda package: tmp_path)
+    assert _install._skill_files() == {"SKILL.md": "# skill\n", "examples/code.py": "print(1)\n"}

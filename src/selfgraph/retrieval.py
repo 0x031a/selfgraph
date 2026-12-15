@@ -10,7 +10,7 @@ import unicodedata
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
-from functools import partial, wraps
+from functools import lru_cache, partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from . import _ops
@@ -32,7 +32,7 @@ from ._serde import (
     from_iso,
     preference_edge_type,
 )
-from ._unicode import WORD_CLASS, LazyPattern, casefold
+from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern, casefold
 from .errors import ValidationError
 from .extraction.chunking import count_tokens
 from .ids import _word_runs, content_hash, embedding_key, normalize_text, profile_id
@@ -156,6 +156,8 @@ _IRREGULAR = LazyPattern(rf"(?<![{WORD_CLASS}])(?:won|can)['’ʼ]t(?![{WORD_CLA
 _CLITIC = LazyPattern(
     rf"n(?<=[{WORD_CLASS}]n)['’ʼ]t(?![{WORD_CLASS}])|['’ʼ](?<=[{WORD_CLASS}]['’ʼ])(?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
 )
+_DASHES = str.maketrans(dict.fromkeys(map(chr, (*range(0x2010, 0x2016), 0x2212)), "-"))
+_DIGIT_GROUP = LazyPattern(rf"(?<![{DECIMAL_CLASS}])[{DECIMAL_CLASS}]+(?:[-/:][{DECIMAL_CLASS}]+)+")
 _ACCENT = re.compile("([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+")
 _CJK = (
     "\u1100-\u11ff\u3005\u3007\u3021-\u3029\u3038-\u303b\u3041-\u30ff\u3131-\u318e\u31f0-\u31ff"
@@ -217,7 +219,6 @@ _PPR_DAMPING = 0.5
 _PPR_MAX_ITERATIONS = 50
 _PPR_TOLERANCE = 1e-6
 _EMBED_BATCH = 64
-_EMBED_CACHE = 50_000
 _PASSAGE_CACHE = 20_000
 _passage_docs: dict[str, tuple[int, dict[str, int]]] = {}
 _passage_stems: dict[str, set[str]] = {}
@@ -897,11 +898,11 @@ async def _one_page(page: list[Entity]):
         yield page
 
 
-def _cosine(a: list[float], b: list[float]) -> float:
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
     """The cosine similarity of two vectors, 0 when either has no length.
 
-    @param a (list[float]): one vector.
-    @param b (list[float]): the other vector.
+    @param a (Sequence[float]): one vector.
+    @param b (Sequence[float]): the other vector.
     @return (float): the similarity.
     """
     if len(a) != len(b):
@@ -928,8 +929,7 @@ async def _embedding_seeds(
 ) -> list[tuple[Entity, float]]:
     """Rank every entity by the embedder's similarity between its text and the query, best first.
 
-    An entity's vector is stored in the graph and kept in memory, keyed by the embedder model and the entity's text,
-    so an entity is embedded again only when either changes.
+    Reuse stored or cached vectors that match the entity's text, model and query vector width.
 
     @param graph (SelfGraph): the open graph, with an embedder.
     @param ns (str): the namespace to read.
@@ -950,21 +950,24 @@ async def _embedding_seeds(
     ):
         texts = {e.id: _entity_text(e) for e in page}
         keys = {eid: embedding_key(model, text) for eid, text in texts.items()}
-        found = {e.id: cache[(ns, e.id)][1] for e in page if cache.get((ns, e.id), ("", []))[0] == keys[e.id]}
+        found = {
+            eid: vector for eid, key in keys.items() if (vector := cache.get((ns, eid), key, len(target))) is not None
+        }
         missing = {eid: key for eid, key in keys.items() if eid not in found}
         found.update(await _ops.stored_embeddings(graph.store, ns, missing, len(target)))
         stale = [eid for eid in missing if eid not in found]
+        fresh: dict[str, list[float]] = {}
         for start in range(0, len(stale), _EMBED_BATCH):
             chunk = stale[start : start + _EMBED_BATCH]
             vectors = await _embed(embedder, [texts[eid] for eid in chunk])
-            found.update((eid, list(vector)) for eid, vector in zip(chunk, vectors, strict=True))
+            fresh.update((eid, list(vector)) for eid, vector in zip(chunk, vectors, strict=True))
+        found.update(fresh)
         scored = [(e, _cosine(target, found[e.id])) for e in page]
-        await _ops.store_embeddings(graph.store, ns, {eid: (keys[eid], found[eid]) for eid in stale})
-        if len(cache) + len(missing) > _EMBED_CACHE:
-            cache.clear()
-        cache.update(((ns, eid), (key, found[eid])) for eid, key in missing.items())
-        found = await _live(graph, ns, [(e, s) for e, s in scored if s > 0], as_of, k)
-        best = heapq.nsmallest(k, [*best, *found], key=_seed_rank)
+        await _ops.store_embeddings(graph.store, ns, {eid: (keys[eid], vector) for eid, vector in fresh.items()})
+        for eid, key in missing.items():
+            cache.put((ns, eid), key, found[eid], evict=eid in fresh)
+        live = await _live(graph, ns, [(e, s) for e, s in scored if s > 0], as_of, k)
+        best = heapq.nsmallest(k, [*best, *live], key=_seed_rank)
     return best
 
 
@@ -1438,9 +1441,9 @@ async def _visible_at(
 
 
 async def _adjacent(
-    graph: SelfGraph, ns: str, nodes: list[str], as_of: AsOf | None
+    graph: SelfGraph, ns: str, nodes: list[str], as_of: AsOf | None, direction: str = "both"
 ) -> tuple[list[Relation], list[Relation]]:
-    """Fetch the outgoing and incoming relations of some entities, both sides at once.
+    """Fetch the requested relations, reading both directions concurrently when needed.
 
     With as_of, each relation is read as the version valid then; its other entity is visible through it, so only
     one whose other entity is gone is dropped.
@@ -1449,16 +1452,24 @@ async def _adjacent(
     @param ns (str): the namespace to read.
     @param nodes (list[str]): the entity ids to expand.
     @param as_of (AsOf | None): read the relations valid at this time instead of the current ones.
+    @param direction (str): read outgoing, incoming or both sides.
     @return (tuple[list[Relation], list[Relation]]): the outgoing and the incoming relations.
     """
     if as_of is None:
         fetch = partial(_ops.list_relations, graph.store, ns, from_entity=None, type=None, to_entity=None)
+        if direction == "out":
+            return await _paged(partial(fetch, from_in=nodes)), []
+        if direction == "in":
+            return [], await _paged(partial(fetch, to_in=nodes))
         out, inc = await asyncio.gather(_paged(partial(fetch, from_in=nodes)), _paged(partial(fetch, to_in=nodes)))
         return out, inc
-    out, inc = await asyncio.gather(
-        _ops.relations_as_of(graph.store, ns, as_of, from_in=nodes, count_sources=True),
-        _ops.relations_as_of(graph.store, ns, as_of, to_in=nodes, count_sources=True),
-    )
+    history = partial(_ops.relations_as_of, graph.store, ns, as_of, count_sources=True)
+    if direction == "out":
+        out, inc = await history(from_in=nodes), []
+    elif direction == "in":
+        out, inc = [], await history(to_in=nodes)
+    else:
+        out, inc = await asyncio.gather(history(from_in=nodes), history(to_in=nodes))
     if _ops.explicit(as_of) is None:
         return out, inc
     others = list(dict.fromkeys([*(r.to_entity for r in out), *(r.from_entity for r in inc)]))
@@ -1467,9 +1478,9 @@ async def _adjacent(
 
 
 async def _neighbors(
-    graph: SelfGraph, ns: str, nodes: list[str], as_of: AsOf | None = None
+    graph: SelfGraph, ns: str, nodes: list[str], as_of: AsOf | None = None, direction: str = "both"
 ) -> dict[str, list[Relation]]:
-    """Fetch each entity's outgoing then incoming relations; one-sided queries, as OR scans every edge.
+    """Fetch each entity's requested relations; one-sided queries, as OR scans every edge.
 
     Each page of entities is read as a few smaller id batches in parallel, which engines that serve one query per
     session run on separate cores.
@@ -1478,6 +1489,7 @@ async def _neighbors(
     @param ns (str): the namespace to read.
     @param nodes (list[str]): the entity ids to expand.
     @param as_of (AsOf | None): read the relations valid at this time instead of the current ones.
+    @param direction (str): read outgoing, incoming or both sides.
     @return (dict[str, list[Relation]]): each entity's adjacent relations.
     """
     outgoing: dict[str, list[Relation]] = {n: [] for n in nodes}
@@ -1486,11 +1498,11 @@ async def _neighbors(
         chunk = nodes[start : start + _PAGE]
         size = -(-_PAGE // _NEIGHBOR_PARTS)
         parts = [chunk[i : i + size] for i in range(0, len(chunk), size)]
-        for out, inc in await asyncio.gather(*(_adjacent(graph, ns, part, as_of) for part in parts)):
+        for out, inc in await asyncio.gather(*(_adjacent(graph, ns, part, as_of, direction) for part in parts)):
             for rel in out:
                 outgoing[rel.from_entity].append(rel)
             for rel in inc:
-                if rel.from_entity != rel.to_entity:
+                if direction == "in" or rel.from_entity != rel.to_entity:
                     incoming[rel.to_entity].append(rel)
     return {n: outgoing[n] + incoming[n] for n in nodes}
 
@@ -2558,7 +2570,7 @@ async def _walk(
     hop = 0
     while level and hop != depth:
         hop += 1
-        adjacency = await _neighbors(graph, ns, level, as_of)
+        adjacency = await _neighbors(graph, ns, level, as_of, direction)
         first: dict[str, Relation] = {}
         for node in level:
             for rel, other, _ in _steps(adjacency[node], node, direction, types):
@@ -2959,7 +2971,8 @@ def _graph_terms(question: str, entities: Iterable[Entity], forms: Mapping[str, 
     @param forms (Mapping[str, Mapping[str, object]]): the schema term forms by kind.
     @return (list[str]): the distinct terms, in question order.
     """
-    return _question_terms(question, _graph_names(entities, forms))
+    terms = _question_terms(question, _graph_names(entities, forms))
+    return [*terms, *(g for g in dict.fromkeys(_digit_groups(_fold(question))) if g not in terms)]
 
 
 def _graph_names(entities: Iterable[Entity], forms: Mapping[str, Mapping[str, object]]) -> list[str]:
@@ -2998,7 +3011,8 @@ def _names_match(entity: Entity, words: list[str], exact: bool, folded: str) -> 
     names = (entity.name, *entity.aliases)
     if exact:
         return any(_plain(n).strip() == folded for n in names)
-    return bool(words) and any(_covers(words, n, False) for n in names)
+    groups = _digit_groups(folded)
+    return bool(words) and any(_covers(words, n, False, groups) for n in names)
 
 
 def _term_keys(words: list[str], exact: bool, folded: str) -> list[str]:
@@ -3069,18 +3083,51 @@ def _date_words(question: str) -> set[str]:
     return {w for w, d in zip(words, dated, strict=True) if d}
 
 
-def _covers(words: list[str], text: str, substring: bool = True) -> bool:
+def _digit_groups(text: str) -> list[str]:
+    """Find the digit groups joined by -, / or : in folded text, such as a date, a time, or a phone number.
+
+    @param text (str): the folded text.
+    @return (list[str]): the groups as written, in order.
+    """
+    return [m[0] for m in _DIGIT_GROUP.finditer(text.translate(_DASHES))]
+
+
+@lru_cache(maxsize=256)
+def _group_search(group: str) -> re.Pattern[str]:
+    """Build the search for a digit group that starts and ends on a piece boundary, so 10:30 is in 10:30-11:30.
+
+    @param group (str): the digit group.
+    @return (re.Pattern[str]): the compiled search.
+    """
+    return re.compile(f"(?<![{DECIMAL_CLASS}]){re.escape(group)}(?![{DECIMAL_CLASS}])")
+
+
+def _holds_groups(text: str, groups: Iterable[str]) -> bool:
+    """Tell whether folded text holds every digit group as written, on piece boundaries.
+
+    @param text (str): the folded text.
+    @param groups (Iterable[str]): the digit groups.
+    @return (bool): True when each one occurs.
+    """
+    text = text.translate(_DASHES)
+    return all(_group_search(g).search(text) for g in groups)
+
+
+def _covers(words: list[str], text: str, substring: bool = True, groups: Sequence[str] = ()) -> bool:
     """Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long
     enough and substring is set, as a substring.
 
     @param words (list[str]): the term's content tokens.
     @param text (str): the name, type, or key to match.
     @param substring (bool): also accept a token found inside a longer word.
+    @param groups (Sequence[str]): the term's digit groups, each of which the text must also hold as written.
     @return (bool): True when the text covers the term.
     """
     folded = _plain(text)
     stems = {stem(t) for t in _plain_runs(_fold(text))}
-    return all(stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words)
+    return _holds_groups(folded, groups) and all(
+        stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words
+    )
 
 
 def _phrase(text: str) -> list[str]:
@@ -3220,6 +3267,7 @@ def answerability(
     quoted: list[set[str]] = []
     for term in terms:
         words, exact, found = matched[term]
+        groups = _digit_groups(_plain(term))
         status, certified = "entity" if found else "missing", False
         if not found and not exact:
             declared: list[tuple[str, bool]] = []
@@ -3232,11 +3280,11 @@ def answerability(
                     for form in named
                     if words
                     and (
-                        _holds(need, said[form], form)
+                        _holds(need, said[form], form) and _holds_groups(_plain(form), groups)
                         if kind == "passage"
-                        else _covers(words, form) and (kind != "relation" or _says(form, phrases, heard))
+                        else _covers(words, form, True, groups) and (kind != "relation" or _says(form, phrases, heard))
                         if kind != "type" or form in type_names
-                        else _covers(words, form, False) and spells(form, stems, _tokens)
+                        else _covers(words, form, False, groups) and spells(form, stems, _tokens)
                     )
                 ]
                 hits = [hit for form in covered for hit in named[form]]
@@ -3375,7 +3423,7 @@ async def check_answerable(
     else:
         relations = await _ops.relations_as_of(graph.store, ns, asked)
         visible = await _visible_at(graph, ns, entities, asked, preferences)
-        entities = [e for e in entities if e.id in visible]
+        entities = await _ops.entities_as_of(graph.store, ns, [e for e in entities if e.id in visible], asked)
     if not indexed:
         keys = [k for item in (*entities, *relations) for k in item.properties]
     keys = [*keys, *(p.key for p in preferences)]

@@ -32,6 +32,18 @@ const CONFLICT_MARKERS = ["constraintvalidationfailed", "unique constraint viola
 const OWN_KEY_MARKERS = ["(id, ns)", "(ns, id)"];
 
 /**
+ * Report whether index DDL failed only because another client created the same index first.
+ * Neo4j's IF NOT EXISTS does not cover two clients creating the same rule at the same time.
+ *
+ * @param exc (unknown): the raw driver error, or a store error that wraps it.
+ * @return (boolean): true when the rule now exists.
+ */
+function lostSchemaRace(exc: unknown): boolean {
+  const cause = exc instanceof Error ? exc.cause : undefined;
+  return [exc, cause].some((e) => errorCode(e) === "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists");
+}
+
+/**
  * Report whether a lowercased uniqueness violation is on SelfGraph's own (id, ns) key in Neo4j or Memgraph words.
  *
  * @param lowered (string): the lowercased error code and message.
@@ -91,6 +103,7 @@ export function uniqueLabels(rows: Record<string, unknown>[]): Set<string> {
 }
 
 export interface CypherStoreOptions extends BoltStoreOptions {
+  read_only?: boolean;
   read_timeout?: number | null;
 }
 
@@ -179,17 +192,18 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
   protected readonly driver: Driver;
   protected readonly uri: SecretStr;
   protected readonly database: string | null;
+  private readonly readOnly: boolean;
   private memgraph = false;
 
   /**
    * A store for the Bolt and openCypher family (Neo4j, Memgraph, and compatible engines).
    *
    * @param uri (string): the Bolt URI, e.g. bolt://localhost:7687.
-   * @param options (CypherStoreOptions): auth as [user, password] or a driver token, an optional database, read_timeout in seconds a call waits for a reply past its own query timeout (30 by default, null waits for ever), and any neo4j-driver config.
+   * @param options (CypherStoreOptions): auth as [user, password] or a driver token, an optional database, read_only to skip schema setup and backfill in initialize, read_timeout in seconds a call waits for a reply past its own query timeout (30 by default, null waits for ever), and any neo4j-driver config.
    */
   constructor(uri: string, options: CypherStoreOptions = {}) {
     super();
-    const { auth, database, read_timeout = READ_TIMEOUT, ...config } = options;
+    const { auth, database, read_only = false, read_timeout = READ_TIMEOUT, ...config } = options;
     this.readTimeout = checkReadTimeout(read_timeout);
     const withQuietNotifications: BoltDriverConfig = {
       notificationFilter: { minimumSeverityLevel: "OFF" },
@@ -198,6 +212,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
     this.driver = hiddenDriver(this, uri, auth, withQuietNotifications);
     this.uri = new SecretStr(uri);
     this.database = database ?? null;
+    this.readOnly = read_only;
   }
 
   protected session(): Session {
@@ -296,10 +311,14 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
     return null;
   }
 
-  /** Create the uniqueness constraints unless they exist, retrying lost races, then backfill edge keys; a busy store skips both. */
+  /** Create constraints, indexes, and missing edge keys; a read-only store checks only that the server answers. */
   async initialize(): Promise<void> {
     this.requireOpen();
     this.memgraph = false;
+    if (this.readOnly) {
+      await this._run("RETURN 1");
+      return;
+    }
     const constraintsExist = await this.constraintsExist();
     if (constraintsExist === null) return;
     for (const label of constraintsExist ? [] : LABELS) {
@@ -327,21 +346,36 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       }
     }
     if (this.memgraph) await this.initializeIndexes();
-    else {
-      for (let attempt = 0; ; attempt++) {
-        try {
-          await this._run(
-            "CREATE RANGE INDEX selfgraph_evidence_ns_target_id IF NOT EXISTS " +
-              "FOR (n:Evidence) ON (n.ns, n.target_id)",
-          );
-          break;
-        } catch (exc) {
-          if (!(exc instanceof TransientError) || attempt === INIT_ATTEMPTS - 1) throw exc;
-          await sleep(INIT_BASE_DELAY_MS * 2 ** attempt);
-        }
+    else await this.initializeEvidenceIndex();
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.backfillEdgeKeys();
+        return;
+      } catch (exc) {
+        if (!(exc instanceof TransientError) || attempt === INIT_ATTEMPTS - 1) throw exc;
+        await sleep(INIT_BASE_DELAY_MS * 2 ** attempt);
       }
     }
-    await this.backfillEdgeKeys();
+  }
+
+  /**
+   * Create the Neo4j evidence lookup index, retrying transient conflicts.
+   * @return (Promise<void>): resolves once the index exists, also when another client created it first.
+   */
+  private async initializeEvidenceIndex(): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this._run(
+          "CREATE RANGE INDEX selfgraph_evidence_ns_target_id IF NOT EXISTS " +
+            "FOR (n:Evidence) ON (n.ns, n.target_id)",
+        );
+        return;
+      } catch (exc) {
+        if (lostSchemaRace(exc)) return;
+        if (!(exc instanceof TransientError) || attempt === INIT_ATTEMPTS - 1) throw exc;
+        await sleep(INIT_BASE_DELAY_MS * 2 ** attempt);
+      }
+    }
   }
 
   /**

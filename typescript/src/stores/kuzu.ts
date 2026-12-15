@@ -380,7 +380,7 @@ const KUZU_PACKAGE: EnginePackage = {
   engine: "Kuzu",
   module: "kuzu",
   minimum: [0, 11, 3],
-  missing: "the 'kuzu' package is required for KuzuStore; npm install kuzu, or add -p kuzu to the npx arguments",
+  missing: "the 'kuzu' package is required for KuzuStore; npm install kuzu, or rerun selfgraph install",
   upgrade: "npm install kuzu@^0.11.3",
 };
 
@@ -1223,6 +1223,24 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       params,
     );
     yield* batches(res.rows.map(edgeRow), page);
+  }
+
+  async countNodesInNs(ns: string, label: string): Promise<number> {
+    const res = await this._run("MATCH (n:N) WHERE n.ns = $ns AND n.label = $label RETURN count(*) AS n", {
+      ns,
+      label,
+    });
+    return Number(res.rows[0]?.n ?? 0);
+  }
+
+  async countEdgeVersionsInNs(ns: string): Promise<[string, string, boolean, number][]> {
+    const res = await this._run(
+      "MATCH (a:N)-[r:R]->(b:N) WHERE r.ns = $ns " +
+        "RETURN a.label AS fl, b.label AS tl, " +
+        "coalesce(r.is_current, false) AS active, count(*) AS n",
+      { ns },
+    );
+    return res.rows.map((row) => [String(row.fl), String(row.tl), row.active === true, Number(row.n)]);
   }
 
   async countNodesByNs(label: string): Promise<Map<string, number>> {

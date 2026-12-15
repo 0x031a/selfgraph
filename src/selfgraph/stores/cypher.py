@@ -43,6 +43,18 @@ _CONFLICT_MARKERS = ("constraintvalidationfailed", "unique constraint violation"
 _OWN_KEY_MARKERS = ("(id, ns)", "(ns, id)")
 
 
+def _lost_schema_race(exc: BaseException) -> bool:
+    """Report whether index DDL failed only because another client created the same index first.
+
+    Neo4j's IF NOT EXISTS does not cover two clients creating the same rule at the same time.
+
+    @param exc (BaseException): the raw driver error, or a store error raised from it.
+    @return (bool): True when the rule now exists.
+    """
+    code = "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists"
+    return any(getattr(e, "code", None) == code for e in (exc, exc.__cause__))
+
+
 def _own_key_conflict(lowered: str) -> bool:
     """Report whether a lowercased uniqueness violation is on SelfGraph's own (id, ns) key in Neo4j or Memgraph words.
 
@@ -177,6 +189,7 @@ class CypherStore(CypherPrimitives):
         *,
         auth: str | tuple[str, str] | None = None,
         database: str | None = None,
+        read_only: bool = False,
         read_timeout: float | None = READ_TIMEOUT,
         **driver_kwargs: Any,
     ) -> None:
@@ -189,6 +202,7 @@ class CypherStore(CypherPrimitives):
         @param uri (str): the Bolt URI.
         @param auth (str | tuple[str, str] | None): the auth, as bolt_auth takes it.
         @param database (str | None): the database name, or None for the server default.
+        @param read_only (bool): skip schema setup and backfill in initialize, checking only that the server answers.
         @param read_timeout (float | None): seconds a call waits for a reply past its own query timeout, 30 by
             default; None waits for ever.
         @param driver_kwargs (Any): extra keyword arguments for the neo4j driver.
@@ -204,6 +218,7 @@ class CypherStore(CypherPrimitives):
             self._driver = bolt_driver(uri, auth, store=type(self).__name__, **kwargs)
         self._uri = uri
         self._database = database
+        self._read_only = read_only
 
     def _session(self):
         if self._database:
@@ -301,9 +316,12 @@ class CypherStore(CypherPrimitives):
         return None
 
     async def initialize(self) -> None:
-        """Create the uniqueness constraints unless they exist, then backfill edge keys; a busy store skips both."""
+        """Create constraints, indexes, and missing edge keys; a read-only store checks only that the server answers."""
         self._require_open()
         self._memgraph = False
+        if self._read_only:
+            await self._run("RETURN 1")
+            return
         constraints_exist = await self._constraints_exist()
         if constraints_exist is None:
             return
@@ -339,11 +357,20 @@ class CypherStore(CypherPrimitives):
                         "FOR (n:Evidence) ON (n.ns, n.target_id)"
                     )
                     break
-                except TransientError:
-                    if attempt == _INIT_RETRIES - 1:
+                except StoreError as exc:
+                    if _lost_schema_race(exc):
+                        break
+                    if not isinstance(exc, TransientError) or attempt == _INIT_RETRIES - 1:
                         raise
                     await asyncio.sleep(_INIT_BASE_DELAY * 2**attempt)
-        await self._backfill_edge_keys()
+        for attempt in range(_INIT_RETRIES):
+            try:
+                await self._backfill_edge_keys()
+                break
+            except TransientError:
+                if attempt == _INIT_RETRIES - 1:
+                    raise
+                await asyncio.sleep(_INIT_BASE_DELAY * 2**attempt)
 
     async def _initialize_indexes(self) -> None:
         """Create missing Memgraph lookup indexes, retrying exclusive-access conflicts.
