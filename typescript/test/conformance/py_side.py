@@ -4627,6 +4627,7 @@ async def write(graph):
     out["rows_folded"] = await rows_folded(graph)
     out["placeholders"] = await placeholders(graph)
     out["markdown_chunking"] = await markdown_chunking(graph)
+    out["tied_move"] = await tied_move(graph)
     out["passage_seeds"] = await passage_seeds(graph)
     out["namespaces"] = await namespace_list(graph)
     return out
@@ -4675,6 +4676,36 @@ MARKDOWN_DOC = (
 
 
 ARABIC_LIST = "مقدمة قصيرة هنا\n١. البند الأول في القائمة\nسطر آخر بعد القائمة\n٢. البند الثاني\n"
+
+
+async def tied_move(graph):
+    """Move a retired relation to the date of others at a max_count endpoint under supersede.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (dict): the warning codes of the second insert, then the companies valid now and in 2019 and 2021.
+    """
+    schema = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_tied_move", schema=schema, contradiction="supersede")
+
+    def jobs(*pairs):
+        return {
+            "entities": [{"type": "Person", "name": "Ann"}, *({"type": "Company", "name": name} for name, _ in pairs)],
+            "relations": [
+                {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": f"company:{name}", "event_time": day}
+                for name, day in pairs
+            ],
+        }
+
+    await g.insert.facts(jobs(("initech", "2019-01-01"), ("globex", "2020-01-01")))
+    moved = await g.insert.facts(jobs(("initech", "2020-01-01"), ("acme", "2020-01-01")))
+    return {
+        "warnings": [w.code for w in moved.warnings],
+        "current": [r.to_entity for r in (await g.relations.list()).items],
+        "as_of": [
+            [r.to_entity for r in (await g.neighbors("person:ann", as_of=day)).relations]
+            for day in ("2019-06-01", "2021-01-01")
+        ],
+    }
 
 
 async def markdown_chunking(graph):

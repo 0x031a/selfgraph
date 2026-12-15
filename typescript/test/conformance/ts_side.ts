@@ -5444,6 +5444,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.rows_folded = await rowsFolded(graph);
   out.placeholders = await placeholders(graph);
   out.markdown_chunking = await markdownChunking(graph);
+  out.tied_move = await tiedMove(graph);
   out.passage_seeds = await passageSeeds(graph);
   out.namespaces = await namespaceList(graph);
   return out;
@@ -5480,6 +5481,40 @@ const ARABIC_LIST = "مقدمة قصيرة هنا\n١. البند الأول ف�
 const MARKDOWN_DOC =
   "Intro about Acme.\n\n# Guide #\nAnn works at Acme.\n\n```sh\n# not a heading\n```\n## Install\r\n" +
   "Ann installs the Widget with a long install command.\n### \n#### Deep\nrocket \u{1f680} text\n# Other\nlast";
+
+/**
+ * Move a retired relation to the date of others at a max_count endpoint under supersede.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown>): the warning codes of the second insert, then the companies valid now and in 2019 and 2021.
+ */
+async function tiedMove(graph: SelfGraph): Promise<unknown> {
+  const schema = { relations: [{ type: "WORKS_AT", from: { max_count: 1 } }] };
+  const g = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}_tied_move`,
+    schema,
+    contradiction: "supersede",
+  });
+  const jobs = (...pairs: Array<[string, string]>) => ({
+    entities: [{ type: "Person", name: "Ann" }, ...pairs.map(([name]) => ({ type: "Company", name }))],
+    relations: pairs.map(([name, day]) => ({
+      from_entity: "person:ann",
+      type: "WORKS_AT",
+      to_entity: `company:${name}`,
+      event_time: day,
+    })),
+  });
+  await g.insert.facts(jobs(["initech", "2019-01-01"], ["globex", "2020-01-01"]));
+  const moved = await g.insert.facts(jobs(["initech", "2020-01-01"], ["acme", "2020-01-01"]));
+  const asOf: string[][] = [];
+  for (const day of ["2019-06-01", "2021-01-01"])
+    asOf.push((await g.neighbors("person:ann", { as_of: day })).relations.map((r) => r.to_entity));
+  return {
+    warnings: moved.warnings.map((w) => w.code),
+    current: (await g.relations.list()).items.map((r) => r.to_entity),
+    as_of: asOf,
+  };
+}
 
 /**
  * Chunk markdown by heading, store each chunk's section, and show it above the retrieved passages.
