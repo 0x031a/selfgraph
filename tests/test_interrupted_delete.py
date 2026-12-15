@@ -95,6 +95,8 @@ def test_1569_cut_delete_then_merge_hides_pending_tombstones(monkeypatch):
     since = instant()
     with cut_store_write(g, monkeypatch, tombstone_write + 1), pytest.raises(ConnectionError):
         run(g.entities.delete("person:ann"))
+    tombstones = run(g.store.match_nodes(g.namespace, "Tombstone"))
+    assert {row["target_id"] for row in tombstones} >= {"person:ann", "relation:works"}
     run(g.entities.merge("person:bob", "person:ann"))
     diff = run(g.diff(since, instant()))
     assert not diff.entities_deleted
@@ -114,7 +116,6 @@ def test_1569_operations_dropping_ids_clear_pending_tombstones():
         history = [e for edges in versions.values() for e in edges]
         run(_ops.bury(g.store, g.namespace, "delete", [entity], newest, history=history))
 
-    # merge drops absorbed entity and moves custom + derived relations
     g = _graph()
     since = instant()
     bury_entity_and_relations(g, "person:ann", ["relation:works", "relation:knows"])
@@ -123,7 +124,6 @@ def test_1569_operations_dropping_ids_clear_pending_tombstones():
     assert not run(g.diff(since, instant())).relations_deleted
     assert run(g.relations.get("relation:works")).from_entity == "person:bob"
 
-    # entities.retype drops old entity id and derived relation ids
     g = _graph()
     derived = run(g.relations.create("person:ann", "FOLLOWS", "company:acme"))
     since = instant()
@@ -133,7 +133,6 @@ def test_1569_operations_dropping_ids_clear_pending_tombstones():
     assert not diff.entities_deleted
     assert not diff.relations_deleted
 
-    # maintenance.rename_type on relation type drops old derived relation ids
     g = _graph()
     derived = run(g.relations.create("person:ann", "FOLLOWS", "company:acme"))
     since = instant()
@@ -142,7 +141,6 @@ def test_1569_operations_dropping_ids_clear_pending_tombstones():
     run(g.maintenance.rename_type("FOLLOWS", "TRACKS", kind="relation", dry_run=False))
     assert not run(g.diff(since, instant())).relations_deleted
 
-    # entities.unmerge deletes moved relation on survivor without burying it
     g = _graph()
     res = run(g.entities.merge("person:bob", "person:ann"))
     since = instant()

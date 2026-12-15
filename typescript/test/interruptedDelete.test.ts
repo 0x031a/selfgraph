@@ -109,6 +109,8 @@ await forEachStore("interrupted delete (#1569)", (spec) => {
     await countStoreWrites(g, tombstoneWrite + 1, async () => {
       await expect(g.entities.delete("person:ann")).rejects.toThrow("connection lost");
     });
+    const tombstones = await g.store.matchNodes(g.namespace, "Tombstone");
+    expect(tombstones.map((row) => row.target_id)).toEqual(expect.arrayContaining(["person:ann", "relation:works"]));
     await g.entities.merge("person:bob", "person:ann");
     const d = await g.diff(since, await instant());
     expect(d.entities_deleted).toHaveLength(0);
