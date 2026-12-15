@@ -1,5 +1,5 @@
-import { storedDataError } from "./errors.js";
-import { dumps, loads } from "./internal/json.js";
+import { StoreError, storedDataError } from "./errors.js";
+import { dumps, loadsStored } from "./internal/json.js";
 import { fromIso, toIso } from "./internal/time.js";
 import {
   type DecisionStep,
@@ -42,7 +42,8 @@ export function encodeEvidenceProps(args: { ns: string; id: string; target_id: s
 export function decodeEvidence(props: Props): Evidence {
   try {
     return EvidenceSchema.parse(evidenceOf(props as unknown as Evidence));
-  } catch {
+  } catch (exc) {
+    if (exc instanceof StoreError) throw exc;
     throw storedDataError(props);
   }
 }
@@ -110,8 +111,8 @@ export function decodeEntity(props: Props): Entity {
       type: str(props.type),
       name: str(props.name),
       aliases: [...((props.aliases as string[] | null | undefined) ?? [])],
-      external_ids: loads(props.external_ids_json, {}),
-      properties: loads(props.properties_json, {}),
+      external_ids: loadsStored(props, "external_ids_json", {}, "object"),
+      properties: loadsStored(props, "properties_json", {}, "object"),
       source_count: count(props.source_count),
       created_at: date(props.created_at),
       updated_at: date(props.updated_at),
@@ -119,7 +120,8 @@ export function decodeEntity(props: Props): Entity {
       relevance_at: fromIso(props.relevance_at),
       placeholder: Boolean(props.placeholder),
     };
-  } catch {
+  } catch (exc) {
+    if (exc instanceof StoreError) throw exc;
     throw storedDataError(props);
   }
 }
@@ -161,7 +163,7 @@ export function decodeRelation(props: Props, edge: { from_entity: string; to_ent
       from_entity: edge.from_entity,
       type: edge.type,
       to_entity: edge.to_entity,
-      properties: loads(props.properties_json, {}),
+      properties: loadsStored(props, "properties_json", {}, "object"),
       event_time: fromIso(props.event_time),
       created_at: date(props.created_at),
       is_current: Boolean(props.is_current),
@@ -173,11 +175,15 @@ export function decodeRelation(props: Props, edge: { from_entity: string; to_ent
       relevance_at: fromIso(props.relevance_at),
       certified_at: fromIso(props.certified_at),
       certified_by: optStr(props.certified_by),
-      certifications: loads<Array<{ by: string; at: string; until: string | null }>>(props.certifications_json, []).map(
-        (c) => ({ by: c.by, at: fromIso(c.at)!, until: fromIso(c.until) }),
-      ),
+      certifications: loadsStored<Array<{ by: string; at: string; until: string | null }>>(
+        props,
+        "certifications_json",
+        [],
+        "array",
+      ).map((c) => ({ by: c.by, at: fromIso(c.at)!, until: fromIso(c.until) })),
     };
-  } catch {
+  } catch (exc) {
+    if (exc instanceof StoreError) throw exc;
     throw storedDataError(props);
   }
 }
@@ -231,7 +237,7 @@ export function decodePreference(
       value_entity: edge.value_entity,
       about_entity: optStr(props.about_entity),
       strength: optNum(props.strength),
-      properties: loads(props.properties_json, {}),
+      properties: loadsStored(props, "properties_json", {}, "object"),
       event_time: fromIso(props.event_time),
       created_at: date(props.created_at),
       is_current: Boolean(props.is_current),
@@ -239,7 +245,8 @@ export function decodePreference(
       invalidated_by: optStr(props.invalidated_by),
       invalidated_known_at: fromIso(props.invalidated_known_at),
     };
-  } catch {
+  } catch (exc) {
+    if (exc instanceof StoreError) throw exc;
     throw storedDataError(props);
   }
 }
@@ -285,13 +292,14 @@ export function decodeTrace(props: Props, steps: DecisionStep[]): DecisionTrace 
       rationale: optStr(props.rationale),
       status: str(props.status) as Status,
       outcome_entity: optStr(props.outcome_entity),
-      alternative_entities: loads(props.alternative_entities_json, []),
+      alternative_entities: loadsStored(props, "alternative_entities_json", [], "array"),
       steps,
       event_time: fromIso(props.event_time),
       created_at: date(props.created_at),
       updated_at: date(props.updated_at),
     };
-  } catch {
+  } catch (exc) {
+    if (exc instanceof StoreError) throw exc;
     throw storedDataError(props);
   }
 }
@@ -313,7 +321,8 @@ export function decodeTombstone(props: Props): Tombstone {
       from_entity: optStr(props.from_entity),
       to_entity: optStr(props.to_entity),
     };
-  } catch {
+  } catch (exc) {
+    if (exc instanceof StoreError) throw exc;
     throw storedDataError(props);
   }
 }
@@ -330,11 +339,12 @@ export function decodeSourceVersion(props: Props): SourceVersion {
       id: str(props.id),
       source_id: str(props.source_id),
       media_type: str(props.media_type),
-      metadata: loads(props.metadata_json, {}),
+      metadata: loadsStored(props, "metadata_json", {}, "object"),
       event_time: fromIso(props.event_time),
       created_at: date(props.created_at),
     };
-  } catch {
+  } catch (exc) {
+    if (exc instanceof StoreError) throw exc;
     throw storedDataError(props);
   }
 }
