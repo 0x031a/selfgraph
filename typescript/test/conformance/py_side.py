@@ -3886,6 +3886,9 @@ async def write(graph):
     except ValidationError as exc:
         out["facts_none"] = str(exc)
     out["mcp_arguments"] = await mcp_argument_errors()
+    utc_window = await graph.diff("2026-01-01T02:00:00+02:00", "2026-01-02T02:00:00+02:00")
+    utc_decay = await graph.maintenance.decay(now="2026-01-01T02:00:00+02:00", dry_run=True)
+    out["utc_echo"] = [to_jsonable(utc_window)[k] for k in ("since", "until")] + [to_jsonable(utc_decay)["now"]]
     out["mcp_insert_reply"] = mcp_insert_reply()
     out["synced_folder"] = await synced_folder(graph)
     out["failed_sync"] = await failed_sync(graph)
