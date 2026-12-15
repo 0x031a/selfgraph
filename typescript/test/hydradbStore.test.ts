@@ -903,11 +903,13 @@ describe("property IN lists", () => {
       );
       await store.deleteNodes("ns", "Entity", [...Array.from({ length: 1024 }, (_, i) => `e:${i}`), "e:0", "e:1"]);
       await store.deleteNodes("ns", "Entity", ["e:0", "e:1", "e:2", "e:3", "e:4"]);
-      await store.matchNodes("ns", "Entity", { any_of: { type: [...Array<string>(512).fill("T0"), "T1"] } });
-      await store.matchNodes("ns", "Entity", { any_of: { type: Array.from({ length: 513 }, (_, i) => `T${i}`) } });
-      await store.matchNodes("ns", "Entity", { any_of: { rank: Array.from({ length: 170 }, (_, i) => i) } });
-      await store.matchNodes("ns", "Entity", { any_of: { rank: Array.from({ length: 171 }, (_, i) => i) } });
-      await store.matchNodes("ns", "Entity", { any_of: { flag: [1, true, 1, true] } });
+      await store.matchNodes("ns", "Entity", { any_of: { a: ["a"], type: [...Array<string>(512).fill("T0"), "T1"] } });
+      await store.matchNodes("ns", "Entity", {
+        any_of: { a: ["a"], type: Array.from({ length: 513 }, (_, i) => `T${i}`) },
+      });
+      await store.matchNodes("ns", "Entity", { any_of: { a: ["a"], rank: Array.from({ length: 170 }, (_, i) => i) } });
+      await store.matchNodes("ns", "Entity", { any_of: { a: ["a"], rank: Array.from({ length: 171 }, (_, i) => i) } });
+      await store.matchNodes("ns", "Entity", { any_of: { a: ["a"], flag: [1, true, 1, true] } });
     } finally {
       await store.close();
     }
@@ -932,6 +934,51 @@ describe("property IN lists", () => {
     expect(rank.q).not.toContain("NOT (NOT");
     expect(rankOver.q).toContain("NOT (NOT n.`rank` IN $in0)");
     expect(flag.p.in0).toEqual([1, true]);
+  });
+});
+
+describe("value list seeks", () => {
+  const stubbed = (rows: unknown[]) => {
+    const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
+    const calls: { query: string; params?: Record<string, unknown> }[] = [];
+    const driver = store as unknown as {
+      exec: (query: string, params?: Record<string, unknown>) => Promise<{ rows: unknown[] }>;
+    };
+    driver.exec = async (query, params) => {
+      calls.push({ query, params });
+      return { rows };
+    };
+    return { store, calls };
+  };
+
+  it("send one seek per distinct value and keep 1 and true apart", async () => {
+    const { store, calls } = stubbed([]);
+    try {
+      await store.matchNodes("seek", "Source", { any_of: { flag: [1, true, 1, true] } });
+    } finally {
+      await store.close();
+    }
+    expect(calls.map((c) => c.params?.eq0)).toEqual([1, true]);
+    for (const { query } of calls) {
+      expect(query).toContain("`flag`: $eq0");
+      expect(query).not.toContain(" IN $in");
+    }
+  });
+
+  it("read a node more than one seek returns once", async () => {
+    const row = (id: string) => ({
+      doc: JSON.stringify({ id, ns: "seek" }),
+      stored_id: id,
+      stored_ns: "seek",
+      __ob: id,
+    });
+    const { store } = stubbed([row("x:b"), row("x:a")]);
+    try {
+      const found = await store.matchNodes("seek", "Source", { any_of: { flag: [1, 2] } });
+      expect(found.map((doc) => doc.id)).toEqual(["x:a", "x:b"]);
+    } finally {
+      await store.close();
+    }
   });
 });
 

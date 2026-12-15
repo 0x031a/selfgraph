@@ -1189,7 +1189,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       string,
       readonly unknown[]
     >;
-    const seeks = [...new Set(values as readonly unknown[])].map((value) =>
+    const seeks = uniqueValues(values as readonly unknown[]).map((value) =>
       this.matchQuery(ns, label, {
         equals: { ...equals, [key]: value },
         any_of: rest,
@@ -1203,8 +1203,10 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       for (const found of await Promise.all(wave.map((seek) => this.exec(seek.query, seek.params))))
         rows.push(...found.rows);
     }
-    rows.sort((a, b) => comparePy(a.__ob as string, b.__ob as string));
-    return docs(rows.slice(skip, skip + limit));
+    const nodes = new Map<string, (typeof rows)[number]>();
+    for (const row of rows) nodes.set(JSON.stringify([row.stored_ns, row.stored_id]), row);
+    const merged = [...nodes.values()].sort((a, b) => comparePy(a.__ob as string, b.__ob as string));
+    return docs(merged.slice(skip, skip + limit));
   }
 
   /**

@@ -968,12 +968,13 @@ class HydraDBStore(AutoCommitStore):
         rest = {k: v for k, v in (any_of or {}).items() if k != key}
         seeks = [
             self._match_query(ns, label, {**(equals or {}), key: value}, rest, order_by, 0, skip + limit, id_gt)
-            for value in dict.fromkeys((any_of or {})[key])
+            for value in _unique_values((any_of or {})[key])
         ]
         rows = list((await self._run(*seeks[0], reads=[_label_key(label)])).rows)
         for wave in _batches(seeks[1:], _PARALLEL):
             for found in await asyncio.gather(*(self._exec(query, params) for query, params in wave)):
                 rows += found.rows
+        rows = list({(row["stored_ns"], row["stored_id"]): row for row in rows}.values())
         rows.sort(key=lambda row: (row["__ob"] is None, row["__ob"]))
         return docs(rows[skip : skip + limit])
 
