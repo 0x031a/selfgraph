@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -8,7 +9,6 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { connect, createServer, type Server } from "node:net";
 import { delimiter, join } from "node:path";
 import { createServer as createTlsServer } from "node:tls";
