@@ -421,11 +421,11 @@ def test_property_in_lists_dedupe_and_batch_inside_the_index_alternative_limit(m
             await store.entities_matching("ns", [f"plain:item{i}" for i in range(256)])
             await store.delete_nodes("ns", "Entity", [f"e:{i}" for i in range(1024)] + ["e:0", "e:1"])
             await store.delete_nodes("ns", "Entity", [f"e:{i}" for i in range(5)])
-            await store.match_nodes("ns", "Entity", any_of={"type": ["T0"] * 512 + ["T1"]})
-            await store.match_nodes("ns", "Entity", any_of={"type": [f"T{i}" for i in range(513)]})
-            await store.match_nodes("ns", "Entity", any_of={"rank": list(range(170))})
-            await store.match_nodes("ns", "Entity", any_of={"rank": list(range(171))})
-            await store.match_nodes("ns", "Entity", any_of={"flag": [1, True, 1, True]})
+            await store.match_nodes("ns", "Entity", any_of={"a": ["a"], "type": ["T0"] * 512 + ["T1"]})
+            await store.match_nodes("ns", "Entity", any_of={"a": ["a"], "type": [f"T{i}" for i in range(513)]})
+            await store.match_nodes("ns", "Entity", any_of={"a": ["a"], "rank": list(range(170))})
+            await store.match_nodes("ns", "Entity", any_of={"a": ["a"], "rank": list(range(171))})
+            await store.match_nodes("ns", "Entity", any_of={"a": ["a"], "flag": [1, True, 1, True]})
         finally:
             await store.close()
         calls = [(call.args[0], call.args[1] or {}) for call in execute.await_args_list]

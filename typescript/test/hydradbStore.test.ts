@@ -338,6 +338,91 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it.runIf(spec.name === "hydradb")("reads a value list with one seek per value", async () => {
+    const store: GraphStore = spec.make();
+    const ns = uniqueNs("seek");
+    const queue = store as unknown as { exec: (query: string, params?: Record<string, unknown>) => Promise<unknown> };
+    const real = queue.exec.bind(store);
+    const names = Array.from({ length: 8 }, (_, i) => `n${i}`);
+    const ids = Array.from({ length: 16 }, (_, i) => `x:${String(i).padStart(2, "0")}`);
+    const lists: string[] = [];
+    try {
+      await store.upsertNodes(
+        ns,
+        "Source",
+        ids.map((id, i) => [id, { ...props(ns, id), name: names[i % 8]!, kind: "ab"[i % 2]! }]),
+      );
+      queue.exec = (query, params) => {
+        lists.push(...Object.keys(params ?? {}).filter((key) => key.startsWith("in")));
+        return real(query, params);
+      };
+      const found = [
+        await store.matchNodes(ns, "Source", { any_of: { name: [...names, ...names] } }),
+        await store.matchNodes(ns, "Source", { any_of: { name: names }, skip: 5, limit: 4 }),
+        await store.matchNodes(ns, "Source", { any_of: { name: names }, id_gt: "x:11" }),
+        await store.matchNodes(ns, "Source", { any_of: { name: names.slice(0, 3) }, equals: { kind: "a" } }),
+      ];
+      expect(found.map((rows) => rows.map((row) => row.id))).toEqual([
+        ids,
+        ids.slice(5, 9),
+        ids.slice(12),
+        ["x:00", "x:02", "x:08", "x:10"],
+      ]);
+      expect(lists).toEqual([]);
+    } finally {
+      await store.close?.();
+    }
+  });
+
+  it.runIf(spec.name === "hydradb")("reads the nodes of 1 and true each once", async () => {
+    const store: GraphStore = spec.make();
+    const ns = uniqueNs("seek");
+    try {
+      await store.upsertNodes(
+        ns,
+        "Source",
+        [
+          ["x:a", 1],
+          ["x:b", true],
+          ["x:c", 2],
+        ].map(([id, flag]) => [id as string, { ...props(ns, id as string), flag: flag as number | boolean }]),
+      );
+      const found = await store.matchNodes(ns, "Source", { any_of: { flag: [1, true, 1, true] } });
+      expect(found.map((row) => row.id)).toEqual(["x:a", "x:b"]);
+    } finally {
+      await store.close?.();
+    }
+  });
+
+  it.runIf(spec.name === "hydradb")("finds the stored rows by an id seek when it clears a column", async () => {
+    const store: GraphStore = spec.make();
+    const ns = uniqueNs("clear");
+    const queue = store as unknown as { exec: (query: string, params?: unknown) => Promise<unknown> };
+    const real = queue.exec.bind(store);
+    const probes: string[] = [];
+    try {
+      await store.upsertNode(ns, "Source", "x:a", { ...props(ns, "x:a"), note: "stored" });
+      queue.exec = (query, params) => {
+        if (query.includes("IS NOT NULL")) probes.push(query);
+        return real(query, params);
+      };
+      await store.upsertNodes(
+        ns,
+        "Source",
+        ["x:a", "x:new"].map((id) => [id, { ...props(ns, id), note: null }]),
+      );
+      const found = [await store.getNode(ns, "Source", "x:a"), await store.getNode(ns, "Source", "x:new")];
+      expect(found.map((row) => [row?.id, row?.note ?? null])).toEqual([
+        ["x:a", null],
+        ["x:new", null],
+      ]);
+      expect(probes.length).toBeGreaterThan(0);
+      expect(probes.every((query) => query.startsWith("MATCH (n) WHERE n.id IN $iids"))).toBe(true);
+    } finally {
+      await store.close?.();
+    }
+  });
+
   it.runIf(spec.name === "hydradb")("leaves evidence unwritten when a write queued before it fails", async () => {
     const store: GraphStore = spec.make();
     const ns = uniqueNs("queue");
@@ -963,11 +1048,13 @@ describe("property IN lists", () => {
       );
       await store.deleteNodes("ns", "Entity", [...Array.from({ length: 1024 }, (_, i) => `e:${i}`), "e:0", "e:1"]);
       await store.deleteNodes("ns", "Entity", ["e:0", "e:1", "e:2", "e:3", "e:4"]);
-      await store.matchNodes("ns", "Entity", { any_of: { type: [...Array<string>(512).fill("T0"), "T1"] } });
-      await store.matchNodes("ns", "Entity", { any_of: { type: Array.from({ length: 513 }, (_, i) => `T${i}`) } });
-      await store.matchNodes("ns", "Entity", { any_of: { rank: Array.from({ length: 170 }, (_, i) => i) } });
-      await store.matchNodes("ns", "Entity", { any_of: { rank: Array.from({ length: 171 }, (_, i) => i) } });
-      await store.matchNodes("ns", "Entity", { any_of: { flag: [1, true, 1, true] } });
+      await store.matchNodes("ns", "Entity", { any_of: { a: ["a"], type: [...Array<string>(512).fill("T0"), "T1"] } });
+      await store.matchNodes("ns", "Entity", {
+        any_of: { a: ["a"], type: Array.from({ length: 513 }, (_, i) => `T${i}`) },
+      });
+      await store.matchNodes("ns", "Entity", { any_of: { a: ["a"], rank: Array.from({ length: 170 }, (_, i) => i) } });
+      await store.matchNodes("ns", "Entity", { any_of: { a: ["a"], rank: Array.from({ length: 171 }, (_, i) => i) } });
+      await store.matchNodes("ns", "Entity", { any_of: { a: ["a"], flag: [1, true, 1, true] } });
     } finally {
       await store.close();
     }
@@ -1110,6 +1197,51 @@ describe("matchEdges unanchored seek", () => {
       expect(await store.matchEdges("versions", { from_label: "Entity", to_label: "Entity" })).toEqual([]);
       expect(exec.mock.calls[0]![0]).toContain("(a:Entity {ns: $ns})");
       expect(exec.mock.calls[0]![1]).not.toHaveProperty("seek_limit");
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+describe("value list seeks", () => {
+  const stubbed = (rows: unknown[]) => {
+    const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
+    const calls: { query: string; params?: Record<string, unknown> }[] = [];
+    const driver = store as unknown as {
+      exec: (query: string, params?: Record<string, unknown>) => Promise<{ rows: unknown[] }>;
+    };
+    driver.exec = async (query, params) => {
+      calls.push({ query, params });
+      return { rows };
+    };
+    return { store, calls };
+  };
+
+  it("send one seek per distinct value and keep 1 and true apart", async () => {
+    const { store, calls } = stubbed([]);
+    try {
+      await store.matchNodes("seek", "Source", { any_of: { flag: [1, true, 1, true] } });
+    } finally {
+      await store.close();
+    }
+    expect(calls.map((c) => c.params?.eq0)).toEqual([1, true]);
+    for (const { query } of calls) {
+      expect(query).toContain("`flag`: $eq0");
+      expect(query).not.toContain(" IN $in");
+    }
+  });
+
+  it("read a node more than one seek returns once", async () => {
+    const row = (id: string) => ({
+      doc: JSON.stringify({ id, ns: "seek" }),
+      stored_id: id,
+      stored_ns: "seek",
+      __ob: id,
+    });
+    const { store } = stubbed([row("x:b"), row("x:a")]);
+    try {
+      const found = await store.matchNodes("seek", "Source", { any_of: { flag: [1, 2] } });
+      expect(found.map((doc) => doc.id)).toEqual(["x:a", "x:b"]);
     } finally {
       await store.close();
     }
