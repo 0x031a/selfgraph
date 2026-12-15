@@ -117,6 +117,18 @@ def test_concurrent_mcp_retrieves_in_one_session_never_share_a_number():
         assert (report["unknown"], [u["missing"] for u in report["unsupported"]]) == ([], [["runs"]])
 
 
+def test_check_citations_rejects_two_evidence_records_with_one_number_in_either_order():
+    good = {"n": 1, "kind": "passage", "id": "p1", "text": "The fee is 25 dollars."}
+    other = {"n": 1, "kind": "passage", "id": "p2", "text": "Unrelated text about reporting."}
+    for evidence in ([good, other], [other, good], {"evidence": [good, {**good, "n": 2}, other]}):
+        with pytest.raises(ValidationError) as caught:
+            check_citations("The fee is 25 dollars [1].", evidence)
+        assert (str(caught.value), caught.value.field) == (
+            "evidence has more than one record numbered 1; give each record its own number, as a numbered retrieve does",
+            "evidence",
+        )
+
+
 def test_check_citations_exits_1_when_not_ok_and_an_empty_answer_is_not_ok(capsys, tmp_path):
     from selfgraph.cli import main
 
@@ -250,6 +262,21 @@ def test_check_citations_skips_function_words_but_not_acronyms_and_names():
     ):
         report = check_citations(answer, [{"n": 1, "kind": "passage", "id": "p1", "text": text}])
         assert [w for u in report.unsupported for w in u.missing] == missing
+
+
+@pytest.mark.parametrize("hidden", ["\u00ad", "\u2060"], ids=["soft hyphen", "word joiner"])
+def test_a_word_split_by_an_invisible_format_character_is_still_found_and_cited(hidden):
+    text = f"The sur{hidden}charge on high in{hidden}comes is due."
+    g = fresh_graph("cite_format")
+    run(g.insert.text(text, source_id="doc", facts={"entities": [], "relations": []}))
+    assert len(run(g.search("surcharge incomes")).hits) == 1
+    passage = [{"n": 1, "kind": "passage", "id": "p", "text": text}]
+    assert check_citations("The surcharge on high incomes is due [1].", passage).ok
+    plain = [{"n": 1, "kind": "passage", "id": "p", "text": text.replace(hidden, "")}]
+    assert check_citations(f"{text[:-1]} [1].", plain).ok
+    bought = "บริษัทแอคมี\u200bซื้อ\u200bบริษัทโกลเบ็กซ์"
+    thai = [{"n": 1, "kind": "passage", "id": "p", "text": f"{bought}\u200bในปี 2021"}]
+    assert check_citations(f"{bought} [1].", thai).ok
 
 
 def test_check_citations_keeps_a_number_with_a_decimal_or_group_separator_whole():

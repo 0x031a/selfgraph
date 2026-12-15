@@ -21,7 +21,7 @@ it.skipIf(sqlite === undefined)("reads the answer-key index for the full scan's 
     delete store.answerCandidates;
     await g.close();
     const db = new sqlite.DatabaseSync(path);
-    db.exec("DROP TABLE entity_terms_v2");
+    db.exec("DROP TABLE entity_terms_v3");
     db.close();
     const reopened = new SelfGraph(new SQLiteStore(path), { namespace: "ans", schema: g.schema ?? undefined });
     expect(await answerReports(reopened, random(trial + 100))).toEqual(indexed);
@@ -113,16 +113,16 @@ it.skipIf(sqlite === undefined)("sees on checkAnswerable the entities an older S
   expect((await sameAsFullScan(path, true)).slice(0, 3)).toEqual(["answerable", "answerable", "answerable"]);
   expect((await sameAsFullScan(path)).slice(0, 3)).toEqual(["answerable", "answerable", "answerable"]);
   const db = new sqlite.DatabaseSync(path);
-  expect(db.prepare("SELECT count(*) AS n FROM entity_terms_v2_dirty").get()!.n).toBe(0);
-  expect(db.prepare("SELECT count(*) AS n FROM entity_terms_v2 WHERE id = 'person:zorblax'").get()!.n).toBeGreaterThan(
+  expect(db.prepare("SELECT count(*) AS n FROM entity_terms_v3_dirty").get()!.n).toBe(0);
+  expect(db.prepare("SELECT count(*) AS n FROM entity_terms_v3 WHERE id = 'person:zorblax'").get()!.n).toBeGreaterThan(
     0,
   );
   db.close();
   oldWriter(path, "Plimby", [
-    "entity_terms_v2_insert",
-    "entity_terms_v2_update",
-    "entity_terms_v2_delete",
-    "entity_terms_v2_dirty",
+    "entity_terms_v3_insert",
+    "entity_terms_v3_update",
+    "entity_terms_v3_delete",
+    "entity_terms_v3_dirty",
   ]);
   expect((await sameAsFullScan(path)).slice(3)).toEqual([
     "answerable",
@@ -161,15 +161,15 @@ it.skipIf(sqlite === undefined)("splits unspaced questions at names on checkAnsw
   expect(first.map((r) => r.terms.map((t) => t.term))).toEqual(expected);
   expect(first.map((r) => r.verdict)).toEqual(["partial", "partial", "partial"]);
   let db = new sqlite.DatabaseSync(path);
-  db.exec("DELETE FROM entity_terms_v2 WHERE key LIKE 'head:%'");
-  db.exec("ALTER TABLE entity_terms_v2 RENAME TO entity_terms");
-  db.exec("ALTER TABLE entity_terms_v2_dirty RENAME TO entity_terms_dirty");
+  db.exec("DELETE FROM entity_terms_v3 WHERE key LIKE 'head:%'");
+  db.exec("ALTER TABLE entity_terms_v3 RENAME TO entity_terms");
+  db.exec("ALTER TABLE entity_terms_v3_dirty RENAME TO entity_terms_dirty");
   db.close();
   expect((await unspacedReports(path)).map((r) => r.terms.map((t) => t.term))).toEqual(expected);
   db = new sqlite.DatabaseSync(path);
   const names = db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'entity_terms%'").all();
   db.close();
   expect(new Set(names.map((r) => r.name))).toEqual(
-    new Set(["", "_id", "_dirty", "_insert", "_update", "_delete"].map((part) => `entity_terms_v2${part}`)),
+    new Set(["", "_id", "_dirty", "_insert", "_update", "_delete"].map((part) => `entity_terms_v3${part}`)),
   );
 });

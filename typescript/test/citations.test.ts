@@ -24,6 +24,22 @@ function suite(spec: StoreSpec): void {
     return g;
   };
 
+  it("finds and cites a word split by an invisible format character", async () => {
+    for (const hidden of ["\u00ad", "\u2060"]) {
+      const text = `The sur${hidden}charge on high in${hidden}comes is due.`;
+      const g = open();
+      await g.insert.text(text, { source_id: "doc", facts: { entities: [], relations: [] } });
+      expect((await g.search("surcharge incomes")).hits).toHaveLength(1);
+      const passage = [{ n: 1, kind: "passage", id: "p", text }];
+      expect(checkCitations("The surcharge on high incomes is due [1].", passage).ok).toBe(true);
+      const plain = [{ n: 1, kind: "passage", id: "p", text: text.replaceAll(hidden, "") }];
+      expect(checkCitations(`${text.slice(0, -1)} [1].`, plain).ok).toBe(true);
+    }
+    const bought = "บริษัทแอคมี\u200bซื้อ\u200bบริษัทโกลเบ็กซ์";
+    const thai = [{ n: 1, kind: "passage", id: "p", text: `${bought}\u200bในปี 2021` }];
+    expect(checkCitations(`${bought} [1].`, thai).ok).toBe(true);
+  });
+
   it("numbers every record and lists the evidence", async () => {
     const g = await graph();
     const plain = await g.retrieve("Ann Acme engineers");
@@ -263,6 +279,21 @@ it("checkCitations ignores romance and German function words and elisions", () =
   expect(checkCitations("L\u02bcenfant dort [1].", modifier).ok).toBe(true);
 });
 
+it("rejects two evidence records with one number, in either order", () => {
+  const good = { n: 1, kind: "passage", id: "p1", text: "The fee is 25 dollars." };
+  const other = { n: 1, kind: "passage", id: "p2", text: "Unrelated text about reporting." };
+  for (const evidence of [[good, other], [other, good], { evidence: [good, { ...good, n: 2 }, other] }]) {
+    const check = () => checkCitations("The fee is 25 dollars [1].", evidence);
+    expect(check).toThrow(ValidationError);
+    expect(check).toThrow(
+      expect.objectContaining({
+        message:
+          "evidence has more than one record numbered 1; give each record its own number, as a numbered retrieve does",
+        field: "evidence",
+      }),
+    );
+  }
+});
 it("supports with the best entity record in any order, and keeps clitics whole", () => {
   const team = { n: 1, kind: "entity", id: "team:platform-team", text: "Platform Team (Team)" };
   const head = {
