@@ -6297,7 +6297,6 @@ async def _supersede_source(
     rows = await _version_nodes(runner, ns, source_id)
     known_at = to_iso(known)
     historical_marks = None if keep is None or was_current else _source_backfill_marks(rows, keep, at, known)
-    retired_by = {by, *(row["id"] for row in rows if row.get("replaced_by") is None)}
 
     candidates = sorted(set(stale))
     support, active = await _source_support(runner, ns, source_id, keep, candidates, restated)
@@ -6337,9 +6336,10 @@ async def _supersede_source(
             if rid.lower().startswith(("relation:", "preference:")):
                 newest = await _newest_edge(runner, ns, rid, lambda t: _is_relation_type(t) or _is_preference_type(t))
                 if (
-                    newest is not None
+                    not (restated and was_current)
+                    and newest is not None
                     and not newest["props"]["is_current"]
-                    and newest["props"].get("invalidated_by") in retired_by
+                    and newest["props"].get("invalidated_by") == by
                 ):
                     if _is_preference_type(newest["type"]):
                         warnings.append(

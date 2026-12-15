@@ -183,3 +183,52 @@ def test_a_preference_retire_cut_off_before_restore_keeps_retirement_time(monkey
     assert restored is not None
     assert restored.event_time == t1
     assert "prefers Acme" in run(g.retrieve("Ann", as_of=between)).context
+
+
+def test_replace_source_with_new_text_does_not_re_report_earlier_retired_fact():
+    g = fresh_graph("sources-replace-history")
+    initech = {"type": "Company", "name": "Initech"}
+    globex_rel = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex"}
+    initech_rel = {"from_entity": "person:ann", "type": "ADVISES", "to_entity": "company:initech"}
+    initech_id = relation_id(**initech_rel)
+
+    first = run(
+        g.insert.text(
+            "Ann works at Globex and advises Initech.",
+            source_id="note",
+            replace_source=True,
+            event_time="2024-01-01",
+            facts={"entities": [PEOPLE[0], PEOPLE[2], initech], "relations": [globex_rel, initech_rel]},
+        )
+    )
+    second = run(
+        g.insert.text(
+            "Ann works at Globex and advises Initech.",
+            source_id="note",
+            replace_source=True,
+            event_time="2024-06-01",
+            facts={"entities": [PEOPLE[0], PEOPLE[2]], "relations": [globex_rel]},
+        )
+    )
+    assert second.source_diff.retired == [initech_id]
+    versions_after_second = run(g.relations.versions(initech_id))
+    assert len(versions_after_second) == 1
+    retired_at = versions_after_second[0].invalidated_at
+    assert retired_at is not None
+    assert versions_after_second[0].invalidated_by == first.source_version
+
+    third = run(
+        g.insert.text(
+            "Ann works at Globex.",
+            source_id="note",
+            replace_source=True,
+            event_time="2024-09-01",
+            facts={"entities": [PEOPLE[0], PEOPLE[2]], "relations": [globex_rel]},
+        )
+    )
+    assert third.source_diff.retired == []
+    assert [w for w in third.warnings if w.code == "fact_retired_by_source"] == []
+    versions_after_third = run(g.relations.versions(initech_id))
+    assert len(versions_after_third) == 1
+    assert versions_after_third[0].invalidated_at == retired_at
+    assert versions_after_third[0].invalidated_by == first.source_version

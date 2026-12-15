@@ -6795,10 +6795,6 @@ async function supersedeSource(
   const rows = await versionNodes(runner, ns, sourceId);
   const knownAt = toIso(known);
   const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known);
-  const retiredBy = new Set([
-    by,
-    ...rows.filter((row) => (row.replaced_by ?? null) === null).map((row) => row.id as string),
-  ]);
   const candidates = [...new Set(stale)].sort(comparePy);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
@@ -6839,7 +6835,12 @@ async function supersedeSource(
         const newest = newestEdge(
           await typedEdgeVersions(runner, ns, rid, (t) => isRelationType(t) || isPreferenceType(t)),
         );
-        if (newest !== null && !newest.props.is_current && retiredBy.has(newest.props.invalidated_by as string)) {
+        if (
+          !(restated && wasCurrent) &&
+          newest !== null &&
+          !newest.props.is_current &&
+          newest.props.invalidated_by === by
+        ) {
           if (isPreferenceType(newest.type)) {
             warnings.push(insertWarning("fact_retired_by_source", `preference ${rid} was retired: ${reason}`));
             stances.push(newest);
