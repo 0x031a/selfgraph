@@ -1713,10 +1713,11 @@ async function probeHubsCurrent(store: GraphPrimitives, ns: string, nodes: strin
       out.set(chunk[0]!, await ops.listRelations(store, ns, { from_entity: chunk[0], skip: 0, limit: HUB_DEGREE }));
       continue;
     }
-    const rows = await ops.listRelations(store, ns, { skip: 0, limit: HUB_DEGREE, from_in: chunk });
+    const page = HUB_DEGREE * chunk.length;
+    const rows = await ops.listRelations(store, ns, { skip: 0, limit: page, from_in: chunk });
     const grouped = new Map<string, Relation[]>(chunk.map((n) => [n, []]));
     for (const rel of rows) grouped.get(rel.from_entity)?.push(rel);
-    if (rows.length < HUB_DEGREE) {
+    if (rows.length < page) {
       for (const [n, rels] of grouped) out.set(n, rels);
       continue;
     }
@@ -1801,13 +1802,14 @@ async function probeIncomingCurrent(
       if (degree(n, inc) >= HUB_DEGREE) found.add(n);
       continue;
     }
-    const rows = await ops.listRelations(store, ns, { skip: 0, limit: HUB_DEGREE, to_in: chunk });
+    const page = HUB_DEGREE * chunk.length;
+    const rows = await ops.listRelations(store, ns, { skip: 0, limit: page, to_in: chunk });
     const grouped = new Map<string, Relation[]>(chunk.map((n) => [n, []]));
     for (const rel of rows) grouped.get(rel.to_entity)?.push(rel);
     const uncertain: string[] = [];
     for (const n of chunk) {
       if (degree(n, grouped.get(n) ?? []) >= HUB_DEGREE) found.add(n);
-      else if (rows.length === HUB_DEGREE) uncertain.push(n);
+      else if (rows.length === page) uncertain.push(n);
     }
     for (const wave of waves(uncertain)) {
       const probed = await Promise.all(

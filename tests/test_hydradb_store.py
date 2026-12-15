@@ -161,13 +161,13 @@ def test_upsert_nodes_applies_extra_label():
     assert run(go()) == (["x:a", "x:b"], ["x:a", "x:b"])
 
 
-def test_match_nodes_reads_a_value_list_with_one_seek_per_value():
+def test_match_nodes_reads_a_value_list_with_one_in_list_per_chunk():
     store, ns = make_store(), unique_ns("seek")
     real, lists = store._exec, []
     names = [f"n{i}" for i in range(8)]
 
     async def recording(query, params=None):
-        lists.extend(key for key in params or {} if key.startswith("in"))
+        lists.extend(len(value) for key, value in (params or {}).items() if key.startswith("in"))
         return await real(query, params)
 
     async def go():
@@ -185,7 +185,7 @@ def test_match_nodes_reads_a_value_list_with_one_seek_per_value():
 
     ids = [f"x:{i:02d}" for i in range(16)]
     assert run(go()) == [ids, ids[5:9], ids[12:], ["x:00", "x:02", "x:08", "x:10"]]
-    assert lists == []
+    assert lists == [8, 8, 8, 3]
 
 
 def test_a_value_list_of_one_and_true_reads_the_nodes_of_each_once():
@@ -219,7 +219,7 @@ def test_clearing_a_column_finds_the_stored_rows_by_an_id_seek():
         return [(row["id"], row.get("note")) for row in found]
 
     assert run(go()) == [("x:a", None), ("x:new", None)]
-    assert probes and all(query.startswith("MATCH (n) WHERE n.id IN $iids") for query in probes)
+    assert probes and all(query.startswith("UNWIND $iids AS __n MATCH (n:Source {id: __n})") for query in probes)
 
 
 def test_entity_types_that_are_not_hydradb_labels_still_write():
@@ -826,8 +826,8 @@ def test_drop_batches_labels_and_preserves_foreign_nodes(monkeypatch):
     deletes = []
 
     async def record(query, params=None):
-        if "DETACH DELETE" in query and "n.id IN $ids" in query:
-            deletes.append(list(params["ids"]))
+        if "DETACH DELETE" in query and "UNWIND $rows" in query:
+            deletes.append([row["id"] for row in params["rows"]])
         if "_SgWriteLock" not in query and "RELATES" not in query:
             calls.append(query)
         return await execute(query, params)

@@ -338,14 +338,14 @@ function suite(spec: StoreSpec) {
     }
   });
 
-  it.runIf(spec.name === "hydradb")("reads a value list with one seek per value", async () => {
+  it.runIf(spec.name === "hydradb")("reads a value list with one IN list per chunk", async () => {
     const store: GraphStore = spec.make();
     const ns = uniqueNs("seek");
     const queue = store as unknown as { exec: (query: string, params?: Record<string, unknown>) => Promise<unknown> };
     const real = queue.exec.bind(store);
     const names = Array.from({ length: 8 }, (_, i) => `n${i}`);
     const ids = Array.from({ length: 16 }, (_, i) => `x:${String(i).padStart(2, "0")}`);
-    const lists: string[] = [];
+    const lists: number[] = [];
     try {
       await store.upsertNodes(
         ns,
@@ -353,7 +353,9 @@ function suite(spec: StoreSpec) {
         ids.map((id, i) => [id, { ...props(ns, id), name: names[i % 8]!, kind: "ab"[i % 2]! }]),
       );
       queue.exec = (query, params) => {
-        lists.push(...Object.keys(params ?? {}).filter((key) => key.startsWith("in")));
+        for (const [key, value] of Object.entries(params ?? {})) {
+          if (key.startsWith("in")) lists.push((value as unknown[]).length);
+        }
         return real(query, params);
       };
       const found = [
@@ -368,7 +370,7 @@ function suite(spec: StoreSpec) {
         ids.slice(12),
         ["x:00", "x:02", "x:08", "x:10"],
       ]);
-      expect(lists).toEqual([]);
+      expect(lists).toEqual([8, 8, 8, 3]);
     } finally {
       await store.close?.();
     }
@@ -417,7 +419,7 @@ function suite(spec: StoreSpec) {
         ["x:new", null],
       ]);
       expect(probes.length).toBeGreaterThan(0);
-      expect(probes.every((query) => query.startsWith("MATCH (n) WHERE n.id IN $iids"))).toBe(true);
+      expect(probes.every((query) => query.startsWith("UNWIND $iids AS __n MATCH (n:Source {id: __n})"))).toBe(true);
     } finally {
       await store.close?.();
     }
@@ -1024,9 +1026,8 @@ describe("namespace edge counts", () => {
     expect(calls[0]!.params).toEqual({ from_label: "Entity", to_label: "Entity" });
     expect(current).toContain("NOT r.`is_current` <> $current");
     expect(calls[1]!.params?.current).toBe(true);
-    expect(versions).toContain("MATCH (a)-[r:RELATES]->()");
+    expect(versions).toContain("MATCH (a)-[r:RELATES {ns: $ns}]->()");
     expect(versions).toContain("a.ns = $ns");
-    expect(versions).toContain("NOT r.`ns` <> $ns");
     expect(calls[2]!.params).toEqual({ ns: "work" });
   });
 });
@@ -1048,13 +1049,11 @@ describe("property IN lists", () => {
       );
       await store.deleteNodes("ns", "Entity", [...Array.from({ length: 1024 }, (_, i) => `e:${i}`), "e:0", "e:1"]);
       await store.deleteNodes("ns", "Entity", ["e:0", "e:1", "e:2", "e:3", "e:4"]);
-      await store.matchNodes("ns", "Entity", { any_of: { a: ["a"], type: [...Array<string>(512).fill("T0"), "T1"] } });
-      await store.matchNodes("ns", "Entity", {
-        any_of: { a: ["a"], type: Array.from({ length: 513 }, (_, i) => `T${i}`) },
-      });
-      await store.matchNodes("ns", "Entity", { any_of: { a: ["a"], rank: Array.from({ length: 170 }, (_, i) => i) } });
-      await store.matchNodes("ns", "Entity", { any_of: { a: ["a"], rank: Array.from({ length: 171 }, (_, i) => i) } });
-      await store.matchNodes("ns", "Entity", { any_of: { a: ["a"], flag: [1, true, 1, true] } });
+      await store.matchNodes("ns", "Entity", { any_of: { type: [...Array<string>(512).fill("T0"), "T1"] } });
+      await store.matchNodes("ns", "Entity", { any_of: { type: Array.from({ length: 513 }, (_, i) => `T${i}`) } });
+      await store.matchNodes("ns", "Entity", { any_of: { rank: Array.from({ length: 170 }, (_, i) => i) } });
+      await store.matchNodes("ns", "Entity", { any_of: { rank: Array.from({ length: 171 }, (_, i) => i) } });
+      await store.matchNodes("ns", "Entity", { any_of: { flag: [1, true, 1, true] } });
     } finally {
       await store.close();
     }
@@ -1069,14 +1068,20 @@ describe("property IN lists", () => {
     expect((probes[0]!.params!.iids as unknown[]).length).toBe(5);
     expect(calls.some((c) => c.query.includes("UNWIND $rows"))).toBe(true);
     const matches = calls.filter((c) => c.query.includes("RETURN n.doc"));
-    const [dup, over, rank, rankOver, flag] = matches.map((c) => ({ q: c.query, p: c.params! }));
+    const [dup, over, ...rest] = matches.map((c) => ({ q: c.query, p: c.params! }));
+    const [rankOver, flag] = rest.splice(-2);
     expect(dup.q).toContain("n.`type` IN $in0");
     expect(dup.q).not.toContain("NOT (NOT");
     expect(dup.p.in0).toEqual(["T0", "T1"]);
     expect(over.q).toContain("NOT (NOT n.`type` IN $in0)");
     expect((over.p.in0 as unknown[]).length).toBe(513);
-    expect(rank.q).toContain("n.`rank` IN $in0");
-    expect(rank.q).not.toContain("NOT (NOT");
+    for (const rank of rest) {
+      expect(rank.q).toContain("n.`rank` IN $in0");
+      expect(rank.q).not.toContain("NOT (NOT");
+      expect([rank.p.skip, rank.p.limit]).toEqual([0, 1000]);
+    }
+    expect(rest.map((rank) => (rank.p.in0 as unknown[]).length)).toEqual([...Array<number>(21).fill(8), 2]);
+    expect(rest.flatMap((rank) => rank.p.in0 as unknown[])).toEqual(Array.from({ length: 170 }, (_, i) => i));
     expect(rankOver.q).toContain("NOT (NOT n.`rank` IN $in0)");
     expect(flag.p.in0).toEqual([1, true]);
   });
@@ -1120,8 +1125,7 @@ describe("matchEdges unanchored seek", () => {
         }),
       ).toEqual([]);
       const seeded = exec.mock.calls[1]!;
-      expect(seeded[0]).toContain("MATCH (a:Entity)");
-      expect(seeded[0]).toContain("a.id IN $sources");
+      expect(seeded[0]).toContain("UNWIND $sources AS __a MATCH (a:Entity {id: __a})");
       expect(seeded[0]).toContain("NOT r.`etype` <> $eq1");
       expect(seeded[0]).toContain("NOT r.is_current <> true");
       expect(seeded[1]!.sources).toEqual([1, 2]);
@@ -1151,8 +1155,7 @@ describe("matchEdges unanchored seek", () => {
         expect(seed![0]).toContain("{`fl`: $seek}");
         expect(seed![1]!.seek).toBe("Profile");
         expect(seed![1]!.seek_limit).toBe(257);
-        expect(main![0]).toContain("MATCH (a:Profile)");
-        expect(main![0]).toContain("a.id IN $sources");
+        expect(main![0]).toContain("UNWIND $sources AS __a MATCH (a:Profile {id: __a})");
         expect(main![1]!.sources).toEqual([7]);
       }
 
@@ -1217,31 +1220,31 @@ describe("value list seeks", () => {
     return { store, calls };
   };
 
-  it("send one seek per distinct value and keep 1 and true apart", async () => {
+  it("send each distinct value once and keep 1 and true apart", async () => {
     const { store, calls } = stubbed([]);
     try {
       await store.matchNodes("seek", "Source", { any_of: { flag: [1, true, 1, true] } });
     } finally {
       await store.close();
     }
-    expect(calls.map((c) => c.params?.eq0)).toEqual([1, true]);
-    for (const { query } of calls) {
-      expect(query).toContain("`flag`: $eq0");
-      expect(query).not.toContain(" IN $in");
-    }
+    expect(calls.flatMap((c) => c.params?.in0 as unknown[])).toEqual([1, true]);
+    for (const { query } of calls) expect(query).toContain("n.`flag` IN $in0");
   });
 
-  it("read a node more than one seek returns once", async () => {
+  it("read a node more than one chunk returns once", async () => {
     const row = (id: string) => ({
       doc: JSON.stringify({ id, ns: "seek" }),
       stored_id: id,
       stored_ns: "seek",
       __ob: id,
     });
-    const { store } = stubbed([row("x:b"), row("x:a")]);
+    const { store, calls } = stubbed([row("x:b"), row("x:a")]);
     try {
-      const found = await store.matchNodes("seek", "Source", { any_of: { flag: [1, 2] } });
+      const found = await store.matchNodes("seek", "Source", {
+        any_of: { flag: Array.from({ length: 9 }, (_, i) => i) },
+      });
       expect(found.map((doc) => doc.id)).toEqual(["x:a", "x:b"]);
+      expect(calls.map((c) => c.params?.in0)).toEqual([Array.from({ length: 8 }, (_, i) => i), [8]]);
     } finally {
       await store.close();
     }
@@ -1270,25 +1273,25 @@ it("filters version reads after selecting sources", async () => {
   } finally {
     await store.close();
   }
-  expect(queries).toHaveLength(7);
-  const [currentSeed, current, history, byId, versionSeed, versions, batch] = queries;
+  expect(queries).toHaveLength(6);
+  const [currentSeed, current, history, byId, versions, batch] = queries;
   expect(currentSeed).toContain("{`etype`: $seek}");
   expect(current).toContain("(a:Entity {ns: $ns})");
   expect(current).toContain("NOT r.`ns` <> $eq0");
   expect(current).toContain("NOT r.`etype` <> $eq1");
   expect(current).toContain("NOT r.is_current <> true");
-  expect(history).toContain("a.id IN $fiids_in");
+  expect(history).toContain("UNWIND $fiids_in AS __a MATCH (a:Entity {id: __a})");
   expect(history).toContain("NOT r.`ns` <> $eq0");
   expect(history).not.toContain("r.is_current");
   expect(byId).toContain("{sid: $sid}");
   expect(byId).toContain("NOT r.is_current <> true");
-  expect(versionSeed).toContain("{sid: $sid}");
-  expect(versions).toContain("a.id IN $sources");
+  expect(versions).toContain("MATCH ()-[r:RELATES {sid: $sid}]->()");
   expect(versions).toContain("NOT r.`ns` <> $ns");
-  expect(versions).toContain("[r:RELATES {sid: $sid}]");
+  expect(versions).toContain("ORDER BY rev");
   expect(versions).not.toContain("r.`sid`");
   expect(batch).toContain("r.sid IN $sids");
-  expect(batch).toContain("RETURN a.id AS source");
+  expect(batch).toContain("NOT r.`fl` <> $fl");
+  expect(batch).toContain("RETURN r.sid AS sid");
 });
 
 it("writes retirements first in one statement per column set", async () => {
