@@ -325,6 +325,26 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it.runIf(spec.name === "hydradb")("reads the nodes of 1 and true each once", async () => {
+    const store: GraphStore = spec.make();
+    const ns = uniqueNs("seek");
+    try {
+      await store.upsertNodes(
+        ns,
+        "Source",
+        [
+          ["x:a", 1],
+          ["x:b", true],
+          ["x:c", 2],
+        ].map(([id, flag]) => [id as string, { ...props(ns, id as string), flag: flag as number | boolean }]),
+      );
+      const found = await store.matchNodes(ns, "Source", { any_of: { flag: [1, true, 1, true] } });
+      expect(found.map((row) => row.id)).toEqual(["x:a", "x:b"]);
+    } finally {
+      await store.close?.();
+    }
+  });
+
   it.runIf(spec.name === "hydradb")("finds the stored rows by an id seek when it clears a column", async () => {
     const store: GraphStore = spec.make();
     const ns = uniqueNs("clear");

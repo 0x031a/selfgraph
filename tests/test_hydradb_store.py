@@ -188,6 +188,19 @@ def test_match_nodes_reads_a_value_list_with_one_seek_per_value():
     assert lists == []
 
 
+def test_a_value_list_of_one_and_true_reads_the_nodes_of_each_once():
+    store, ns = make_store(), unique_ns("seek")
+
+    async def go():
+        rows = [(f"x:{k}", {**_props(ns, f"x:{k}"), "flag": flag}) for k, flag in (("a", 1), ("b", True), ("c", 2))]
+        await store.upsert_nodes(ns, "Source", rows)
+        found = await store.match_nodes(ns, "Source", any_of={"flag": [1, True, 1, True]})
+        await store.close()
+        return [row["id"] for row in found]
+
+    assert run(go()) == ["x:a", "x:b"]
+
+
 def test_clearing_a_column_finds_the_stored_rows_by_an_id_seek():
     store, ns = make_store(), unique_ns("clear")
     real, probes = store._exec, []
