@@ -210,6 +210,8 @@ _SEED_PAGE = 5000
 _SEED_DOC_UNITS = 1 << 20
 _SEED_ENTRY_UNITS = 256
 _SEED_INDEX_MAX = 200_000
+_SEED_HISTORY_BYTES = 16 << 20
+_SeedDoc = tuple[Entity, str, int, dict[str, int], str, list[dict[str, Any]] | None]
 _AnswerIndex = tuple[Callable[[list[str], bool], Awaitable[list[Entity]]], Callable[[], Awaitable[dict[str, list]]]]
 _NEIGHBOR_PARTS = 8
 _MAX_PASSAGES = 6
@@ -760,9 +762,12 @@ async def _scan_seeds(
     @param accented (set[str] | frozenset[str]): the query's accented runs as written, also sent to seed_candidates.
     @return (list[tuple[Entity, float]]): seed entities with their scores, best first.
     """
-    entries = None if as_of is not None else await _seed_index(graph, ns)
-    if entries is not None:
-        found = await _live(graph, ns, _index_scores(entries, query_tokens, exact, keep), None, k)
+    entries = await _seed_index(graph, ns)
+    if entries is not None and (as_of is None or not entries or entries[0][5] is not None):
+        if as_of is not None:
+            entries = await _index_at(graph, ns, entries, as_of, valid or [], keep, query_tokens, exact)
+            keep = None
+        found = await _live(graph, ns, _index_scores(entries, query_tokens, exact, keep), as_of, k)
         return [(e.model_copy(deep=True), s) for e, s in found]
     stats = None
     kept: tuple[list[tuple[Entity, tuple[str, list[str]]]], int] | None = ([], 0)
@@ -799,14 +804,15 @@ async def _scan_seeds(
     return best
 
 
-async def _seed_index(graph: SelfGraph, ns: str) -> list[tuple[Entity, str, int, dict[str, int], str]] | None:
+async def _seed_index(graph: SelfGraph, ns: str) -> list[_SeedDoc] | None:
     """Read every entity's seeding document once, kept on the graph until the namespace's write token changes.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to read.
-    @return (list | None): each entity with its folded text, token count, stem counts in first-occurrence order, and
-        folded name, in id order, or None for a store that reads seed candidates, a namespace no write
-        token covers, or one over _SEED_INDEX_MAX.
+    @return (list | None): each entity with its folded text, token count, stem counts in first-occurrence order,
+        folded name, and property history, in id order, or None for a store that reads seed candidates, a namespace
+        no write token covers, or one over _SEED_INDEX_MAX. Every history is None once the namespace's stored
+        histories pass _SEED_HISTORY_BYTES.
     """
     if getattr(graph.store, "seed_candidates", None) is not None:
         return None
@@ -816,14 +822,17 @@ async def _seed_index(graph: SelfGraph, ns: str) -> list[tuple[Entity, str, int,
     held = graph._seed_index.get(ns)
     if held is not None and held[0] == token:
         return held[1]
-    entries: list[tuple[Entity, str, int, dict[str, int], str]] | None = _seedscan.SeedEntries()
+    entries: list[_SeedDoc] | None = _seedscan.SeedEntries()
+    history_bytes = 0
     async for rows in _ops.scan_nodes(graph.store, ns, L_ENTITY, page=_SEED_PAGE):
-        for entity in map(decode_entity, rows):
-            folded, tokens = _entity_doc(entity)
-            counts: dict[str, int] = {}
-            for word in map(stem, tokens):
-                counts[word] = counts.get(word, 0) + 1
-            entries.append((entity, folded, len(tokens), counts, _plain(entity.name)))
+        for row in rows:
+            stored = row.get("history_json") or ""
+            if history_bytes <= _SEED_HISTORY_BYTES:
+                history_bytes += len(stored.encode("utf-8", "surrogatepass"))
+                if history_bytes > _SEED_HISTORY_BYTES:
+                    entries[:] = [(*entry[:5], None) for entry in entries]
+            history = _loads(stored, []) if history_bytes <= _SEED_HISTORY_BYTES else None
+            entries.append(_seed_doc(decode_entity(row), history))
         if len(entries) > _SEED_INDEX_MAX:
             entries = None
             break
@@ -831,8 +840,72 @@ async def _seed_index(graph: SelfGraph, ns: str) -> list[tuple[Entity, str, int,
     return entries
 
 
+def _seed_doc(entity: Entity, history: list[dict[str, Any]] | None) -> _SeedDoc:
+    """Build an entity's seeding document for the seed index.
+
+    @param entity (Entity): the entity.
+    @param history (list[dict[str, Any]] | None): its decoded property history, for reads at an earlier time, or None
+        when the index does not keep it.
+    @return (_SeedDoc): the entity, its folded text, token count, stem counts, folded name, and history.
+    """
+    folded, tokens = _entity_doc(entity)
+    counts: dict[str, int] = {}
+    for word in map(stem, tokens):
+        counts[word] = counts.get(word, 0) + 1
+    return entity, folded, len(tokens), counts, _plain(entity.name), history
+
+
+async def _index_at(
+    graph: SelfGraph,
+    ns: str,
+    entries: list[_SeedDoc],
+    as_of: AsOf,
+    valid: list[Preference],
+    keep: Callable[[Entity], bool] | None,
+    query_tokens: set[str],
+    exact: set[str],
+) -> list[_SeedDoc]:
+    """Give the seeding documents of the entities visible at as_of as they stood then, as _entity_pages reads them.
+
+    Only an entity that can score gets the source count known at as_of.known, since the corpus statistics do not use
+    it.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param entries (list[_SeedDoc]): the namespace's seeding documents, from _seed_index.
+    @param as_of (AsOf): the valid time, and the time the graph knew it by.
+    @param valid (list[Preference]): the preference versions valid at as_of.
+    @param keep (Callable[[Entity], bool] | None): keep only the entities it accepts, or None for all.
+    @param query_tokens (set[str]): the content tokens from the query.
+    @param exact (set[str]): short query tokens that seed an entity whose whole name equals one.
+    @return (list[_SeedDoc]): the documents of the visible entities as they stood at as_of, in id order.
+    """
+    if keep is not None:
+        entries = [entry for entry in entries if keep(entry[0])]
+    visible = await _visible_at(graph, ns, [entry[0] for entry in entries], as_of, valid)
+    out = []
+    for entry in entries:
+        entity, history = entry[0], entry[5]
+        if entity.id not in visible:
+            continue
+        then = _ops.entity_at(entity, history or [], as_of)
+        out.append(entry if then is entity else _seed_doc(then, history))
+    if as_of.known is None:
+        return out
+    terms = _stems(query_tokens)
+    hits = [
+        i
+        for i, (_, folded, _, counts, name, _) in enumerate(out)
+        if any(t in counts for t in terms) or (exact and name in exact) or _grep_score(query_tokens, folded)
+    ]
+    counted = await _ops.with_known_sources(graph.store, ns, [out[i][0] for i in hits], as_of.known)
+    for i, entity in zip(hits, counted, strict=True):
+        out[i] = (entity, *out[i][1:])
+    return out
+
+
 def _index_scores(
-    entries: list[tuple[Entity, str, int, dict[str, int], str]],
+    entries: list[_SeedDoc],
     query_tokens: set[str],
     exact: set[str],
     keep: Callable[[Entity], bool] | None,
@@ -852,7 +925,7 @@ def _index_scores(
     n, total, df = 0, 0, dict.fromkeys(terms, 0)
     hits = []
     for entry in entries:
-        entity, folded, length, counts, name = entry
+        entity, folded, length, counts, name, _ = entry
         if keep is not None and not keep(entity):
             continue
         n += 1
@@ -864,7 +937,7 @@ def _index_scores(
             hits.append(entry)
     idf, avgdl = _weights((n, total, df))
     scored = []
-    for entity, folded, length, counts, name in hits:
+    for entity, folded, length, counts, name, _ in hits:
         tf = {t: f for t, f in counts.items() if t in terms}
         bm25 = _bm25_counts(terms, idf, (length, tf), avgdl) if terms else 0.0
         score = bm25 + _GREP_WEIGHT * (_grep_score(query_tokens, folded) + (bool(exact) and name in exact))
@@ -875,7 +948,7 @@ def _index_scores(
 
 def _table_scores(
     tab: _seedscan.SeedTables,
-    entries: list[tuple[Entity, str, int, dict[str, int], str]],
+    entries: list[_SeedDoc],
     query_tokens: set[str],
     terms: set[str],
     exact: set[str],
@@ -906,7 +979,7 @@ def _table_scores(
     for i in sorted(stem_docs | named | grep.keys()):
         if flags is not None and not flags[i]:
             continue
-        entity, _folded, length, counts, name = entries[i]
+        entity, _folded, length, counts, name, _ = entries[i]
         if terms and i in stem_docs:
             tf = {t: f for t, f in counts.items() if t in terms}
             bm25 = _bm25_counts(terms, idf, (length, tf), avgdl)

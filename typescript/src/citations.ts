@@ -53,6 +53,11 @@ const FOREIGN = new Set(
     .map(fold),
 );
 const NAMES = new Set(["al", "dal", "ed", "nas", "y"]);
+const LINKING = new Set([
+  ..."accordingly additionally because consequently furthermore hence however indeed meanwhile".split(" "),
+  ..."moreover nevertheless nonetheless therefore thus".split(" "),
+  ..."across among during into onto through throughout toward towards under upon via within".split(" "),
+]);
 const BAD_EVIDENCE = "evidence must be a retrieve result or a list of {n, kind, id, text} records";
 const NO_EVIDENCE = "evidence holds no numbered records; check against the result of a numbered retrieve";
 
@@ -120,8 +125,9 @@ function sentences(answer: string): string[] {
 /**
  * Tell whether a word carries no content a record must hold.
  *
- * A French, Spanish, Italian, Portuguese, or German function word counts in lowercase, or as a capitalized first
- * word that is not also a name, so the acronym UN and the name Ed stay content while un and ed do not.
+ * A French, Spanish, Italian, Portuguese, or German function word, or an English discourse marker or plain
+ * preposition, counts in lowercase, or as a capitalized first word that is not also a name, so the acronym UN, the
+ * name Ed, and the name Indeed in mid-sentence stay content while un, ed, and indeed do not.
  *
  * @param word (string): the word as written.
  * @param first (boolean): true when the word opens its sentence.
@@ -130,7 +136,7 @@ function sentences(answer: string): string[] {
 function isCommon(word: string, first: boolean): boolean {
   const folded = fold(word);
   if (COMMON.has(folded)) return true;
-  if (!FOREIGN.has(folded)) return false;
+  if (!FOREIGN.has(folded) && !LINKING.has(folded)) return false;
   const rest = word.slice(1);
   return word === word.toLowerCase() || (first && rest === rest.toLowerCase() && !NAMES.has(folded));
 }

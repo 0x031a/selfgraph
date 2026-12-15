@@ -43,7 +43,7 @@ namespace.
 | `ref` | remote default branch | Branch, tag or commit for every remote root; rejected when all roots are local. |
 | `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`; `typescript` also selects `.tsx` files. Files of other languages are skipped as `not_selected`. |
 | `ignore` | none | Extra patterns in `.gitignore` syntax, applied at each root after its `.gitignore` and `.selfgraphignore` files. |
-| `remove_missing` | `True` | Retire the files indexed before that this run did not index, except the ones skipped for their language or grammar. See [Incremental runs](#incremental-runs). |
+| `remove_missing` | `True` | Retire the files indexed before that this run did not index, except the ones skipped for their language, grammar, or being unreadable, and files under an unreadable directory. See [Incremental runs](#incremental-runs). |
 | `limits` | `files` 5000, `file_bytes` 1 MiB, `total_bytes` 50 MiB, `entries` 200000, `entities` 200000, `relations` 500000 | Bounds on the run. Pass only the ones to change. A file over `file_bytes` is skipped; going over any other bound raises before anything is written. |
 
 ## Remote repositories
@@ -660,11 +660,12 @@ Run `graph.code.index` again after an edit and only what changed is written:
 - A new file is `added`.
 - With `remove_missing` (the default), a file indexed before that this run did
   not index, because it was deleted, renamed, ignored, or skipped as
-  `too_large`, `binary`, `not_utf8`, `unreadable`, or `unparsable`, is
+  `too_large`, `binary`, `not_utf8`, or `unparsable`, is
   `removed`: its source is retired like a replaced source with no facts. Its
   entities stay, but no current relation reaches them through it, and `search`,
   `retrieve`, and `entities.find` leave out one that nothing else still states.
-- A file this run skipped as `not_selected`, `no_grammar`, or `grammar_missing`
+- A file this run skipped as `not_selected`, `no_grammar`, `grammar_missing`, or
+  `unreadable`, or any file under a directory that raised `unreadable_directory`,
   keeps what an earlier run indexed for it, since its text was not read.
 
 Each file that retired relations adds one `fact_retired_by_source` warning that

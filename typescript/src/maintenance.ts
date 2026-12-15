@@ -722,6 +722,18 @@ export async function pruneRelations(
 }
 
 /**
+ * A stored evidence row as it reads on another target, under the id derived there.
+ *
+ * @param row (Props): the stored row.
+ * @param target (string): the target it moves to.
+ * @return (NodeRow): the new id and the row to write.
+ */
+export function evidenceAt(row: Props, target: string): NodeRow {
+  const evid = evidenceId(target, decodeEvidence(row));
+  return [evid, { ...row, id: evid, target_id: target }];
+}
+
+/**
  * Move the evidence of any targets that changed id onto their new ids, rederiving each evidence id.
  *
  * @param runner (GraphPrimitives): the graph runner.
@@ -735,11 +747,7 @@ export async function moveEvidence(
 ): Promise<void> {
   const changed = [...moved].filter(([k, v]) => k !== v).map(([k]) => k);
   const rows = await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", changed);
-  const fresh: NodeRow[] = rows.map((row) => {
-    const target = moved.get(row.target_id as string)!;
-    const evid = evidenceId(target, decodeEvidence(row));
-    return [evid, { ...row, id: evid, target_id: target }];
-  });
+  const fresh = rows.map((row) => evidenceAt(row, moved.get(row.target_id as string)!));
   await runner.upsertNodes(ns, L_EVIDENCE, fresh);
   const old = rows.map((row) => row.id as string);
   await runner.deleteNodes(ns, L_EVIDENCE, old);
@@ -753,7 +761,7 @@ export async function moveEvidence(
  * @param rtype (string | null): the new relation type, or null to keep each one's type.
  * @return (Map<string, string>): each relation id to its new id.
  */
-function relationIds(edges: readonly EdgeRow[], ends: ReadonlyMap<string, string>, rtype: string | null) {
+export function relationIds(edges: readonly EdgeRow[], ends: ReadonlyMap<string, string>, rtype: string | null) {
   const moved = new Map<string, string>();
   for (const e of edges) {
     const [rid, f, t] = [e.props.id as string, e.from_id, e.to_id];
@@ -799,16 +807,18 @@ function movedRows(
  * @param edges (readonly EdgeRow[]): every version of the relations that move.
  * @param ends (ReadonlyMap<string, string>): each entity id that changes to its new id.
  * @param rtype (string | null): the new relation type, or null to keep each one's type.
+ * @param ids (ReadonlyMap<string, string> | null): each relation id to the id it takes, or null to derive them as relationIds.
  * @return (Map<string, string>): each moved relation id to its new id.
  */
-async function moveRelations(
+export async function moveRelations(
   runner: GraphPrimitives,
   ns: string,
   edges: readonly EdgeRow[],
   ends: ReadonlyMap<string, string>,
   rtype: string | null = null,
+  ids: ReadonlyMap<string, string> | null = null,
 ): Promise<Map<string, string>> {
-  const moved = relationIds(edges, ends, rtype);
+  const moved = ids !== null ? new Map(ids) : relationIds(edges, ends, rtype);
   const rows = movedRows(edges, ends, rtype, moved);
   ops.precheckEdges(runner, ns, L_ENTITY, L_ENTITY, rows);
   await ops.schedule(
