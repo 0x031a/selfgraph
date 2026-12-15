@@ -25,7 +25,7 @@ from ._serde import (
     L_SOURCE_VERSION,
     L_TRACE,
     R_HAS_CHUNK,
-    _loads,
+    _stored_json,
     decode_entity,
     from_iso,
     preference_edge_type,
@@ -1303,7 +1303,7 @@ def _quotable(version: dict | None, as_of: AsOf | None) -> bool:
             or not _ops._known_by(from_iso(r["until"]), as_of.known)
             or from_iso(r["valid_until"]) > as_of.valid
         )
-        for r in _loads(version.get("replacements_json"), [])
+        for r in _stored_json(version, "replacements_json", [], list)
     )
 
 
