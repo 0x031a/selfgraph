@@ -9,7 +9,7 @@ import { L_SOURCE_VERSION } from "../labels.js";
 import * as ops from "../ops.js";
 import type { GraphPrimitives } from "../protocols.js";
 import { decodeSourceVersion } from "../serde.js";
-import { GIT_TIMEOUT, gitEnv } from "./remote.js";
+import { GIT_TIMEOUT, gitEnv, HARDENING } from "./remote.js";
 
 export const COMMIT_SOURCE = "git-commit:";
 const SHA = /^[0-9a-f]{4,64}$/;
@@ -67,6 +67,35 @@ export function withUserConfig<T>(run: (config: string) => T): T {
 }
 
 /**
+ * Build git options that turn off every filter driver the repository's own config names.
+ *
+ * @param cwd (string | undefined): the working directory, or undefined for the current one.
+ * @param env (NodeJS.ProcessEnv): the environment the git command runs in.
+ * @return (string[]): -c options that empty each driver's clean, smudge, and process commands and make it optional.
+ */
+function noFilters(cwd: string | undefined, env: NodeJS.ProcessEnv): string[] {
+  let printed = "";
+  try {
+    printed = execFileSync("git", ["config", "--name-only", "-z", "--get-regexp", "^filter\\."], {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: GIT_TIMEOUT * 1000,
+      maxBuffer: Number.POSITIVE_INFINITY,
+      windowsHide: true,
+    }).toString("utf8");
+  } catch (exc) {
+    const error = exc as NodeJS.ErrnoException & { status?: number | null; stdout?: Buffer };
+    if (error.status == null) throw exc;
+    printed = error.stdout?.toString("utf8") ?? "";
+  }
+  const keys = printed.split("\0").filter(Boolean);
+  const drivers = [...new Set(keys.map((key) => key.slice("filter.".length, key.lastIndexOf("."))))].sort();
+  const options = ["clean=", "smudge=", "process=", "required=false"];
+  return drivers.flatMap((driver) => options.flatMap((option) => ["-c", `filter.${driver}.${option}`]));
+}
+
+/**
  * Run one read-only git command in a working tree and return the bytes it prints.
  *
  * @param args (string[]): the git arguments.
@@ -78,10 +107,11 @@ export function withUserConfig<T>(run: (config: string) => T): T {
  */
 export function gitBytes(args: string[], field: string, cwd?: string, input?: Uint8Array, config?: string): Buffer {
   if (config === undefined) return withUserConfig((path) => gitBytes(args, field, cwd, input, path));
+  const env = { ...gitEnv(), GIT_CONFIG_GLOBAL: config, GIT_ALLOW_PROTOCOL: "" };
   try {
-    return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
+    return execFileSync("git", [...HARDENING, ...noFilters(cwd, env), "-c", "core.quotePath=false", ...args], {
       cwd,
-      env: { ...gitEnv(), GIT_CONFIG_GLOBAL: config },
+      env,
       input: input ?? new Uint8Array(),
       stdio: ["pipe", "pipe", "pipe"],
       timeout: GIT_TIMEOUT * 1000,

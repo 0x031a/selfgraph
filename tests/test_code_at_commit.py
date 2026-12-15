@@ -1,5 +1,7 @@
+import os
 import shutil
 import subprocess
+from contextlib import suppress
 
 import pytest
 from helpers import cli, fresh_graph, mcp_session, run
@@ -399,3 +401,47 @@ def test_a_repositorys_own_autocrlf_wins_over_the_users_global_one(tmp_path, mon
     run(g.code.commits(str(repo)))
     changed = sorted(r.to_entity for r in run(g.relations.list(type="CHANGES")).items)
     assert changed == ["file:a.py", "function:a.py:f", "function:a.py:g"]
+
+
+def marking(marker, then=""):
+    """Build a shell command, as git config holds one, that appends a line to a marker file.
+
+    @param marker (Path): the file the command appends to.
+    @param then (str): a command to run after it, such as cat for a filter.
+    @return (str): the command.
+    """
+    return f"echo ran >> '{marker.as_posix()}'" + (f"; {then}" if then else "")
+
+
+def test_code_index_and_commits_never_run_programs_the_repositorys_own_config_names(tmp_path, monkeypatch, parsed):
+    marker = tmp_path / "marker"
+    repo = repository(tmp_path)
+    commit(repo, {"a.py": "def f\n", ".gitattributes": "*.py filter=evil\n"}, "first")
+    git(repo, "config", "core.fsmonitor", marking(marker))
+    git(repo, "config", "filter.evil.clean", marking(marker, "cat"))
+    git(repo, "config", "filter.evil.smudge", marking(marker, "cat"))
+    git(repo, "config", "filter.evil.process", marking(marker))
+    git(repo, "config", "filter.evil.required", "true")
+    os.utime(repo / "a.py", (1_000_000_000, 1_000_000_000))
+    g = fresh_graph("code-no-exec")
+    run(g.code.index(str(repo)))
+    assert not marker.exists()
+    run(g.code.commits(str(repo)))
+    assert not marker.exists()
+
+
+def test_code_commits_never_lazily_fetches_with_the_repositorys_own_ssh_command(tmp_path, monkeypatch, parsed):
+    marker = tmp_path / "marker"
+    source = repository(tmp_path)
+    git(source, "config", "uploadpack.allowFilter", "true")
+    commit(source, {"a.py": "def f\n"}, "first")
+    commit(source, {"a.py": "def f\ndef g f\n"}, "second")
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", "--filter=blob:none", "--no-checkout", source.as_uri(), str(clone))
+    git(clone, "config", "remote.origin.url", "ssh://example.invalid/repo")
+    git(clone, "config", "core.sshCommand", marking(marker))
+    git(clone, "config", "protocol.ssh.allow", "always")
+    g = fresh_graph("code-no-fetch")
+    with suppress(ValidationError):
+        run(g.code.commits(str(clone)))
+    assert not marker.exists()

@@ -457,7 +457,9 @@ const result = await graph.code.commits("./myapp", { revisions: "main..HEAD" });
   working tree raises `ValidationError` "code root 'DIR' is not in a git working
   tree". Git reads only `safe.directory`, `core.autocrlf`, and `core.eol` from
   your system and global config, with global precedence, so a repository's own
-  setting wins. Diff drivers (`textconv`, external diffs) never run.
+  setting wins. Diff drivers (`textconv`, external diffs) never run, nor do
+  hooks, `core.fsmonitor`, or filter drivers that the repository's config names,
+  and git never fetches missing objects, so a partial clone reads only what it holds.
 - `pull_request` takes a pull request the caller read from its host: `number`,
   `title`, and an optional `body`. It becomes the source `pullrequest:<number>`
   with the title and body as text, and its `PullRequest` entity links with

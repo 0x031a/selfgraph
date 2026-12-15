@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -212,6 +212,17 @@ async function versions(g: SelfGraph): Promise<Record<string, unknown[]>> {
     out[version.source_id] = [...(out[version.source_id] ?? []), version.metadata];
   }
   return out;
+}
+
+/**
+ * Build a shell command, as git config holds one, that appends a line to a marker file.
+ *
+ * @param marker (string): the file the command appends to.
+ * @param then (string): a command to run after it, such as cat for a filter.
+ * @return (string): the command.
+ */
+function marking(marker: string, then = ""): string {
+  return `echo ran >> '${marker.replaceAll("\\", "/")}'${then ? `; ${then}` : ""}`;
 }
 
 function suite(spec: StoreSpec): void {
@@ -453,6 +464,41 @@ function suite(spec: StoreSpec): void {
       }
     });
   }
+
+  it("never runs a program the repository's own config names, on code index or code commits", async () => {
+    const repo = repository();
+    const marker = join(dirname(repo), "marker");
+    commit(repo, { "a.py": "def f\n", ".gitattributes": "*.py filter=evil\n" }, "first");
+    git(repo, "config", "core.fsmonitor", marking(marker));
+    git(repo, "config", "filter.evil.clean", marking(marker, "cat"));
+    git(repo, "config", "filter.evil.smudge", marking(marker, "cat"));
+    git(repo, "config", "filter.evil.process", marking(marker));
+    git(repo, "config", "filter.evil.required", "true");
+    utimesSync(join(repo, "a.py"), 1_000_000_000, 1_000_000_000);
+    const g = open();
+    await g.code.index(repo);
+    expect(existsSync(marker)).toBe(false);
+    await g.code.commits(repo);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("never lazily fetches with the repository's own ssh command on code commits", async () => {
+    const source = repository();
+    const marker = join(dirname(source), "marker");
+    git(source, "config", "uploadpack.allowFilter", "true");
+    commit(source, { "a.py": "def f\n" }, "first");
+    commit(source, { "a.py": "def f\ndef g f\n" }, "second");
+    const clone = join(dirname(source), "clone");
+    git(dirname(source), "clone", "-q", "--filter=blob:none", "--no-checkout", pathToFileURL(source).href, clone);
+    git(clone, "config", "remote.origin.url", "ssh://example.invalid/repo");
+    git(clone, "config", "core.sshCommand", marking(marker));
+    git(clone, "config", "protocol.ssh.allow", "always");
+    const g = open();
+    await g.code.commits(clone).catch((exc) => {
+      if (!(exc instanceof ValidationError)) throw exc;
+    });
+    expect(existsSync(marker)).toBe(false);
+  });
 }
 
 describe("at_commit from the CLI and MCP", () => {
