@@ -10,5 +10,11 @@ it("splits a long run of sentence stops in linear time", () => {
     expect(performance.now() - start).toBeLessThan(2000);
     expect(report.ok).toBe(false);
   }
+  for (const unit of ["Dr. a ", "U.S. a "]) {
+    const start = performance.now();
+    const report = checkCitations(unit.repeat(40_000), evidence);
+    expect(performance.now() - start).toBeLessThan(2000);
+    expect(report.ok).toBe(false);
+  }
   expect(checkCitations("Acme hired 40 engineers... [1] Acme hired 40 engineers?! [1]", evidence).ok).toBe(true);
 });

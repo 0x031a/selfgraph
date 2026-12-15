@@ -260,4 +260,8 @@ def test_check_citations_splits_a_long_run_of_sentence_stops_in_linear_time():
         start = time.perf_counter()
         report = check_citations(stop * 20_000 + "Z", evidence)
         assert time.perf_counter() - start < 2 and not report.ok
+    for unit in ("Dr. a ", "U.S. a "):
+        start = time.perf_counter()
+        report = check_citations(unit * 4_000, evidence)
+        assert time.perf_counter() - start < 2 and not report.ok
     assert check_citations("Acme hired 40 engineers... [1] Acme hired 40 engineers?! [1]", evidence).ok
