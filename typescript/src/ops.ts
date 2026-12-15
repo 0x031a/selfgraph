@@ -6836,10 +6836,12 @@ async function supersedeSource(
           await typedEdgeVersions(runner, ns, rid, (t) => isRelationType(t) || isPreferenceType(t)),
         );
         if (
-          !(restated && wasCurrent) &&
           newest !== null &&
           !newest.props.is_current &&
-          newest.props.invalidated_by === by
+          newest.props.invalidated_by === by &&
+          // Same-text replacements reuse the version id even after a successful restore.
+          (!(restated && wasCurrent) ||
+            (isRelationType(newest.type) && (await retiredBy(runner, ns, [newest], new Set([rid]))).length > 0))
         ) {
           if (isPreferenceType(newest.type)) {
             warnings.push(insertWarning("fact_retired_by_source", `preference ${rid} was retired: ${reason}`));

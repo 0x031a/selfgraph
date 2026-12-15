@@ -80,7 +80,7 @@ function suite(spec: StoreSpec): void {
     expect(await g.relations.get(relationId(ADVISES.from_entity, ADVISES.type, ADVISES.to_entity))).toBeNull();
     expect((await g.sources.get("crm"))!.source_version).toBeNull();
   });
-  it.runIf(!spec.transactional)("finishes restoring displaced facts on retire or replace retry", async () => {
+  it("finishes restoring displaced facts on retire or replace retry", async () => {
     const schema = {
       entities: [{ name: "Person" }, { name: "Company" }],
       relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 } }],
@@ -88,7 +88,7 @@ function suite(spec: StoreSpec): void {
     const globex = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:globex" };
     const acmeId = relationId(WORKS.from_entity, WORKS.type, WORKS.to_entity);
     const globexId = relationId(globex.from_entity, globex.type, globex.to_entity);
-    for (const mode of ["retire", "replace"] as const) {
+    for (const mode of ["retire", "replace", "restated"] as const) {
       const g = open({ schema, contradiction: "supersede" });
       await g.insert.text("Ann works at Acme.", {
         source_id: "doc1",
@@ -103,23 +103,26 @@ function suite(spec: StoreSpec): void {
       const act = () =>
         mode === "retire"
           ? g.sources.retire("doc2")
-          : g.insert.text("Ann moved on.", {
+          : g.insert.text(mode === "restated" ? "Ann works at Globex." : "Ann moved on.", {
               source_id: "doc2",
               replace_source: true,
-              facts: { entities: [], relations: [] },
+              facts: { entities: PEOPLE.slice(0, 1), relations: [] },
             });
-      const original = g.store.createEdges.bind(g.store);
-      const crash = vi.spyOn(g.store, "createEdges").mockImplementation(async (ns, fromLabel, toLabel, rows) => {
-        if (rows.some((row) => row[3].id === acmeId)) throw new Error("store disconnected");
-        return original(ns, fromLabel, toLabel, rows);
-      });
-      await expect(act()).rejects.toThrow("store disconnected");
-      crash.mockRestore();
+      if (!spec.transactional) {
+        const original = g.store.createEdges.bind(g.store);
+        const crash = vi.spyOn(g.store, "createEdges").mockImplementation(async (ns, fromLabel, toLabel, rows) => {
+          if (rows.some((row) => row[3].id === acmeId)) throw new Error("store disconnected");
+          return original(ns, fromLabel, toLabel, rows);
+        });
+        await expect(act()).rejects.toThrow("store disconnected");
+        crash.mockRestore();
+      }
       const retried = await act();
       expect(retried.source_diff?.retired).toEqual([globexId]);
+      if (mode === "restated") expect((await act()).source_diff?.retired).toEqual([]);
       expect((await g.relations.list()).items.map((r) => r.to_entity)).toEqual(["company:acme"]);
       expect(await g.relations.get(globexId)).toBeNull();
-      expect((await g.sources.get("doc2"))!.source_version !== null).toBe(mode === "replace");
+      expect((await g.sources.get("doc2"))!.source_version !== null).toBe(mode !== "retire");
     }
   });
   it.runIf(!spec.transactional)(

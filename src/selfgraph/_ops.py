@@ -6336,10 +6336,14 @@ async def _supersede_source(
             if rid.lower().startswith(("relation:", "preference:")):
                 newest = await _newest_edge(runner, ns, rid, lambda t: _is_relation_type(t) or _is_preference_type(t))
                 if (
-                    not (restated and was_current)
-                    and newest is not None
+                    newest is not None
                     and not newest["props"]["is_current"]
                     and newest["props"].get("invalidated_by") == by
+                    # Same-text replacements reuse the version id even after a successful restore.
+                    and (
+                        not (restated and was_current)
+                        or (_is_relation_type(newest["type"]) and await retired_by(runner, ns, [newest], {rid}))
+                    )
                 ):
                     if _is_preference_type(newest["type"]):
                         warnings.append(

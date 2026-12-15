@@ -81,8 +81,7 @@ def test_a_retire_that_fails_partway_finishes_on_retry(monkeypatch):
     assert run(g.sources.get("crm")).source_version is None
 
 
-@pytest.mark.skipif(not AUTO_COMMIT, reason="auto-commit stores keep earlier writes when restore fails")
-@pytest.mark.parametrize("mode", ["retire", "replace"])
+@pytest.mark.parametrize("mode", ["retire", "replace", "restated"])
 def test_a_retire_or_replace_cut_off_before_restore_finishes_on_retry(monkeypatch, mode):
     g = fresh_graph(f"sources-restore-{mode}", schema=WORKS_AT_SPEC, contradiction="supersede")
     acme = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
@@ -103,6 +102,13 @@ def test_a_retire_or_replace_cut_off_before_restore_finishes_on_retry(monkeypatc
             facts={"entities": [PEOPLE[0], PEOPLE[2]], "relations": [globex]},
         )
     )
+    text = "Ann works at Globex." if mode == "restated" else "Ann moved on."
+
+    def replace():
+        return run(
+            g.insert.text(text, source_id="doc2", replace_source=True, facts={"entities": PEOPLE[:1], "relations": []})
+        )
+
     acme_id = relation_id(**acme)
     original = g.store.create_edges
 
@@ -111,30 +117,21 @@ def test_a_retire_or_replace_cut_off_before_restore_finishes_on_retry(monkeypatc
             raise ConnectionError("store disconnected")
         return await original(ns, from_label, to_label, rows)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(g.store, "create_edges", flaky)
-        with pytest.raises(ConnectionError, match="store disconnected"):
-            if mode == "retire":
-                run(g.sources.retire("doc2"))
-            else:
-                run(
-                    g.insert.text(
-                        "Ann moved on.", source_id="doc2", replace_source=True, facts={"entities": [], "relations": []}
-                    )
-                )
-    if mode == "retire":
-        result = run(g.sources.retire("doc2"))
-        assert result.source_diff.retired == [relation_id(**globex)]
-    else:
-        result = run(
-            g.insert.text(
-                "Ann moved on.", source_id="doc2", replace_source=True, facts={"entities": [], "relations": []}
-            )
-        )
-        assert result.source_diff.retired == [relation_id(**globex)]
+    if AUTO_COMMIT:
+        with monkeypatch.context() as patch:
+            patch.setattr(g.store, "create_edges", flaky)
+            with pytest.raises(ConnectionError, match="store disconnected"):
+                if mode == "retire":
+                    run(g.sources.retire("doc2"))
+                else:
+                    replace()
+    result = run(g.sources.retire("doc2")) if mode == "retire" else replace()
+    assert result.source_diff.retired == [relation_id(**globex)]
+    if mode == "restated":
+        assert replace().source_diff.retired == []
     assert [r.to_entity for r in run(g.relations.list()).items] == ["company:acme"]
     assert run(g.relations.get(relation_id(**globex))) is None
-    assert (run(g.sources.get("doc2")).source_version is not None) is (mode == "replace")
+    assert (run(g.sources.get("doc2")).source_version is not None) is (mode != "retire")
 
 
 @pytest.mark.skipif(not AUTO_COMMIT, reason="auto-commit stores keep earlier writes when restore fails")
