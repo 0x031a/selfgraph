@@ -769,18 +769,38 @@ export async function liveSources(
  */
 async function writeSourceCounts(runner: Runner, ns: string, counts: ReadonlyMap<string, number>): Promise<void> {
   const entities = await nodesById(runner, ns, L_ENTITY, [...counts.keys()]);
+  const byType = new Map<string, NodeRow[]>();
   for (const [eid, props] of entities) {
     if (props.source_count === counts.get(eid)) continue;
-    await runner.upsertNodes(ns, L_ENTITY, [[eid, { ...props, source_count: counts.get(eid)! }]], {
-      extra_label: props.type as string,
-    });
+    const etype = props.type as string;
+    const rows = byType.get(etype) ?? [];
+    if (!byType.has(etype)) byType.set(etype, rows);
+    rows.push([eid, { ...props, source_count: counts.get(eid)! }]);
   }
-  for (const [rid, count] of counts) {
-    if (entities.has(rid)) continue;
-    const edge = await runner.getCurrentEdge(ns, rid);
-    if (edge !== null && isRelationType(edge.type) && edge.props.source_count !== count) {
-      await runner.updateCurrentEdge(ns, rid, { source_count: count });
+  for (const [etype, rows] of byType) await runner.upsertNodes(ns, L_ENTITY, rows, { extra_label: etype });
+  const rids = [...counts.keys()].filter((rid) => !entities.has(rid));
+  const current = new Map<string, EdgeRow>();
+  for (const batch of batches(rids, RELATION_ID_BATCH)) {
+    let rows = runner.edgeVersions ? await runner.edgeVersions(ns, L_ENTITY, L_ENTITY, batch) : null;
+    if (rows === null) {
+      for (const rid of batch) {
+        const edge = await runner.getCurrentEdge(ns, rid);
+        if (edge !== null) current.set(rid, edge);
+      }
+      continue;
     }
+    for (const edge of rows) {
+      if (!(edge.props.is_current as boolean) || !isRelationType(edge.type)) continue;
+      const rid = idOf(edge.props);
+      if (!current.has(rid)) current.set(rid, edge);
+    }
+  }
+  const changed: EdgeWrite[] = [...current.entries()]
+    .filter(([, edge]) => isRelationType(edge.type) && edge.props.source_count !== counts.get(idOf(edge.props)))
+    .map(([rid, edge]) => [edge.type, edge.from_id, edge.to_id, { ...edge.props, source_count: counts.get(rid)! }]);
+  if (changed.length) {
+    await precheckEdges(runner, ns, L_ENTITY, L_ENTITY, changed);
+    await runner.createEdges(ns, L_ENTITY, L_ENTITY, changed);
   }
 }
 
@@ -1925,10 +1945,11 @@ export async function listEntities(
     (wanted === null || key(row.type as string) === wanted) &&
     (placeholder === null || Boolean(row.placeholder) === placeholder);
   const found: Props[] = [];
-  let read = 0;
+  let cursor: string | null | undefined = args.after;
   while (found.length < args.skip + args.limit) {
-    const rows = await runner.matchNodes(ns, L_ENTITY, { equals, skip: read, limit: BATCH, id_gt: args.after });
-    read += rows.length;
+    const rows = await runner.matchNodes(ns, L_ENTITY, { equals, skip: 0, limit: BATCH, id_gt: cursor });
+    if (!rows.length) break;
+    cursor = rows[rows.length - 1]!.id as string;
     found.push(...rows.filter(keep));
     if (rows.length < BATCH) break;
   }
@@ -5329,7 +5350,9 @@ export function versionAsOf<T extends Relation | Preference>(versions: Iterable<
  * @param edges (readonly EdgeRow[]): the edge versions.
  * @param decode ((e: EdgeRow) => T): turns an edge row into a Relation or Preference.
  * @param asOf (AsOf): the valid time, and the time the graph knew it by.
- * @param retired (boolean): keep the newest version of one invalidated by then instead of leaving it out.
+ * @param retired (boolean): keep the newest version of one invalidated by then instead of leaving it out. With
+ *   asOf.known, only a version written by then whose invalidation was also written by then counts, shown as the graph
+ *   held it then.
  * @return (T[]): the valid versions, one per id at most.
  */
 export function pickAsOf<T extends Relation | Preference>(
@@ -5346,14 +5369,31 @@ export function pickAsOf<T extends Relation | Preference>(
   }
   const picked: T[] = [];
   for (const group of versions.values()) {
-    const newest = group.reduce((a, b) => (b.revision > a.revision ? b : a));
-    const ended = newest.invalidated_at;
     const version =
       (asOf.window ? versionIn(group, asOf) : versionAsOf(group, asOf)) ??
-      (retired && !asOf.window && ended && epochMicros(ended) <= epochMicros(asOf.valid) ? newest : null);
+      (retired && !asOf.window ? retiredAsOf(group, asOf) : null);
     if (version !== null) picked.push(version);
   }
   return picked;
+}
+
+/**
+ * The newest version of a relation or preference retired by a point in time, as the graph knew it then.
+ *
+ * @param versions (readonly T[]): every version of one relation or preference.
+ * @param asOf (AsOf): the valid time, and the time the graph knew it by.
+ * @return (T | null): the newest version written by asOf.known, when its invalidation was also written by then and
+ *   happened at or before asOf.valid; null otherwise.
+ */
+function retiredAsOf<T extends Relation | Preference>(versions: readonly T[], asOf: AsOf): T | null {
+  const known = versions.filter((v) => knownBy(v.created_at, asOf.known));
+  if (!known.length) return null;
+  const newest = known.reduce((a, b) => (b.revision > a.revision ? b : a));
+  const ended = newest.invalidated_at;
+  if (!ended || !knownBy(newest.invalidated_known_at, asOf.known) || epochMicros(ended) > epochMicros(asOf.valid)) {
+    return null;
+  }
+  return asKnown(newest, asOf.known);
 }
 
 /**

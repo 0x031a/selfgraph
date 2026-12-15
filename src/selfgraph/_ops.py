@@ -866,15 +866,34 @@ async def _write_source_counts(runner: Any, ns: str, counts: Mapping[str, int]) 
     @return (None): nothing.
     """
     entities = await _nodes_by_id(runner, ns, L_ENTITY, list(counts))
+    by_type: dict[str, list[tuple[str, dict]]] = {}
     for eid, props in entities.items():
         if props.get("source_count") != counts[eid]:
-            await runner.upsert_nodes(
-                ns, L_ENTITY, [(eid, {**props, "source_count": counts[eid]})], extra_label=props["type"]
-            )
-    for rid in counts.keys() - entities.keys():
-        edge = await runner.get_current_edge(ns, rid)
-        if edge is not None and _is_relation_type(edge["type"]) and edge["props"].get("source_count") != counts[rid]:
-            await runner.update_current_edge(ns, rid, {"source_count": counts[rid]})
+            by_type.setdefault(props["type"], []).append((eid, {**props, "source_count": counts[eid]}))
+    for etype, rows in by_type.items():
+        await runner.upsert_nodes(ns, L_ENTITY, rows, extra_label=etype)
+    rids = [rid for rid in counts if rid not in entities]
+    by_id = getattr(runner, "edge_versions", None)
+    current: dict[str, dict] = {}
+    for batch in _batches(rids, _RELATION_ID_BATCH):
+        rows = None if by_id is None else await by_id(ns, L_ENTITY, L_ENTITY, batch)
+        if rows is None:
+            for rid in batch:
+                edge = await runner.get_current_edge(ns, rid)
+                if edge is not None:
+                    current[rid] = edge
+            continue
+        for edge in rows:
+            if edge["props"].get("is_current") and _is_relation_type(edge["type"]):
+                current.setdefault(edge["props"]["id"], edge)
+    changed = [
+        (edge["type"], edge["from_id"], edge["to_id"], {**edge["props"], "source_count": counts[rid]})
+        for rid, edge in current.items()
+        if _is_relation_type(edge["type"]) and edge["props"].get("source_count") != counts[rid]
+    ]
+    if changed:
+        await _precheck_edges(runner, ns, L_ENTITY, L_ENTITY, changed)
+        await runner.create_edges(ns, L_ENTITY, L_ENTITY, changed)
 
 
 DIRECT = ""
@@ -2069,10 +2088,12 @@ async def list_entities(
         return placeholder is None or bool(row.get("placeholder")) == placeholder
 
     found: list[dict] = []
-    read = 0
+    cursor = after
     while len(found) < skip + limit:
-        rows = await fetch(skip=read, limit=_BATCH)
-        read += len(rows)
+        rows = await runner.match_nodes(ns, L_ENTITY, equals=equals, order_by="id", id_gt=cursor, skip=0, limit=_BATCH)
+        if not rows:
+            break
+        cursor = rows[-1]["id"]
         found.extend(filter(keep, rows))
         if len(rows) < _BATCH:
             break
@@ -5234,7 +5255,9 @@ def _pick_as_of(edges: list[dict], decode: Callable[[dict], Any], as_of: AsOf, r
     @param edges (list[dict]): the edge versions.
     @param decode (Callable[[dict], Any]): turns an edge row into a Relation or Preference.
     @param as_of (AsOf): the valid time, and the time the graph knew it by.
-    @param retired (bool): keep the newest version of one invalidated by then instead of leaving it out.
+    @param retired (bool): keep the newest version of one invalidated by then instead of leaving it out. With
+        as_of.known, only a version written by then whose invalidation was also written by then counts, shown as the
+        graph held it then.
     @return (list[Any]): the valid versions, one per id at most.
     """
     versions: dict[str, list[Any]] = {}
@@ -5243,18 +5266,29 @@ def _pick_as_of(edges: list[dict], decode: Callable[[dict], Any], as_of: AsOf, r
     picked = []
     for group in versions.values():
         version = version_as_of(group, as_of) if as_of.window is None else version_in(group, as_of)
-        newest = max(group, key=lambda v: v.revision)
-        if (
-            version is None
-            and retired
-            and as_of.window is None
-            and newest.invalidated_at
-            and aware(newest.invalidated_at) <= as_of.valid
-        ):
-            version = newest
+        if version is None and retired and as_of.window is None:
+            version = _retired_as_of(group, as_of)
         if version is not None:
             picked.append(version)
     return picked
+
+
+def _retired_as_of(versions: list[Any], as_of: AsOf) -> Any:
+    """The newest version of a relation or preference retired by a point in time, as the graph knew it then.
+
+    @param versions (list[Relation | Preference]): every version of one relation or preference.
+    @param as_of (AsOf): the valid time, and the time the graph knew it by.
+    @return (Relation | Preference | None): the newest version written by as_of.known, when its invalidation was
+        also written by then and happened at or before as_of.valid; None otherwise.
+    """
+    known = [v for v in versions if _known_by(v.created_at, as_of.known)]
+    if not known:
+        return None
+    newest = max(known, key=lambda v: v.revision)
+    ended = newest.invalidated_at
+    if not ended or not _known_by(newest.invalidated_known_at, as_of.known) or aware(ended) > as_of.valid:
+        return None
+    return _as_known(newest, as_of.known)
 
 
 async def relations_as_of(

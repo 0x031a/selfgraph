@@ -2441,6 +2441,7 @@ export async function termFolding(): Promise<{
     const answerable = [];
     for (const q of TERM_FOLDING_QUESTIONS) answerable.push(await g.checkAnswerable(q));
     answerable.push(await g.checkAnswerable("x", { terms: ["Ann Lee", "2025"] }));
+    answerable.push(await g.checkAnswerable("x", { terms: ["🚀".repeat(500)] }));
     return {
       tokens: TERM_FOLDING_TEXTS.map(tokenList),
       hits,
@@ -3322,6 +3323,8 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["retrieve", { query: "x", max_nodes: -1 }],
   ["retrieve", { query: "x", budget_tokens: 0 }],
   ["check_answerable", { question: "x", depth: 0 }],
+  ["check_answerable", { question: "x", depth: 5 }],
+  ["check_answerable", { question: "x", terms: ["🚀".repeat(501)] }],
   ["list_entities", { limit: 1.5 }],
   ["retrieve", { query: "x", k: 9007199254740992 }],
   ["list_entities", { limit: -9007199254740992 }],
@@ -4197,6 +4200,7 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
       await errorOf(() => graph.relations.list({ type: "" })),
       await errorOf(() => graph.relations.list({ type: " " })),
     ],
+    list_range_with_as_of: await errorOf(() => graph.relations.list({ as_of: "2024-08-01", valid_from: "2024-07-01" })),
     range_bad_mode: await errorOf(() =>
       graph.retrieve("x", { valid_from: "2024-07-01", valid_mode: "during" as never }),
     ),
