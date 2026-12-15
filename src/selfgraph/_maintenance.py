@@ -613,6 +613,20 @@ async def merge_relations(
     return counts, False, group
 
 
+def evidence_at(row: dict[str, Any], target: str) -> tuple[str, dict[str, Any]]:
+    """A stored evidence row as it reads on another target, under the id derived there.
+
+    @param row (dict[str, Any]): the stored row.
+    @param target (str): the target it moves to.
+    @return (tuple[str, dict[str, Any]]): the new id and the row to write.
+    """
+    ev = decode_evidence(row)
+    evid = _ids.evidence_id(
+        target, ev.source_id, ev.source_version, ev.chunk_id, ev.quote, ev.start_offset, ev.end_offset
+    )
+    return evid, {**row, "id": evid, "target_id": target}
+
+
 async def _move_evidence(runner: Any, ns: str, moved: Mapping[str, str]) -> None:
     """Move the evidence of any targets that changed id onto their new ids, rederiving each evidence id.
 
@@ -624,11 +638,7 @@ async def _move_evidence(runner: Any, ns: str, moved: Mapping[str, str]) -> None
     rows = await _ops._nodes_where(runner, ns, L_EVIDENCE, "target_id", [k for k, v in moved.items() if k != v])
     fresh = []
     for row in rows:
-        ev, target = decode_evidence(row), moved[row["target_id"]]
-        evid = _ids.evidence_id(
-            target, ev.source_id, ev.source_version, ev.chunk_id, ev.quote, ev.start_offset, ev.end_offset
-        )
-        fresh.append((evid, {**row, "id": evid, "target_id": target}))
+        fresh.append(evidence_at(row, moved[row["target_id"]]))
     await runner.upsert_nodes(ns, L_EVIDENCE, fresh)
     await runner.delete_nodes(ns, L_EVIDENCE, [row["id"] for row in rows])
 

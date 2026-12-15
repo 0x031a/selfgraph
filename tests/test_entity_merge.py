@@ -321,31 +321,52 @@ def _known():
     return g
 
 
-def _history(g):
+def _explicit_job():
+    g = fresh_graph("merge", resolver="exact")
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    job = {"id": "relation:job", "from_entity": ADA, "type": "WORKS_AT", "to_entity": ACME_INC}
+    run(g.insert.facts({"relations": [{**job, "event_time": "2010-01-01"}]}, source_id="s1"))
+    run(g.sources.retire("s1"))
+    return g
+
+
+def _histories(g):
     rels = run(g.relations.list(from_entity=ADA, include_invalidated=True)).items
     quotes = {r.id: sorted(e.source_id for e in run(g.relations.evidence(r.id)).items) for r in rels}
     return sorted((r.id, r.type, r.to_entity, r.revision, r.is_current, quotes[r.id]) for r in rels)
 
 
 @pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
-@pytest.mark.parametrize("build", [_moved_job, _known], ids=["moved", "kept id"])
-def test_an_unmerge_cut_off_at_any_write_keeps_the_retired_history_and_a_retry_finishes_it(monkeypatch, build):
-    g = build()
-    before = _history(g)
-    merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+@pytest.mark.parametrize("again", [False, True], ids=["untouched", "stated again since"])
+@pytest.mark.parametrize("build", [_moved_job, _known, _explicit_job], ids=["moved", "kept id", "explicit id"])
+def test_an_unmerge_cut_off_at_any_write_keeps_the_retired_history_and_a_retry_finishes_it(monkeypatch, build, again):
+    def merged():
+        g = build()
+        before = _histories(g)
+        merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+        if again:
+            old = next(
+                r for r in run(g.relations.list(from_entity=ADA, include_invalidated=True)).items if not r.is_current
+            )
+            fact = {"id": old.id, "from_entity": ADA, "type": old.type, "to_entity": old.to_entity}
+            run(g.insert.facts({"relations": [{**fact, "event_time": "2020-01-01"}]}, source_id="s3"))
+        return g, merge, before
+
+    g, merge, before = merged()
     with cut_store_write(g, monkeypatch) as writes:
         run(g.entities.unmerge(merge.id))
-    assert _history(g) == before
+    whole = _histories(g)
+    assert (whole == before) is not again
+    assert {row[0] for row in before} <= {row[0] for row in whole}
     for cut in range(len(writes)):
-        g = build()
-        merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+        g, merge, _ = merged()
         with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
             run(g.entities.unmerge(merge.id))
         try:
             run(g.entities.unmerge(merge.id))
         except ValidationError as exc:
             assert exc.code == "merge_reverted"
-        assert _history(g) == before, f"cut at write {cut}: {writes[cut]}"
+        assert _histories(g) == whole, f"cut at write {cut}: {writes[cut]}"
 
 
 def test_unmerge_refuses_to_overwrite_a_fact_written_since_under_a_moved_retired_id():
@@ -369,6 +390,51 @@ def test_unmerge_refuses_a_certified_reassertion_of_a_moved_retired_relation():
     with pytest.raises(ValidationError) as exc:
         run(g.entities.unmerge(merge.id))
     assert exc.value.code == "relation_certified"
+
+
+def _history(g, rid):
+    versions = [(v.revision, v.is_current, v.event_time.year, v.source_count) for v in run(g.relations.versions(rid))]
+    return versions, sorted(e.source_id for e in run(g.relations.evidence(rid)).items)
+
+
+def test_unmerge_leaves_a_retired_relation_stated_again_since_on_the_survivor():
+    again = {**WORKS, "to_entity": ACME, "event_time": "2020-01-01", "evidence": []}
+    old, new = relation_id(ADA, "WORKS_AT", ACME_INC), relation_id(ADA, "WORKS_AT", ACME)
+    for write, kept in (
+        (lambda g: g.insert.facts({"relations": [again]}, source_id="s3"), ([(1, True, 2020, 1)], ["s3"])),
+        (
+            lambda g: g.insert.facts({"relations": [{**again, "event_time": "2010-01-01"}]}, source_id="s3"),
+            ([(1, False, 2010, 1)], ["s3"]),
+        ),
+        (lambda g: g.relations.create(ADA, "WORKS_AT", ACME, event_time="2020-01-01"), ([(1, True, 2020, 0)], [])),
+    ):
+        g = _moved_job()
+        before = _history(g, old)
+        merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+        run(write(g))
+        later = run(g.decisions.create("later", actor_entity=ADA, steps=[new]))
+        run(g.entities.unmerge(merge.id))
+        assert _history(g, old) == before
+        assert _history(g, new) == kept
+        assert [s.relation_id for s in run(g.decisions.get(later.id)).steps] == [new]
+        [globex] = run(g.relations.versions(relation_id(ADA, "WORKS_AT", GLOBEX)))
+        assert globex.invalidated_by == (new if kept[0][0][1] else None)
+
+
+def test_unmerge_leaves_a_retired_relation_stated_again_under_its_own_id_on_the_survivor():
+    g = fresh_graph("merge", resolver="exact", schema=ONE_EMPLOYER, contradiction="supersede")
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    job = {"id": "relation:job", "from_entity": ADA, "type": "WORKS_AT", "to_entity": ACME_INC}
+    run(g.insert.facts({"relations": [{**job, "event_time": "2010-01-01"}]}, source_id="s1"))
+    run(g.insert.facts({"relations": [{**WORKS, "to_entity": GLOBEX, "event_time": "2015-01-01"}]}, source_id="s2"))
+    before = _history(g, "relation:job")
+    merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    run(g.insert.facts({"relations": [{**job, "to_entity": ACME, "event_time": "2020-01-01"}]}, source_id="s3"))
+    run(g.entities.unmerge(merge.id))
+    assert _history(g, "relation:job") == before
+    new = relation_id(ADA, "WORKS_AT", ACME)
+    assert _history(g, new) == ([(1, True, 2020, 1)], ["s3"])
+    assert [v.invalidated_by for v in run(g.relations.versions(relation_id(ADA, "WORKS_AT", GLOBEX)))] == [new]
 
 
 def test_unmerge_moves_back_a_retired_relation_that_came_back_without_being_stated_again():
@@ -547,3 +613,40 @@ def test_a_merge_or_unmerge_cut_off_at_any_write_keeps_a_retired_preference_and_
         except ValidationError as exc:
             assert exc.code == "merge_reverted"
         assert history(g, old) == [(ACME_INC, ACME_INC, False)], f"cut at write {cut}: {undoing[cut]}"
+
+
+@pytest.mark.parametrize("explicit", [{}, {"id": "preference:vendor"}], ids=["moved", "kept id"])
+def test_unmerge_leaves_a_retired_preference_stated_again_since_on_the_survivor(monkeypatch, explicit):
+    vendor = {"subject_entity": ADA, "key": "vendor"}
+    old = explicit.get("id") or preference_id(ADA, "preference", "vendor", ACME_INC)
+    new = preference_id(ADA, "preference", "vendor", ACME)
+
+    def merged():
+        g = fresh_graph("merge", resolver="exact")
+        run(g.insert.facts({"entities": FACTS["entities"]}))
+        first = {**vendor, **explicit, "value_entity": ACME_INC, "event_time": "2010-01-01"}
+        run(g.insert.facts({"preferences": [first]}, source_id="s1"))
+        run(g.sources.retire("s1"))
+        before = history(g, old)
+        merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+        again = {**vendor, **explicit, "value_entity": ACME, "event_time": "2020-01-01"}
+        run(g.insert.facts({"preferences": [again]}, source_id="s3"))
+        return g, merge, before
+
+    def history(g, pid):
+        return [(p.value_entity, p.event_time.year, p.is_current) for p in run(g.preferences.versions(pid))]
+
+    g, merge, before = merged()
+    with cut_store_write(g, monkeypatch) as writes:
+        run(g.entities.unmerge(merge.id))
+    whole = [(ACME, 2020, True)]
+    assert (history(g, old), history(g, new)) == (before, whole)
+    for cut in range(len(writes) if AUTO_COMMIT else 0):
+        g, merge, _ = merged()
+        with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+            run(g.entities.unmerge(merge.id))
+        try:
+            run(g.entities.unmerge(merge.id))
+        except ValidationError as exc:
+            assert exc.code == "merge_reverted"
+        assert (history(g, old), history(g, new)) == (before, whole), f"cut at write {cut}: {writes[cut]}"

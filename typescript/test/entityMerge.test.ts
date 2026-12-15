@@ -4,6 +4,7 @@ import {
   ConflictError,
   type LLMClient,
   NotFoundError,
+  preferenceId,
   relationId,
   type SelfGraph,
   ValidationError,
@@ -352,6 +353,63 @@ function suite(spec: StoreSpec) {
     await expect(g.entities.unmerge(merge.id)).rejects.toMatchObject({ code: "relation_certified" });
   });
 
+  const history = async (g: SelfGraph, rid: string) => [
+    (await g.relations.versions(rid)).map((v) => [
+      v.revision,
+      v.is_current,
+      v.event_time?.getUTCFullYear(),
+      v.source_count,
+    ]),
+    (await g.relations.evidence(rid)).items.map((e) => e.source_id).sort(),
+  ];
+  const retiredByOf = async (g: SelfGraph) =>
+    (await g.relations.versions(relationId(ADA, "WORKS_AT", GLOBEX))).map((v) => v.invalidated_by);
+
+  it("leaves a retired relation stated again since on the survivor when it unmerges", async () => {
+    const again = { ...WORKS, to_entity: ACME, event_time: "2020-01-01", evidence: [] };
+    const [old, next] = [ACME_W, ACME].map((to) => relationId(ADA, "WORKS_AT", to)) as [string, string];
+    const cases: Array<[(g: SelfGraph) => Promise<unknown>, unknown[]]> = [
+      [(g) => g.insert.facts({ relations: [again] }, { source_id: "s3" }), [[[1, true, 2020, 1]], ["s3"]]],
+      [
+        (g) => g.insert.facts({ relations: [{ ...again, event_time: "2010-01-01" }] }, { source_id: "s3" }),
+        [[[1, false, 2010, 1]], ["s3"]],
+      ],
+      [(g) => g.relations.create(ADA, "WORKS_AT", ACME, { event_time: "2020-01-01" }), [[[1, true, 2020, 0]], []]],
+    ];
+    for (const [write, kept] of cases) {
+      const g = await movedJob();
+      const before = await history(g, old);
+      const merge = (await g.entities.merge(ACME, ACME_W)).merges[0]!;
+      await write(g);
+      const later = await g.decisions.create("later", { actor_entity: ADA, steps: [next] });
+      await g.entities.unmerge(merge.id);
+      expect(await history(g, old)).toEqual(before);
+      expect(await history(g, next)).toEqual(kept);
+      expect((await g.decisions.get(later.id))!.steps.map((s) => s.relation_id)).toEqual([next]);
+      const current = (kept[0] as unknown[][])[0]![1];
+      expect(await retiredByOf(g)).toEqual([current ? next : null]);
+    }
+  });
+
+  it("leaves a retired relation stated again under its own id on the survivor when it unmerges", async () => {
+    const g = open({ resolver: "exact", schema: ONE_EMPLOYER, contradiction: "supersede" });
+    await g.insert.facts({ entities: ENTITIES });
+    const job = { id: "relation:job", from_entity: ADA, type: "WORKS_AT", to_entity: ACME_W };
+    await g.insert.facts({ relations: [{ ...job, event_time: "2010-01-01" }] }, { source_id: "s1" });
+    await g.insert.facts(
+      { relations: [{ ...WORKS, to_entity: GLOBEX, event_time: "2015-01-01" }] },
+      { source_id: "s2" },
+    );
+    const before = await history(g, job.id);
+    const merge = (await g.entities.merge(ACME, ACME_W)).merges[0]!;
+    await g.insert.facts({ relations: [{ ...job, to_entity: ACME, event_time: "2020-01-01" }] }, { source_id: "s3" });
+    await g.entities.unmerge(merge.id);
+    expect(await history(g, job.id)).toEqual(before);
+    const next = relationId(ADA, "WORKS_AT", ACME);
+    expect(await history(g, next)).toEqual([[[1, true, 2020, 1]], ["s3"]]);
+    expect(await retiredByOf(g)).toEqual([next]);
+  });
+
   it("moves back a retired relation that came back without being stated again", async () => {
     const undos = [
       (g: SelfGraph) => g.relations.delete(relationId(ADA, "WORKS_AT", GLOBEX)) as Promise<unknown>,
@@ -494,6 +552,27 @@ function suite(spec: StoreSpec) {
     expect([kept.about_entity, kept.is_current, kept.revision]).toEqual([ACME, true, now.revision]);
     expect(await g.preferences.versions(now.id)).toHaveLength(2);
   });
+
+  it.each([undefined, "preference:vendor"])(
+    "leaves a preference stated again since on the survivor (%s)",
+    async (id) => {
+      const g = open({ resolver: "exact" });
+      await g.insert.facts({ entities: ENTITIES });
+      const vendor = { subject_entity: ADA, key: "vendor", ...(id ? { id } : {}) };
+      const first = { ...vendor, value_entity: ACME_W, event_time: "2010-01-01" };
+      const old = (await g.insert.facts({ preferences: [first] }, { source_id: "s1" })).preferences[0]!;
+      await g.sources.retire("s1");
+      const history = async (pid: string) =>
+        (await g.preferences.versions(pid)).map((p) => [p.value_entity, p.event_time!.getUTCFullYear(), p.is_current]);
+      const before = await history(old.id);
+      const res = await g.entities.merge(ACME, ACME_W);
+      const again = { ...vendor, value_entity: ACME, event_time: "2020-01-01" };
+      await g.insert.facts({ preferences: [again] }, { source_id: "s3" });
+      await g.entities.unmerge(res.merges[0]!.id);
+      expect(await history(old.id)).toEqual(before);
+      expect(await history(preferenceId(ADA, "preference", "vendor", ACME))).toEqual([[ACME, 2020, true]]);
+    },
+  );
 
   it("refuses to overwrite a preference written since under a moved id", async () => {
     const g = open({ resolver: "exact" });

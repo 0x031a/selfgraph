@@ -16,7 +16,7 @@ from pydantic import BaseModel
 
 from . import _ops
 from . import ids as _ids
-from ._maintenance import _move_evidence, _relation_ids, move_relations, scan_live_merges
+from ._maintenance import _move_evidence, _relation_ids, evidence_at, move_relations, scan_live_merges
 from ._marks import UPPERCASE_CLASS
 from ._payload import context_payload
 from ._serde import (
@@ -2248,6 +2248,7 @@ async def merge_entities(
     pids = [
         p.id or _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity) for p in rewritten.preferences
     ]
+    await _tag_evidence(runner, ns, [*retired, *stances_retired], records[0].id)
     await _move_retired(runner, ns, retired, {absorbed_id: survivor_id}, refs=live_ids)
     live_pids = dict(zip(sorted(prefs), pids, strict=True))
     await _move_retired_preferences(runner, ns, stances_retired, absorbed_id, survivor_id, at, refs=live_pids)
@@ -2372,6 +2373,7 @@ async def _retired_moves(
         rewritten = {**original, "id": new, "from_entity": ends.get(e["from_id"], e["from_id"])}
         rewritten["to_entity"] = ends.get(e["to_id"], e["to_id"])
         rw = MergeRewrite(kind="relation", id=new, original=original, rewritten=rewritten, retired=True)
+        rw.carried = [{"revision": _ops._revision(e)} for e in group]
         moves.append((rw, group))
     return moves
 
@@ -2674,6 +2676,242 @@ async def _restore_taken(runner: Any, ns: str, rw: MergeRewrite, absorbed_id: st
         versions = [e for e in versions if not ends.isdisjoint((e["from_id"], e["to_id"]))]
     decode = _ops._relation_of if relation else _ops._preference_of
     return bool(versions) and min(decode(e).created_at for e in versions) > merged_at
+
+
+@dataclass
+class _Parted:
+    rw: MergeRewrite
+    back: list[dict]
+    stay: list[dict] = field(default_factory=list)
+    carried: list[dict[str, Any]] = field(default_factory=list)
+    stated: list[dict[str, Any]] = field(default_factory=list)
+    stay_id: str = ""
+    taken: bool = False
+
+
+async def _stored_versions(runner: Any, ns: str, kind: str, rid: str) -> list[dict]:
+    """Every stored version of one relation or preference.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param kind (str): "relation" or "preference".
+    @param rid (str): its id.
+    @return (list[dict]): the edge rows.
+    """
+    keep = _ops._is_relation_type if kind == "relation" else PREFERENCE_EDGE_TYPES.__contains__
+    return await _ops._typed_edge_versions(runner, ns, rid, keep)
+
+
+async def _brought_back(runner: Any, ns: str, rw: MergeRewrite, before: dict, version: dict) -> bool:
+    """Whether a version written after a merge only continues the one before it, instead of stating the fact again.
+
+    It does when the version before was not retired, or when what retired that one was deleted, or was itself retired
+    in the same write by something else, which brings the fact back.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rw (MergeRewrite): the retired move.
+    @param before (dict): the version before it.
+    @param version (dict): the version, which no new evidence came with.
+    @return (bool): True when the version belongs with the history the merge carried.
+    """
+    if not before["props"].get("invalidated_at"):
+        return True
+    by = before["props"].get("invalidated_by")
+    if not by or await runner.node_exists(ns, L_SOURCE_VERSION, by):
+        return False
+    retirers = await _stored_versions(runner, ns, rw.kind, by)
+    return not retirers or any(
+        e["props"].get("invalidated_known_at") == version["props"]["created_at"]
+        and e["props"].get("invalidated_by") != rw.id
+        for e in retirers
+    )
+
+
+async def _part_retired(runner: Any, ns: str, rw: MergeRewrite, versions: list[dict], merge_id: str) -> _Parted:
+    """Split a moved retired relation between what the merge carried and what was stated since.
+
+    The evidence rows the merge tagged go back, and every other one stays. The versions the merge recorded go back
+    with any later ones that only continue them, and the survivor keeps the versions from the first later statement
+    on, or a copy of the newest one when the later evidence wrote no version.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rw (MergeRewrite): the retired move.
+    @param versions (list[dict]): every stored version under the moved id.
+    @param merge_id (str): the merge being reverted.
+    @return (_Parted): what moves back and what stays, under the id it stays at.
+    """
+    group = sorted({_ops._revision(e): e for e in versions}.values(), key=_ops._revision)
+    if not rw.carried or not group:
+        return _Parted(rw, group)
+    out = _Parted(rw, group, stay_id=rw.id)
+    for row in await _evidence_rows(runner, ns, rw.id):
+        statements = _ops.evidence_via(row)
+        hit = [s for s in statements if merge_id in s.split()]
+        rest = [s for s in statements if s not in hit]
+        back = _ops._dedup_list(_ops.via_of(m for m in s.split() if m != merge_id) for s in hit)
+        for kept, rows in ((back, out.carried), (rest, out.stated)):
+            if kept:
+                rows.append({**row, "via": None if kept == [_ops.DIRECT] else kept})
+    held = {int(str(v["revision"])) for v in rw.carried}
+    stamps = {row.get("created_at") for row in out.stated}
+    cut = None
+    for i, e in enumerate(group):
+        if i and _ops._revision(e) not in held:
+            stated = e["props"]["created_at"] in stamps
+            if stated or not await _brought_back(runner, ns, rw, group[i - 1], e):
+                cut = i
+                break
+    if cut is None and not out.stated:
+        return out
+    out.back, out.stay = (group, group[-1:]) if cut is None else (group[:cut], group[cut:])
+    last, newest = out.back[-1], out.stay[-1]
+    props = dict(last["props"])
+    if _ops._revision(last) not in held and not props.get("invalidated_at"):
+        props["is_current"] = True
+    if "source_count" in props:
+        props["source_count"] = min(props["source_count"], len({row["source_id"] for row in out.carried}))
+        live = await _ops._live_sources(runner, ns, out.stated)
+        count = len(live.get(rw.id, ()))
+        out.stay = [*out.stay[:-1], {**newest, "props": {**newest["props"], "source_count": count}}]
+    out.back = [*out.back[:-1], {**last, "props": props}]
+    if rw.id == rw.original["id"]:
+        if rw.kind == "relation":
+            out.stay_id = _ids.relation_id(newest["from_id"], newest["type"], newest["to_id"])
+        else:
+            p = _ops._preference_of(newest)
+            out.stay_id = _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity)
+        out.taken = bool(await _stored_versions(runner, ns, rw.kind, out.stay_id))
+    return out
+
+
+async def _planned(runner: Any, ns: str, node: dict[str, Any], parts: list[_Parted], at: datetime) -> list[_Parted]:
+    """Save how an unmerge parts its retired relations before it changes any, or read what a cut-off one saved.
+
+    Moving the rows back rewrites what the plan was worked out from, so a retry follows the saved plan instead of
+    working it out again. What was stated since the plan was saved joins what stays.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param node (dict[str, Any]): the merge record node, which holds the plan until the merge is reverted.
+    @param parts (list[_Parted]): the moves as parted from the rows stored now.
+    @param at (datetime): when the plan is saved.
+    @return (list[_Parted]): the parted moves to carry out.
+    """
+    saved = _loads(node.get("undo_json"), None)
+    if saved is None:
+        plan = {
+            str(part.rw.original["id"]): {
+                "back": part.back,
+                "stay": part.stay,
+                "carried": part.carried,
+                "stated": part.stated,
+                "stay_id": part.stay_id,
+                "taken": part.taken,
+            }
+            for part in parts
+            if part.stay or part.carried
+        }
+        if plan:
+            undo = _dumps({"at": to_iso(at), "parts": plan})
+            await runner.upsert_nodes(ns, L_MERGE, [(node["id"], {**node, "undo_json": undo})])
+        return parts
+    since, out = from_iso(saved["at"]), []
+    for part in parts:
+        held = saved["parts"].get(str(part.rw.original["id"]))
+        if held is not None:
+            rows = [*part.back, *part.stay]
+            later = [e for e in rows if from_iso(e["props"]["created_at"]) > since]
+            stated = [row for row in part.stated if from_iso(row["created_at"]) > since]
+            part = _Parted(
+                rw=part.rw, **{**held, "stay": [*held["stay"], *later], "stated": [*held["stated"], *stated]}
+            )
+        out.append(part)
+    return out
+
+
+async def _part_evidence(runner: Any, ns: str, parts: Sequence[_Parted]) -> None:
+    """Put the evidence of some parted moves, all of it moved back, on the original id, the id that stays, or both.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param parts (Sequence[_Parted]): the parted moves.
+    @return (None): nothing.
+    """
+    fresh = [
+        evidence_at(row, target)
+        for part in parts
+        for target, rows in ((str(part.rw.original["id"]), part.carried), (part.stay_id, part.stated))
+        for row in rows
+    ]
+    written = {evid for evid, _ in fresh}
+    old = [evidence_at(row, str(part.rw.original["id"]))[0] for part in parts for row in part.stated]
+    if fresh:
+        await runner.upsert_nodes(ns, L_EVIDENCE, fresh)
+        await runner.delete_nodes(ns, L_EVIDENCE, [evid for evid in old if evid not in written])
+
+
+async def _keep_stated(runner: Any, ns: str, parts: Sequence[_Parted], since: datetime) -> None:
+    """Write the versions that stay on the survivor as a history of their own, numbered from 1.
+
+    Where the survivor already has the relation under the id it would take, only the evidence joins it. What they
+    retired since the merge points at the id they stay at.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param parts (Sequence[_Parted]): the parted moves, already moved back.
+    @param since (datetime): when the merge was made.
+    @return (None): nothing.
+    """
+    parts = [part for part in parts if part.stay]
+    for label, kind in ((L_ENTITY, "relation"), (L_PROFILE, "preference")):
+        rows = [
+            (e["type"], e["from_id"], e["to_id"], {**e["props"], "id": part.stay_id, "revision": n})
+            for part in parts
+            if part.rw.kind == kind and not part.taken
+            for n, e in enumerate(part.stay, 1)
+        ]
+        await _ops._precheck_edges(runner, ns, label, L_ENTITY, rows)
+        if rows:
+            await _ops.schedule(runner, ns, [props for *_, props in rows])
+            await runner.create_edges(ns, label, L_ENTITY, rows)
+    for part in parts:
+        relation, original = part.rw.kind == "relation", str(part.rw.original["id"])
+        if part.taken and (edge := await runner.get_current_edge(ns, part.stay_id)) is not None:
+            stated = await _evidence_rows(runner, ns, part.stay_id)
+            count = len((await _ops._live_sources(runner, ns, stated)).get(part.stay_id, ()))
+            if relation and edge["props"].get("source_count") != count:
+                await runner.update_current_edge(ns, part.stay_id, {"source_count": count})
+        retired = [
+            (e["type"], e["from_id"], e["to_id"], {**e["props"], "invalidated_by": part.stay_id})
+            for e in (
+                await _ops.retired_by(runner, ns, part.stay, {original})
+                if relation
+                else await _ops._stale_stances(
+                    runner, ns, [{**s, "props": {**s["props"], "id": original}} for s in part.stay]
+                )
+            )
+            if (known := from_iso(e["props"].get("invalidated_known_at"))) is not None and known > since
+        ]
+        if retired:
+            await runner.create_edges(ns, L_ENTITY if relation else L_PROFILE, L_ENTITY, retired)
+
+
+async def _tag_evidence(runner: Any, ns: str, moves: Sequence[tuple[MergeRewrite, list[dict]]], merge_id: str) -> None:
+    """Mark the evidence of some retired moves as carried by the merge, so unmerge tells it from what comes later.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param moves (Sequence[tuple[MergeRewrite, list[dict]]]): the moves, before they are written.
+    @param merge_id (str): the merge.
+    @return (None): nothing.
+    """
+    targets = [str(rw.original["id"]) for rw, _ in moves]
+    rows = await _ops._nodes_where(runner, ns, L_EVIDENCE, "target_id", targets)
+    if rows:
+        tagged = [(row["id"], {**row, "via": _ops.moved_via(row, [merge_id])}) for row in rows]
+        await runner.upsert_nodes(ns, L_EVIDENCE, tagged)
 
 
 async def merge_bridges(
@@ -3144,11 +3382,12 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
     it as existing. A restored relation that keeps the explicit id of the redirected one takes all of its evidence,
     and the redirected edge is deleted before the id is written again. Each restored relation is returned once, as
     stored after the last write. A merge whose moved relation is certified is refused until it is uncertified, since
-    the mark verified other endpoints. A decision step on a moved retired relation follows it back. An endpoint whose
-    own merge is still live keeps pointing at that merge's survivor, and that merge is updated to undo from the new
-    location, so unmerging every merge of an insert, in any order, restores the relations it would have written without
-    them. Restored relations are written with contradiction checks off, so an unmerge never supersedes or warns about
-    another relation.
+    the mark verified other endpoints. A retired relation the merge moved goes back with the versions and evidence the
+    merge carried, and what was stated on the survivor since stays there as a history of its own. A decision step on a
+    moved retired relation follows it back. An endpoint whose own merge is still live keeps pointing at that merge's
+    survivor, and that merge is updated to undo from the new location, so unmerging every merge of an insert, in any
+    order, restores the relations it would have written without them. Restored relations are written with contradiction
+    checks off, so an unmerge never supersedes or warns about another relation.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -3208,6 +3447,11 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         if await _restore_taken(runner, ns, rw, absorbed_id, rec.created_at):
             raise ConflictError(rw.kind.capitalize(), str(rw.original["id"]))
     at = now()
+    for rw in (rw for rw in moved_back if rw.kind == "preference"):
+        found[rw.id] = await _stored_versions(runner, ns, rw.kind, rw.id)
+    planned = [await _part_retired(runner, ns, rw, found.get(rw.id, []), rec.id) for rw in moved_back]
+    planned = await _planned(runner, ns, props, planned, at)
+    parts = [part for part in planned if part.rw.kind == "relation"]
     owned = _split_evidence(await _evidence_rows(runner, ns, rec.survivor_id), rec.id, rec.id, earlier)
     exists = partial(runner.node_exists, ns, L_ENTITY)
 
@@ -3236,15 +3480,17 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         if rw.kind == "relation" and not (rw.existed or rw.dropped)
     }
     returned = {rw.id: str(rw.original["id"]) for rw in back}
+    staying = {part.rw.id: part.stay_id for part in parts if part.stay}
+    steps_to = {rid: staying.get(rid, original) for rid, original in returned.items()}
     stepping = await _ops._traces_touching_relations(runner, ns, list(returned))
-    moves = [(rw, found.get(rw.id, [])) for rw in back]
+    traced = {rw.id for rw in rec.rewrites if rw.kind == "decision" and not rw.existed}
+    moves = [(part.rw, part.back) for part in parts]
     await _move_retired(runner, ns, moves, {rec.survivor_id: absorbed_id}, True, refs)
-    await _ops._repoint_steps(runner, ns, stepping, returned)
-    stances = [
-        (rw, await _ops._typed_edge_versions(runner, ns, rw.id, lambda t: t in PREFERENCE_EDGE_TYPES))
-        for rw in moved_back
-        if rw.kind == "preference"
-    ]
+    await _part_evidence(runner, ns, parts)
+    await _keep_stated(runner, ns, parts, rec.created_at)
+    await _ops._repoint_steps(runner, ns, stepping.keys() & traced, returned)
+    await _ops._repoint_steps(runner, ns, stepping.keys() - traced, steps_to)
+    stances = [part for part in planned if part.rw.kind == "preference"]
     originals = {
         rw.id: PreferenceInput.model_validate(rw.original)
         for rw in rec.rewrites
@@ -3254,7 +3500,10 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         pid: p.id or _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity)
         for pid, p in originals.items()
     }
-    await _move_retired_preferences(runner, ns, stances, rec.survivor_id, absorbed_id, rec.created_at, True, prefs)
+    stances_back = [(part.rw, part.back) for part in stances]
+    await _move_retired_preferences(runner, ns, stances_back, rec.survivor_id, absorbed_id, rec.created_at, True, prefs)
+    await _part_evidence(runner, ns, stances)
+    await _keep_stated(runner, ns, stances, rec.created_at)
 
     async def end(original: str | None, rewritten: str | None) -> str | None:
         """The reference a restored object takes: the absorbed id where the original named it, else the rewritten one.
@@ -3270,7 +3519,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         return original if await exists(original) else rewritten
 
     restored: dict[str, str] = {}
-    deleted = dict(returned)
+    deleted = {rid: new for rid, new in returned.items() if rid not in staying}
     orig_restored: dict[str, str] = {}
     moved: list[tuple[MergeRewrite, MergeRewrite]] = []
     handed: set[tuple[str, str]] = set()
@@ -3549,6 +3798,8 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         )
     reverted = rec.model_copy(update={"reverted_at": at})
     await _write_merges(runner, ns, [reverted], {rec.id: entries})
+    if any(part.stay or part.carried for part in planned):
+        await runner.upsert_nodes(ns, L_MERGE, [(rec.id, {**_encode_merge(ns, reverted), "undo_json": None})])
     if held is None:
         entity.outcome = "created"
     _ops.stamp_outcomes([entity, survivor, *relations, *preferences, *decisions], at)

@@ -743,7 +743,11 @@ async function evidenceVersions(runner: Runner, ns: string, rows: readonly Props
  * @param rows (readonly Props[]): evidence records.
  * @return (Promise<Map<string, Set<string>>>): each target's sources.
  */
-async function liveSources(runner: Runner, ns: string, rows: readonly Props[]): Promise<Map<string, Set<string>>> {
+export async function liveSources(
+  runner: Runner,
+  ns: string,
+  rows: readonly Props[],
+): Promise<Map<string, Set<string>>> {
   const versions = await evidenceVersions(runner, ns, rows);
   const out = new Map<string, Set<string>>();
   for (const row of rows) {
@@ -6568,7 +6572,7 @@ async function writtenByHand(
  * @param retired (readonly EdgeRow[]): the edge rows of the retiring preferences.
  * @return (Promise<EdgeRow[]>): the newest edge row of each preference one of them retired.
  */
-async function staleStances(runner: Runner, ns: string, retired: readonly EdgeRow[]): Promise<EdgeRow[]> {
+export async function staleStances(runner: Runner, ns: string, retired: readonly EdgeRow[]): Promise<EdgeRow[]> {
   const gone = new Set(retired.map((edge) => idOf(edge.props)));
   const found = new Map<string, EdgeRow>();
   const keys = dedupList(retired.map((e) => JSON.stringify([e.props.subject_entity, e.props.key])));

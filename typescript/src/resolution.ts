@@ -21,7 +21,7 @@ import {
   R_CONSIDERED,
 } from "./labels.js";
 import { type LLMArg, resolveLlm } from "./llm/index.js";
-import { moveEvidence, moveRelations, relationIds, scanLiveMerges } from "./maintenance.js";
+import { evidenceAt, moveEvidence, moveRelations, relationIds, scanLiveMerges } from "./maintenance.js";
 import {
   DEFAULT_STATUS,
   type DecisionTrace,
@@ -2410,7 +2410,7 @@ async function retiredMoves(
         evidence: [],
         evidence_via: [],
         retired: true,
-        carried: [],
+        carried: group.map((e) => ({ revision: ops.revisionOf(e) })),
       },
       group,
     ]);
@@ -2824,6 +2824,7 @@ export async function mergeEntities(
   const merges = await saveMerges(runner, ns, resolution, sourceId, null, [], at);
   const liveIds = new Map([...evidence.keys()].map((rid, i) => [rid, ridOf(rewritten.relations[i]!)] as const));
   const livePids = new Map([...prefs.keys()].sort(comparePy).map((pid, i) => [pid, pidOf(rewritten.preferences[i]!)]));
+  await tagEvidence(runner, ns, [...retired, ...stancesRetired], merges[0]!.id);
   await moveRetired(runner, ns, retired, new Map([[absorbedId, survivorId]]), false, liveIds);
   await moveRetiredPreferences(runner, ns, stancesRetired, absorbedId, survivorId, at, false, livePids);
   const [entity] = await ops.upsertEntities(
@@ -2983,6 +2984,282 @@ async function restoreTaken(
   if (original === rw.id) versions = versions.filter((e) => ends.includes(e.from_id) || ends.includes(e.to_id));
   const decode = relation ? ops.relationOf : ops.preferenceOf;
   return versions.length > 0 && versions.every((e) => decode(e).created_at > mergedAt);
+}
+
+interface Parted {
+  rw: MergeRewrite;
+  back: EdgeRow[];
+  stay: EdgeRow[];
+  carried: Props[];
+  stated: Props[];
+  stayId: string;
+  taken: boolean;
+}
+
+/**
+ * Every stored version of one relation or preference.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param kind (string): "relation" or "preference".
+ * @param rid (string): its id.
+ * @return (Promise<EdgeRow[]>): the edge rows.
+ */
+async function storedVersions(runner: Runner, ns: string, kind: string, rid: string): Promise<EdgeRow[]> {
+  const keep = (type: string) =>
+    kind === "relation" ? ops.isRelationType(type) : PREFERENCE_EDGE_TYPES.includes(type);
+  return (await runner.listEdgeVersions(ns, rid)).filter((e) => keep(e.type));
+}
+
+/**
+ * Whether a version written after a merge only continues the one before it, instead of stating the fact again.
+ *
+ * It does when the version before was not retired, or when what retired that one was deleted, or was itself retired in the same write by something else, which brings the fact back.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rw (MergeRewrite): the retired move.
+ * @param before (EdgeRow): the version before it.
+ * @param version (EdgeRow): the version, which no new evidence came with.
+ * @return (Promise<boolean>): true when the version belongs with the history the merge carried.
+ */
+async function broughtBack(
+  runner: Runner,
+  ns: string,
+  rw: MergeRewrite,
+  before: EdgeRow,
+  version: EdgeRow,
+): Promise<boolean> {
+  if (!before.props.invalidated_at) return true;
+  const by = before.props.invalidated_by as string | null | undefined;
+  if (!by || (await runner.nodeExists(ns, L_SOURCE_VERSION, by))) return false;
+  const retirers = await storedVersions(runner, ns, rw.kind, by);
+  return (
+    retirers.length === 0 ||
+    retirers.some((e) => e.props.invalidated_known_at === version.props.created_at && e.props.invalidated_by !== rw.id)
+  );
+}
+
+/**
+ * Split a moved retired relation between what the merge carried and what was stated since.
+ *
+ * The evidence rows the merge tagged go back, and every other one stays. The versions the merge recorded go back with any later ones that only continue them, and the survivor keeps the versions from the first later statement on, or a copy of the newest one when the later evidence wrote no version.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rw (MergeRewrite): the retired move.
+ * @param versions (readonly EdgeRow[]): every stored version under the moved id.
+ * @param mergeId (string): the merge being reverted.
+ * @return (Promise<Parted>): what moves back and what stays, under the id it stays at.
+ */
+async function partRetired(
+  runner: Runner,
+  ns: string,
+  rw: MergeRewrite,
+  versions: readonly EdgeRow[],
+  mergeId: string,
+): Promise<Parted> {
+  const group = [...new Map(versions.map((e) => [ops.revisionOf(e), e])).values()].sort(
+    (a, b) => ops.revisionOf(a) - ops.revisionOf(b),
+  );
+  const out: Parted = { rw, back: group, stay: [], carried: [], stated: [], stayId: rw.id, taken: false };
+  if (!rw.carried.length || !group.length) return out;
+  for (const row of await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [rw.id])) {
+    const statements = ops.evidenceVia(row);
+    const hit = statements.filter((held) => held.split(" ").includes(mergeId));
+    const rest = statements.filter((held) => !hit.includes(held));
+    const back = ops.dedupList(hit.map((held) => ops.viaOf(held.split(" ").filter((m) => m !== mergeId))));
+    for (const [kept, rows] of [
+      [back, out.carried],
+      [rest, out.stated],
+    ] as const) {
+      if (kept.length) rows.push({ ...row, via: deepEqual(kept, [ops.DIRECT]) ? null : kept });
+    }
+  }
+  const held = new Set(rw.carried.map((v) => Number(v.revision)));
+  const stamps = new Set(out.stated.map((row) => row.created_at));
+  let cut = -1;
+  for (const [i, e] of group.entries()) {
+    if (i === 0 || held.has(ops.revisionOf(e))) continue;
+    if (stamps.has(e.props.created_at) || !(await broughtBack(runner, ns, rw, group[i - 1]!, e))) {
+      cut = i;
+      break;
+    }
+  }
+  if (cut === -1 && !out.stated.length) return out;
+  out.back = cut === -1 ? group : group.slice(0, cut);
+  out.stay = cut === -1 ? group.slice(-1) : group.slice(cut);
+  const last = out.back[out.back.length - 1]!;
+  const newest = out.stay[out.stay.length - 1]!;
+  const props: Props = { ...last.props };
+  if (!held.has(ops.revisionOf(last)) && !props.invalidated_at) props.is_current = true;
+  if ("source_count" in props) {
+    const carried = new Set(out.carried.map((row) => row.source_id)).size;
+    props.source_count = Math.min(Number(props.source_count), carried);
+    const count = (await ops.liveSources(runner, ns, out.stated)).get(rw.id)?.size ?? 0;
+    out.stay = [...out.stay.slice(0, -1), { ...newest, props: { ...newest.props, source_count: count } }];
+  }
+  out.back = [...out.back.slice(0, -1), { ...last, props }];
+  if (rw.id === rw.original.id) {
+    if (rw.kind === "relation") out.stayId = ids.relationId(newest.from_id, newest.type, newest.to_id);
+    else {
+      const p = ops.preferenceOf(newest);
+      out.stayId = ids.preferenceId(p.subject_entity, p.stance, p.key, p.value_entity);
+    }
+    out.taken = (await storedVersions(runner, ns, rw.kind, out.stayId)).length > 0;
+  }
+  return out;
+}
+
+/**
+ * Save how an unmerge parts its retired relations before it changes any, or read what a cut-off one saved.
+ *
+ * Moving the rows back rewrites what the plan was worked out from, so a retry follows the saved plan instead of working it out again. What was stated since the plan was saved joins what stays.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param node (Props): the merge record node, which holds the plan until the merge is reverted.
+ * @param parts (readonly Parted[]): the moves as parted from the rows stored now.
+ * @param at (Date): when the plan is saved.
+ * @return (Promise<Parted[]>): the parted moves to carry out.
+ */
+async function planned(runner: Runner, ns: string, node: Props, parts: readonly Parted[], at: Date): Promise<Parted[]> {
+  if (!node.undo_json) {
+    const plan = parts
+      .filter((part) => part.stay.length || part.carried.length)
+      .map(({ rw, back, stay, carried, stated, stayId, taken }) => [
+        rw.original.id,
+        { back, stay, carried, stated, stay_id: stayId, taken },
+      ]);
+    if (plan.length) {
+      const undo = JSON.stringify({ at: toIso(at), parts: Object.fromEntries(plan) });
+      await runner.upsertNodes(ns, L_MERGE, [[node.id as string, { ...node, undo_json: undo }]]);
+    }
+    return [...parts];
+  }
+  type Held = Omit<Parted, "rw" | "stayId"> & { stay_id: string };
+  const saved = JSON.parse(node.undo_json as string) as { at: string; parts: Record<string, Held> };
+  const since = epochMicros(fromIso(saved.at)!);
+  const later = (row: Props): boolean => epochMicros(fromIso(row.created_at)!) > since;
+  return parts.map((part) => {
+    const held = saved.parts[part.rw.original.id as string];
+    if (held === undefined) return part;
+    const { stay_id: stayId, ...rest } = held;
+    return {
+      rw: part.rw,
+      ...rest,
+      stayId,
+      stay: [...held.stay, ...[...part.back, ...part.stay].filter((e) => later(e.props))],
+      stated: [...held.stated, ...part.stated.filter(later)],
+    };
+  });
+}
+
+/**
+ * Put the evidence of some parted moves, all of it moved back, on the original id, the id that stays, or both.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param parts (readonly Parted[]): the parted moves.
+ * @return (Promise<void>): nothing.
+ */
+async function partEvidence(runner: Runner, ns: string, parts: readonly Parted[]): Promise<void> {
+  const fresh = parts.flatMap((part) => [
+    ...part.carried.map((row) => evidenceAt(row, part.rw.original.id as string)),
+    ...part.stated.map((row) => evidenceAt(row, part.stayId)),
+  ]);
+  if (!fresh.length) return;
+  const written = new Set(fresh.map(([evid]) => evid));
+  const old = parts.flatMap((part) => part.stated.map((row) => evidenceAt(row, part.rw.original.id as string)[0]));
+  await runner.upsertNodes(ns, L_EVIDENCE, fresh);
+  await runner.deleteNodes(
+    ns,
+    L_EVIDENCE,
+    old.filter((evid) => !written.has(evid)),
+  );
+}
+
+/**
+ * Write the versions that stay on the survivor as a history of their own, numbered from 1.
+ *
+ * Where the survivor already has the relation under the id it would take, only the evidence joins it. What they retired since the merge points at the id they stay at.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param parted (readonly Parted[]): the parted moves, already moved back.
+ * @param since (Date): when the merge was made.
+ * @return (Promise<void>): nothing.
+ */
+async function keepStated(runner: Runner, ns: string, parted: readonly Parted[], since: Date): Promise<void> {
+  const parts = parted.filter((part) => part.stay.length);
+  for (const [label, kind] of [
+    [L_ENTITY, "relation"],
+    [L_PROFILE, "preference"],
+  ] as const) {
+    const rows = parts
+      .filter((part) => part.rw.kind === kind && !part.taken)
+      .flatMap((part) =>
+        part.stay.map(
+          (e, i): EdgeWrite => [e.type, e.from_id, e.to_id, { ...e.props, id: part.stayId, revision: i + 1 }],
+        ),
+      );
+    ops.precheckEdges(runner, ns, label, L_ENTITY, rows);
+    if (!rows.length) continue;
+    await ops.schedule(
+      runner,
+      ns,
+      rows.map(([, , , props]) => props),
+    );
+    await runner.createEdges(ns, label, L_ENTITY, rows);
+  }
+  for (const part of parts) {
+    const relation = part.rw.kind === "relation";
+    const original = part.rw.original.id as string;
+    const edge = relation && part.taken ? await runner.getCurrentEdge(ns, part.stayId) : null;
+    if (edge !== null) {
+      const stated = await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [part.stayId]);
+      const count = (await ops.liveSources(runner, ns, stated)).get(part.stayId)?.size ?? 0;
+      if (edge.props.source_count !== count) {
+        await runner.updateCurrentEdge(ns, part.stayId, { source_count: count });
+      }
+    }
+    const gone = part.stay.map((s) => ({ ...s, props: { ...s.props, id: original } }));
+    const ended = relation
+      ? await ops.retiredBy(runner, ns, part.stay, new Set([original]))
+      : await ops.staleStances(runner, ns, gone);
+    const retired = ended
+      .filter((e) => {
+        const known = fromIso(e.props.invalidated_known_at);
+        return known !== null && epochMicros(known) > epochMicros(since);
+      })
+      .map((e): EdgeWrite => [e.type, e.from_id, e.to_id, { ...e.props, invalidated_by: part.stayId }]);
+    if (retired.length) await runner.createEdges(ns, relation ? L_ENTITY : L_PROFILE, L_ENTITY, retired);
+  }
+}
+
+/**
+ * Mark the evidence of some retired moves as carried by the merge, so unmerge tells it from what comes later.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param moves (ReadonlyArray<readonly [MergeRewrite, readonly EdgeRow[]]>): the moves, before they are written.
+ * @param mergeId (string): the merge.
+ * @return (Promise<void>): nothing.
+ */
+async function tagEvidence(
+  runner: Runner,
+  ns: string,
+  moves: ReadonlyArray<readonly [MergeRewrite, readonly EdgeRow[]]>,
+  mergeId: string,
+): Promise<void> {
+  const targets = moves.map(([rw]) => rw.original.id as string);
+  const rows = await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets);
+  if (!rows.length) return;
+  await runner.upsertNodes(
+    ns,
+    L_EVIDENCE,
+    rows.map((row) => [row.id as string, { ...row, via: ops.movedVia(row, [mergeId]) }] as const),
+  );
 }
 
 /**
@@ -3453,7 +3730,7 @@ function laterMerges(rec: MergeRecord, live: Props[], entries: Map<string, Props
  * its decision steps. A relation that existed before the merge goes back to the revision it had when only the merge wrote after it, and a survivor relation or preference a removed one retired is current again. An object an earlier rewrite of this merge created is this merge's to undo even where a repeat
  * of the merge recorded it as existing. A restored relation that keeps the explicit id of the redirected one takes all
  * of its evidence, and the redirected edge is deleted before the id is written again. Each restored relation is
- * returned once, as stored after the last write. A merge whose moved relation is certified is refused until it is uncertified, since the mark verified other endpoints. A decision step on a moved retired relation follows it back.
+ * returned once, as stored after the last write. A merge whose moved relation is certified is refused until it is uncertified, since the mark verified other endpoints. A retired relation the merge moved goes back with the versions and evidence the merge carried, and what was stated on the survivor since stays there as a history of its own. A decision step on a moved retired relation follows it back.
  * An endpoint whose own merge is still live keeps pointing at that
  * merge's survivor, and that merge is updated to undo from the new location, so unmerging every merge of an
  * insert, in any order, restores the relations it would have written without them. Restored relations are
@@ -3540,6 +3817,13 @@ export async function unmerge(
     }
   }
   const at = now();
+  const parted: Parted[] = [];
+  for (const rw of movedBack) {
+    const versions = rw.kind === "relation" ? found.get(rw.id) : await storedVersions(runner, ns, rw.kind, rw.id);
+    parted.push(await partRetired(runner, ns, rw, versions ?? [], rec.id));
+  }
+  const plan = await planned(runner, ns, props, parted, at);
+  const parts = plan.filter((part) => part.rw.kind === "relation");
   const owned = splitEvidence(
     await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [rec.survivor_id]),
     rec.id,
@@ -3573,27 +3857,42 @@ export async function unmerge(
       .map((rw) => [rw.id, ridOf(parseOrThrow(RelationInput, rw.original, "relation"))] as const),
   );
   const returned = new Map(relationsBack.map((rw) => [rw.id, rw.original.id as string] as const));
-  const stepping = await ops.tracesTouchingRelations(runner, ns, [...returned.keys()]);
+  const staying = new Map(parts.filter((part) => part.stay.length).map((part) => [part.rw.id, part.stayId] as const));
+  const stepsTo = new Map([...returned].map(([rid, original]) => [rid, staying.get(rid) ?? original] as const));
+  const stepping = [...(await ops.tracesTouchingRelations(runner, ns, [...returned.keys()])).keys()];
+  const traced = new Set(rec.rewrites.filter((rw) => rw.kind === "decision" && !rw.existed).map((rw) => rw.id));
   await moveRetired(
     runner,
     ns,
-    relationsBack.map((rw) => [rw, found.get(rw.id) ?? []] as const),
+    parts.map((part) => [part.rw, part.back] as const),
     new Map([[rec.survivor_id, absorbedId]]),
     true,
     refs,
   );
-  await ops.repointSteps(runner, ns, stepping.keys(), returned);
-  const stancesBack: Array<[MergeRewrite, EdgeRow[]]> = [];
-  for (const rw of movedBack.filter((r) => r.kind === "preference")) {
-    const versions = (await runner.listEdgeVersions(ns, rw.id)).filter((e) => PREFERENCE_EDGE_TYPES.includes(e.type));
-    stancesBack.push([rw, versions]);
-  }
+  await partEvidence(runner, ns, parts);
+  await keepStated(runner, ns, parts, rec.created_at);
+  await ops.repointSteps(
+    runner,
+    ns,
+    stepping.filter((tid) => traced.has(tid)),
+    returned,
+  );
+  await ops.repointSteps(
+    runner,
+    ns,
+    stepping.filter((tid) => !traced.has(tid)),
+    stepsTo,
+  );
+  const stances = plan.filter((part) => part.rw.kind === "preference");
+  const stancesBack = stances.map((part) => [part.rw, part.back] as const);
   const prefIds = new Map(
     rec.rewrites
       .filter((rw) => rw.kind === "preference" && !(rw.existed || rw.dropped))
       .map((rw) => [rw.id, pidOf(parseOrThrow(PreferenceInput, rw.original, "preference"))] as const),
   );
   await moveRetiredPreferences(runner, ns, stancesBack, rec.survivor_id, absorbedId, rec.created_at, true, prefIds);
+  await partEvidence(runner, ns, stances);
+  await keepStated(runner, ns, stances, rec.created_at);
 
   const end = async <T extends string | null>(original: T, rewritten: T): Promise<T> => {
     if (original === null || original === absorbedId || original === rewritten) return original;
@@ -3601,7 +3900,7 @@ export async function unmerge(
   };
 
   const restored = new Map<string, string>();
-  const deleted = new Map<string, string>(returned);
+  const deleted = new Map<string, string>([...returned].filter(([rid]) => !staying.has(rid)));
   const origRestored = new Map<string, string>();
   const moved: Moved = [];
   const handed = new Set<string>();
@@ -3855,6 +4154,9 @@ export async function unmerge(
     : null;
   const reverted: MergeRecord = { ...rec, reverted_at: at };
   await writeMerges(runner, ns, [reverted], new Map([[rec.id, entries]]));
+  if (plan.some((part) => part.stay.length || part.carried.length)) {
+    await runner.upsertNodes(ns, L_MERGE, [[rec.id, { ...encodeMerge(ns, reverted), undo_json: null }]]);
+  }
   const restoredRelations: Relation[] = [];
   for (const rid of new Set(relations.map((rel) => rel.id))) {
     const [latest] = await ops.listRelationVersions(runner, ns, rid, true);
