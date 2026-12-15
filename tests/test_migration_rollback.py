@@ -27,7 +27,10 @@ def test_migration_preserves_concurrent_writes(tmp_path, names):
             if ns == "b":
                 reader.match_nodes = original
                 for name in names:
-                    await create(target, name, "Independent")
+                    async with SelfGraph(SQLiteStore(target), namespace=name) as other:
+                        before = [entity.name for entity in (await other.entities.list()).items]
+                        assert before == (["Imported"] if name == "a" else [])
+                        await other.entities.create("Independent", "Person")
             return await original(ns, *args, **kwargs)
 
         reader.match_nodes = during_export

@@ -6,7 +6,7 @@ import { tempDir } from "./helpers.js";
 
 const sqlite = process.getBuiltinModule?.("node:sqlite");
 
-/** Commit an independent write through a separate connection. */
+/** Seed one namespace in the migration source. */
 async function create(path: string, namespace: string, name: string): Promise<void> {
   const graph = new SelfGraph(new SQLiteStore(path), { namespace });
   try {
@@ -28,7 +28,16 @@ describe.skipIf(!sqlite)("migration rollback", () => {
       reader.matchNodes = async (ns, label, options) => {
         if (ns === "b") {
           reader.matchNodes = original;
-          for (const name of names) await create(target, name, "Independent");
+          for (const namespace of names) {
+            const other = new SelfGraph(new SQLiteStore(target), { namespace });
+            try {
+              const before = (await other.entities.list()).items.map((entity) => entity.name);
+              expect(before).toEqual(namespace === "a" ? ["Imported"] : []);
+              await other.entities.create("Independent", "Person");
+            } finally {
+              await other.close();
+            }
+          }
         }
         return original(ns, label, options);
       };
