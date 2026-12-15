@@ -217,6 +217,27 @@ const same = (alias: string, key: string, param: string): string =>
   `NOT ${alias}.\`${requireIdentifier(key)}\` <> $${param}`;
 
 /**
+ * Pick the edge column an unanchored match seeds its source vertices on.
+ *
+ * @param fromLabel (string): the source node label.
+ * @param type (string | null | undefined): the requested edge type.
+ * @param equals (Props | null | undefined): the equality filters.
+ * @return ([string, unknown] | undefined): the column and value to seek, preferring a scalar equals entry, then the
+ *   edge type, then a non-Entity source label; undefined falls back to a namespace scan.
+ */
+const edgeSeek = (
+  fromLabel: string,
+  type: string | null | undefined,
+  equals: Props | null | undefined,
+): [string, unknown] | undefined => {
+  for (const [key, value] of sortedEntries(equals)) {
+    if (key !== "ns" && ["string", "number", "boolean"].includes(typeof value)) return [key, value];
+  }
+  if (type != null) return ["etype", type];
+  if (fromLabel !== "Entity") return ["fl", fromLabel];
+  return undefined;
+};
+/**
  * The distinct values of a property list, in order.
  *
  * @param values (Iterable<unknown>): the values to deduplicate.
@@ -1672,9 +1693,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       params.id_gt = id_gt;
     }
     if (!fromAnchored && !toAnchored) {
-      const seek = sortedEntries(equals).find(
-        ([key, value]) => key !== "ns" && ["string", "number", "boolean"].includes(typeof value),
-      );
+      const seek = edgeSeek(from_label, type, equals);
       if (seek) {
         const [key, value] = seek;
         const seeds = await this._run(

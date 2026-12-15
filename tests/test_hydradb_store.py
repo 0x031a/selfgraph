@@ -5,7 +5,7 @@ from contextlib import suppress
 import pytest
 from helpers import ANN_ACME_GLOBEX, HYDRADB, WORKS_AT_SPEC, fresh_graph, make_store, run, unique_ns, works_at
 
-from selfgraph import SelfGraph, StoreError, TransientError
+from selfgraph import SelfGraph, StoreError, TransientError, _serde
 from selfgraph.stores.hydradb import _sk
 
 pytestmark = pytest.mark.skipif(not HYDRADB, reason="the write queue is HydraDB's")
@@ -623,6 +623,99 @@ def test_create_edges_scopes_unset_probe_and_handles_over_1024_relations():
     ]
     assert rev1_removes == [1]
     assert rev1_time is None
+
+
+def test_unanchored_match_edges_seeks_etype_and_label_against_hydradb():
+    store, ns = make_store(), unique_ns("edge_seek")
+
+    async def go():
+        await store.initialize()
+        queries = []
+        real = store._exec
+
+        async def spy(query, params=None):
+            queries.append(query)
+            return await real(query, params)
+
+        try:
+            stamp = _serde.now()
+            for eid in ("x:a", "x:b", "x:c"):
+                await store.upsert_node(
+                    ns,
+                    "Entity",
+                    eid,
+                    _serde.encode_entity_props(
+                        ns=ns,
+                        id=eid,
+                        type="Entity",
+                        name=eid,
+                        aliases=[],
+                        external_ids={},
+                        properties={},
+                        source_count=1,
+                        created_at=stamp,
+                        updated_at=stamp,
+                    ),
+                )
+            await store.upsert_node(ns, "Profile", "p:1", _props(ns, "p:1"))
+            await store.create_edges(
+                ns,
+                "Entity",
+                "Entity",
+                [
+                    ("RELATED", "x:a", "x:b", {"id": "r:1", "ns": ns, "revision": 1, "is_current": True}),
+                    ("RELATED", "x:b", "x:c", {"id": "r:2", "ns": ns, "revision": 1, "is_current": True}),
+                    ("OWNS", "x:a", "x:c", {"id": "r:3", "ns": ns, "revision": 1, "is_current": True}),
+                ],
+            )
+            await store.create_edge(
+                ns,
+                "PREFERS",
+                "Profile",
+                "p:1",
+                "Entity",
+                "x:a",
+                {"id": "r:4", "ns": ns, "revision": 1, "is_current": True},
+            )
+            store._exec = spy
+            owns = await store.match_edges(ns, from_label="Entity", to_label="Entity", type="OWNS", current_only=True)
+            owns_queries, queries[:] = list(queries), []
+            missing = await store.match_edges(
+                ns, from_label="Entity", to_label="Entity", type="MISSING", current_only=True
+            )
+            missing_queries, queries[:] = list(queries), []
+            pref = await store.match_edges(ns, from_label="Profile", current_only=True)
+            pref_queries, queries[:] = list(queries), []
+            trace = await store.match_edges(ns, from_label="DecisionTrace", current_only=True)
+            trace_queries, queries[:] = list(queries), []
+            all_e = await store.match_edges(ns, from_label="Entity", to_label="Entity", current_only=True)
+            all_queries = list(queries)
+            return (
+                owns,
+                owns_queries,
+                missing,
+                missing_queries,
+                pref,
+                pref_queries,
+                trace,
+                trace_queries,
+                all_e,
+                all_queries,
+            )
+        finally:
+            await store.close()
+
+    owns, owns_queries, missing, missing_queries, pref, pref_queries, trace, trace_queries, all_e, all_queries = run(
+        go()
+    )
+    assert [r["props"]["id"] for r in owns] == ["r:3"]
+    assert any("{`etype`: $seek}" in q for q in owns_queries)
+    assert missing == [] and len(missing_queries) == 1 and "{`etype`: $seek}" in missing_queries[0]
+    assert [r["props"]["id"] for r in pref] == ["r:4"]
+    assert any("{`fl`: $seek}" in q for q in pref_queries)
+    assert trace == [] and len(trace_queries) == 1 and "{`fl`: $seek}" in trace_queries[0]
+    assert sorted(r["props"]["id"] for r in all_e) == ["r:1", "r:2", "r:3"]
+    assert len(all_queries) == 1 and "seek_limit" not in all_queries[0]
 
 
 def test_drop_counts_only_the_requested_namespace_in_one_edge_read(monkeypatch):
