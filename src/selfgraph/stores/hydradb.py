@@ -43,6 +43,7 @@ _MAX_MESSAGE_BYTES = 2 * 1024 * 1024
 _MAX_WRITE_BYTES = _MAX_MESSAGE_BYTES - 64 * 1024
 _WRITE_BATCH = 1000
 _DELETE_BATCH = 1024
+_DROP_LABEL_BATCH = 4
 _TRANSIENT_MARKERS = ("snapshot", "epoch", "transient", "serializ", "conflict", "lock")
 _PROTOCOL_MARKERS = ("protocol version", "unsupported protocol")
 _OTHER_ENGINE_MARKERS = (*_PROTOCOL_MARKERS, "neo.clienterror.database.databasenotfound", "memgraph")
@@ -1069,6 +1070,48 @@ class HydraDBStore(AutoCommitStore):
                 await self._run(_DELETE_BY_ID, {"rows": [{"id": iid} for iid in doomed]})
             if need_drop:
                 await self._drop_keys(label, iids, ns=ns)
+
+    async def delete_namespace_nodes(self, ns: str, labels: tuple[str, ...]) -> dict[str, int]:
+        """Delete namespace nodes and entity keys in bounded batches.
+
+        @param ns (str): namespace to drop.
+        @param labels (tuple[str, ...]): physical labels in deletion order.
+        @return (dict[str, int]): counts attributed to the first matching label.
+        """
+        counts = dict.fromkeys(labels, 0)
+        pending = (*labels, _KEY)
+        full_page = False
+        ids: dict[int, None] = {}
+        while pending:
+            group = pending[:1] if full_page else pending[:_DROP_LABEL_BATCH]
+            query = " UNION ALL ".join(
+                f"MATCH (n:{require_identifier(label)}) WHERE {_same('n', 'ns', 'ns')} "
+                f"RETURN n.id AS iid, '{label}' AS kind LIMIT $limit"
+                for label in group
+            )
+            result = await self._run(query, {"ns": ns, "limit": _DELETE_BATCH})
+            pages: dict[str, list[int]] = {label: [] for label in group}
+            for row in result.rows:
+                if type(row["iid"]) is not int:
+                    raise StoreError(f"Invalid HydraDB node id in namespace {ns!r}")
+                pages[row["kind"]].append(row["iid"])
+            for label, page in pages.items():
+                before = len(ids)
+                ids.update(dict.fromkeys(page))
+                if label != _KEY:
+                    counts[label] += len(ids) - before
+                full_page = len(page) == _DELETE_BATCH
+                if full_page:
+                    break
+                pending = pending[1:]
+            if full_page or len(ids) >= _DELETE_BATCH or not pending:
+                for batch in _batches(list(ids), _DELETE_BATCH):
+                    await self._run(
+                        f"MATCH (n) WHERE n.id IN $ids AND {_same('n', 'ns', 'ns')} DETACH DELETE n",
+                        {"ns": ns, "ids": batch},
+                    )
+                ids.clear()
+        return counts
 
     async def delete_nodes_by(self, ns: str, label: str, *, equals: dict) -> int:
         params: dict[str, Any] = {"ns": ns, "batch": _DELETE_BATCH}
