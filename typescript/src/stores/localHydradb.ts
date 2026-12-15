@@ -10,6 +10,8 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -29,6 +31,8 @@ const NOT_WRITABLE_MARKERS = [
   "no write service available",
   "databaseunavailable",
 ];
+const LOCK_SECONDS = START_SECONDS + 10;
+const NAME_IN_USE = "is already in use";
 const HANDSHAKE = Buffer.from("6060b01700000405000000040000000000000000", "hex");
 const NODE_ENV = {
   CLOUD_PROVIDER: "local",
@@ -127,6 +131,140 @@ function listening(port: number): Promise<boolean> {
 }
 
 /**
+ * The text a start lock holds, or null when it cannot be read.
+ *
+ * @param path (string): the lock file.
+ * @return (string | null): the text, or null when the file is missing or unreadable.
+ */
+function readLock(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Take the lock by linking a fully written file into place, unless another process holds it.
+ *
+ * The text goes to a draft file first, so no process ever reads a lock that is still being written.
+ *
+ * @param path (string): the lock file.
+ * @return (string | null): the text this process wrote, or null when the lock is already held.
+ */
+function claim(path: string): string | null {
+  const mine = JSON.stringify({ pid: process.pid, at: Math.floor(Date.now() / 1000) });
+  const draft = `${path}.${randomBytes(8).toString("hex")}`;
+  writeFileSync(draft, mine, { mode: 0o600, flag: "wx" });
+  try {
+    linkSync(draft, path);
+  } catch (exc) {
+    if ((exc as NodeJS.ErrnoException).code !== "EEXIST") throw exc;
+    return null;
+  } finally {
+    unlinkSync(draft);
+  }
+  return mine;
+}
+
+/**
+ * Whether a lock file's mtime is past the lock age limit.
+ *
+ * @param path (string): the lock file.
+ * @return (boolean): true when the file is older than the limit.
+ */
+function aged(path: string): boolean {
+  try {
+    return Date.now() / 1000 - statSync(path).mtimeMs / 1000 > LOCK_SECONDS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the holder of a start lock is gone: the lock is past its age limit, or on POSIX its pid is dead.
+ *
+ * A lock that cannot be read or parsed is stale only once it is past the age limit, so a lock another
+ * process has yet to finish writing is never taken over.
+ *
+ * @param path (string): the lock file.
+ * @return (boolean): true when the lock may be taken over.
+ */
+function staleLock(path: string): boolean {
+  const text = readLock(path);
+  if (text === null) return false;
+  let at: number;
+  let pid: number;
+  try {
+    const lock = JSON.parse(text) as { at?: unknown; pid?: unknown };
+    at = Number(lock.at);
+    pid = Number(lock.pid);
+  } catch {
+    return aged(path);
+  }
+  if (!Number.isFinite(at) || !Number.isFinite(pid)) return aged(path);
+  if (Date.now() / 1000 - at > LOCK_SECONDS) return true;
+  if (process.platform === "win32") return false;
+  try {
+    process.kill(pid, 0);
+  } catch (exc) {
+    return (exc as NodeJS.ErrnoException).code === "ESRCH";
+  }
+  return false;
+}
+
+/**
+ * Take the project's start lock, taking over a lock whose holder is gone.
+ *
+ * A takeover moves the lock it judged stale aside, checks that the moved file is still the one it
+ * judged, and claims only then; a lock another process replaced in between goes back and stays held.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @return (string | null): the text this process holds, or null while another process holds the lock.
+ */
+function takeLock(folder: string): string | null {
+  const path = join(folder, "node.lock");
+  const mine = claim(path);
+  if (mine !== null) return mine;
+  const judged = readLock(path);
+  if (judged === null || !staleLock(path)) return null;
+  const tomb = `${path}.${randomBytes(8).toString("hex")}.stale`;
+  try {
+    renameSync(path, tomb);
+  } catch {
+    return null;
+  }
+  try {
+    if (readLock(tomb) !== judged) {
+      try {
+        linkSync(tomb, path);
+      } catch {}
+      return null;
+    }
+  } finally {
+    try {
+      unlinkSync(tomb);
+    } catch {}
+  }
+  return claim(path);
+}
+
+/**
+ * Remove the project's start lock while it still holds this process's own text, never throwing.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @param mine (string): the text this process wrote when it took the lock.
+ * @return (void): nothing.
+ */
+function releaseLock(folder: string, mine: string): void {
+  const path = join(folder, "node.lock");
+  if (readLock(path) !== mine) return;
+  try {
+    unlinkSync(path);
+  } catch {}
+}
+
+/**
  * The entries of a directory as paths, none when it cannot be read.
  *
  * @param dir (string): the directory.
@@ -207,11 +345,14 @@ async function launch(folder: string, port: number, log: string): Promise<boolea
       );
       const stderr = Buffer.concat(errors);
       writeSync(out, stderr);
-      if (status !== 0) {
-        const reason = pySplit(stderr.toString("utf8")).join(" ") || `exit status ${status}`;
+      const reason = pySplit(stderr.toString("utf8")).join(" ") || `exit status ${status}`;
+      if (status !== 0 && !reason.includes(NAME_IN_USE)) {
         throw new StoreError(
           `docker could not start the HydraDB node for this project at bolt://${address}: ${reason}`,
-          { code: "store_not_started", field: "store" },
+          {
+            code: "store_not_started",
+            field: "store",
+          },
         );
       }
     }
@@ -260,18 +401,31 @@ export async function ensureNode(folder: string, port: number, start = false): P
       { code: "store_not_started", field: "store" },
     );
   }
-  if (!(await launch(folder, port, log))) {
-    throw new StoreError(
-      `no HydraDB node is running for this project at ${uri}, and neither graph-node nor docker is on PATH ` +
-        `to start one; start it with: ${command}`,
-      { code: "store_not_started", field: "store" },
-    );
-  }
   const deadline = Date.now() + START_SECONDS * 1000;
-  while (Date.now() < deadline) {
-    if (await listening(port)) return true;
+  let held = takeLock(folder);
+  while (held === null && !(await listening(port)) && Date.now() < deadline) {
     await new Promise((done) => setTimeout(done, POLL_MS));
+    held = takeLock(folder);
   }
+  if (held !== null) {
+    try {
+      if (await listening(port)) return false;
+      if (!(await launch(folder, port, log))) {
+        throw new StoreError(
+          `no HydraDB node is running for this project at ${uri}, and neither graph-node nor docker is on PATH ` +
+            `to start one; start it with: ${command}`,
+          { code: "store_not_started", field: "store" },
+        );
+      }
+      while (Date.now() < deadline) {
+        if (await listening(port)) return true;
+        await new Promise((done) => setTimeout(done, POLL_MS));
+      }
+    } finally {
+      releaseLock(folder, held);
+    }
+  }
+  if (await listening(port)) return false;
   throw new StoreError(
     `the HydraDB node for this project did not listen at ${uri} within ${START_SECONDS} seconds; see ${pyRepr(log)}`,
     { code: "store_not_started", field: "store" },
