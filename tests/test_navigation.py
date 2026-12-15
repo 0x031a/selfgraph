@@ -14,7 +14,7 @@ from helpers import (
     unique_ns,
 )
 
-from selfgraph import NotFoundError, SyncSelfGraph, ValidationError
+from selfgraph import NotFoundError, SyncSelfGraph, ValidationError, retrieval
 
 LINKS = [("a", "b"), ("a", "c"), ("b", "d"), ("c", "d"), ("d", "e"), ("f", "a")]
 
@@ -179,9 +179,40 @@ def test_arguments_are_validated():
         (g.neighbors("a"), "entity id must be 'type:name'"),
         (g.find_path("thing:a", "thing:b", max_depth=5), "max_depth must be between 1 and 4, got 5"),
         (g.find_path("thing:a", "thing:b", as_of="soon"), "invalid as_of"),
+        (g.check_answerable("q", depth=5), "depth must be between 1 and 4, got 5"),
+        (g.check_answerable("q", depth=0), "depth must be between 1 and 4, got 0"),
+        (
+            g.check_answerable("q", terms=[f"t{i}" for i in range(1001)]),
+            "terms must name at most 1000 phrases, got 1001",
+        ),
+        (
+            g.check_answerable("q", terms=["x" * 501]),
+            r"a term is too long \(501 characters\); keep terms at most 500 characters",
+        ),
     ):
         with pytest.raises(ValidationError, match=message):
             run(call)
+    assert run(g.check_answerable("q", terms=["🚀" * 500])).missing == ["🚀" * 500]
+    with pytest.raises(
+        ValidationError, match=r"a term is too long \(501 characters\); keep terms at most 500 characters"
+    ):
+        run(g.check_answerable("q", terms=["🚀" * 501]))
+
+
+def test_term_links_skips_walks_for_a_single_term(monkeypatch):
+    calls = []
+    real = retrieval._reach_set
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(retrieval, "_reach_set", counting)
+    adjacency = {"thing:a": {"thing:b"}, "thing:b": {"thing:a"}}
+    assert retrieval._term_links({"a": {"thing:a"}}, adjacency, 3, set()) == (True, [])
+    assert calls == []
+    assert retrieval._term_links({"a": {"thing:a"}, "b": {"thing:a"}}, adjacency, 3, set()) == (True, [])
+    assert len(calls) == 1
 
 
 def test_sync_client_navigates():

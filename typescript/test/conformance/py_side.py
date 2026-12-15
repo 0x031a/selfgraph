@@ -2143,6 +2143,7 @@ async def term_folding():
         hits = [(await g.search(q)).hits for q in TERM_FOLDING_QUERIES]
         answerable = [await g.check_answerable(q) for q in TERM_FOLDING_QUESTIONS]
         answerable.append(await g.check_answerable("x", terms=["Ann Lee", "2025"]))
+        answerable.append(await g.check_answerable("x", terms=["🚀" * 500]))
     return {
         "tokens": [_token_list(text) for text in TERM_FOLDING_TEXTS],
         "hits": [[[h.kind, h.id, h.score, h.matched] for h in found] for found in hits],
@@ -2663,6 +2664,8 @@ MCP_ARGUMENT_CASES = [
     ["retrieve", {"query": "x", "max_nodes": -1}],
     ["retrieve", {"query": "x", "budget_tokens": 0}],
     ["check_answerable", {"question": "x", "depth": 0}],
+    ["check_answerable", {"question": "x", "depth": 5}],
+    ["check_answerable", {"question": "x", "terms": ["🚀" * 501]}],
     ["list_entities", {"limit": 1.5}],
     ["retrieve", {"query": "x", "k": 9007199254740992}],
     ["list_entities", {"limit": -9007199254740992}],
@@ -3509,6 +3512,7 @@ async def choice_errors(graph):
         "range_reversed": await error_of(graph.search("x", valid_from="2024-10-01", valid_to="2024-07-01")),
         "range_starts_alone": await error_of(graph.relations.list(valid_mode="starts")),
         "relations_empty_type": [await error_of(graph.relations.list(type=blank)) for blank in ("", " ")],
+        "list_range_with_as_of": await error_of(graph.relations.list(as_of="2024-08-01", valid_from="2024-07-01")),
         "range_bad_mode": await error_of(graph.retrieve("x", valid_from="2024-07-01", valid_mode="during")),
         "entity_missing_near": await error_of(graph.entities.delete("person:jane-do")),
         "read_missing_near": [

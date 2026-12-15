@@ -16,7 +16,7 @@ import { BLANK, blankLexicalTokens, checkCypherLimits } from "./internal/cypherG
 import { realPath } from "./internal/filePath.js";
 import { Lazy } from "./internal/lazy.js";
 import { loadOptional } from "./internal/optional.js";
-import { PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pyStrip } from "./internal/py.js";
+import { cpLen, PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pyStrip } from "./internal/py.js";
 import { summarizeError } from "./llm/index.js";
 import {
   type ContextEvidence,
@@ -41,6 +41,8 @@ import {
   IMPACT_DEFAULTS,
   KINDS,
   MAX_DEPTH,
+  MAX_TERM_CHARS,
+  MAX_TERMS,
   NEIGHBORS_DEFAULTS,
   PATH_DEFAULTS,
   RETRIEVE_DEFAULTS,
@@ -503,10 +505,17 @@ export const TOOLS: Tool[] = [
       "the graph held at that time, leaving out facts and corrections written later.",
     input: {
       question: str,
-      terms: z.array(z.string()).nullish(),
+      terms: z
+        .array(
+          z.string().refine((s) => cpLen(s) <= MAX_TERM_CHARS, {
+            message: `string should have at most ${MAX_TERM_CHARS} characters`,
+          }),
+        )
+        .max(MAX_TERMS)
+        .nullish(),
       as_of: optStr,
       known_at: optStr,
-      depth: safeInt().min(1).default(3),
+      depth: hops.default(3),
     },
     run: (g, a) =>
       g.checkAnswerable(a.question, {
@@ -980,7 +989,8 @@ export const TOOLS: Tool[] = [
     name: "list_relations",
     description:
       "List current relationships, optionally filtered by endpoints and/or type. include_invalidated also lists " +
-      "relationships a contradiction retired, with invalidated_at and invalidated_by set. valid_from (inclusive) and " +
+      "relationships a contradiction retired, with invalidated_at and invalidated_by set. as_of lists the versions valid " +
+      "at that time, and known_at only what the graph held then, as in retrieve. valid_from (inclusive) and " +
       "valid_to (exclusive), ISO 8601 or relative such as 7d, list instead the versions valid at some time in that " +
       "event-time range; valid_mode starts keeps only those that took effect in it.",
     input: {
@@ -990,6 +1000,8 @@ export const TOOLS: Tool[] = [
       limit,
       cursor,
       include_invalidated: z.boolean().default(false),
+      as_of: optStr,
+      known_at: optStr,
       valid_from: optStr,
       valid_to: optStr,
       valid_mode: z.enum(VALID_MODES).default("overlaps"),
@@ -1002,6 +1014,8 @@ export const TOOLS: Tool[] = [
         limit: a.limit,
         cursor: a.cursor,
         include_invalidated: a.include_invalidated,
+        as_of: a.as_of,
+        known_at: a.known_at,
         valid_from: a.valid_from,
         valid_to: a.valid_to,
         valid_mode: a.valid_mode,

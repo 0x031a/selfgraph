@@ -1,3 +1,4 @@
+import time
 from datetime import datetime, timezone
 from functools import partial
 
@@ -6,7 +7,7 @@ from helpers import KUZU, create_entities, extracting_llm, fresh_graph, instant,
 
 from selfgraph import Entity, EntityInput, Extraction, Relation, ValidationError, _ops
 from selfgraph.extraction.chunking import count_tokens
-from selfgraph.retrieval import HUB_DEGREE, _assemble
+from selfgraph.retrieval import HUB_DEGREE, _assemble, _near
 
 
 def _graph():
@@ -984,3 +985,105 @@ def test_retrieve_boundary_hub_self_loop_with_bounded_probe(strategy):
     again = run(g.retrieve("Ada", k=1, depth=1, skip_hubs=True, strategy=strategy))
     assert calls["rows"] < HUB_DEGREE * 4
     assert again.hubs == ["thing:big", "thing:mid"]
+
+
+def test_near_reaches_through_a_layered_graph_without_requeueing():
+    adjacency: dict[str, set[str]] = {}
+    level = ["root"]
+    names = ["root"]
+    for layer in range(25):
+        following = [f"n{layer}_{i}" for i in range(2)]
+        for a in level:
+            for b in following:
+                adjacency.setdefault(a, set()).add(b)
+                adjacency.setdefault(b, set()).add(a)
+        level = following
+        names += following
+    started = time.perf_counter()
+    assert _near({"root"}, adjacency, 20) == set(names[:41])
+    assert time.perf_counter() - started < 0.05
+    assert _near({"root"}, adjacency, 25) == set(names)
+    assert _near({"root"}, adjacency, 3) == {"root", "n0_0", "n0_1", "n1_0", "n1_1", "n2_0", "n2_1"}
+    assert _near({"root"}, adjacency, 10**9) == set(names)
+
+
+def test_check_answerable_many_terms_on_a_chain():
+    g = new_graph()
+    with pytest.raises(ValidationError, match="depth must be between 1 and 4, got 5"):
+        run(g.check_answerable("q", depth=5))
+    with pytest.raises(ValidationError, match="terms must name at most 1000 phrases, got 1001"):
+        run(g.check_answerable("q", terms=[f"t{i}" for i in range(1001)]))
+    run(
+        g.insert.facts(
+            {
+                "entities": [{"type": "Thing", "name": f"term{i}"} for i in range(300)],
+                "relations": [
+                    {
+                        "id": f"relation:r{i}",
+                        "type": "NEXT",
+                        "from_entity": f"thing:term{i}",
+                        "to_entity": f"thing:term{i + 1}",
+                    }
+                    for i in range(299)
+                ],
+            }
+        )
+    )
+    report = run(g.check_answerable("all terms", terms=[f"term{i}" for i in range(300)], depth=3))
+    assert len(report.terms) == 300
+    assert {c.status for c in report.terms} == {"entity"}
+    assert report.missing == []
+    assert report.connected is False
+    assert report.hub_only == []
+    assert report.verdict == "uncertain"
+
+
+def test_check_answerable_reports_a_hub_only_pair():
+    g = new_graph()
+    with pytest.raises(ValidationError, match="depth must be between 1 and 4, got 5"):
+        run(g.check_answerable("q", depth=5))
+    leaves = HUB_DEGREE + 5
+    run(
+        g.insert.facts(
+            {
+                "entities": [{"type": "Thing", "name": "hub"}]
+                + [{"type": "Thing", "name": f"leaf{i}"} for i in range(leaves)],
+                "relations": [
+                    {
+                        "id": f"relation:r{i}",
+                        "type": "HAS",
+                        "from_entity": "thing:hub",
+                        "to_entity": f"thing:leaf{i}",
+                    }
+                    for i in range(leaves)
+                ],
+            }
+        )
+    )
+    report = run(g.check_answerable("leaf0 and leaf1", terms=["leaf0", "leaf1"], depth=2))
+    assert report.verdict == "uncertain"
+    assert report.hub_only == [["leaf0", "leaf1"]]
+
+
+def test_collect_passages_reads_each_version_batch_once(monkeypatch):
+    from selfgraph import retrieval
+
+    g = fresh_graph("collectpassages")
+    text = "\n\n".join(
+        f"Paragraph {i} discusses Person{i} and their work at Company{i} in detail with several words about Topic{i}."
+        for i in range(400)
+    )
+    run(g.insert.text(text, source_id="doc"))
+    entity = run(g.entities.list(name="Person150")).items[0]
+    calls = []
+    real = retrieval._chunk_texts
+
+    async def counting(graph, ns, versions):
+        calls.append(len(versions))
+        return await real(graph, ns, versions)
+
+    monkeypatch.setattr(retrieval, "_chunk_texts", counting)
+    passages = run(retrieval._collect_passages(g, g.namespace, [entity], {entity.id: 0}, {"person150"}))
+    assert calls == [1]
+    assert passages
+    run(g.close())
