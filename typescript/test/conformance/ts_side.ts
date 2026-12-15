@@ -6068,6 +6068,9 @@ async function citations(graph: SelfGraph): Promise<unknown> {
     "Zoë s'est installée à Århus en 2021 [1].",
     "Zoë l'enseigne d'Oslo, die 3 classes qu’elle a [1].",
     "Für Zoë à Oslo, the UN met Ed [1].",
+    "However, Zoë moved to Århus in 2021 [1].",
+    "Under it, she teaches 3 classes within Århus [1].",
+    "Zoë rides Via to Århus in 2021 [1].",
   ];
   const figures = [
     { n: 1, kind: "passage", id: "p1", text: "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%." },
