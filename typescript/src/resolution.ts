@@ -2924,6 +2924,40 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
 }
 
 /**
+ * Give each preference an insert without a source restated unchanged its own version, when entities.merge wrote the current one over a retired one.
+ *
+ * Such a statement leaves no evidence, so without a version an unmerge could not tell it from the merge's write. Stating it once more changes nothing, since the current version is no longer the merge's.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string | null): the insert's source, whose evidence already tells when there is one.
+ * @param preferences (Preference[]): the stored versions of the preferences the insert stated.
+ * @param at (Date): the insert time.
+ * @return (Promise<Preference[]>): the preferences, with each revised one in place of the merge's version.
+ */
+export async function reviseRestated(
+  runner: Runner,
+  ns: string,
+  sourceId: string | null,
+  preferences: Preference[],
+  at: Date,
+): Promise<Preference[]> {
+  if (sourceId !== null) return preferences;
+  const revised = new Map<string, Preference>();
+  for (const pref of preferences) {
+    const wrote = toIso(pref.created_at);
+    if (revised.has(pref.id) || pref.revision < 2 || !pref.is_current || wrote === toIso(at)) continue;
+    const edge = await runner.getCurrentEdge(ns, pref.id);
+    const equals = { created_at: wrote, reason: "manual" };
+    if (edge === null || !(await runner.matchNodes(ns, L_MERGE, { equals, limit: 1 })).length) continue;
+    const props = { ...edge.props, revision: pref.revision + 1, created_at: toIso(at) };
+    const ends = { value_entity: edge.to_id, profile_id: edge.from_id, stance: pref.stance };
+    revised.set(pref.id, await ops.writePreferenceVersion(runner, ns, ends, props, true));
+  }
+  return preferences.map((p) => revised.get(p.id) ?? p);
+}
+
+/**
  * Whether a current source version stated a preference after a time, even when that changed nothing about it.
  *
  * @param runner (Runner): the graph runner.

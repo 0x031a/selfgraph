@@ -6962,7 +6962,7 @@ export const preferenceOf = (e: EdgeRow): Preference =>
  * @param retire (boolean): true when an existing current version must be flipped first.
  * @return (Preference): the written version.
  */
-async function writePreferenceVersion(
+export async function writePreferenceVersion(
   runner: Runner,
   ns: string,
   ends: PreferenceEnds,

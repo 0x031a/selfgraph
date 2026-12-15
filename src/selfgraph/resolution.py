@@ -57,6 +57,7 @@ from .models import (
     InsertWarning,
     MergeRecord,
     MergeRewrite,
+    Preference,
     PreferenceInput,
     Relation,
     RelationInput,
@@ -2694,6 +2695,39 @@ async def _undo_revision(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrit
     await runner.delete_edges(ns, rw.id)
     await runner.create_edges(ns, L_ENTITY, L_ENTITY, kept)
     return edges[-1]
+
+
+async def revise_restated(
+    runner: Any, ns: str, source_id: str | None, preferences: list[Preference], at: datetime
+) -> list[Preference]:
+    """Give each preference an insert without a source restated unchanged its own version, when entities.merge wrote
+    the current one over a retired one.
+
+    Such a statement leaves no evidence, so without a version an unmerge could not tell it from the merge's write.
+    Stating it once more changes nothing, since the current version is no longer the merge's.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str | None): the insert's source, whose evidence already tells when there is one.
+    @param preferences (list[Preference]): the stored versions of the preferences the insert stated.
+    @param at (datetime): the insert time.
+    @return (list[Preference]): the preferences, with each revised one in place of the merge's version.
+    """
+    if source_id is not None:
+        return preferences
+    revised: dict[str, Preference] = {}
+    for pref in preferences:
+        if pref.id in revised or pref.revision < 2 or not pref.is_current or pref.created_at == at:
+            continue
+        wrote = {"created_at": to_iso(pref.created_at), "reason": "manual"}
+        edge = await runner.get_current_edge(ns, pref.id)
+        if edge is None or not await runner.match_nodes(ns, L_MERGE, equals=wrote, limit=1):
+            continue
+        props = {**edge["props"], "revision": pref.revision + 1, "created_at": to_iso(at)}
+        revised[pref.id] = await _ops._write_preference_version(
+            runner, ns, edge["from_id"], edge["to_id"], pref.stance, props, retire=True
+        )
+    return [revised.get(p.id, p) for p in preferences]
 
 
 async def _stated_since(runner: Any, ns: str, target_id: str, at: datetime) -> bool:

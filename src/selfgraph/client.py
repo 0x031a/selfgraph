@@ -101,6 +101,7 @@ from .resolution import (
     merge_warnings,
     plan_resolution,
     require_resolver,
+    revise_restated,
     save_merges,
     trim_resolution,
 )
@@ -1790,6 +1791,7 @@ class SelfGraph:
                 warnings=found,
                 returned=returned,
             )
+            preferences = await revise_restated(tx, ns, source_id, preferences, created_at)
 
             decisions = []
             for dec in resolved.decisions:

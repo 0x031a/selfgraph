@@ -1927,6 +1927,7 @@ def test_1604_unmerge_retires_again_a_survivor_preference_the_merge_made_current
         ((("note", likes), ("other", dislikes), ("hand", initech), "initech"), {dislikes, initech}),
         ((("hand", likes), ("other", initech), "initech"), {likes, initech}),
         ((("note", likes), ("note", initech), "initech", ("hand", changed)), {likes, initech}),
+        ((("note", likes), ("note", initech), "initech", ("hand", likes)), {likes, initech}),
         ((("note", likes), ("note", initech), ("hand", acme), "initech", "acme"), {initech, acme}),
         ((("note", likes), ("note", initech), "initech", ("other", likes)), {likes, initech}),
         ((("note", likes), ("note", initech), "initech", ("other", likes), ("other", acme)), {initech, acme}),
@@ -1959,6 +1960,21 @@ def test_1604_unmerge_retires_again_a_survivor_preference_the_merge_made_current
             current = run(g.preferences.list()).items
             seen.append({(p.stance, p.value_entity.removeprefix("company:")) for p in current})
     assert seen == [expected for _, expected in cases for _ in range(2)]
+
+
+def test_1604_restating_a_merged_preference_by_hand_writes_one_version():
+    g = fresh_graph("res")
+    names = [{"type": "Person", "name": "Ann"}, *({"type": "Company", "name": n} for n in ("Globex", "Initech"))]
+    run(g.insert.facts({"entities": names}))
+    globex, initech = (
+        {"preferences": [{"subject_entity": "person:ann", "key": "vendor", "value_entity": f"company:{company}"}]}
+        for company in ("globex", "initech")
+    )
+    run(g.insert.text("v1", source_id="note", facts=globex, replace_source=True))
+    run(g.insert.text("v2", source_id="note", facts=initech, replace_source=True))
+    run(g.entities.merge("company:globex", "company:initech"))
+    revisions = [run(g.insert.facts(globex)).preferences[0].revision for _ in range(3)]
+    assert revisions == [3, 3, 3]
 
 
 @pytest.mark.parametrize("reverse", [False, True])

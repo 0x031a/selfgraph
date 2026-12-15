@@ -1442,6 +1442,10 @@ function suite(spec: StoreSpec) {
         ["preference globex", "preference initech"],
       ],
       [
+        [["note", likes!], ["note", initech!], "initech", ["hand", likes!]],
+        ["preference globex", "preference initech"],
+      ],
+      [
         [["note", likes!], ["note", initech!], ["hand", acme!], "initech", "acme"],
         ["preference acme", "preference initech"],
       ],
@@ -1481,6 +1485,21 @@ function suite(spec: StoreSpec) {
       seen.push(current.map((p) => `${p.stance} ${p.value_entity.replace("company:", "")}`).sort());
     }
     expect(seen).toEqual(cases.flatMap(([, expected]) => [expected, expected]));
+  });
+
+  it("1604 writes one version when a merged preference is restated by hand", async () => {
+    const g = open();
+    const companies = ["Globex", "Initech"].map((name) => ({ type: "Company", name }));
+    await g.insert.facts({ entities: [person("Ann"), ...companies] });
+    const [globex, initech] = ["globex", "initech"].map((company) => ({
+      preferences: [{ subject_entity: "person:ann", key: "vendor", value_entity: `company:${company}` }],
+    }));
+    await g.insert.text("v1", { source_id: "note", facts: globex, replace_source: true });
+    await g.insert.text("v2", { source_id: "note", facts: initech, replace_source: true });
+    await g.entities.merge("company:globex", "company:initech");
+    const revisions: number[] = [];
+    for (let i = 0; i < 3; i++) revisions.push((await g.insert.facts(globex!)).preferences[0]!.revision);
+    expect(revisions).toEqual([3, 3, 3]);
   });
 
   it.each([false, true])(
