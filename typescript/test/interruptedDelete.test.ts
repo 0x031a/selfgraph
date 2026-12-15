@@ -98,4 +98,65 @@ await forEachStore("interrupted delete (#1569)", (spec) => {
     expect(after.relations_certified.some((r) => r.certifications.length > 0)).toBe(true);
     expect(after.relations_revised.filter((r) => r.id === "relation:knows")).toHaveLength(1);
   });
+
+  it.runIf(!spec.transactional)("cut delete then merge clears pending tombstones", async () => {
+    const probe = await seed();
+    const writes = await countStoreWrites(probe, null, async () => void (await probe.entities.delete("person:ann")));
+    const tombstoneWrite = writes.indexOf("upsertNodes");
+
+    const g = await seed();
+    const since = await instant();
+    await countStoreWrites(g, tombstoneWrite + 1, async () => {
+      await expect(g.entities.delete("person:ann")).rejects.toThrow("connection lost");
+    });
+    await g.entities.merge("person:bob", "person:ann");
+    const d = await g.diff(since, await instant());
+    expect(d.entities_deleted).toHaveLength(0);
+    expect(d.relations_deleted).toHaveLength(0);
+    expect((await g.relations.get("relation:works"))?.from_entity).toBe("person:bob");
+  });
+
+  it("operations that drop ids without burying clear pending tombstones", async () => {
+    const buryTarget = async (g: SelfGraph, eid: string, rids: string[]) => {
+      const entity = (await nodesById(g.store, g.namespace, L_ENTITY, [eid])).get(eid)!;
+      const versions = await relationVersions(g.store, g.namespace, rids);
+      const newest = [...versions.values()].map((edges) => edges[edges.length - 1]!);
+      const history = [...versions.values()].flat();
+      await bury(g.store, g.namespace, "delete", [entity], newest, undefined, history);
+    };
+
+    const g1 = await seed();
+    const s1 = await instant();
+    await buryTarget(g1, "person:ann", ["relation:works", "relation:knows"]);
+    await g1.entities.merge("person:bob", "person:ann");
+    const d1 = await g1.diff(s1, await instant());
+    expect(d1.entities_deleted).toHaveLength(0);
+    expect(d1.relations_deleted).toHaveLength(0);
+    expect((await g1.relations.get("relation:works"))?.from_entity).toBe("person:bob");
+
+    const g2 = await seed();
+    const derived2 = await g2.relations.create("person:ann", "FOLLOWS", "company:acme");
+    const s2 = await instant();
+    await buryTarget(g2, "person:ann", [derived2.id]);
+    await g2.entities.retype("person:ann", "Member");
+    const d2 = await g2.diff(s2, await instant());
+    expect(d2.entities_deleted).toHaveLength(0);
+    expect(d2.relations_deleted).toHaveLength(0);
+
+    const g3 = await seed();
+    const derived3 = await g3.relations.create("person:ann", "FOLLOWS", "company:acme");
+    const s3 = await instant();
+    const hist3 = (await relationVersions(g3.store, g3.namespace, [derived3.id])).get(derived3.id)!;
+    await bury(g3.store, g3.namespace, "delete", [], [hist3[hist3.length - 1]!], undefined, hist3);
+    await g3.maintenance.renameType("FOLLOWS", "TRACKS", { kind: "relation", dry_run: false });
+    expect((await g3.diff(s3, await instant())).relations_deleted).toHaveLength(0);
+
+    const g4 = await seed();
+    const merged = await g4.entities.merge("person:bob", "person:ann");
+    const s4 = await instant();
+    const hist4 = (await relationVersions(g4.store, g4.namespace, ["relation:works"])).get("relation:works")!;
+    await bury(g4.store, g4.namespace, "delete", [], [hist4[hist4.length - 1]!], undefined, hist4);
+    await g4.entities.unmerge(merged.merges[0]!.id);
+    expect((await g4.diff(s4, await instant())).relations_deleted).toHaveLength(0);
+  });
 });

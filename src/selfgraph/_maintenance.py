@@ -854,6 +854,10 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
     await _move_merge_rewrites(runner, ns, moved, {"relation": rids, "preference": pids, "decision": dids})
     for did in sorted(d for d in tids if dids.get(d) != d):
         await _ops._delete_moved_trace(runner, ns, did, touching.get(did, ()))
+    await _ops.clear_pending_tombstones(runner, ns, "entity", {e.id: e.created_at for e in entities if e.id in moved})
+    await _ops.clear_pending_tombstones(
+        runner, ns, "relation", {rid: at for rid, at in _ops._first_created(edges).items() if rids.get(rid) != rid}
+    )
     for eid in eids:
         for rtype in sorted({e["type"] for e in edges}):
             await runner.delete_edges_touching_by_type(ns, L_ENTITY, eid, rtype)
@@ -974,6 +978,9 @@ async def rename_relation_type(runner: Any, ns: str, old: str, new: str, apply: 
     if conflicts:
         raise ConflictError("Relation", conflicts[0])
     await _ops._repoint_steps(runner, ns, tids, await move_relations(runner, ns, edges, {}, new))
+    await _ops.clear_pending_tombstones(
+        runner, ns, "relation", {rid: at for rid, at in _ops._first_created(edges).items() if rid in changed}
+    )
     for source in sorted({e["from_id"] for e in edges}):
         await runner.delete_edges_touching_by_type(ns, L_ENTITY, source, rtype)
     return result

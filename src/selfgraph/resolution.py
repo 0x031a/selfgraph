@@ -2246,6 +2246,8 @@ async def merge_entities(
     ]
     dids = [d.id or _ids.decision_id(d.actor_entity, d.title) for d in rewritten.decisions]
     moved = dict(zip([*sorted(prefs), *(d.id for d in traces)], [*pids, *dids], strict=True))
+    await _ops.clear_pending_tombstones(runner, ns, "entity", {absorbed_id: absorbed.created_at})
+    await _ops.clear_pending_tombstones(runner, ns, "relation", _ops._first_created(edges))
     for rid in (rid for rid, (rel, _) in zip(evidence, items, strict=True) if _rid_of(rel) == rid):
         await runner.delete_edges(ns, rid)
     for pid in sorted(prefs):
@@ -2970,6 +2972,10 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
             ]
             touching = await _ops._traces_touching_relations(runner, ns, [rw.id])
             gone.append(await _ops._newest_edge(runner, ns, rw.id, _ops._is_relation_type))
+            if versions:
+                await _ops.clear_pending_tombstones(
+                    runner, ns, "relation", {rw.id: min(v.created_at for v in versions)}
+                )
             await runner.delete_edges(ns, rw.id)
             await _ops._delete_evidence(runner, ns, rw.id)
             deleted[rw.id] = rw.id
@@ -2996,6 +3002,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
             handed.discard((rw.kind, rw.id))
             touching = await _ops._traces_touching_relations(runner, ns, [rw.id])
             gone.append(await _ops._newest_edge(runner, ns, rw.id, _ops._is_relation_type))
+            await _ops.clear_pending_tombstones(runner, ns, "relation", {rw.id: min(v.created_at for v in versions)})
             await runner.delete_edges(ns, rw.id)
             await _ops._delete_evidence(runner, ns, rw.id)
             deleted[rw.id] = rel.id

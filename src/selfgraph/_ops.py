@@ -2335,6 +2335,50 @@ def _when(value: Any) -> datetime:
     return aware(cast(datetime, from_iso(value)))
 
 
+def _first_created(edges: Iterable[dict]) -> dict[str, datetime]:
+    """Return the oldest created_at time stored for each relation id.
+
+    @param edges (Iterable[dict]): edge rows with id and created_at props.
+    @return (dict[str, datetime]): each relation id to its earliest created_at.
+    """
+    first: dict[str, datetime] = {}
+    for edge in edges:
+        props = edge["props"]
+        rid, created = props["id"], _when(props["created_at"])
+        if rid not in first or created < first[rid]:
+            first[rid] = created
+    return first
+
+
+async def _pending_tombstones(runner: Any, ns: str, kind: str, written: Mapping[str, datetime]) -> list[dict]:
+    """Return every tombstone written at or after a still-stored target's first write time.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param kind (str): "entity" or "relation".
+    @param written (Mapping[str, datetime]): when each still stored target was first written.
+    @return (list[dict]): matching tombstone rows.
+    """
+    if not written:
+        return []
+    rows = await _nodes_where(runner, ns, L_TOMBSTONE, "target_id", sorted(written), equals={"kind": kind})
+    return [row for row in rows if _when(row["deleted_at"]) >= aware(written[row["target_id"]])]
+
+
+async def clear_pending_tombstones(runner: Any, ns: str, kind: str, written: Mapping[str, datetime]) -> None:
+    """Remove pending tombstones for targets moved or removed without burying them.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param kind (str): "entity" or "relation".
+    @param written (Mapping[str, datetime]): when each still stored target was first written.
+    @return (None): nothing.
+    """
+    rows = await _pending_tombstones(runner, ns, kind, written)
+    for batch in _batches([row["id"] for row in rows]):
+        await runner.delete_nodes(ns, L_TOMBSTONE, batch)
+
+
 async def _interrupted(runner: Any, ns: str, kind: str, written: Mapping[str, datetime]) -> dict[str, dict]:
     """Find the targets a cut-off delete already buried, so a retry of that delete keeps their tombstones.
 
@@ -2347,13 +2391,10 @@ async def _interrupted(runner: Any, ns: str, kind: str, written: Mapping[str, da
     @param written (Mapping[str, datetime]): when each still stored target was first written.
     @return (dict[str, dict]): the latest matching tombstone for each target.
     """
-    rows = await _nodes_where(runner, ns, L_TOMBSTONE, "target_id", sorted(written), equals={"kind": kind})
     found: dict[str, dict] = {}
-    for row in rows:
+    for row in await _pending_tombstones(runner, ns, kind, written):
         target = row["target_id"]
-        if _when(row["deleted_at"]) >= aware(written[target]) and (
-            target not in found or _when(row["deleted_at"]) > _when(found[target]["deleted_at"])
-        ):
+        if target not in found or _when(row["deleted_at"]) > _when(found[target]["deleted_at"]):
             found[target] = row
     return found
 
@@ -2382,7 +2423,7 @@ async def bury(
     @return (None): nothing.
     """
     at = cast(str, to_iso(deleted_at or now()))
-    entities, relations = list(entities), list(relations)
+    entities, relations, history = list(entities), list(relations), list(history)
     versions: dict[str, dict[int, dict]] = {}
     for edge in history:
         props = {k: v for k, v in edge["props"].items() if k != "ns"}
@@ -2400,10 +2441,7 @@ async def bury(
             row["versions_json"] = _dumps([v for _, v in sorted(versions[row["target_id"]].items())])
         rows.append(row)
     kept_entities = await _interrupted(runner, ns, "entity", {e["id"]: _when(e["created_at"]) for e in entities})
-    first = {e["props"]["id"]: _when(e["props"]["created_at"]) for e in relations}
-    for rid, revisions in versions.items():
-        first[rid] = min(_when(props["created_at"]) for props in revisions.values())
-    kept_relations = await _interrupted(runner, ns, "relation", first)
+    kept_relations = await _interrupted(runner, ns, "relation", _first_created([*relations, *history]))
     nodes = []
     for row in rows:
         target = row["target_id"]

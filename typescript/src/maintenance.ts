@@ -966,6 +966,18 @@ async function retype(
   for (const did of [...tids].sort(comparePy)) {
     if (dids.get(did) !== did) await ops.deleteMovedTrace(runner, ns, did, touching.get(did));
   }
+  await ops.clearPendingTombstones(
+    runner,
+    ns,
+    "entity",
+    new Map(entities.filter((e) => moved.has(e.id)).map((e) => [e.id, e.created_at])),
+  );
+  await ops.clearPendingTombstones(
+    runner,
+    ns,
+    "relation",
+    new Map([...ops.firstCreated(edges)].filter(([rid]) => rids.get(rid) !== rid)),
+  );
   const types = [...new Set(edges.map((e) => e.type))].sort(comparePy);
   for (const eid of eids) for (const rtype of types) await runner.deleteEdgesTouchingByType(ns, L_ENTITY, eid, rtype);
   await moveTraces(runner, ns, (await ops.tracesTouchingEntities(runner, ns, eids)).keys(), swap, rids);
@@ -1115,6 +1127,13 @@ export async function renameRelationType(
   if (!apply) return result;
   if (result.conflicts.length) throw new ConflictError("Relation", result.conflicts[0]!);
   await ops.repointSteps(runner, ns, tids.keys(), await moveRelations(runner, ns, edges, new Map(), type));
+  const dropped = new Set(changed);
+  await ops.clearPendingTombstones(
+    runner,
+    ns,
+    "relation",
+    new Map([...ops.firstCreated(edges)].filter(([rid]) => dropped.has(rid))),
+  );
   for (const source of sources) await runner.deleteEdgesTouchingByType(ns, L_ENTITY, source, rtype);
   return result;
 }

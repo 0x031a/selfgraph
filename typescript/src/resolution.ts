@@ -2510,6 +2510,8 @@ export async function mergeEntities(
   const olds = [...oldPids, ...traces.map((d) => d.id)];
   const news = [...rewritten.preferences.map(pidOf), ...dids];
   const moved = new Map(olds.map((old, i) => [old, news[i]!]));
+  await ops.clearPendingTombstones(runner, ns, "entity", new Map([[absorbedId, absorbed.created_at]]));
+  await ops.clearPendingTombstones(runner, ns, "relation", ops.firstCreated(edges));
   for (const [i, rid] of [...evidence.keys()].entries()) {
     if (ridOf(items[i]![0]) === rid) await runner.deleteEdges(ns, rid);
   }
@@ -3187,7 +3189,8 @@ export async function unmerge(
     const rewritten = parseOrThrow(RelationInput, rw.rewritten, "relation");
     const source = await end(original.from_entity, rewritten.from_entity);
     const target = await end(original.to_entity, rewritten.to_entity);
-    const [latest] = history.get(rw.id) ?? [];
+    const versions = history.get(rw.id) ?? [];
+    const [latest] = versions;
     if (!((await exists(source)) && (await exists(target)))) continue;
     let properties: JsonObject = { ...original.properties };
     let eventTime = original.event_time;
@@ -3223,6 +3226,10 @@ export async function unmerge(
       ]);
       touching = await ops.tracesTouchingRelations(runner, ns, [rw.id]);
       gone.push(...(await ops.relationEdges(runner, ns, rw.id)).slice(-1));
+      if (versions.length) {
+        const earliest = new Date(Math.min(...versions.map((v) => v.created_at.getTime())));
+        await ops.clearPendingTombstones(runner, ns, "relation", new Map([[rw.id, earliest]]));
+      }
       await runner.deleteEdges(ns, rw.id);
       await ops.deleteEvidence(runner, ns, rw.id);
       deleted.set(rw.id, rw.id);
@@ -3242,6 +3249,8 @@ export async function unmerge(
       handed.delete(JSON.stringify([rw.kind, rw.id]));
       touching = await ops.tracesTouchingRelations(runner, ns, [rw.id]);
       gone.push(...(await ops.relationEdges(runner, ns, rw.id)).slice(-1));
+      const earliest = new Date(Math.min(...versions.map((v) => v.created_at.getTime())));
+      await ops.clearPendingTombstones(runner, ns, "relation", new Map([[rw.id, earliest]]));
       await runner.deleteEdges(ns, rw.id);
       await ops.deleteEvidence(runner, ns, rw.id);
       deleted.set(rw.id, rel!.id);

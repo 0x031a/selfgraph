@@ -2449,14 +2449,71 @@ export async function deleteEntities(
 }
 
 /**
- * Find the tombstones a delete left before it was cut off, so a retry of that delete keeps them.
+ * Return the oldest created_at time stored for each relation id.
+ *
+ * @param edges (Iterable<EdgeRow>): edge rows with id and created_at props.
+ * @return (Map<string, Date>): each relation id to its earliest created_at.
+ */
+export function firstCreated(edges: Iterable<EdgeRow>): Map<string, Date> {
+  const first = new Map<string, Date>();
+  for (const edge of edges) {
+    const rid = idOf(edge.props);
+    const created = fromIso(edge.props.created_at as string)!;
+    const prev = first.get(rid);
+    if (!prev || epochMicros(created) < epochMicros(prev)) first.set(rid, created);
+  }
+  return first;
+}
+
+/**
+ * Return every tombstone written at or after a still-stored target's first write time.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param kind ("entity" | "relation"): the target kind.
+ * @param written (ReadonlyMap<string, Date>): when each still stored target was first written.
+ * @return (Promise<Props[]>): matching tombstone rows.
+ */
+async function pendingTombstones(
+  runner: Runner,
+  ns: string,
+  kind: "entity" | "relation",
+  written: ReadonlyMap<string, Date>,
+): Promise<Props[]> {
+  if (!written.size) return [];
+  const rows = await nodesWhere(runner, ns, L_TOMBSTONE, "target_id", [...written.keys()].sort(), { kind });
+  return rows.filter(
+    (row) => epochMicros(fromIso(row.deleted_at as string)!) >= epochMicros(written.get(row.target_id as string)!),
+  );
+}
+
+/**
+ * Remove pending tombstones for targets moved or removed without burying them.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param kind ("entity" | "relation"): the target kind.
+ * @param written (ReadonlyMap<string, Date>): when each still stored target was first written.
+ */
+export async function clearPendingTombstones(
+  runner: Runner,
+  ns: string,
+  kind: "entity" | "relation",
+  written: ReadonlyMap<string, Date>,
+): Promise<void> {
+  const rows = await pendingTombstones(runner, ns, kind, written);
+  for (const batch of batches(rows.map((row) => row.id as string))) await runner.deleteNodes(ns, L_TOMBSTONE, batch);
+}
+
+/**
+ * Find the targets a cut-off delete already buried, so a retry of that delete keeps their tombstones.
  *
  * A tombstone belongs to an interrupted delete when its target is still stored and was first written at or before the
  * tombstone's deleted_at; a target written after it was created again since an earlier delete.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param kind ("entity" | "relation"): the kind of target.
+ * @param kind ("entity" | "relation"): the target kind.
  * @param written (Map<string, Date>): when each still stored target was first written.
  * @return (Promise<Map<string, Props>>): the latest matching tombstone for each target.
  */
@@ -2467,13 +2524,11 @@ async function interrupted(
   written: ReadonlyMap<string, Date>,
 ): Promise<Map<string, Props>> {
   const found = new Map<string, Props>();
-  for (const row of await nodesWhere(runner, ns, L_TOMBSTONE, "target_id", [...written.keys()].sort(), { kind })) {
-    const last = written.get(row.target_id as string)!;
+  for (const row of await pendingTombstones(runner, ns, kind, written)) {
     const previous = found.get(row.target_id as string);
     if (
-      epochMicros(fromIso(row.deleted_at as string)!) >= epochMicros(last) &&
-      (!previous ||
-        epochMicros(fromIso(row.deleted_at as string)!) > epochMicros(fromIso(previous.deleted_at as string)!))
+      !previous ||
+      epochMicros(fromIso(row.deleted_at as string)!) > epochMicros(fromIso(previous.deleted_at as string)!)
     ) {
       found.set(row.target_id as string, row);
     }
@@ -2507,8 +2562,9 @@ export async function bury(
   const at = toIso(deletedAt)!;
   const stored = [...entities];
   const newest = [...relations];
+  const allHistory = [...history];
   const versions = new Map<string, Map<number, Props>>();
-  for (const edge of history) {
+  for (const edge of allHistory) {
     const { ns: _, ...props } = edge.props;
     const byRevision = versions.get(idOf(props)) ?? new Map<number, Props>();
     byRevision.set(revisionOf(edge), props);
@@ -2533,14 +2589,7 @@ export async function bury(
     "entity",
     new Map(stored.map((e) => [e.id as string, fromIso(e.created_at as string)!])),
   );
-  const first = new Map(newest.map((e) => [idOf(e.props), fromIso(e.props.created_at as string)!]));
-  for (const [id, revisions] of versions) {
-    for (const props of revisions.values()) {
-      const date = fromIso(props.created_at as string)!;
-      if (epochMicros(date) < epochMicros(first.get(id)!)) first.set(id, date);
-    }
-  }
-  const buriedRelations = await interrupted(runner, ns, "relation", first);
+  const buriedRelations = await interrupted(runner, ns, "relation", firstCreated([...newest, ...allHistory]));
   const nodes: NodeRow[] = [];
   for (const row of rows) {
     const target = row.target_id as string;

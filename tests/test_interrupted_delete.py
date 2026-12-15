@@ -82,3 +82,71 @@ def test_1569_pending_delete_keeps_entity_updates_and_relation_certifications():
     assert [t.id for t in after.relations_deleted] == ["relation:knows"]
     assert any(r.certifications for r in after.relations_certified)
     assert len([r for r in after.relations_revised if r.id == "relation:knows"]) == 1
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+def test_1569_cut_delete_then_merge_hides_pending_tombstones(monkeypatch):
+    g = _graph()
+    with cut_store_write(g, monkeypatch) as writes:
+        run(g.entities.delete("person:ann"))
+    tombstone_write = writes.index("upsert_nodes")
+
+    g = _graph()
+    since = instant()
+    with cut_store_write(g, monkeypatch, tombstone_write + 1), pytest.raises(ConnectionError):
+        run(g.entities.delete("person:ann"))
+    run(g.entities.merge("person:bob", "person:ann"))
+    diff = run(g.diff(since, instant()))
+    assert not diff.entities_deleted
+    assert not diff.relations_deleted
+    moved = run(g.relations.get("relation:works"))
+    assert moved is not None and moved.from_entity == "person:bob"
+
+
+def test_1569_operations_dropping_ids_clear_pending_tombstones():
+    from selfgraph import _ops
+    from selfgraph._serde import L_ENTITY
+
+    def bury_entity_and_relations(g, eid: str, rids: list[str]) -> None:
+        entity = run(_ops._nodes_by_id(g.store, g.namespace, L_ENTITY, [eid]))[eid]
+        versions = run(_ops._relation_versions(g.store, g.namespace, rids))
+        newest = [edges[-1] for edges in versions.values()]
+        history = [e for edges in versions.values() for e in edges]
+        run(_ops.bury(g.store, g.namespace, "delete", [entity], newest, history=history))
+
+    # merge drops absorbed entity and moves custom + derived relations
+    g = _graph()
+    since = instant()
+    bury_entity_and_relations(g, "person:ann", ["relation:works", "relation:knows"])
+    run(g.entities.merge("person:bob", "person:ann"))
+    assert not run(g.diff(since, instant())).entities_deleted
+    assert not run(g.diff(since, instant())).relations_deleted
+    assert run(g.relations.get("relation:works")).from_entity == "person:bob"
+
+    # entities.retype drops old entity id and derived relation ids
+    g = _graph()
+    derived = run(g.relations.create("person:ann", "FOLLOWS", "company:acme"))
+    since = instant()
+    bury_entity_and_relations(g, "person:ann", [derived.id])
+    run(g.entities.retype("person:ann", "Member"))
+    diff = run(g.diff(since, instant()))
+    assert not diff.entities_deleted
+    assert not diff.relations_deleted
+
+    # maintenance.rename_type on relation type drops old derived relation ids
+    g = _graph()
+    derived = run(g.relations.create("person:ann", "FOLLOWS", "company:acme"))
+    since = instant()
+    history = run(_ops._relation_versions(g.store, g.namespace, [derived.id]))[derived.id]
+    run(_ops.bury(g.store, g.namespace, "delete", [], [history[-1]], history=history))
+    run(g.maintenance.rename_type("FOLLOWS", "TRACKS", kind="relation", dry_run=False))
+    assert not run(g.diff(since, instant())).relations_deleted
+
+    # entities.unmerge deletes moved relation on survivor without burying it
+    g = _graph()
+    res = run(g.entities.merge("person:bob", "person:ann"))
+    since = instant()
+    history = run(_ops._relation_versions(g.store, g.namespace, ["relation:works"]))["relation:works"]
+    run(_ops.bury(g.store, g.namespace, "delete", [], [history[-1]], history=history))
+    run(g.entities.unmerge(res.merges[0].id))
+    assert not run(g.diff(since, instant())).relations_deleted
