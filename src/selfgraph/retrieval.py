@@ -10,7 +10,7 @@ import unicodedata
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
-from functools import partial, wraps
+from functools import lru_cache, partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from . import _ops
@@ -156,6 +156,8 @@ _IRREGULAR = LazyPattern(rf"(?<![{WORD_CLASS}])(?:won|can)['’ʼ]t(?![{WORD_CLA
 _CLITIC = LazyPattern(
     rf"n(?<=[{WORD_CLASS}]n)['’ʼ]t(?![{WORD_CLASS}])|['’ʼ](?<=[{WORD_CLASS}]['’ʼ])(?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
 )
+_DASHES = str.maketrans(dict.fromkeys(map(chr, (*range(0x2010, 0x2016), 0x2212)), "-"))
+_DIGIT_GROUP = LazyPattern(rf"(?<![{DECIMAL_CLASS}])[{DECIMAL_CLASS}]+(?:[-/:][{DECIMAL_CLASS}]+)+")
 _ACCENT = re.compile("([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+")
 _CJK = (
     "\u1100-\u11ff\u3005\u3007\u3021-\u3029\u3038-\u303b\u3041-\u30ff\u3131-\u318e\u31f0-\u31ff"
@@ -3015,7 +3017,8 @@ def _graph_terms(question: str, entities: Iterable[Entity], forms: Mapping[str, 
     @param forms (Mapping[str, Mapping[str, object]]): the schema term forms by kind.
     @return (list[str]): the distinct terms, in question order.
     """
-    return _question_terms(question, _graph_names(entities, forms))
+    terms = _question_terms(question, _graph_names(entities, forms))
+    return [*terms, *(g for g in dict.fromkeys(_digit_groups(_fold(question))) if g not in terms)]
 
 
 def _graph_names(entities: Iterable[Entity], forms: Mapping[str, Mapping[str, object]]) -> list[str]:
@@ -3054,7 +3057,9 @@ def _names_match(entity: Entity, words: list[str], exact: bool, folded: str) -> 
     names = (entity.name, *entity.aliases)
     if exact:
         return any(_plain(n).strip() == folded for n in names)
-    return bool(words) and any(_covers(words, n, False, _figures(folded)) for n in names)
+    figures = _figures(folded)
+    groups = _digit_groups(folded)
+    return bool(words) and any(_covers(words, n, False, figures, groups) for n in names)
 
 
 def _term_keys(words: list[str], exact: bool, folded: str) -> list[str]:
@@ -3125,7 +3130,43 @@ def _date_words(question: str) -> set[str]:
     return {w for w, d in zip(words, dated, strict=True) if d}
 
 
-def _covers(words: list[str], text: str, substring: bool = True, figures: frozenset[str] = frozenset()) -> bool:
+def _digit_groups(text: str) -> list[str]:
+    """Find the digit groups joined by -, / or : in folded text, such as a date, a time, or a phone number.
+
+    @param text (str): the folded text.
+    @return (list[str]): the groups as written, in order.
+    """
+    return [m[0] for m in _DIGIT_GROUP.finditer(text.translate(_DASHES))]
+
+
+@lru_cache(maxsize=256)
+def _group_search(group: str) -> re.Pattern[str]:
+    """Build the search for a digit group that starts and ends on a piece boundary, so 10:30 is in 10:30-11:30.
+
+    @param group (str): the digit group.
+    @return (re.Pattern[str]): the compiled search.
+    """
+    return re.compile(f"(?<![{DECIMAL_CLASS}]){re.escape(group)}(?![{DECIMAL_CLASS}])")
+
+
+def _holds_groups(text: str, groups: Iterable[str]) -> bool:
+    """Tell whether folded text holds every digit group as written, on piece boundaries.
+
+    @param text (str): the folded text.
+    @param groups (Iterable[str]): the digit groups.
+    @return (bool): True when each one occurs.
+    """
+    text = text.translate(_DASHES)
+    return all(_group_search(g).search(text) for g in groups)
+
+
+def _covers(
+    words: list[str],
+    text: str,
+    substring: bool = True,
+    figures: frozenset[str] = frozenset(),
+    groups: Sequence[str] = (),
+) -> bool:
     """Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long
     enough and substring is set, as a substring, and every number with . or , between digits appears whole.
 
@@ -3133,12 +3174,15 @@ def _covers(words: list[str], text: str, substring: bool = True, figures: frozen
     @param text (str): the name, type, or key to match.
     @param substring (bool): also accept a token found inside a longer word.
     @param figures (frozenset[str]): the term's numbers with . or , between digits.
+    @param groups (Sequence[str]): the term's digit groups, each of which the text must also hold as written.
     @return (bool): True when the text covers the term.
     """
     folded = _plain(text)
     stems = {stem(t) for t in _plain_runs(_fold(text))}
-    return figures <= _figures(folded) and all(
-        stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words
+    return (
+        figures <= _figures(folded)
+        and _holds_groups(folded, groups)
+        and all(stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words)
     )
 
 
@@ -3279,6 +3323,7 @@ def answerability(
     quoted: list[set[str]] = []
     for term in terms:
         words, exact, found = matched[term]
+        groups = _digit_groups(_plain(term))
         status, certified = "entity" if found else "missing", False
         if not found and not exact:
             figures = _figures(_plain(term))
@@ -3292,11 +3337,14 @@ def answerability(
                     for form in named
                     if words
                     and (
-                        _holds(need, said[form], form) and figures <= _figures(_plain(form))
+                        _holds(need, said[form], form)
+                        and figures <= _figures(_plain(form))
+                        and _holds_groups(_plain(form), groups)
                         if kind == "passage"
-                        else _covers(words, form, True, figures) and (kind != "relation" or _says(form, phrases, heard))
+                        else _covers(words, form, True, figures, groups)
+                        and (kind != "relation" or _says(form, phrases, heard))
                         if kind != "type" or form in type_names
-                        else _covers(words, form, False, figures) and spells(form, stems, _tokens)
+                        else _covers(words, form, False, figures, groups) and spells(form, stems, _tokens)
                     )
                 ]
                 hits = [hit for form in covered for hit in named[form]]
@@ -3435,7 +3483,7 @@ async def check_answerable(
     else:
         relations = await _ops.relations_as_of(graph.store, ns, asked)
         visible = await _visible_at(graph, ns, entities, asked, preferences)
-        entities = [e for e in entities if e.id in visible]
+        entities = await _ops.entities_as_of(graph.store, ns, [e for e in entities if e.id in visible], asked)
     if not indexed:
         keys = [k for item in (*entities, *relations) for k in item.properties]
     keys = [*keys, *(p.key for p in preferences)]
