@@ -2507,7 +2507,7 @@ async function retiredPreferenceMoves(
 /**
  * Write every version of some retired preferences from one entity onto another, with their evidence.
  *
- * Moving back returns only the ends the merge moved in that version, so one that was the survivor before stays. The new rows are written before the old ids are deleted, so a cut-off move loses no version; a preference that keeps its id leaves its old rows to the deletion of the absorbed entity and its profile, or, moving back, deletes them first.
+ * Moving back returns only the ends the merge moved in that version, so one that was the survivor before stays. The new rows are written before the old ids are deleted, so a cut-off move loses no version; a preference that keeps its id leaves its old rows to the deletion of the absorbed entity and its profile, or, moving back, is parked under another id while its own is deleted and written again, and a retry reads what a cut-off move parked.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -2533,7 +2533,18 @@ async function moveRetiredPreferences(
     moves.map(([rw]) => (back ? [rw.id, rw.original.id as string] : [rw.original.id as string, rw.id])),
   );
   const rows: EdgeWrite[] = [];
-  for (const [rw, group] of moves) {
+  const parked = new Map(
+    back ? [...pids].filter(([pid, next]) => next === pid).map(([pid]) => [pid, parkedId(pid)]) : [],
+  );
+  for (const [rw, moving] of moves) {
+    const have = new Set(moving.map((e) => Number(e.props.revision)));
+    const left = parked.has(rw.id) ? await runner.listEdgeVersions(ns, parked.get(rw.id)!) : [];
+    const group = [
+      ...moving,
+      ...left
+        .filter((e) => PREFERENCE_EDGE_TYPES.includes(e.type) && !have.has(Number(e.props.revision)))
+        .map((e): EdgeRow => ({ ...e, props: { ...e.props, id: rw.id } })),
+    ];
     const held = new Map(rw.carried.map((v) => [Number(v.revision), v]));
     for (const e of group) {
       const was = held.get(Number(e.props.revision)) ?? rw.carried[rw.carried.length - 1] ?? rw.original;
@@ -2551,7 +2562,6 @@ async function moveRetiredPreferences(
       rows.push([e.type, ids.profileId(subject), end(e.to_id, "value_entity")!, props]);
     }
   }
-  if (back) for (const [pid, next] of pids) if (next === pid) await runner.deleteEdges(ns, pid);
   if (rows.length === 0) return;
   const subjects = [...new Set(rows.map(([, , , props]) => props.subject_entity as string))].sort(comparePy);
   for (const subject of subjects) await ops.ensureProfile(runner, ns, subject, createdAt);
@@ -2561,13 +2571,21 @@ async function moveRetiredPreferences(
     ns,
     rows.map(([, , , props]) => props),
   );
+  const copies = rows
+    .filter(([, , , props]) => parked.has(props.id as string))
+    .map(([type, from, to, props]): EdgeWrite => [type, from, to, { ...props, id: parked.get(props.id as string)! }]);
+  if (copies.length > 0) await runner.createEdges(ns, L_PROFILE, L_ENTITY, copies);
+  for (const pid of parked.keys()) await runner.deleteEdges(ns, pid);
   await runner.createEdges(ns, L_PROFILE, L_ENTITY, rows);
   await moveEvidence(runner, ns, pids);
   for (const [pid, next] of pids) if (next !== pid) await runner.deleteEdges(ns, pid);
+  for (const temporary of parked.values()) await runner.deleteEdges(ns, temporary);
 }
 
 /**
  * Write every version of some retired relations onto new endpoints, with their evidence, and delete the old ones.
+ *
+ * The new rows are written before the old ids are deleted, so a cut-off move loses no version. A relation that keeps its id leaves its old rows to the deletion of the absorbed entity, or, moving back, is parked under another id while its own is deleted and written again, and a retry reads what a cut-off move parked.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -2595,9 +2613,30 @@ async function moveRetired(
       return old ? { ...e, props: { ...e.props, invalidated_by: by.get(old) ?? old } } : e;
     }),
   );
-  if (back) for (const [rid, next] of idMap) if (next === rid) await runner.deleteEdges(ns, rid);
+  const parked = new Map(
+    back ? [...idMap].filter(([rid, next]) => next === rid).map(([rid]) => [rid, parkedId(rid)]) : [],
+  );
+  if (parked.size > 0) {
+    const key = (id: unknown, e: EdgeRow) => JSON.stringify([id, Number(e.props.revision)]);
+    const held = new Set(rows.map((e) => key(e.props.id, e)));
+    const stored = await ops.relationVersions(runner, ns, [...parked.values()]);
+    for (const [rid, temporary] of parked) {
+      for (const e of stored.get(temporary) ?? []) {
+        if (!held.has(key(rid, e))) rows.push({ ...e, props: { ...e.props, id: rid } });
+      }
+    }
+    const end = (eid: string) => ends.get(eid) ?? eid;
+    const copies = rows
+      .filter((e) => parked.has(e.props.id as string))
+      .map(
+        (e): EdgeWrite => [e.type, end(e.from_id), end(e.to_id), { ...e.props, id: parked.get(e.props.id as string)! }],
+      );
+    if (copies.length > 0) await runner.createEdges(ns, L_ENTITY, L_ENTITY, copies);
+    for (const rid of parked.keys()) await runner.deleteEdges(ns, rid);
+  }
   if (rows.length > 0) await moveRelations(runner, ns, rows, ends, null, idMap);
   for (const [rid, next] of idMap) if (next !== rid) await runner.deleteEdges(ns, rid);
+  for (const temporary of parked.values()) await runner.deleteEdges(ns, temporary);
 }
 
 export async function mergeEntities(
@@ -2910,24 +2949,40 @@ async function finishMoves(
 }
 
 /**
+ * The id that holds a moved history while its own id is deleted and written again.
+ *
+ * @param objectId (string): the id that stays the same through the move.
+ * @return (string): the temporary id, the same on every retry.
+ */
+const parkedId = (objectId: string): string => `${objectId}:moving`;
+
+/**
  * Whether a fact written since the merge holds the id a retired move would restore, so unmerge would overwrite it.
  *
- * A move under a new id needs its original id free; one that kept its id needs no version on the absorbed entity.
+ * A move under a new id needs its original id free; one that kept its id needs no version on the absorbed entity. Versions older than the merge are ones it carried, which a cut-off unmerge has already written back.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param rw (MergeRewrite): the retired move.
  * @param absorbedId (string): the entity the unmerge restores.
+ * @param mergedAt (Date): when the merge was made.
  * @return (Promise<boolean>): true when the original id is taken.
  */
-async function restoreTaken(runner: Runner, ns: string, rw: MergeRewrite, absorbedId: string): Promise<boolean> {
+async function restoreTaken(
+  runner: Runner,
+  ns: string,
+  rw: MergeRewrite,
+  absorbedId: string,
+  mergedAt: Date,
+): Promise<boolean> {
   const original = rw.original.id as string;
-  if (original !== rw.id) {
-    const exists = rw.kind === "relation" ? ops.relationExists : ops.preferenceExists;
-    return exists(runner, ns, original);
-  }
+  const relation = rw.kind === "relation";
+  const keep = (type: string) => (relation ? ops.isRelationType(type) : PREFERENCE_EDGE_TYPES.includes(type));
+  let versions = (await runner.listEdgeVersions(ns, original)).filter((e) => keep(e.type));
   const ends = [absorbedId, ids.profileId(absorbedId)];
-  return (await runner.listEdgeVersions(ns, original)).some((e) => ends.includes(e.from_id) || ends.includes(e.to_id));
+  if (original === rw.id) versions = versions.filter((e) => ends.includes(e.from_id) || ends.includes(e.to_id));
+  const decode = relation ? ops.relationOf : ops.preferenceOf;
+  return versions.length > 0 && versions.every((e) => decode(e).created_at > mergedAt);
 }
 
 /**
@@ -3480,7 +3535,7 @@ export async function unmerge(
     }
   }
   for (const rw of movedBack) {
-    if (await restoreTaken(runner, ns, rw, absorbedId)) {
+    if (await restoreTaken(runner, ns, rw, absorbedId, rec.created_at)) {
       throw new ConflictError(rw.kind[0]!.toUpperCase() + rw.kind.slice(1), rw.original.id as string);
     }
   }

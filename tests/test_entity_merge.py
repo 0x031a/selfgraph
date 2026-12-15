@@ -311,6 +311,43 @@ def test_a_merge_cut_off_at_any_write_keeps_the_retired_history_and_a_retry_move
         assert _jobs(g) == whole, f"cut at write {cut}: {writes[cut]}"
 
 
+def _known():
+    g = fresh_graph("merge", resolver="exact")
+    knows = {"from_entity": ADA, "type": "KNOWS", "to_entity": ACME_INC}
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    run(g.insert.facts({"relations": [knows]}, source_id="s1"))
+    run(g.sources.retire("s1"))
+    run(g.insert.facts({"relations": [{**knows, "to_entity": ACME}]}, source_id="s2"))
+    return g
+
+
+def _history(g):
+    rels = run(g.relations.list(from_entity=ADA, include_invalidated=True)).items
+    quotes = {r.id: sorted(e.source_id for e in run(g.relations.evidence(r.id)).items) for r in rels}
+    return sorted((r.id, r.type, r.to_entity, r.revision, r.is_current, quotes[r.id]) for r in rels)
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+@pytest.mark.parametrize("build", [_moved_job, _known], ids=["moved", "kept id"])
+def test_an_unmerge_cut_off_at_any_write_keeps_the_retired_history_and_a_retry_finishes_it(monkeypatch, build):
+    g = build()
+    before = _history(g)
+    merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    with cut_store_write(g, monkeypatch) as writes:
+        run(g.entities.unmerge(merge.id))
+    assert _history(g) == before
+    for cut in range(len(writes)):
+        g = build()
+        merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+        with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+            run(g.entities.unmerge(merge.id))
+        try:
+            run(g.entities.unmerge(merge.id))
+        except ValidationError as exc:
+            assert exc.code == "merge_reverted"
+        assert _history(g) == before, f"cut at write {cut}: {writes[cut]}"
+
+
 def test_unmerge_refuses_to_overwrite_a_fact_written_since_under_a_moved_retired_id():
     g = _moved_job()
     merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
@@ -469,28 +506,44 @@ def test_unmerge_refuses_to_overwrite_a_preference_written_since_under_a_moved_i
     assert (kept.value_entity, kept.is_current) == (GLOBEX, True)
 
 
-def test_a_merge_cut_off_at_any_write_keeps_a_retired_preference_and_a_retry_moves_it(monkeypatch):
-    pid = preference_id(ADA, "preference", "vendor", ACME)
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+@pytest.mark.parametrize("explicit", [{}, {"id": "preference:vendor"}], ids=["moved", "kept id"])
+def test_a_merge_or_unmerge_cut_off_at_any_write_keeps_a_retired_preference_and_a_retry_moves_it(monkeypatch, explicit):
+    old = explicit.get("id") or preference_id(ADA, "preference", "vendor", ACME_INC)
+    new = explicit.get("id") or preference_id(ADA, "preference", "vendor", ACME)
 
     def retired():
         g = fresh_graph("merge", resolver="exact")
         run(g.insert.facts({"entities": FACTS["entities"]}))
-        pref = {"subject_entity": ADA, "key": "vendor", "value_entity": ACME_INC, "about_entity": ACME_INC}
+        pref = {"subject_entity": ADA, "key": "vendor", "value_entity": ACME_INC, "about_entity": ACME_INC, **explicit}
         run(g.insert.facts({"preferences": [pref]}, source_id="s1"))
         run(g.sources.retire("s1"))
         return g
 
-    def history(g):
+    def history(g, pid):
         return [(p.value_entity, p.about_entity, p.is_current) for p in run(g.preferences.versions(pid))]
 
     g = retired()
-    with cut_store_write(g, monkeypatch) as writes:
-        run(g.entities.merge(ACME, ACME_INC))
-    assert history(g) == [(ACME, ACME, False)]
-    for cut in range(len(writes)):
+    with cut_store_write(g, monkeypatch) as merging:
+        merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    assert history(g, new) == [(ACME, ACME, False)]
+    with cut_store_write(g, monkeypatch) as undoing:
+        run(g.entities.unmerge(merge.id))
+    assert history(g, old) == [(ACME_INC, ACME_INC, False)]
+    for cut in range(len(merging)):
         g = retired()
         with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
             run(g.entities.merge(ACME, ACME_INC))
         with suppress(NotFoundError):
             run(g.entities.merge(ACME, ACME_INC))
-        assert history(g) == [(ACME, ACME, False)], f"cut at write {cut}: {writes[cut]}"
+        assert history(g, new) == [(ACME, ACME, False)], f"cut at write {cut}: {merging[cut]}"
+    for cut in range(len(undoing)):
+        g = retired()
+        merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+        with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+            run(g.entities.unmerge(merge.id))
+        try:
+            run(g.entities.unmerge(merge.id))
+        except ValidationError as exc:
+            assert exc.code == "merge_reverted"
+        assert history(g, old) == [(ACME_INC, ACME_INC, False)], f"cut at write {cut}: {undoing[cut]}"
