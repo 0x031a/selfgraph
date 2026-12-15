@@ -14,7 +14,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, sep } from "node:path";
+import { delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { beforeAll, describe, expect, it } from "vitest";
@@ -27,6 +27,7 @@ import {
   installServer,
   llmServerPackages,
   mergeToml,
+  NO_NODE_LAUNCHER,
   npmCli,
   planInstall,
   SERVER_PACKAGES,
@@ -65,6 +66,11 @@ const quoted = (args: string[]) => `args = [${args.map((a) => JSON.stringify(a))
 const toml = (command: string, args: string[]) =>
   `[mcp_servers.selfgraph]\ncommand = ${JSON.stringify(command)}\n${quoted(args)}\n`;
 const startLocal = { SELFGRAPH_START_LOCAL: "1" };
+const dockerBin = tempDir("sg-install-bin-");
+const dockerStub = join(dockerBin, process.platform === "win32" ? "docker.exe" : "docker");
+writeFileSync(dockerStub, "");
+chmodSync(dockerStub, 0o755);
+process.env.PATH = `${dockerBin}${delimiter}${process.env.PATH}`;
 
 /**
  * List every file and folder under a folder, relative to it, with forward slashes.
@@ -1041,6 +1047,37 @@ describe("selfgraph install", () => {
       mcpServers: { selfgraph: { type: "stdio", ...where.server, env: startLocal } },
     });
     expect(readdirSync(where.project)).toEqual([]);
+  });
+
+  it("writes the SQLite store and says why when neither docker nor graph-node is on PATH", () => {
+    const where = dirs();
+    const empty = mkdtempSync(join(base, "empty-"));
+    const env = () =>
+      (json(join(where.project, ".mcp.json")) as { mcpServers: { selfgraph: { env: unknown } } }).mcpServers.selfgraph
+        .env;
+    const home = { HOME: where.home, USERPROFILE: where.home, PATH: empty };
+    runCli(["--no-start-local", "readiness"], { cwd: where.project, env: { ...NO_SETTINGS, ...home } });
+    const projects = join(where.home, ".selfgraph/projects");
+    const node = join(projects, readdirSync(projects).find((name) => name.endsWith(".hydradb"))!);
+    const bare = (args: string[]) => {
+      const res = runCli(["install", ...args], { cwd: where.project, env: { ...NO_SETTINGS, ...home } });
+      return { code: res.code, err: res.err.split("\n").filter(Boolean) };
+    };
+    const res = bare(["claude"]);
+    expect([res.code, res.err]).toEqual([0, [`note: ${NO_NODE_LAUNCHER}`]]);
+    expect(env()).toEqual({ SELFGRAPH_STORE: "sqlite" });
+    for (const [args, want] of [
+      [["--store", "hydradb"], { SELFGRAPH_STORE: "hydradb", ...startLocal }],
+      [["--store", "hydradb", "--no-start-local"], { SELFGRAPH_STORE: "hydradb", SELFGRAPH_START_LOCAL: "0" }],
+      [["--store", "sqlite", "--namespace", "true"], { SELFGRAPH_STORE: "sqlite", SELFGRAPH_NAMESPACE: "true" }],
+    ] as const) {
+      expect(bare(["claude", ...args])).toEqual({ code: 0, err: [] });
+      expect(env()).toEqual(want);
+    }
+    unlinkSync(join(where.project, ".mcp.json"));
+    writeFileSync(join(node, "migrated"), "");
+    expect(bare(["claude"])).toEqual({ code: 0, err: [] });
+    expect(env()).toEqual(startLocal);
   });
 
   it("writes --start-local into the entry as SELFGRAPH_START_LOCAL=1", () => {
