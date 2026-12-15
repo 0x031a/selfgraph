@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, wraps
 from typing import Any
@@ -213,6 +214,14 @@ def _dumps(value: Any) -> str:
 
 
 def _loads(value: Any, fallback: Any) -> Any:
+    """Decode JSON text this process serialized itself, falling back on anything else.
+
+    Stored data goes through _stored_json, which reports corruption instead of hiding it.
+
+    @param value (Any): the value to decode.
+    @param fallback (Any): the value to use when it is absent or does not decode.
+    @return (Any): the decoded value.
+    """
     if value is None:
         return fallback
     if isinstance(value, dict | list):
@@ -221,6 +230,39 @@ def _loads(value: Any, fallback: Any) -> Any:
         return json.loads(value)
     except (TypeError, ValueError):
         return fallback
+
+
+_JSON_SHAPES = {dict: "a JSON object", list: "a JSON array"}
+
+
+def _stored_json(props: Mapping[str, Any], key: str, fallback: Any, expect: type | None = None) -> Any:
+    """Decode a persisted *_json field, taking the fallback only when the field is absent or null.
+
+    A field that is present but does not parse, or holds another JSON shape than the caller expects, is
+    corruption the caller must report rather than read as empty.
+
+    @param props (Mapping[str, Any]): the stored record.
+    @param key (str): the stored field, named in the error when it is malformed.
+    @param fallback (Any): the value an absent or null field takes.
+    @param expect (type | None): the container the field must hold, dict or list, or None to accept any JSON value.
+    @return (Any): the decoded value; raises StoreError when the field is present but does not hold expect.
+    """
+    if key not in props:
+        return fallback
+    value = props[key]
+    if value is None:
+        return fallback
+    holds = "a JSON value" if expect is None else _JSON_SHAPES[expect]
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError) as exc:
+            raise stored_data_error(props, key, holds) from exc
+    elif not isinstance(value, dict | list):
+        raise stored_data_error(props, key, holds)
+    if expect is not None and type(value) is not expect:
+        raise stored_data_error(props, key, holds)
+    return value
 
 
 def encode_evidence_props(*, ns: str, id: str, target_id: str, evidence: Evidence) -> dict[str, Any]:
@@ -302,8 +344,8 @@ def decode_entity(props: dict[str, Any]) -> Entity:
         type=props["type"],
         name=props["name"],
         aliases=list(props.get("aliases") or []),
-        external_ids=_loads(props.get("external_ids_json"), {}),
-        properties=_loads(props.get("properties_json"), {}),
+        external_ids=_stored_json(props, "external_ids_json", {}, dict),
+        properties=_stored_json(props, "properties_json", {}, dict),
         source_count=int(props.get("source_count") or 0),
         created_at=from_iso(props["created_at"]),
         updated_at=from_iso(props["updated_at"]),
@@ -350,7 +392,7 @@ def decode_relation(props: dict[str, Any], *, from_entity: str, to_entity: str, 
         from_entity=from_entity,
         type=type,
         to_entity=to_entity,
-        properties=_loads(props.get("properties_json"), {}),
+        properties=_stored_json(props, "properties_json", {}, dict),
         event_time=from_iso(props.get("event_time")),
         created_at=from_iso(props["created_at"]),
         is_current=bool(props["is_current"]),
@@ -362,7 +404,7 @@ def decode_relation(props: dict[str, Any], *, from_entity: str, to_entity: str, 
         relevance_at=from_iso(props.get("relevance_at")),
         certified_at=from_iso(props.get("certified_at")),
         certified_by=props.get("certified_by"),
-        certifications=_loads(props.get("certifications_json"), []),
+        certifications=_stored_json(props, "certifications_json", [], list),
     )
 
 
@@ -427,7 +469,7 @@ def decode_preference(props: dict[str, Any], *, value_entity: str, profile_id: s
         value_entity=value_entity,
         about_entity=props.get("about_entity"),
         strength=props.get("strength"),
-        properties=_loads(props.get("properties_json"), {}),
+        properties=_stored_json(props, "properties_json", {}, dict),
         event_time=from_iso(props.get("event_time")),
         created_at=from_iso(props["created_at"]),
         is_current=bool(props["is_current"]),
@@ -478,7 +520,7 @@ def decode_trace(props: dict[str, Any], steps: list[DecisionStep]) -> DecisionTr
         rationale=props.get("rationale"),
         status=props["status"],
         outcome_entity=props.get("outcome_entity"),
-        alternative_entities=_loads(props.get("alternative_entities_json"), []),
+        alternative_entities=_stored_json(props, "alternative_entities_json", [], list),
         steps=steps,
         event_time=from_iso(props.get("event_time")),
         created_at=from_iso(props["created_at"]),
@@ -497,7 +539,7 @@ def decode_source_version(props: dict[str, Any]) -> SourceVersion:
         id=props["id"],
         source_id=props["source_id"],
         media_type=props["media_type"],
-        metadata=_loads(props.get("metadata_json"), {}),
+        metadata=_stored_json(props, "metadata_json", {}, dict),
         event_time=from_iso(props.get("event_time")),
         created_at=from_iso(props["created_at"]),
     )
