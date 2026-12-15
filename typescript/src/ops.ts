@@ -3650,7 +3650,7 @@ export interface ContradictionOptions {
   warnings?: InsertWarning[];
   /** For each relation input, each evidence record's statements (see planEvidence); omitted for all direct. */
   via?: ReadonlyArray<ReadonlyArray<readonly string[]>>;
-  /** The ids the source states again after its current text dropped them (see returnedTargets); one a rival retired comes back even when nothing about it changed. */
+  /** The ids the source states again after its current text dropped them (see returnedTargets); one a rival retired comes back even when nothing about it changed, starting at the write when its stored start is before that retirement. */
   returned?: ReadonlySet<string>;
 }
 
@@ -4220,8 +4220,8 @@ export async function upsertRelations(
       requireSameEnds(rid, [edge.from_id, edge.type, edge.to_id], [rel.from_entity, rtype, rel.to_entity]);
       const prev = relationOf(edge);
       if (!prev.is_current && prev.invalidated_at == null) requireUnshared(claims.get(rid)!, rid, "relation");
-      eventTime =
-        named ?? (prev.invalidated_at == null || options.contradiction === "supersede" ? prev.event_time : null);
+      const returns = named === null && !prev.is_current && options.returned?.has(rid) === true;
+      eventTime = named ?? inheritedStart(prev, options.contradiction, returns, createdAt);
       const effective = eventTime ?? createdAt;
       const sources = takeCount(counts, rid, prev.source_count);
       const mergedProperties = mergeProps(prev.properties, rel.properties);
@@ -4230,7 +4230,7 @@ export async function upsertRelations(
       if (
         unchanged &&
         prev.invalidated_at != null &&
-        !(named === null && options.returned?.has(rid)) &&
+        !returns &&
         !bySource(prev.invalidated_by) &&
         options.contradiction === "supersede" &&
         (named === null || toIso(effective) === toIso(prev.invalidated_at))
@@ -6076,6 +6076,25 @@ export async function returnedTargets(
  */
 export async function currentVersions(runner: Runner, ns: string, sourceId: string): Promise<string[]> {
   return unreplaced(await versionsOf(runner, ns, sourceId));
+}
+
+/**
+ * The event time an undated write of a stored relation keeps from it.
+ *
+ * @param prev (Relation): the stored version.
+ * @param contradiction (string | undefined): the contradiction mode.
+ * @param returns (boolean): the source states it again after dropping it, so a start before its retirement is not kept.
+ * @param createdAt (Date): the write's timestamp.
+ * @return (Date | null): the event time, or null to start at the write.
+ */
+function inheritedStart(
+  prev: Relation,
+  contradiction: string | undefined,
+  returns: boolean,
+  createdAt: Date,
+): Date | null {
+  if (prev.invalidated_at != null && contradiction !== "supersede") return null;
+  return returns && !reasserts(prev, prev.event_time ?? createdAt) ? null : prev.event_time;
 }
 
 /** List every version node of a source, linked or left unlinked by a failed insert. */

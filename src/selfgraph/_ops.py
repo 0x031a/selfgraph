@@ -2991,6 +2991,20 @@ def _reasserts(prev: Relation, effective: datetime) -> bool:
     return not prev.is_current and (prev.invalidated_at is None or effective >= prev.invalidated_at)
 
 
+def _inherited_start(prev: Relation, contradiction: str, returns: bool, created_at: datetime) -> datetime | None:
+    """The event time an undated write of a stored relation keeps from it.
+
+    @param prev (Relation): the stored version.
+    @param contradiction (str): the contradiction mode.
+    @param returns (bool): the source states it again after dropping it, so a start before its retirement is not kept.
+    @param created_at (datetime): the write's timestamp.
+    @return (datetime | None): the event time, or None to start at the write.
+    """
+    if prev.invalidated_at is not None and contradiction != "supersede":
+        return None
+    return None if returns and not _reasserts(prev, aware(prev.event_time or created_at)) else prev.event_time
+
+
 def _by_source(by: str | None) -> bool:
     """Tell whether a retirement was by a source version that stopped stating the relation, not by a rival.
 
@@ -3971,7 +3985,8 @@ async def upsert_relations(
     @param via (list[list[list[str]]] | None): for each input, each evidence record's statements (see _plan_evidence);
         None for all direct.
     @param returned (Collection[str]): the ids the source states again after its current text dropped them (see
-        returned_targets); one a rival retired comes back even when nothing about it changed.
+        returned_targets); one a rival retired comes back even when nothing about it changed,
+        starting at the write when its stored start is before that retirement.
     @param dry_run (bool): compute relation versions without writing them.
     @return (list[Relation]): each input's stored version, in input order.
     """
@@ -4039,13 +4054,8 @@ async def upsert_relations(
             prev = _relation_of(edge)
             if not prev.is_current and prev.invalidated_at is None:
                 _require_unshared(claims[rid], rid, "relation")
-            event_time = (
-                named
-                if named is not None
-                else prev.event_time
-                if prev.invalidated_at is None or contradiction == "supersede"
-                else None
-            )
+            returns = named is None and rid in returned and not prev.is_current
+            event_time = _inherited_start(prev, contradiction, returns, created_at) if named is None else named
             effective = aware(event_time or created_at)
             sources = counts.pop(rid, prev.source_count)
             merged_properties = _merge_props(prev.properties, rel.properties)
@@ -4056,7 +4066,7 @@ async def upsert_relations(
             if (
                 unchanged
                 and prev.invalidated_at is not None
-                and not (named is None and rid in returned)
+                and not returns
                 and not _by_source(prev.invalidated_by)
                 and contradiction == "supersede"
                 and (named is None or effective == prev.invalidated_at)
