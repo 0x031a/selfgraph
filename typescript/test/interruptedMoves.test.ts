@@ -160,6 +160,8 @@ function suite(spec: StoreSpec) {
     const writes = cutAt(g, 0);
     await g.entities.merge(ACME, WIDGETS);
     writes.restore();
+    const kept = (await g.relations.list({ from_entity: ADA, include_invalidated: true })).items;
+    expect(kept.map((r) => r.to_entity).sort()).toEqual([ACME, GLOBEX]);
     const want = await state(g);
     for (let k = 1; k <= writes.count; k++) {
       const cut = await moved();
