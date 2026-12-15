@@ -4168,10 +4168,24 @@ async def write(graph):
     kept_merge = (await keeps.entities.merge("person:robert", "person:rob")).merges[0]
     kept_merged = await kept_history()
     await keeps.entities.unmerge(kept_merge.id)
+    kept_unmerged = await kept_history()
+    again = {"from_entity": "person:robert", "type": "USES", "to_entity": "tool:a", "event_time": "2023-01-01"}
+    second = (await keeps.entities.merge("person:robert", "person:rob")).merges[0]
+    await keeps.insert.facts({"relations": [again]}, source_id="later")
+    await keeps.entities.unmerge(second.id)
+    kept_evidence = await keeps.store.match_nodes(keeps.namespace, "Evidence", limit=100)
+    kept_since = []
+    for r in (await keeps.relations.list(include_invalidated=True, limit=100)).items:
+        for v in await keeps.relations.versions(r.id):
+            kept_since.append([v.id, v.revision, v.is_current, v.source_count, v.invalidated_by])
+    kept_since.sort(key=lambda row: row[:2])
     out["merge_retired_history"] = {
         "rewrites": sorted(f"{rw.kind} {int(rw.retired)}" for rw in kept_merge.rewrites),
         "merged": kept_merged,
-        "unmerged": await kept_history(),
+        "unmerged": kept_unmerged,
+        "carried": sorted([rw.id, rw.carried] for rw in second.rewrites),
+        "stated_since": kept_since,
+        "evidence": sorted([e["target_id"], e["source_id"] == "later", e.get("via")] for e in kept_evidence),
     }
     mixed = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_mixed_case", resolver="fuzzy")
     await mixed.insert.facts({"entities": [{"type": "Person", "name": "Jane Doe", "aliases": ["JD"]}]})

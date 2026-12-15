@@ -334,6 +334,51 @@ def test_unmerge_refuses_a_certified_reassertion_of_a_moved_retired_relation():
     assert exc.value.code == "relation_certified"
 
 
+def _history(g, rid):
+    versions = [(v.revision, v.is_current, v.event_time.year, v.source_count) for v in run(g.relations.versions(rid))]
+    return versions, sorted(e.source_id for e in run(g.relations.evidence(rid)).items)
+
+
+def test_unmerge_leaves_a_retired_relation_stated_again_since_on_the_survivor():
+    again = {**WORKS, "to_entity": ACME, "event_time": "2020-01-01", "evidence": []}
+    old, new = relation_id(ADA, "WORKS_AT", ACME_INC), relation_id(ADA, "WORKS_AT", ACME)
+    for write, kept in (
+        (lambda g: g.insert.facts({"relations": [again]}, source_id="s3"), ([(1, True, 2020, 1)], ["s3"])),
+        (
+            lambda g: g.insert.facts({"relations": [{**again, "event_time": "2010-01-01"}]}, source_id="s3"),
+            ([(1, False, 2010, 1)], ["s3"]),
+        ),
+        (lambda g: g.relations.create(ADA, "WORKS_AT", ACME, event_time="2020-01-01"), ([(1, True, 2020, 0)], [])),
+    ):
+        g = _moved_job()
+        before = _history(g, old)
+        merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+        run(write(g))
+        later = run(g.decisions.create("later", actor_entity=ADA, steps=[new]))
+        run(g.entities.unmerge(merge.id))
+        assert _history(g, old) == before
+        assert _history(g, new) == kept
+        assert [s.relation_id for s in run(g.decisions.get(later.id)).steps] == [new]
+        [globex] = run(g.relations.versions(relation_id(ADA, "WORKS_AT", GLOBEX)))
+        assert globex.invalidated_by == (new if kept[0][0][1] else None)
+
+
+def test_unmerge_leaves_a_retired_relation_stated_again_under_its_own_id_on_the_survivor():
+    g = fresh_graph("merge", resolver="exact", schema=ONE_EMPLOYER, contradiction="supersede")
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    job = {"id": "relation:job", "from_entity": ADA, "type": "WORKS_AT", "to_entity": ACME_INC}
+    run(g.insert.facts({"relations": [{**job, "event_time": "2010-01-01"}]}, source_id="s1"))
+    run(g.insert.facts({"relations": [{**WORKS, "to_entity": GLOBEX, "event_time": "2015-01-01"}]}, source_id="s2"))
+    before = _history(g, "relation:job")
+    merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    run(g.insert.facts({"relations": [{**job, "to_entity": ACME, "event_time": "2020-01-01"}]}, source_id="s3"))
+    run(g.entities.unmerge(merge.id))
+    assert _history(g, "relation:job") == before
+    new = relation_id(ADA, "WORKS_AT", ACME)
+    assert _history(g, new) == ([(1, True, 2020, 1)], ["s3"])
+    assert [v.invalidated_by for v in run(g.relations.versions(relation_id(ADA, "WORKS_AT", GLOBEX)))] == [new]
+
+
 def test_unmerge_moves_back_a_retired_relation_that_came_back_without_being_stated_again():
     job = {**WORKS, "evidence": []}
     for undo in (

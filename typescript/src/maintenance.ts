@@ -680,6 +680,18 @@ export async function pruneRelations(
 }
 
 /**
+ * A stored evidence row as it reads on another target, under the id derived there.
+ *
+ * @param row (Props): the stored row.
+ * @param target (string): the target it moves to.
+ * @return (NodeRow): the new id and the row to write.
+ */
+export function evidenceAt(row: Props, target: string): NodeRow {
+  const evid = evidenceId(target, decodeEvidence(row));
+  return [evid, { ...row, id: evid, target_id: target }];
+}
+
+/**
  * Move the evidence of any targets that changed id onto their new ids, rederiving each evidence id.
  *
  * @param runner (GraphPrimitives): the graph runner.
@@ -693,11 +705,7 @@ export async function moveEvidence(
 ): Promise<void> {
   const changed = [...moved].filter(([k, v]) => k !== v).map(([k]) => k);
   const rows = await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", changed);
-  const fresh: NodeRow[] = rows.map((row) => {
-    const target = moved.get(row.target_id as string)!;
-    const evid = evidenceId(target, decodeEvidence(row));
-    return [evid, { ...row, id: evid, target_id: target }];
-  });
+  const fresh = rows.map((row) => evidenceAt(row, moved.get(row.target_id as string)!));
   await runner.upsertNodes(ns, L_EVIDENCE, fresh);
   const old = rows.map((row) => row.id as string);
   await runner.deleteNodes(ns, L_EVIDENCE, old);

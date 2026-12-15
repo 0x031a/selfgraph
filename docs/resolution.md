@@ -282,6 +282,9 @@ absorbed id would fold them, so unmerging restores them too.
   One a contradiction retired comes back current, since the conflict came from
   the merged identity. Likewise a survivor preference that a moved opposite
   stance superseded is current again.
+- Moves back a retired relation with the versions and evidence the
+  merge carried. What was stated on the survivor since the merge stays there, as
+  a history of its own numbered from revision 1.
 - Refuses, with `ValidationError` and before writing anything, when a relation
   it would move is [certified](trust.md#certification). The mark verified the
   merged endpoints, so uncertify the relation first.
