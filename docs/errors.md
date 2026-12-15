@@ -357,6 +357,10 @@ applied before the retry runs it again.
 
 A stored node or edge is malformed. Repair the document identified by the message in its namespace before reading it again.
 
+A persisted field that holds JSON (a name ending in `_json`) is never read as empty when it does not parse or
+holds the wrong shape: the error names that field, and a write that would replace it fails before touching the
+record. A missing field still takes its default.
+
 #### `graph_closed`
 
 This graph instance has been closed and cannot be reused. Create a new store and graph instance before making another call.
