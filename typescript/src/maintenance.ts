@@ -10,7 +10,7 @@ import {
   relationId,
   slug,
 } from "./ids.js";
-import { dumps, loads } from "./internal/json.js";
+import { dumps, loadsStored } from "./internal/json.js";
 import { comparePy, deepEqual, pyRepr } from "./internal/py.js";
 import { epochMicros, fromIso, now, toIso } from "./internal/time.js";
 import {
@@ -1009,7 +1009,7 @@ async function moveMergeRewrites(
   );
   const rows: NodeRow[] = [];
   for (const row of (await ops.nodesById(runner, ns, L_MERGE_ENTRY, wanted)).values()) {
-    const rw = loads<JsonObject>(row.value_json, {});
+    const rw = loadsStored<JsonObject>(row, "value_json", {}, "object");
     const moved = movedRewrite(rw, ents, idsByKind);
     if (!deepEqual(moved, rw)) rows.push([row.id as string, { ...row, value_json: dumps(moved) }]);
   }
