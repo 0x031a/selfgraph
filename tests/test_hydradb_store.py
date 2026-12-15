@@ -655,6 +655,53 @@ def test_drop_counts_only_the_requested_namespace_in_one_edge_read(monkeypatch):
     assert all(".ns = $ns" in query and params["ns"] == target.namespace for query, params in statements)
 
 
+def test_drop_batches_labels_and_preserves_foreign_nodes(monkeypatch):
+    graph = fresh_graph("drop_batch")
+    store, ns = graph.store, graph.namespace
+    other = unique_ns("keep_batch")
+    run(graph.entities.create("Ada", "Person"))
+    for label in ("Chunk", "Source", "Archive"):
+        run(store.upsert_node(ns, label, label, _props(ns, label)))
+    run(store.upsert_node(other, "Source", "Source", _props(other, "Source")))
+    write_generation = {
+        row["iid"]
+        for row in run(store._run("MATCH (n:WriteGeneration) WHERE n.ns = $ns RETURN n.id AS iid", {"ns": ns})).rows
+    }
+    execute = store._exec
+    calls = []
+    deletes = []
+
+    async def record(query, params=None):
+        if "DETACH DELETE" in query and "n.id IN $ids" in query:
+            deletes.append(list(params["ids"]))
+        if "_SgWriteLock" not in query and "RELATES" not in query:
+            calls.append(query)
+        return await execute(query, params)
+
+    monkeypatch.setattr(store, "_exec", record)
+    result = run(graph.drop_namespace(confirm=ns))
+    assert (result.nodes, result.entities, result.sources, result.passages) == (3, 1, 1, 1)
+    assert sum("DETACH DELETE" in q for q in calls) == 1
+    assert write_generation
+    assert deletes and set(deletes[0][: len(write_generation)]) == write_generation
+    assert len(calls) <= 5
+    assert run(store.count_nodes_in_ns(ns, "_SgEntityKey")) == 0
+    assert run(store.count_nodes_in_ns(ns, "Archive")) == 1
+    assert run(store.count_nodes_in_ns(other, "Source")) == 1
+
+
+def test_drop_pages_full_labels_and_counts_each_id_once():
+    graph = fresh_graph("drop_pages")
+    store, ns = graph.store, graph.namespace
+    rows = [(f"s:{i}", _props(ns, f"s:{i}")) for i in range(1025)]
+    run(store.upsert_nodes(ns, "Source", rows))
+    run(store.upsert_node(ns, "Chunk", "s:1", _props(ns, "s:1")))
+    run(store.upsert_node(ns, "Chunk", "c:1", _props(ns, "c:1")))
+    result = run(graph.drop_namespace(confirm=ns))
+    assert (result.nodes, result.sources, result.passages) == (1026, 1025, 1)
+    assert run(graph.drop_namespace(confirm=ns)).nodes == 0
+
+
 def test_property_in_lists_stay_exact_past_the_index_alternative_limit():
     store = make_store()
     ns1, ns2, ns3 = unique_ns("propin_match"), unique_ns("propin_delete"), unique_ns("propin_anyof")
