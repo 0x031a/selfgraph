@@ -649,6 +649,10 @@ class MergeRewrite(BaseModel):
         default=False,
         description="True when the relation had no current version and moved with every version and its evidence.",
     )
+    carried: list[dict[str, JsonValue]] = Field(
+        default_factory=list,
+        description="For a retired record, each version the merge moved, by its revision and the entities it named.",
+    )
 
 
 class MergeRecord(BaseModel):

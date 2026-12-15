@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 
-import { ConflictError, type SelfGraph } from "../src/index.js";
+import { ConflictError, preferenceId, type SelfGraph } from "../src/index.js";
 import { L_WRITE_GENERATION } from "../src/labels.js";
 import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
@@ -132,6 +132,78 @@ function suite(spec: StoreSpec) {
     },
     600_000,
   );
+
+  it("keeps the history of a retired relation through a merge cut off at any write", async () => {
+    const schema = {
+      entities: [{ name: "Person" }, { name: "Company" }],
+      relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 }, to: { types: ["Company"] } }],
+    };
+    const moved = async (): Promise<SelfGraph> => {
+      const g = open({ schema, contradiction: "supersede" });
+      const entities = [
+        { type: "Company", name: "Acme" },
+        { type: "Company", name: "Acme Widgets" },
+        { type: "Person", name: "Ada" },
+        { type: "Company", name: "Globex" },
+      ];
+      await g.insert.facts({ entities });
+      for (const [to, at, source_id] of [
+        [WIDGETS, "2010-01-01", "s1"],
+        [GLOBEX, "2015-01-01", "s2"],
+      ] as const) {
+        const job = { from_entity: ADA, type: "WORKS_AT", to_entity: to, event_time: at };
+        await g.insert.facts({ relations: [job] }, { source_id });
+      }
+      return g;
+    };
+    const g = await moved();
+    const writes = cutAt(g, 0);
+    await g.entities.merge(ACME, WIDGETS);
+    writes.restore();
+    const kept = (await g.relations.list({ from_entity: ADA, include_invalidated: true })).items;
+    expect(kept.map((r) => r.to_entity).sort()).toEqual([ACME, GLOBEX]);
+    const want = await state(g);
+    for (let k = 1; k <= writes.count; k++) {
+      const cut = await moved();
+      const counted = cutAt(cut, k);
+      await expect(cut.entities.merge(ACME, WIDGETS)).rejects.toThrow("connection lost");
+      counted.restore();
+      if ((await cut.entities.get(WIDGETS)) !== null) await cut.entities.merge(ACME, WIDGETS);
+      expect([k, await state(cut)]).toEqual([k, want]);
+    }
+  }, 600_000);
+
+  it("keeps a retired preference through a merge cut off at any write", async () => {
+    const retired = async (): Promise<SelfGraph> => {
+      const g = open();
+      const entities = [
+        { type: "Company", name: "Acme" },
+        { type: "Company", name: "Acme Widgets" },
+        { type: "Person", name: "Ada" },
+      ];
+      await g.insert.facts({ entities });
+      const pref = { subject_entity: ADA, key: "vendor", value_entity: WIDGETS, about_entity: WIDGETS };
+      await g.insert.facts({ preferences: [pref] }, { source_id: "s1" });
+      await g.sources.retire("s1");
+      return g;
+    };
+    const pid = preferenceId(ADA, "preference", "vendor", ACME);
+    const history = async (g: SelfGraph) =>
+      (await g.preferences.versions(pid)).map((p) => [p.value_entity, p.about_entity, p.is_current]);
+    const g = await retired();
+    const writes = cutAt(g, 0);
+    await g.entities.merge(ACME, WIDGETS);
+    writes.restore();
+    expect(await history(g)).toEqual([[ACME, ACME, false]]);
+    for (let k = 1; k <= writes.count; k++) {
+      const cut = await retired();
+      const counted = cutAt(cut, k);
+      await expect(cut.entities.merge(ACME, WIDGETS)).rejects.toThrow("connection lost");
+      counted.restore();
+      if ((await cut.entities.get(WIDGETS)) !== null) await cut.entities.merge(ACME, WIDGETS);
+      expect([k, await history(cut)]).toEqual([k, [[ACME, ACME, false]]]);
+    }
+  }, 600_000);
 
   it("finishes a cut off retype while an identical entity it did not write conflicts", async () => {
     const people = async (): Promise<SelfGraph> => {

@@ -285,6 +285,8 @@ absorbed id would fold them, so unmerging restores them too.
 - Refuses, with `ValidationError` and before writing anything, when a relation
   it would move is [certified](trust.md#certification). The mark verified the
   merged endpoints, so uncertify the relation first.
+- Refuses, with `ConflictError` and before writing anything, when a fact written
+  since the merge holds the id a moved retired relation would take back.
 - Refuses, with `ValidationError` code `merge_order` and before writing
   anything, while a later live merge absorbed this merge's survivor or moved a
   relation, preference, or decision this merge wrote. The message names the

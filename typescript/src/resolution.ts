@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { ExtractionError, NotFoundError, needsLlm, ValidationError } from "./errors.js";
+import { ConflictError, ExtractionError, NotFoundError, needsLlm, ValidationError } from "./errors.js";
 import { FALLBACK_TYPE } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
 import { dumps, loads } from "./internal/json.js";
@@ -1888,6 +1888,7 @@ export function trimResolution(resolution: Resolution, kept: ParsedExtraction): 
  * @param held (Array<[MergeRewrite, ParsedRelationInput["evidence"]]>): receives each dropped rewrite with the evidence its relation stated, which saveMerges completes with the insert's source evidence.
  * @param survivorWins (boolean): a moved relation keeps the properties the target's current relation already has, and a moved preference or decision the target already has keeps the target's values.
  * @param gone (ReadonlySet<string>): the relation, preference, and decision ids the merge deletes, read as not stored.
+ * @param retired (ReadonlyMap<string, string>): the ids of the retired relations the merge moves, each to its new id, so the decision steps that name them follow.
  * @return (ParsedExtraction): the facts with rewritten relations, preferences, and decisions.
  */
 async function rewriteRefs(
@@ -1901,6 +1902,7 @@ async function rewriteRefs(
   held: Array<[MergeRewrite, ParsedRelationInput["evidence"]]>,
   survivorWins = false,
   gone: ReadonlySet<string> = new Set(),
+  retired: ReadonlyMap<string, string> = new Map(),
 ): Promise<ParsedExtraction> {
   const m = <T extends string | null>(eid: T): T => (eid === null ? eid : ((mapping.get(eid) ?? eid) as T));
   const note = (rewrite: MergeRewrite, refs: Set<string>): void => {
@@ -1912,8 +1914,8 @@ async function rewriteRefs(
   };
   const touched = facts.relations.map((rel) => mapping.has(rel.from_entity) || mapping.has(rel.to_entity));
   const keptRids = new Set(facts.relations.filter((_, i) => !touched[i]).map(ridOf));
-  const relMap = new Map<string, string>();
-  const relRefs = new Map<string, Set<string>>();
+  const relMap = new Map<string, string>(retired);
+  const relRefs = new Map<string, Set<string>>([...relMap.keys()].map((rid) => [rid, new Set(mapping.keys())]));
   const dropped = new Set<string>();
   const relations: ParsedRelationInput[] = [];
   for (const [i, rel] of facts.relations.entries()) {
@@ -1941,6 +1943,7 @@ async function rewriteRefs(
       evidence: [],
       evidence_via: [],
       retired: false,
+      carried: [],
     };
     note(rewrite, refs);
     if (loop) {
@@ -1991,6 +1994,7 @@ async function rewriteRefs(
         evidence: [],
         evidence_via: [],
         retired: false,
+        carried: [],
       },
       refs,
     );
@@ -2034,6 +2038,7 @@ async function rewriteRefs(
         evidence: [],
         evidence_via: [],
         retired: false,
+        carried: [],
       },
       refs,
     );
@@ -2148,6 +2153,7 @@ function decodeMerge(props: Props, entries: readonly Props[] = []): MergeRecord 
       evidence: (rw.evidence ?? []).map((ev) => decodeEvidence(ev as unknown as Props)),
       evidence_via: rw.evidence_via ?? [],
       retired: rw.retired ?? false,
+      carried: rw.carried ?? [],
     })),
     created_at: fromIso(props.created_at)!,
     reverted_at: fromIso(props.reverted_at),
@@ -2354,6 +2360,7 @@ const pick = <T, K extends keyof T>(obj: T, keys: readonly K[]): Pick<T, K> =>
  * @param live (ReadonlySet<string>): the ids of the relations with a current version, which the merge rewrites.
  * @param absorbedId (string): the absorbed entity.
  * @param survivorId (string): the surviving entity.
+ * @param recorded (ReadonlyMap<string, string>): each JSON [kind, original id] a cut-off run of this merge recorded, to the id it recorded.
  * @return (Promise<Array<[MergeRewrite, EdgeRow[]]>>): each move as the merge records it, with the versions it moves.
  */
 async function retiredMoves(
@@ -2363,6 +2370,7 @@ async function retiredMoves(
   live: ReadonlySet<string>,
   absorbedId: string,
   survivorId: string,
+  recorded: ReadonlyMap<string, string>,
 ): Promise<Array<[MergeRewrite, EdgeRow[]]>> {
   const ends = new Map([[absorbedId, survivorId]]);
   const end = (id: string) => ends.get(id) ?? id;
@@ -2382,8 +2390,11 @@ async function retiredMoves(
   const moves: Array<[MergeRewrite, EdgeRow[]]> = [];
   for (const rid of [...versions.keys()].sort(comparePy)) {
     const group = [...versions.get(rid)!.values()].sort((a, b) => Number(a.props.revision) - Number(b.props.revision));
-    let next = newIds.get(rid)!;
-    if (next !== rid && (taken.has(next) || (await ops.relationExists(runner, ns, next)))) next = rid;
+    const kept = recorded.get(JSON.stringify(["relation", rid]));
+    let next = kept ?? newIds.get(rid)!;
+    if (kept === undefined && next !== rid && (taken.has(next) || (await ops.relationExists(runner, ns, next)))) {
+      next = rid;
+    }
     taken.add(next);
     const e = group[group.length - 1]!;
     const original = { id: rid, from_entity: e.from_id, type: e.type, to_entity: e.to_id };
@@ -2399,6 +2410,7 @@ async function retiredMoves(
         evidence: [],
         evidence_via: [],
         retired: true,
+        carried: [],
       },
       group,
     ]);
@@ -2409,7 +2421,7 @@ async function retiredMoves(
 /**
  * Plan the move of each preference of the absorbed entity with no current version onto the survivor.
  *
- * A preference keeps its own id where its derived id is taken, and one whose subject and value would both be the survivor stays behind.
+ * A preference keeps its own id where its derived id is taken, and one whose subject and value would both be the survivor stays behind. The rows that name the absorbed entity only find the preferences: each moves with every version, and one whose newest version is current is not retired and stays. A preference a cut-off run of the same merge recorded keeps the id it recorded.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -2417,6 +2429,7 @@ async function retiredMoves(
  * @param live (ReadonlySet<string>): the ids of the preferences with a current version, which the merge rewrites.
  * @param absorbedId (string): the absorbed entity.
  * @param survivorId (string): the surviving entity.
+ * @param recorded (ReadonlyMap<string, string>): each JSON [kind, original id] a cut-off run of this merge recorded, to the id it recorded.
  * @return (Promise<Array<[MergeRewrite, EdgeRow[]]>>): each move as the merge records it, with the versions it moves.
  */
 async function retiredPreferenceMoves(
@@ -2426,26 +2439,28 @@ async function retiredPreferenceMoves(
   live: ReadonlySet<string>,
   absorbedId: string,
   survivorId: string,
+  recorded: ReadonlyMap<string, string>,
 ): Promise<Array<[MergeRewrite, EdgeRow[]]>> {
   const swap = (eid: string | null) => (eid === absorbedId ? survivorId : eid);
   const about = await ops.allEdges(runner, ns, { from_label: L_PROFILE, equals: { about_entity: absorbedId } });
-  const versions = new Map<string, Map<number, EdgeRow>>();
-  for (const e of [...stances, ...about]) {
-    const pid = e.props.id as string;
-    if (!PREFERENCE_EDGE_TYPES.includes(e.type) || live.has(pid)) continue;
-    if (!versions.has(pid)) versions.set(pid, new Map());
-    versions.get(pid)!.set(Number(e.props.revision), e);
-  }
+  const named = [...stances, ...about].filter((e) => PREFERENCE_EDGE_TYPES.includes(e.type));
+  const found = new Set(named.map((e) => e.props.id as string).filter((pid) => !live.has(pid)));
   const taken = new Set(live);
   const moves: Array<[MergeRewrite, EdgeRow[]]> = [];
-  for (const pid of [...versions.keys()].sort(comparePy)) {
-    const group = [...versions.get(pid)!.values()].sort((a, b) => Number(a.props.revision) - Number(b.props.revision));
+  const names = (e: EdgeRow) => Number(e.props.subject_entity === absorbedId || e.to_id === absorbedId);
+  for (const pid of [...found].sort(comparePy)) {
+    const stored = (await runner.listEdgeVersions(ns, pid)).filter((e) => PREFERENCE_EDGE_TYPES.includes(e.type));
+    const versions = new Map(stored.sort((a, b) => names(a) - names(b)).map((e) => [Number(e.props.revision), e]));
+    const group = [...versions.values()].sort((a, b) => Number(a.props.revision) - Number(b.props.revision));
     const p = ops.preferenceOf(group[group.length - 1]!);
     const [subject, value] = [swap(p.subject_entity)!, swap(p.value_entity)!];
-    if (subject === survivorId && value === survivorId) continue;
+    if (p.is_current || (subject === survivorId && value === survivorId)) continue;
     const derived = pid === ids.preferenceId(p.subject_entity, p.stance, p.key, p.value_entity);
-    let next = derived ? ids.preferenceId(subject, p.stance, p.key, value) : pid;
-    if (next !== pid && (taken.has(next) || (await ops.preferenceExists(runner, ns, next)))) next = pid;
+    const held = recorded.get(JSON.stringify(["preference", pid]));
+    let next = held ?? (derived ? ids.preferenceId(subject, p.stance, p.key, value) : pid);
+    if (held === undefined && next !== pid && (taken.has(next) || (await ops.preferenceExists(runner, ns, next)))) {
+      next = pid;
+    }
     taken.add(next);
     const fields = [
       "subject_entity",
@@ -2476,6 +2491,12 @@ async function retiredPreferenceMoves(
         evidence: [],
         evidence_via: [],
         retired: true,
+        carried: group.map((e) => ({
+          revision: Number(e.props.revision),
+          subject_entity: e.props.subject_entity as string,
+          value_entity: e.to_id,
+          about_entity: (e.props.about_entity ?? null) as string | null,
+        })),
       },
       group,
     ]);
@@ -2486,7 +2507,7 @@ async function retiredPreferenceMoves(
 /**
  * Write every version of some retired preferences from one entity onto another, with their evidence.
  *
- * Moving back returns only the ends the merge moved, so an end that was the survivor before the merge stays.
+ * Moving back returns only the ends the merge moved in that version, so one that was the survivor before stays. The new rows are written before the old ids are deleted, so a cut-off move loses no version; a preference that keeps its id leaves its old rows to the deletion of the absorbed entity and its profile, or, moving back, deletes them first.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -2495,6 +2516,7 @@ async function retiredPreferenceMoves(
  * @param to (string): the entity they move to.
  * @param createdAt (Date): the creation time of a profile the move has to create.
  * @param back (boolean): true to move each preference from its rewritten id back to its original id.
+ * @param refs (ReadonlyMap<string, string>): each other preference id that changes, for the stances that retired these.
  * @return (Promise<void>): nothing.
  */
 async function moveRetiredPreferences(
@@ -2505,15 +2527,18 @@ async function moveRetiredPreferences(
   to: string,
   createdAt: Date,
   back = false,
+  refs: ReadonlyMap<string, string> = new Map(),
 ): Promise<void> {
   const pids = new Map(
     moves.map(([rw]) => (back ? [rw.id, rw.original.id as string] : [rw.original.id as string, rw.id])),
   );
   const rows: EdgeWrite[] = [];
   for (const [rw, group] of moves) {
-    const end = (eid: string | null, field: string): string | null =>
-      eid === from && (!back || rw.original[field] === to) ? to : eid;
+    const held = new Map(rw.carried.map((v) => [Number(v.revision), v]));
     for (const e of group) {
+      const was = held.get(Number(e.props.revision)) ?? rw.carried[rw.carried.length - 1] ?? rw.original;
+      const end = (eid: string | null, field: string): string | null =>
+        eid === from && (!back || was[field] === to) ? to : eid;
       const by = (e.props.invalidated_by ?? null) as string | null;
       const subject = end(e.props.subject_entity as string, "subject_entity")!;
       const props: Props = {
@@ -2521,12 +2546,12 @@ async function moveRetiredPreferences(
         id: pids.get(e.props.id as string)!,
         subject_entity: subject,
         about_entity: end((e.props.about_entity ?? null) as string | null, "about_entity"),
-        ...(by ? { invalidated_by: pids.get(by) ?? by } : {}),
+        ...(by ? { invalidated_by: pids.get(by) ?? refs.get(by) ?? by } : {}),
       };
       rows.push([e.type, ids.profileId(subject), end(e.to_id, "value_entity")!, props]);
     }
   }
-  for (const pid of pids.keys()) await runner.deleteEdges(ns, pid);
+  if (back) for (const [pid, next] of pids) if (next === pid) await runner.deleteEdges(ns, pid);
   if (rows.length === 0) return;
   const subjects = [...new Set(rows.map(([, , , props]) => props.subject_entity as string))].sort(comparePy);
   for (const subject of subjects) await ops.ensureProfile(runner, ns, subject, createdAt);
@@ -2538,6 +2563,7 @@ async function moveRetiredPreferences(
   );
   await runner.createEdges(ns, L_PROFILE, L_ENTITY, rows);
   await moveEvidence(runner, ns, pids);
+  for (const [pid, next] of pids) if (next !== pid) await runner.deleteEdges(ns, pid);
 }
 
 /**
@@ -2548,6 +2574,7 @@ async function moveRetiredPreferences(
  * @param moves (ReadonlyArray<readonly [MergeRewrite, readonly EdgeRow[]]>): each recorded move with the versions it moves.
  * @param ends (ReadonlyMap<string, string>): each entity id that changes to its new id.
  * @param back (boolean): true to move each relation from its rewritten id back to its original id.
+ * @param refs (ReadonlyMap<string, string>): each other relation id that changes, for the relations that retired these.
  * @return (Promise<void>): nothing.
  */
 async function moveRetired(
@@ -2556,13 +2583,21 @@ async function moveRetired(
   moves: ReadonlyArray<readonly [MergeRewrite, readonly EdgeRow[]]>,
   ends: ReadonlyMap<string, string>,
   back = false,
+  refs: ReadonlyMap<string, string> = new Map(),
 ): Promise<void> {
   const idMap = new Map(
     moves.map(([rw]) => (back ? [rw.id, rw.original.id as string] : [rw.original.id as string, rw.id])),
   );
-  const rows = moves.flatMap(([, group]) => group);
-  for (const rid of idMap.keys()) await runner.deleteEdges(ns, rid);
+  const by = new Map([...refs, ...idMap]);
+  const rows = moves.flatMap(([, group]) =>
+    group.map((e) => {
+      const old = (e.props.invalidated_by ?? null) as string | null;
+      return old ? { ...e, props: { ...e.props, invalidated_by: by.get(old) ?? old } } : e;
+    }),
+  );
+  if (back) for (const [rid, next] of idMap) if (next === rid) await runner.deleteEdges(ns, rid);
   if (rows.length > 0) await moveRelations(runner, ns, rows, ends, null, idMap);
+  for (const [rid, next] of idMap) if (next !== rid) await runner.deleteEdges(ns, rid);
 }
 
 export async function mergeEntities(
@@ -2624,7 +2659,32 @@ export async function mergeEntities(
   const considered = { from_label: L_TRACE, to_label: L_ENTITY, type: R_CONSIDERED };
   for (const e of await ops.edgesAt(runner, ns, considered, "to_in", [absorbedId])) tids.add(e.from_id);
   const traces = await ops.getTraces(runner, ns, [...tids].sort(comparePy));
-  const moving = new Set([...current.map((r) => r.id), ...(await finishMoves(runner, ns, survivorId, absorbed))]);
+  const [finished, recorded] = await finishMoves(runner, ns, survivorId, absorbed);
+  const retired = await retiredMoves(
+    runner,
+    ns,
+    edges,
+    new Set(current.map((r) => r.id)),
+    absorbedId,
+    survivorId,
+    recorded,
+  );
+  const stancesRetired = await retiredPreferenceMoves(
+    runner,
+    ns,
+    stances,
+    new Set(prefs.keys()),
+    absorbedId,
+    survivorId,
+    recorded,
+  );
+  const oldSteps = new Map<string, string>();
+  for (const [key, id] of recorded) {
+    const [kind, rid] = JSON.parse(key) as [string, string];
+    if (kind === "relation") oldSteps.set(rid, id);
+  }
+  for (const [rw] of retired) oldSteps.set(rw.original.id as string, rw.id);
+  const moving = new Set([...current.map((r) => r.id), ...finished, ...oldSteps.keys()]);
   const facts: ParsedExtraction = {
     entities: [],
     relations: current.map((r) =>
@@ -2697,15 +2757,6 @@ export async function mergeEntities(
     rewrites: [],
   };
   noteAdded(merge, absorbInto(survivor, candidate, absorbed.name));
-  const retired = await retiredMoves(runner, ns, edges, new Set(current.map((r) => r.id)), absorbedId, survivorId);
-  const stancesRetired = await retiredPreferenceMoves(
-    runner,
-    ns,
-    stances,
-    new Set(prefs.keys()),
-    absorbedId,
-    survivorId,
-  );
   const resolution: Resolution = { facts, merges: [merge], warnings: [], via: new Map() };
   const held: Array<[MergeRewrite, ParsedRelationInput["evidence"]]> = [];
   const mapping = new Map([[absorbedId, survivorId]]);
@@ -2720,6 +2771,7 @@ export async function mergeEntities(
     held,
     true,
     new Set([...rids, ...prefs.keys(), ...tids]),
+    oldSteps,
   );
   for (const [rw] of held) {
     const rid = ridOf(parseOrThrow(RelationInput, rw.original, "relation"));
@@ -2731,8 +2783,10 @@ export async function mergeEntities(
   }
   merge.rewrites.push(...[...retired, ...stancesRetired].map(([rw]) => rw));
   const merges = await saveMerges(runner, ns, resolution, sourceId, null, [], at);
-  await moveRetired(runner, ns, retired, new Map([[absorbedId, survivorId]]));
-  await moveRetiredPreferences(runner, ns, stancesRetired, absorbedId, survivorId, at);
+  const liveIds = new Map([...evidence.keys()].map((rid, i) => [rid, ridOf(rewritten.relations[i]!)] as const));
+  const livePids = new Map([...prefs.keys()].sort(comparePy).map((pid, i) => [pid, pidOf(rewritten.preferences[i]!)]));
+  await moveRetired(runner, ns, retired, new Map([[absorbedId, survivorId]]), false, liveIds);
+  await moveRetiredPreferences(runner, ns, stancesRetired, absorbedId, survivorId, at, false, livePids);
   const [entity] = await ops.upsertEntities(
     runner,
     ns,
@@ -2814,15 +2868,25 @@ export async function mergeEntities(
  * @param absorbed (Entity): the absorbed entity.
  * @return (Set<string>): the ids of the relations the record moves under their own ids.
  */
-async function finishMoves(runner: Runner, ns: string, survivorId: string, absorbed: Entity): Promise<Set<string>> {
+async function finishMoves(
+  runner: Runner,
+  ns: string,
+  survivorId: string,
+  absorbed: Entity,
+): Promise<[Set<string>, Map<string, string>]> {
   const mid = ids.entityMergeId(survivorId, absorbed.id);
   const stored = [...(await ops.nodesById(runner, ns, L_MERGE, [mid])).values()];
   const records = (await decodeMerges(runner, ns, stored)).filter((r) => r.reverted_at === null);
   const kept = new Set<string>();
-  if (!records.length || records[0]!.created_at.getTime() < absorbed.created_at.getTime()) return kept;
+  if (!records.length || records[0]!.created_at.getTime() < absorbed.created_at.getTime()) return [kept, new Map()];
   const via = ops.viaOf([mid]);
+  const recorded = new Map(
+    records[0]!.rewrites
+      .filter((rw) => rw.retired)
+      .map((rw) => [JSON.stringify([rw.kind, rw.original.id as string]), rw.id] as const),
+  );
   for (const rw of records[0]!.rewrites) {
-    if (rw.dropped || rw.kind === "decision") continue;
+    if (rw.dropped || rw.kind === "decision" || rw.retired) continue;
     if (rw.kind === "preference") {
       const pref = parseOrThrow(PreferenceInput, rw.original, "preference");
       if (rw.id === pidOf(pref) && !(await ops.preferenceExists(runner, ns, rw.id))) {
@@ -2842,7 +2906,28 @@ async function finishMoves(runner: Runner, ns: string, survivorId: string, absor
       via: [rows.map((r) => ops.movedVia(r, [via]))],
     });
   }
-  return kept;
+  return [kept, recorded];
+}
+
+/**
+ * Whether a fact written since the merge holds the id a retired move would restore, so unmerge would overwrite it.
+ *
+ * A move under a new id needs its original id free; one that kept its id needs no version on the absorbed entity.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rw (MergeRewrite): the retired move.
+ * @param absorbedId (string): the entity the unmerge restores.
+ * @return (Promise<boolean>): true when the original id is taken.
+ */
+async function restoreTaken(runner: Runner, ns: string, rw: MergeRewrite, absorbedId: string): Promise<boolean> {
+  const original = rw.original.id as string;
+  if (original !== rw.id) {
+    const exists = rw.kind === "relation" ? ops.relationExists : ops.preferenceExists;
+    return exists(runner, ns, original);
+  }
+  const ends = [absorbedId, ids.profileId(absorbedId)];
+  return (await runner.listEdgeVersions(ns, original)).some((e) => ends.includes(e.from_id) || ends.includes(e.to_id));
 }
 
 /**
@@ -3313,7 +3398,7 @@ function laterMerges(rec: MergeRecord, live: Props[], entries: Map<string, Props
  * its decision steps. A relation that existed before the merge goes back to the revision it had when only the merge wrote after it, and a survivor relation or preference a removed one retired is current again. An object an earlier rewrite of this merge created is this merge's to undo even where a repeat
  * of the merge recorded it as existing. A restored relation that keeps the explicit id of the redirected one takes all
  * of its evidence, and the redirected edge is deleted before the id is written again. Each restored relation is
- * returned once, as stored after the last write. A merge whose moved relation is certified is refused until it is uncertified, since the mark verified other endpoints.
+ * returned once, as stored after the last write. A merge whose moved relation is certified is refused until it is uncertified, since the mark verified other endpoints. A decision step on a moved retired relation follows it back.
  * An endpoint whose own merge is still live keeps pointing at that
  * merge's survivor, and that merge is updated to undo from the new location, so unmerging every merge of an
  * insert, in any order, restores the relations it would have written without them. Restored relations are
@@ -3378,8 +3463,28 @@ export async function unmerge(
       });
     }
   }
-  const at = now();
   const absorbedId = rec.absorbed_id;
+  const relationsBack = movedBack.filter((rw) => rw.kind === "relation");
+  const found = await ops.relationVersions(
+    runner,
+    ns,
+    relationsBack.map((rw) => rw.id),
+  );
+  for (const rw of relationsBack) {
+    const newest = [...(found.get(rw.id) ?? [])].sort((a, b) => Number(b.props.revision) - Number(a.props.revision))[0];
+    const rel = newest === undefined ? null : ops.relationOf(newest);
+    if (rel?.is_current && rel.certified_at !== null) {
+      throw new ValidationError(`relation ${rw.id} is certified, and unmerging ${pyRepr(mergeId)} would change it`, {
+        code: "relation_certified",
+      });
+    }
+  }
+  for (const rw of movedBack) {
+    if (await restoreTaken(runner, ns, rw, absorbedId)) {
+      throw new ConflictError(rw.kind[0]!.toUpperCase() + rw.kind.slice(1), rw.original.id as string);
+    }
+  }
+  const at = now();
   const owned = splitEvidence(
     await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [rec.survivor_id]),
     rec.id,
@@ -3407,25 +3512,33 @@ export async function unmerge(
     new Map([[absorbedId, owned.carried.map(([, statements]) => statements)]]),
   );
   await leaveEntityEvidence(runner, ns, rec.survivor_id, owned);
-  const relationsBack = movedBack.filter((rw) => rw.kind === "relation");
-  const found = await ops.relationVersions(
-    runner,
-    ns,
-    relationsBack.map((rw) => rw.id),
+  const refs = new Map(
+    rec.rewrites
+      .filter((rw) => rw.kind === "relation" && !(rw.existed || rw.dropped))
+      .map((rw) => [rw.id, ridOf(parseOrThrow(RelationInput, rw.original, "relation"))] as const),
   );
+  const returned = new Map(relationsBack.map((rw) => [rw.id, rw.original.id as string] as const));
+  const stepping = await ops.tracesTouchingRelations(runner, ns, [...returned.keys()]);
   await moveRetired(
     runner,
     ns,
-    relationsBack.map((rw) => [rw, found.get(rw.id) ?? []]),
+    relationsBack.map((rw) => [rw, found.get(rw.id) ?? []] as const),
     new Map([[rec.survivor_id, absorbedId]]),
     true,
+    refs,
   );
+  await ops.repointSteps(runner, ns, stepping.keys(), returned);
   const stancesBack: Array<[MergeRewrite, EdgeRow[]]> = [];
   for (const rw of movedBack.filter((r) => r.kind === "preference")) {
     const versions = (await runner.listEdgeVersions(ns, rw.id)).filter((e) => PREFERENCE_EDGE_TYPES.includes(e.type));
     stancesBack.push([rw, versions]);
   }
-  await moveRetiredPreferences(runner, ns, stancesBack, rec.survivor_id, absorbedId, rec.created_at, true);
+  const prefIds = new Map(
+    rec.rewrites
+      .filter((rw) => rw.kind === "preference" && !(rw.existed || rw.dropped))
+      .map((rw) => [rw.id, pidOf(parseOrThrow(PreferenceInput, rw.original, "preference"))] as const),
+  );
+  await moveRetiredPreferences(runner, ns, stancesBack, rec.survivor_id, absorbedId, rec.created_at, true, prefIds);
 
   const end = async <T extends string | null>(original: T, rewritten: T): Promise<T> => {
     if (original === null || original === absorbedId || original === rewritten) return original;
@@ -3433,7 +3546,7 @@ export async function unmerge(
   };
 
   const restored = new Map<string, string>();
-  const deleted = new Map<string, string>();
+  const deleted = new Map<string, string>(returned);
   const origRestored = new Map<string, string>();
   const moved: Moved = [];
   const handed = new Set<string>();
@@ -3570,6 +3683,10 @@ export async function unmerge(
     moved.push([rw, { ...rw, id: pref.id, rewritten: dumpPreference(back), existed, dropped: false }]);
   }
   await ops.reinstateStances(runner, ns, removed);
+  for (const [id, original] of returned) {
+    restored.set(id, original);
+    origRestored.set(original, original);
+  }
 
   const decisions: DecisionTrace[] = [];
   const decisionRws = rec.rewrites.filter((r) => r.kind === "decision");
