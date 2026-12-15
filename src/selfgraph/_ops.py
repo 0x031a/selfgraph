@@ -1798,6 +1798,7 @@ async def update_entity(
     schema_check: SchemaCheck | None = None,
     remove_external_ids: Iterable[str] = (),
     schema_types: Collection[str] = (),
+    renamed: dict[str, str] | None = None,
     **fields: Any,
 ) -> Entity:
     """Update an entity's fields, replacing scalars and merging collections.
@@ -1808,6 +1809,7 @@ async def update_entity(
     @param schema_check (SchemaCheck | None): checks the resulting entity against the schema before the write.
     @param remove_external_ids (Iterable[str]): external id keys to drop, used by unmerge.
     @param schema_types (Collection[str]): the schema's entity type names, which a case-only type change may adopt.
+    @param renamed (dict[str, str] | None): filled with the new name of the entity when the update renames it.
     @param fields (Any): fields to change (name, type, aliases, external_ids, properties).
     @return (Entity): the updated entity; raises ValidationError when no field is given.
     """
@@ -1819,6 +1821,7 @@ async def update_entity(
         schema_check=schema_check,
         schema_types=schema_types,
         remove_external_ids=remove_external_ids,
+        renamed=renamed,
     )
     return updated[0]
 
@@ -1831,13 +1834,16 @@ async def update_entities(
     schema_check: SchemaCheck | None = None,
     schema_types: Collection[str] = (),
     remove_external_ids: Iterable[str] = (),
+    renamed: dict[str, str] | None = None,
 ) -> list[Entity]:
     """Update many entities' fields, replacing scalars and merging collections, reading and writing in batches.
 
     Scalar fields (name, type) replace the stored value; collection fields (aliases, external_ids, properties) merge
     into what is already stored, so a partial update never silently drops keys. This matches insert, which merges.
     A type that differs from the stored one only in case or spacing keeps the stored type, unless it is a schema type
-    name. Every id is read and every field checked before anything is written.
+    name. A new name keeps the old one as an alias, so lookups by the old name still find the entity, unless the
+    update removes it or the entity is a placeholder. Every id is read and every field checked before anything is
+    written.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -1847,6 +1853,7 @@ async def update_entities(
         given the stored entities too so only violations the updates introduce count.
     @param schema_types (Collection[str]): the schema's entity type names, which a case-only type change may adopt.
     @param remove_external_ids (Iterable[str]): external id keys to drop from every entity, used by unmerge.
+    @param renamed (dict[str, str] | None): filled with the new name of each entity the updates rename, by id.
     @return (list[Entity]): the updated entities in the order given; raises ValidationError when one names no field.
     """
     for _, fields in updates:
@@ -1884,7 +1891,8 @@ async def update_entities(
                 raise TransientError(f"entity {eid!r} was changed concurrently; retry")
     existing = {eid: decode_entity(stored[eid]) for eid in eids}
     subjects, befores, rows, results = [], [], [], []
-    renamed: dict[str, str] = {}
+    renamed = {} if renamed is None else renamed
+    renamed.clear()
     for eid, (_, fields) in zip(eids, updates, strict=True):
         old = existing[eid]
         new_type = _clean_text(fields["type"]) if "type" in fields else old.type
@@ -1901,7 +1909,11 @@ async def update_entities(
         if not old.placeholder and _ids.slug(new_name) != _ids.slug(old.name):
             renamed[eid] = new_name
         removed = {_clean_text(a) for a in fields.get("remove_aliases", ())}
-        aliases = [a for a in _alias_list(new_name, [*old.aliases, *fields.get("aliases", ())]) if a not in removed]
+        given = {casefold(_clean_text(a)) for a in (*old.aliases, *fields.get("aliases", ())) if isinstance(a, str)}
+        kept = [old.name] if eid in renamed and casefold(_clean_text(old.name)) not in given else []
+        aliases = [
+            a for a in _alias_list(new_name, [*old.aliases, *fields.get("aliases", ()), *kept]) if a not in removed
+        ]
         properties = _merge_props(old.properties, fields.get("properties"), fields.get("remove_properties", ()))
         external_ids = {**old.external_ids, **fields.get("external_ids", {})}
         for key in remove_external_ids:

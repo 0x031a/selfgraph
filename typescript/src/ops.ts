@@ -1689,6 +1689,7 @@ export async function updateEntity(
   schemaCheck?: SchemaCheck,
   removeExternalIds: readonly string[] = [],
   schemaTypes: ReadonlySet<string> = new Set(),
+  renamed: Map<string, string> = new Map(),
 ): Promise<Entity> {
   checkOptions("entities.update", fields, ENTITY_UPDATE_FIELDS);
   const [updated] = await updateEntities(
@@ -1698,6 +1699,7 @@ export async function updateEntity(
     schemaCheck,
     removeExternalIds,
     schemaTypes,
+    renamed,
   );
   return updated!;
 }
@@ -1706,7 +1708,8 @@ export async function updateEntity(
  * Update many entities' fields, scalars (name, type) replace and collections (aliases, external_ids, properties) merge.
  *
  * A type that differs from the stored one only in case or spacing keeps the stored type, unless it is a schema type
- * name. Every id is read and every field checked before anything is written.
+ * name. A new name keeps the old one as an alias, so lookups by the old name still find the entity, unless the update
+ * removes it or the entity is a placeholder. Every id is read and every field checked before anything is written.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -1714,6 +1717,7 @@ export async function updateEntity(
  * @param schemaCheck (SchemaCheck | undefined): checks the resulting entities against the schema before the write, given the stored entities too so only violations the updates introduce count.
  * @param removeExternalIds (readonly string[]): external id keys to drop from every entity, used by unmerge.
  * @param schemaTypes (ReadonlySet<string>): the schema's entity type names, which a case-only type change may adopt.
+ * @param renamed (Map<string, string>): filled with the new name of each entity the updates rename, by id.
  * @return (Entity[]): the updated entities in the order given; throws ValidationError when one names no field.
  */
 export async function updateEntities(
@@ -1723,6 +1727,7 @@ export async function updateEntities(
   schemaCheck?: SchemaCheck,
   removeExternalIds: readonly string[] = [],
   schemaTypes: ReadonlySet<string> = new Set(),
+  renamed: Map<string, string> = new Map(),
 ): Promise<Entity[]> {
   for (const [, fields] of updates) requireChanges(fields);
   const eids = updates.map(([given]) => ids.canonicalEntityId(given));
@@ -1755,7 +1760,7 @@ export async function updateEntities(
   const befores: SchemaSubject["entities"][number][] = [];
   const rows: Array<[string, Props, string]> = [];
   const results: Entity[] = [];
-  const renamed = new Map<string, string>();
+  renamed.clear();
   for (const [at, eid] of eids.entries()) {
     const fields = updates[at]![1];
     const old = existing.get(eid)!;
@@ -1771,7 +1776,11 @@ export async function updateEntities(
     validateEntityIdentity(eid, type, name);
     if (!old.placeholder && ids.slug(name) !== ids.slug(old.name)) renamed.set(eid, name);
     const removed = new Set((fields.remove_aliases ?? []).map(cleanText));
-    const aliases = aliasList(name, [...old.aliases, ...(fields.aliases ?? [])]).filter((a) => !removed.has(a));
+    const given = new Set([...old.aliases, ...(fields.aliases ?? [])].map((a) => casefold(cleanText(a))));
+    const kept = renamed.has(eid) && !given.has(casefold(cleanText(old.name))) ? [old.name] : [];
+    const aliases = aliasList(name, [...old.aliases, ...(fields.aliases ?? []), ...kept]).filter(
+      (a) => !removed.has(a),
+    );
     const properties = mergeProps(old.properties, fields.properties, fields.remove_properties);
     const externalIds = { ...old.external_ids, ...fields.external_ids };
     for (const key of removeExternalIds) delete externalIds[key];
