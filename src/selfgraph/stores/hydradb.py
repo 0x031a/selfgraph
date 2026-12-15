@@ -928,6 +928,35 @@ class HydraDBStore(AutoCommitStore):
         )
         return docs(res.rows)
 
+    async def count_nodes_in_ns(self, ns: str, label: str) -> int:
+        """Count nodes of one label in a namespace.
+
+        @param ns (str): namespace to read.
+        @param label (str): node label.
+        @return (int): node count.
+        """
+        res = await self._run(
+            f"MATCH (n:{label}) WHERE n.ns = $ns RETURN count(*) AS c", {"ns": ns}, reads=[_label_key(label)]
+        )
+        return res.rows[0]["c"]
+
+    async def count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]:
+        """Group one namespace's edges by endpoint labels and current status.
+
+        @param ns (str): namespace to read.
+        @return (dict): counts keyed by source label, target label and whether the version is current.
+        """
+        res = await self._run(
+            f"MATCH ()-[r:{_EDGE}]->() WHERE r.ns = $ns "
+            "RETURN r.fl AS fl, r.tl AS tl, r.is_current AS active, count(*) AS n",
+            {"ns": ns},
+        )
+        counts: dict[tuple[str, str, bool], int] = {}
+        for row in res.rows:
+            key = (row["fl"], row["tl"], row["active"] is True)
+            counts[key] = counts.get(key, 0) + row["n"]
+        return counts
+
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace with one grouped count.
 

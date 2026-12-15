@@ -1188,6 +1188,21 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     return perNamespace(res.rows);
   }
 
+  /** Count nodes of one label in a namespace. */
+  async countNodesInNs(ns: string, label: string): Promise<number> {
+    const res = await this._run(`MATCH (n:${label}) WHERE n.ns = $ns RETURN count(*) AS c`, { ns }, [labelKey(label)]);
+    return Number(res.rows[0]?.c ?? 0);
+  }
+
+  /** Count edges in a namespace by endpoint labels and current status. */
+  async countEdgeVersionsInNs(ns: string): Promise<[string, string, boolean, number][]> {
+    const res = await this._run(
+      `MATCH ()-[r:${EDGE}]->() WHERE r.ns = $ns RETURN r.fl AS fl, r.tl AS tl, r.is_current AS active, count(*) AS n`,
+      { ns },
+    );
+    return res.rows.map((row) => [String(row.fl), String(row.tl), row.active === true, Number(row.n)]);
+  }
+
   async deleteNode(ns: string, label: string, id: string): Promise<void> {
     await this._run(`MATCH (n:${label} {id: $iid}) DETACH DELETE n`, { iid: surrogateKey(ns, id) });
     await this.dropKeys(label, [surrogateKey(ns, id)]);

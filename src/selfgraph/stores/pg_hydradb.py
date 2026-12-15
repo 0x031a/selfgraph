@@ -792,6 +792,12 @@ class PgHydraDBStore:
     async def child_nodes(self, ns: str, *args: Any, **kwargs: Any) -> list[dict]:
         return []
 
+    async def count_nodes_in_ns(self, ns: str, label: str) -> int:
+        raise unsupported_read("count every row")
+
+    async def count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]:
+        raise unsupported_read("count every row")
+
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         raise unsupported_read("count every row")
 

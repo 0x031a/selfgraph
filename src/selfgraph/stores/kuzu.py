@@ -1174,6 +1174,32 @@ class KuzuStore(AutoCommitStore):
         for rows in _batches([edge_row(r) for r in res.rows], page):
             yield rows
 
+    async def count_nodes_in_ns(self, ns: str, label: str) -> int:
+        """Count nodes of one label in a namespace.
+
+        @param ns (str): namespace to read.
+        @param label (str): node label.
+        @return (int): node count.
+        """
+        res = await self._run(
+            "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label RETURN count(*) AS n", {"ns": ns, "label": label}
+        )
+        return count_of(res.rows)
+
+    async def count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]:
+        """Group one namespace's edges by endpoint labels and current status.
+
+        @param ns (str): namespace to read.
+        @return (dict): counts keyed by source label, target label and whether the version is current.
+        """
+        res = await self._run(
+            "MATCH (a:N)-[r:R]->(b:N) WHERE r.ns = $ns "
+            "RETURN a.label AS fl, b.label AS tl, "
+            "coalesce(r.is_current, false) AS active, count(*) AS n",
+            {"ns": ns},
+        )
+        return {(r["fl"], r["tl"], r["active"] is True): r["n"] for r in res.rows}
+
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace.
 
