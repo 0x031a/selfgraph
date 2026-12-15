@@ -160,6 +160,35 @@ def test_a_source_removed_from_a_widely_stated_fact_stops_counting_before_the_ne
     assert current() == (18, 18)
 
 
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the version marks of a stopped restore")
+def test_a_restore_stopped_after_its_version_marks_leaves_the_next_insert_counting_exactly(monkeypatch):
+    g = fresh_graph("sync-count-restore", extractor=CountingExtractor())
+    files = {f"{i}.md": "ann KNOWS bob" for i in range(17)}
+    run(g.insert.sync({**files, "a.md": "ann KNOWS bob"}))
+    run(g.insert.sync({"a.md": ""}))
+    run(g.insert.sync({"new.md": "ann KNOWS bob"}))
+    assert run(g.entities.get("thing:ann")).source_count == 18
+    real = _ops._write_source_counts
+
+    async def stop(*args, **kwargs):
+        """Stop the restore before it writes counts, as a dropped connection does, once.
+
+        @param args (Any): the call's arguments.
+        @param kwargs (Any): the call's options.
+        @return (None): nothing; always raises.
+        """
+        monkeypatch.setattr(_ops, "_write_source_counts", real)
+        raise RuntimeError("connection lost")
+
+    monkeypatch.setattr(_ops, "_write_source_counts", stop)
+    try:
+        run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    except RuntimeError:
+        pass
+    run(g.insert.sync({"other.md": "ann KNOWS bob"}))
+    assert run(g.entities.get("thing:ann")).source_count == 20
+
+
 def test_an_as_of_read_before_a_removal_still_quotes_the_removed_source():
     g = fresh_graph("sync-count-as-of", extractor=CountingExtractor())
     first = run(g.insert.sync({"a.md": "ann KNOWS bob"}))

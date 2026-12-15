@@ -7235,17 +7235,20 @@ async function supersedeSource(
       marks.push([row.id as string, { ...row, ...mark }]);
     }
   }
+  let revived: string[] | null = null;
+  if (rows.some((row) => row.id === keep && (row.replaced_by ?? null) !== null)) {
+    const equals = { source_id: sourceId, source_version: keep };
+    const kept = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), Infinity, BATCH);
+    revived = [...new Set(kept.map((row) => row.target_id as string))].sort(comparePy);
+    await dropWitnesses(runner, ns, revived);
+  }
   if (marks.length && keep !== null) await runner.upsertNodes(ns, L_SOURCE_VERSION, marks);
   const held = restated ? (await sourceSupport(runner, ns, sourceId, keep, candidates))[1] : active;
   const counts = new Map(
     candidates.map((rid) => [rid, new Set((support.get(rid) ?? []).filter(held).map((r) => r.source_id)).size]),
   );
-  if (rows.some((row) => row.id === keep && (row.replaced_by ?? null) !== null)) {
-    const equals = { source_id: sourceId, source_version: keep };
-    const kept = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), Infinity, BATCH);
-    const restored = [...new Set(kept.map((row) => row.target_id as string))]
-      .filter((t) => !counts.has(t))
-      .sort(comparePy);
+  if (revived !== null) {
+    const restored = revived.filter((t) => !counts.has(t));
     const live = await liveSources(runner, ns, await nodesWhere(runner, ns, L_EVIDENCE, "target_id", restored));
     for (const target of restored) counts.set(target, live.get(target)?.size ?? 0);
   }

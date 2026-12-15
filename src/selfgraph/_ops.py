@@ -6629,14 +6629,18 @@ async def _supersede_source(
             history.append({"at": to_iso(at), "by": by, "known_at": known_at, "until": None})
             mark = {"replaced_at": to_iso(at), "replaced_by": by, "replacements_json": _dumps(history)}
             marks.append((row["id"], {**row, **mark}))
+    revived: list[str] | None = None
+    if any(row["id"] == keep and row.get("replaced_by") is not None for row in rows):
+        equals = {"source_id": source_id, "source_version": keep}
+        fetch = partial(runner.match_nodes, ns, L_EVIDENCE, equals=equals, order_by="id")
+        revived = sorted({row["target_id"] for row in await _paged(fetch, page=_BATCH)})
+        await _drop_witnesses(runner, ns, revived)
     if marks and keep is not None:
         await runner.upsert_nodes(ns, L_SOURCE_VERSION, marks)
     held = (await _source_support(runner, ns, source_id, keep, candidates))[1] if restated else active
     counts = {rid: len({r["source_id"] for r in support.get(rid, []) if held(r)}) for rid in candidates}
-    if any(row["id"] == keep and row.get("replaced_by") is not None for row in rows):
-        equals = {"source_id": source_id, "source_version": keep}
-        fetch = partial(runner.match_nodes, ns, L_EVIDENCE, equals=equals, order_by="id")
-        restored = sorted({row["target_id"] for row in await _paged(fetch, page=_BATCH)} - counts.keys())
+    if revived is not None:
+        restored = [target for target in revived if target not in counts]
         live = await _live_sources(runner, ns, await _nodes_where(runner, ns, L_EVIDENCE, "target_id", restored))
         counts.update((target, len(live.get(target, ()))) for target in restored)
     await _write_source_counts(runner, ns, counts)

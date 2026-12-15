@@ -252,6 +252,26 @@ function suite(spec: StoreSpec): void {
     expect(await current()).toEqual([18, 18]);
   });
 
+  it.skipIf(spec.transactional)("counts exactly after a restore stopped after its version marks", async () => {
+    const g = open({ extractor: countingExtractor() });
+    const files = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`${i}.md`, "ann KNOWS bob"]));
+    await g.insert.sync({ ...files, "a.md": "ann KNOWS bob" });
+    await g.insert.sync({ "a.md": "" });
+    await g.insert.sync({ "new.md": "ann KNOWS bob" });
+    expect((await g.entities.get("thing:ann"))!.source_count).toBe(18);
+    const original = g.store.upsertNodes.bind(g.store);
+    const spy = vi.spyOn(g.store, "upsertNodes").mockImplementation(async (ns, label, rows, options) => {
+      await original(ns, label, rows, options);
+      if (label !== "SourceVersion" || !rows.some(([, props]) => props.replaced_by === null)) return;
+      spy.mockRestore();
+      throw new Error("connection lost");
+    });
+    await g.insert.sync({ "a.md": "ann KNOWS bob" }).catch(() => undefined);
+    spy.mockRestore();
+    await g.insert.sync({ "other.md": "ann KNOWS bob" });
+    expect((await g.entities.get("thing:ann"))!.source_count).toBe(20);
+  });
+
   it("still quotes a removed source in an as_of read from before the removal", async () => {
     const g = open({ extractor: countingExtractor() });
     const first = await g.insert.sync({ "a.md": "ann KNOWS bob" });
