@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from typing import TypedDict
@@ -74,6 +75,8 @@ def _evidence_texts(evidence: object) -> dict[int, tuple[bool, str]]:
         if isinstance(record, ContextEvidence):
             record = record.model_dump()
         n, text = (record.get("n"), record.get("text")) if isinstance(record, Mapping) else (None, None)
+        if isinstance(n, float) and math.isfinite(n) and n.is_integer():
+            n = int(n)
         if isinstance(n, bool) or not isinstance(n, int) or not isinstance(text, str):
             raise ValidationError(_BAD_EVIDENCE, field="evidence")
         if n in texts:

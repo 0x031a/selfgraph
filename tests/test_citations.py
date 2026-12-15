@@ -130,6 +130,21 @@ def test_check_citations_rejects_two_evidence_records_with_one_number_in_either_
         )
 
 
+def test_check_citations_reads_a_whole_float_number_as_that_integer():
+    record = {"kind": "passage", "id": "p1", "text": "The fee is 25 dollars."}
+    for n in (1.0, 1e0):
+        assert check_citations("The fee is 25 dollars [1].", [{**record, "n": n}]).ok
+    with pytest.raises(ValidationError) as caught:
+        check_citations("The fee is 25 dollars [1].", [{**record, "n": 1}, {**record, "n": 1.0}])
+    assert str(caught.value) == (
+        "evidence has more than one record numbered 1; give each record its own number, as a numbered retrieve does"
+    )
+    for bad in (1.5, float("nan"), float("inf"), "1", True):
+        with pytest.raises(ValidationError) as caught:
+            check_citations("The fee is 25 dollars [1].", [{**record, "n": bad}])
+        assert str(caught.value).startswith("evidence must be a retrieve result")
+
+
 def test_check_citations_exits_1_when_not_ok_and_an_empty_answer_is_not_ok(capsys, tmp_path):
     from selfgraph.cli import main
 
