@@ -11,6 +11,7 @@ from array import array
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
+from datetime import timezone
 from functools import lru_cache, partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -1795,6 +1796,23 @@ async def _conflicts(
     return sorted(found, key=lambda c: (c.endpoint, c.type, c.side))
 
 
+def _preference_conflicts(preferences: Iterable[Preference]) -> list[RelationConflict]:
+    """Find the subjects whose key holds more than one value with the same stance among some preferences.
+
+    @param preferences (Iterable[Preference]): the collected preferences, valid at the read's time.
+    @return (list[RelationConflict]): each such subject on the from side, typed by stance edge and key, with the
+        preference ids, by subject then type.
+    """
+    groups: dict[tuple[str, str], list[Preference]] = {}
+    for p in preferences:
+        groups.setdefault((p.subject_entity, f"{preference_edge_type(p.stance)}:{p.key}"), []).append(p)
+    return [
+        RelationConflict(endpoint=subject, side="from", type=kind, relations=sorted(p.id for p in held))
+        for (subject, kind), held in sorted(groups.items())
+        if len({p.value_entity for p in held}) > 1
+    ]
+
+
 async def _load(graph: SelfGraph, ns: str, known: dict[str, Entity], ids: Iterable[str]) -> None:
     """Read the entities not loaded yet into known, a batch of ids per query; a deleted one stays absent.
 
@@ -1905,6 +1923,75 @@ async def _collect_decisions(
         if as_of is None or (_ops.effective_time(t) <= as_of.valid and _ops._known_by(t.created_at, as_of.known))
     ]
     return visible, set(stepped)
+
+
+async def _decisions_at(graph: SelfGraph, ns: str, as_of: AsOf | None) -> list[DecisionTrace]:
+    """Read every decision of a namespace, or those effective by as_of and written by its known time.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param as_of (AsOf | None): the time of the read, or None for now.
+    @return (list[DecisionTrace]): the decisions, by id.
+    """
+    ids = [row["id"] async for rows in _ops.scan_nodes(graph.store, ns, L_TRACE) for row in rows]
+    return [
+        t
+        for t in await _ops.get_traces(graph.store, ns, ids)
+        if as_of is None or (_ops.effective_time(t) <= as_of.valid and _ops._known_by(t.created_at, as_of.known))
+    ]
+
+
+def _decision_text(d: DecisionTrace) -> str:
+    """Join the words of a decision a question can name: its title, summary, and rationale.
+
+    @param d (DecisionTrace): the decision.
+    @return (str): the text.
+    """
+    return " ".join(part for part in (d.title, d.summary, d.rationale) if part)
+
+
+async def _record_seeds(
+    graph: SelfGraph,
+    ns: str,
+    tokens: set[str],
+    scored: list[tuple[Entity, float]],
+    k: int,
+    as_of: AsOf | None,
+    valid: list[Preference] | None,
+) -> list[tuple[Entity, float]]:
+    """Add seeds from the preferences whose key, or the decisions whose title, summary, or rationale, holds a stem.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param tokens (set[str]): the content tokens from the query.
+    @param scored (list[tuple[Entity, float]]): the entity seeds, best first.
+    @param k (int): the maximum number of seeds.
+    @param as_of (AsOf | None): the time of the read, or None for now.
+    @param valid (list[Preference] | None): the preference versions valid at as_of, or None for now.
+    @return (list[tuple[Entity, float]]): the entity seeds, then up to k in all of the subjects and values of those
+        preferences and the actors, outcomes, and alternatives of those decisions, scored by the query stems their
+        record holds, most first, then by record id.
+    """
+    terms = _stems(tokens)
+    if not terms or len(scored) >= k:
+        return scored
+    prefs = valid if valid is not None else await _ops.preferences_as_of(graph.store, ns, None)
+    records = [(len(terms & _stems(_tokens(p.key))), p.id, [p.subject_entity, p.value_entity]) for p in prefs]
+    for d in await _decisions_at(graph, ns, as_of):
+        records.append((len(terms & _stems(_tokens(_decision_text(d)))), d.id, _decision_refs(d)))
+    have = {e.id for e, _ in scored}
+    ranked: dict[str, float] = {}
+    for hits, _, refs in sorted(records, key=lambda r: (-r[0], r[1])):
+        for eid in refs if hits else ():
+            if eid not in have:
+                ranked.setdefault(eid, float(hits))
+    known: dict[str, Entity] = {}
+    await _load(graph, ns, known, ranked)
+    found = [known[eid] for eid in ranked if eid in known]
+    if as_of is not None:
+        visible = await _visible_at(graph, ns, found, as_of, valid or [])
+        found = [e for e in found if e.id in visible]
+    return [*scored, *((e, ranked[e.id]) for e in found[: k - len(scored)])]
 
 
 async def _visible_ids(graph: SelfGraph, entities: list[Entity], as_of: AsOf) -> set[str]:
@@ -2232,7 +2319,9 @@ async def _assemble(
     @param start (int): the first citation number, or 0 to leave the records unnumbered.
     @param rerank (Callable | None): reorders the records before the budget and numbering.
     @param seed_ids (Sequence[str]): the seed entity ids, best first; they break ties between equally close relations.
-    @param conflicted (Collection[str]): the relation ids at an endpoint over a schema max_count, to mark.
+    @param conflicted (Collection[str]): the relation ids at an endpoint over a schema max_count, and the preference
+        ids whose subject and key hold another value with the same stance, to mark; marked preferences of a subject
+        come first, newest first, and show when they took effect.
     @return (tuple[str, list[ContextRecord]]): the budgeted prompt and its complete records.
     """
     lines: list[str] = []
@@ -2292,14 +2381,25 @@ async def _assemble(
             labels.append("via_hub")
         records.append(ContextRecord(kind="relation", id=r.id, text=line, labels=labels))
 
-    for p in sorted(preferences, key=lambda p: dist.get(p.subject_entity, far)):
+    def pref_rank(p: Preference) -> tuple[int, float]:
+        newest = -_ops.effective_time(p).timestamp() if p.id in conflicted else 0.0
+        return dist.get(p.subject_entity, far), newest
+
+    for p in sorted(preferences, key=pref_rank):
         verb = preference_edge_type(p.stance).lower()
         subject = names.get(p.subject_entity, p.subject_entity)
         value = names.get(p.value_entity, p.value_entity)
-        line = f"{subject} {verb} {value} ({p.key})"
+        since = (
+            f", since {_ops.effective_time(p).astimezone(timezone.utc).date().isoformat()}"
+            if p.id in conflicted
+            else ""
+        )
+        line = f"{subject} {verb} {value} ({p.key}{since})"
         if p.strength is not None:
             line += f" [strength {p.strength}]"
-        records.append(ContextRecord(kind="preference", id=p.id, text=line))
+        records.append(
+            ContextRecord(kind="preference", id=p.id, text=line, labels=["conflict"] if p.id in conflicted else [])
+        )
 
     for d in decisions:
         parts = [f"Decision: {d.title}"]
@@ -2440,7 +2540,9 @@ async def retrieve(
     Seeding climbs a ladder: "bm25" scores entities lexically, and every chunk in the namespace by BM25, so a fact
     held only in passage text is quoted; "synonyms" first adds the name of each schema
     entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and
-    fuses the two rankings. With entity_ids, those entities are the seeds at score 1.0, all of them whatever k is.
+    fuses the two rankings. While fewer than k entities seed, the preferences whose key and the decisions whose title,
+    summary, or rationale hold a query stem seed the entities they name (see _record_seeds). With entity_ids, those
+    entities are the seeds at score 1.0, all of them whatever k is.
 
     Entities with at least HUB_DEGREE relations reached by the walk are listed in hubs, and a context line through
     one that is not a seed is marked "(via hub)": a link through a hub is weak evidence of a real connection.
@@ -2493,6 +2595,7 @@ async def retrieve(
     else:
         topic, query_tokens = query, _tokens(_code_words(query))
         seeds_scored, seed_tier, _ = await _seed(graph, ns, query, k, seeds, asked, valid)
+        seeds_scored = await _record_seeds(graph, ns, query_tokens, seeds_scored, k, asked, valid)
     seed_ids = [e.id for e, _ in seeds_scored]
     known = {e.id: e for e, _ in seeds_scored}
 
@@ -2544,6 +2647,7 @@ async def retrieve(
     marked = hubs - set(seed_ids)
     order = None if rerank == "off" else partial(_rerank, graph, rerank, topic)
     conflicts = await _conflicts(graph, ns, relations, as_of)
+    conflicts = sorted([*conflicts, *_preference_conflicts(preferences)], key=lambda c: (c.endpoint, c.type, c.side))
     prompt, records = await _assemble(
         passages,
         entities,
@@ -3768,7 +3872,8 @@ async def check_answerable(
     A store with a seed_candidates read is judged, when as_of is None, over the entities the question names and
     those within depth hops of them, and the report has truncated set to true. Any other store is judged, when as_of
     is None, from what _answer_reads reads through _answer_index, for the same report as a full read. A term no graph
-    record covers is then looked for in the quotable source passages, as retrieve quotes them.
+    record covers is then looked for in the quotable source passages, as retrieve quotes them, and in the title,
+    summary, and rationale of each decision, which counts as a passage with the decision's id.
 
     @param graph (SelfGraph): the open graph to read.
     @param question (str): the question.
@@ -3811,6 +3916,7 @@ async def check_answerable(
     if report.missing:
         hits = await _passage_hits(graph, ns, _tokens(" ".join(report.missing)), sys.maxsize, as_of, lone=True)
         passages = {_quoted(h.passage.section, h.passage.text): h.id for h in hits if h.passage is not None}
+        passages.update((_decision_text(d), d.id) for d in await _decisions_at(graph, ns, asked))
         report = answerability(question, terms, entities, relations, keys, graph.schema, depth, passages, types)
     report.truncated = seeded
     return report

@@ -59,6 +59,83 @@ function suite(spec: StoreSpec) {
     expect(codes(avoided)).toEqual(["preference_superseded"]);
   });
 
+  it("warns only of values still current when a replaced source changes a preference value", async () => {
+    const g = open();
+    await seed(g);
+    await g.entities.create("Kuzu", "Company");
+    const old = { subject_entity: "person:soham", key: "database", value_entity: "company:neo4j" };
+    const update = (text: string, value: string) =>
+      g.insert.text(text, {
+        source_id: "note:soham",
+        facts: { preferences: [{ ...old, value_entity: value }] },
+        replace_source: true,
+      });
+    await g.insert.text("note one", { source_id: "note:soham", facts: { preferences: [old] } });
+    const changed = await update("note two", "company:hydradb");
+    expect(changed.warnings.map((w) => w.code)).toEqual(["fact_retired_by_source"]);
+    expect((await g.preferences.list("person:soham")).items.map((p) => p.value_entity)).toEqual(["company:hydradb"]);
+    const kept = await g.preferences.create("person:soham", "database", "company:kuzu");
+    const again = await update("note three", "company:neo4j");
+    expect(again.warnings.map((w) => w.code).sort()).toEqual(["fact_retired_by_source", "preference_value_changed"]);
+    const warning = again.warnings.find((w) => w.code === "preference_value_changed")!;
+    expect(warning.message).toContain(kept.id);
+    expect(warning.message).not.toContain(changed.preferences[0]!.id);
+  });
+
+  it("marks the current values of a changed preference as a conflict, newest first", async () => {
+    const g = open();
+    await seed(g);
+    const newer = await g.preferences.create("person:soham", "database", "company:hydradb", {
+      event_time: "2026-12-01",
+    });
+    const older = await g.preferences.create("person:soham", "database", "company:neo4j", { event_time: "2026-11-01" });
+    await g.preferences.create("person:soham", "editor", "company:neo4j");
+    const result = await g.retrieve("Soham");
+    const marked = result.context_records.filter((r) => r.labels.includes("conflict")).map((r) => [r.id, r.text]);
+    expect(marked).toEqual([
+      [newer.id, "Soham prefers HydraDB (database, since 2026-12-01)"],
+      [older.id, "Soham prefers Neo4j (database, since 2026-11-01)"],
+    ]);
+    expect(result.context).toContain("GRAPH [conflict] | Soham prefers HydraDB (database, since 2026-12-01)");
+    expect(result.conflicts).toEqual([
+      { endpoint: "person:soham", side: "from", type: "PREFERS:database", relations: [newer.id, older.id].sort() },
+    ]);
+    const past = await g.retrieve("Soham", { as_of: "2026-11-15" });
+    expect(past.conflicts).toEqual([]);
+    expect(past.context).toContain("Soham prefers Neo4j (database)");
+  });
+
+  it("seeds retrieve from decision text and preference keys written as facts", async () => {
+    const g = open();
+    for (const [name, type] of [
+      ["Postgres", "Tool"],
+      ["MySQL", "Tool"],
+      ["Ana", "Person"],
+      ["bun", "Tool"],
+    ] as const)
+      await g.entities.create(name, type);
+    await g.insert.facts({
+      decisions: [
+        {
+          title: "Use Postgres for billing",
+          rationale: "The billing team already runs it.",
+          outcome_entity: "tool:postgres",
+          alternative_entities: ["tool:mysql"],
+        },
+      ],
+      preferences: [{ subject_entity: "person:ana", key: "package_manager", value_entity: "tool:bun" }],
+    });
+    const billing = await g.retrieve("what did we decide for billing");
+    expect(billing.reason).toBeNull();
+    expect(billing.context).toContain("Decision: Use Postgres for billing");
+    const manager = await g.retrieve("what package manager");
+    expect(manager.reason).toBeNull();
+    expect(manager.context).toContain("Ana prefers bun (package_manager)");
+    const report = await g.checkAnswerable("what did we decide for billing");
+    expect(report.missing).not.toContain("billing");
+    expect(report.verdict).not.toBe("not_answerable");
+  });
+
   it("supersedes an opposite stance on insert and warns once", async () => {
     const g = open();
     await seed(g);

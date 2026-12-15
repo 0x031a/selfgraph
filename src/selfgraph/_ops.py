@@ -6575,15 +6575,13 @@ async def preference_exists(runner: Any, ns: str, pid: str) -> bool:
     return bool(await _typed_edge_versions(runner, ns, pid, _is_preference_type))
 
 
-async def _settle_preference(runner: Any, ns: str, pref: Preference) -> tuple[Preference, list[InsertWarning]]:
-    """Retire the older of a newly written preference and its current opposite stance, and flag other values.
+async def _key_rivals(runner: Any, ns: str, pref: Preference) -> list[Preference]:
+    """Read the current preferences of a preference's subject and key.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
-    @param pref (Preference): the version just written.
-    @return (tuple[Preference, list[InsertWarning]]): the written version, retired when an opposite stance that took
-        effect later stays current, with a "preference_superseded" warning per retired preference, and one
-        "preference_value_changed" warning when the subject and key hold other values with the same stance.
+    @param pref (Preference): the preference.
+    @return (list[Preference]): the current preferences of its subject and key, by id, itself included.
     """
     fetch = partial(
         runner.match_edges,
@@ -6594,7 +6592,20 @@ async def _settle_preference(runner: Any, ns: str, pref: Preference) -> tuple[Pr
         equals={"subject_entity": pref.subject_entity, "key": pref.key},
         order_by="id",
     )
-    rivals = [_preference_of(e) for e in await _paged(fetch) if _is_preference_type(e["type"])]
+    return [_preference_of(e) for e in await _paged(fetch) if _is_preference_type(e["type"])]
+
+
+async def _settle_preference(runner: Any, ns: str, pref: Preference) -> tuple[Preference, list[InsertWarning]]:
+    """Retire the older of a newly written preference and its current opposite stance, and flag other values.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param pref (Preference): the version just written.
+    @return (tuple[Preference, list[InsertWarning]]): the written version, retired when an opposite stance that took
+        effect later stays current, with a "preference_superseded" warning per retired preference, and one
+        "preference_value_changed" warning when the subject and key hold other values with the same stance.
+    """
+    rivals = await _key_rivals(runner, ns, pref)
     warnings = []
     for old in rivals:
         if old.value_entity != pref.value_entity or old.stance == pref.stance or not pref.is_current:
@@ -6609,14 +6620,50 @@ async def _settle_preference(runner: Any, ns: str, pref: Preference) -> tuple[Pr
             pref = pref.model_copy(update={**ended, **times})
         message = f"preference {older.id} was superseded by {newer.id}, its opposite stance on the same value"
         warnings.append(InsertWarning(code="preference_superseded", message=message))
+    changed = _value_changed(pref, rivals)
+    return pref, [*warnings, *([changed] if changed is not None else [])]
+
+
+def _value_changed(pref: Preference, rivals: Iterable[Preference]) -> InsertWarning | None:
+    """Build the "preference_value_changed" warning for a current preference whose key holds other current values.
+
+    @param pref (Preference): the preference just written.
+    @param rivals (Iterable[Preference]): the current preferences of its subject and key.
+    @return (InsertWarning | None): the warning, or None when no other value with its stance is current.
+    """
     others = [old.id for old in rivals if old.stance == pref.stance and old.value_entity != pref.value_entity]
-    if others and pref.is_current:
-        message = (
-            f"preference {pref.id} gives {pref.subject_entity} a new {pref.key!r} value {pref.value_entity}; "
-            f"current preference(s) {', '.join(others)} with another value stay current"
-        )
-        warnings.append(InsertWarning(code="preference_value_changed", message=message))
-    return pref, warnings
+    if not others or not pref.is_current:
+        return None
+    message = (
+        f"preference {pref.id} gives {pref.subject_entity} a new {pref.key!r} value {pref.value_entity}; "
+        f"current preference(s) {', '.join(others)} with another value stay current"
+    )
+    return InsertWarning(code="preference_value_changed", message=message)
+
+
+async def recheck_value_changes(
+    runner: Any, ns: str, preferences: Iterable[Preference], warnings: list[InsertWarning]
+) -> list[InsertWarning]:
+    """Build each "preference_value_changed" warning again from the values still current, after a source replacement.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param preferences (Iterable[Preference]): the preferences the insert wrote.
+    @param warnings (list[InsertWarning]): the insert's warnings.
+    @return (list[InsertWarning]): the warnings, each such warning naming only the other values still current, and
+        dropped when none is.
+    """
+    by_id = {p.id: p for p in preferences}
+    out = []
+    for w in warnings:
+        pid = w.message.split(" ", 2)[1] if w.code == "preference_value_changed" else None
+        if pid not in by_id:
+            out.append(w)
+            continue
+        pref = by_id[pid]
+        changed = _value_changed(pref, await _key_rivals(runner, ns, pref))
+        out.extend([changed] if changed is not None else [])
+    return out
 
 
 def _preference_identity(pref: Preference | PreferenceInput) -> tuple[str, str, str, str]:

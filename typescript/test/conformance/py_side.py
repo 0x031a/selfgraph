@@ -5463,10 +5463,29 @@ async def context_conflicts(graph):
     )
     for name in "abc":
         await g.relations.create("person:ann", "USES", f"tool:{name}")
+    for name, day in (("a", "2026-11-01"), ("b", "2026-12-01")):
+        await g.preferences.create("person:ann", "editor", f"tool:{name}", event_time=day)
     out = {}
     for format in ("prompt", "compact", "markdown", "json"):
         result = await g.retrieve("Ann", numbered=True, context_format=format)
         out[format] = to_jsonable([result.context, result.context_records, result.conflicts])
+    note = {"subject_entity": "person:ann", "key": "shell", "value_entity": "tool:a"}
+    await g.insert.text("note one", source_id="note:ann", facts={"preferences": [note]})
+    changed = await g.insert.text(
+        "note two",
+        source_id="note:ann",
+        facts={"preferences": [{**note, "value_entity": "tool:b"}]},
+        replace_source=True,
+    )
+    out["replaced_value"] = [w.code for w in changed.warnings]
+    decision = {"title": "Use c for billing", "rationale": "The billing team runs it.", "outcome_entity": "tool:c"}
+    await g.insert.facts({"decisions": [decision]})
+    for question in ("what did we decide for billing", "which editor"):
+        result = await g.retrieve(question)
+        report = await g.check_answerable(question)
+        out[question] = to_jsonable(
+            [[[s.id, s.score] for s in result.seeds], result.context, report.verdict, report.terms]
+        )
     return out
 
 

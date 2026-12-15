@@ -295,6 +295,64 @@ def test_a_new_value_for_a_preference_key_warns_and_keeps_both_current():
     assert other.warnings == [] and [w.code for w in avoided.warnings] == ["preference_superseded"]
 
 
+def test_a_replaced_source_that_changes_a_preference_value_warns_only_of_values_still_current():
+    g = new_graph()
+    create_entities(g, "Person:Soham", "Company:HydraDB", "Company:Neo4j", "Company:Kuzu")
+    old = {"subject_entity": "person:soham", "key": "database", "value_entity": "company:neo4j"}
+    new = {**old, "value_entity": "company:hydradb"}
+    run(g.insert.text("note one", source_id="note:soham", facts={"preferences": [old]}))
+    changed = run(g.insert.text("note two", source_id="note:soham", facts={"preferences": [new]}, replace_source=True))
+    assert [w.code for w in changed.warnings] == ["fact_retired_by_source"]
+    assert [p.value_entity for p in run(g.preferences.list("person:soham")).items] == ["company:hydradb"]
+    kept = run(g.preferences.create("person:soham", "database", "company:kuzu"))
+    newer = {**old, "value_entity": "company:neo4j"}
+    again = run(
+        g.insert.text("note three", source_id="note:soham", facts={"preferences": [newer]}, replace_source=True)
+    )
+    assert sorted(w.code for w in again.warnings) == ["fact_retired_by_source", "preference_value_changed"]
+    [warning] = [w for w in again.warnings if w.code == "preference_value_changed"]
+    assert kept.id in warning.message and changed.preferences[0].id not in warning.message
+
+
+def test_retrieve_marks_the_current_values_of_a_changed_preference_as_a_conflict_newest_first():
+    g = new_graph()
+    seed(g)
+    new = run(g.preferences.create("person:soham", "database", "company:hydradb", event_time="2026-12-01"))
+    old = run(g.preferences.create("person:soham", "database", "company:neo4j", event_time="2026-11-01"))
+    run(g.preferences.create("person:soham", "editor", "company:neo4j"))
+    result = run(g.retrieve("Soham"))
+    marked = [(r.id, r.text) for r in result.context_records if "conflict" in r.labels]
+    assert marked == [
+        (new.id, "Soham prefers HydraDB (database, since 2026-12-01)"),
+        (old.id, "Soham prefers Neo4j (database, since 2026-11-01)"),
+    ]
+    assert "GRAPH [conflict] | Soham prefers HydraDB (database, since 2026-12-01)" in result.context
+    assert [c.model_dump() for c in result.conflicts] == [
+        {"endpoint": "person:soham", "side": "from", "type": "PREFERS:database", "relations": sorted([new.id, old.id])}
+    ]
+    past = run(g.retrieve("Soham", as_of="2026-11-15"))
+    assert past.conflicts == [] and "Soham prefers Neo4j (database)" in past.context
+
+
+def test_retrieve_seeds_from_decision_text_and_preference_keys_written_as_facts():
+    g = new_graph()
+    create_entities(g, "Tool:Postgres", "Tool:MySQL", "Person:Ana", "Tool:bun")
+    decision = {
+        "title": "Use Postgres for billing",
+        "rationale": "The billing team already runs it.",
+        "outcome_entity": "tool:postgres",
+        "alternative_entities": ["tool:mysql"],
+    }
+    pref = {"subject_entity": "person:ana", "key": "package_manager", "value_entity": "tool:bun"}
+    run(g.insert.facts({"decisions": [decision], "preferences": [pref]}))
+    billing = run(g.retrieve("what did we decide for billing"))
+    assert billing.reason is None and "Decision: Use Postgres for billing" in billing.context
+    manager = run(g.retrieve("what package manager"))
+    assert manager.reason is None and "Ana prefers bun (package_manager)" in manager.context
+    report = run(g.check_answerable("what did we decide for billing"))
+    assert "billing" not in report.missing and report.verdict != "not_answerable"
+
+
 def test_an_insert_supersedes_an_opposite_stance_and_warns_once():
     g = new_graph()
     seed(g)

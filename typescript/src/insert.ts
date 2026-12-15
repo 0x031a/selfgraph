@@ -615,7 +615,7 @@ export class Insert {
                 restates,
                 had.includes(sourceVersion),
               );
-        found.push(...notes);
+        found.splice(0, found.length, ...(await ops.recheckValueChanges(tx, ns, preferences, found)), ...notes);
         if (conflicts === "supersede" && caps.size)
           relations = await ops.restoreStated(tx, ns, source.source_id, retired, relations, caps, createdAt);
         const sorted = (keep: (id: string) => boolean) => [...produced].filter(keep).sort(comparePy);

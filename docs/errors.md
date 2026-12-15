@@ -643,8 +643,9 @@ message names both ids. Nothing to fix unless the older stance still holds.
 #### `preference_value_changed`
 
 A preference gave a subject's key a new value, and the preferences with other
-values stay current. Decide which holds; delete the older preference if the new
-value replaces it.
+values stay current; retrieve marks them as a conflict, newest first. Decide
+which holds: delete the older preference if the new value replaces it, or ask
+the user when no tool can delete it.
 
 #### `dropped_off_schema`
 

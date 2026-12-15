@@ -361,8 +361,9 @@ WARNING_HINTS: dict[str, str] = {
         "Nothing to fix unless the older stance still holds."
     ),
     "preference_value_changed": (
-        "A preference gave a subject's key a new value, and the preferences with other values stay current. Decide "
-        "which holds; delete the older preference if the new value replaces it."
+        "A preference gave a subject's key a new value, and the preferences with other values stay current; "
+        "retrieve marks them as a conflict, newest first. Decide which holds: delete the older preference if the new "
+        "value replaces it, or ask the user when no tool can delete it."
     ),
     "dropped_off_schema": (
         "In strict mode, `insert.text` dropped an extracted item that breaks the schema or references a "
