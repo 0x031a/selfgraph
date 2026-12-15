@@ -339,11 +339,19 @@ export class StoreError extends SelfGraphError {
   static override readonly code: ErrorCode = "query_failed";
 }
 
-/** Identify a malformed stored record without exposing its contents. */
-export function storedDataError(props: Record<string, unknown>): StoreError {
+/**
+ * Identify a malformed stored record without exposing its contents.
+ *
+ * @param props (Record<string, unknown>): the stored record, whose id and namespace the message names.
+ * @param field (string): the stored field at fault, or "doc" when the whole document is.
+ * @param holds (string | undefined): the JSON the field should hold, such as "a JSON object", when it is a known field.
+ * @return (StoreError): the error, with code invalid_stored_data and the field at fault.
+ */
+export function storedDataError(props: Record<string, unknown>, field = "doc", holds?: string): StoreError {
+  const detail = holds === undefined ? "" : `: ${field} does not hold ${holds}`;
   return new StoreError(
-    `stored document ${pyRepr(props.id ?? null)} in namespace ${pyRepr(props.ns ?? null)} is malformed`,
-    { code: "invalid_stored_data", field: "doc" },
+    `stored document ${pyRepr(props.id ?? null)} in namespace ${pyRepr(props.ns ?? null)} is malformed${detail}`,
+    { code: "invalid_stored_data", field },
   );
 }
 
