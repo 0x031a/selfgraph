@@ -2417,9 +2417,9 @@ async def _assemble(
             labels.append("via_hub")
         records.append(ContextRecord(kind="relation", id=r.id, text=line, labels=labels))
 
-    def pref_rank(p: Preference) -> tuple[int, float]:
-        newest = -_ops.effective_time(p).timestamp() if p.id in conflicted else 0.0
-        return dist.get(p.subject_entity, far), newest
+    def pref_rank(p: Preference) -> tuple[int, bool, float]:
+        marked = p.id in conflicted
+        return dist.get(p.subject_entity, far), not marked, -_ops.effective_time(p).timestamp() if marked else 0.0
 
     for p in sorted(preferences, key=pref_rank):
         verb = preference_edge_type(p.stance).lower()

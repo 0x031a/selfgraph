@@ -1512,7 +1512,9 @@ function preferenceConflicts(preferences: readonly Preference[]): RelationConfli
   const groups = new Map<string, Preference[]>();
   for (const p of preferences) {
     const key = JSON.stringify([p.subject_entity, `${preferenceEdgeType(p.stance)}:${p.key}`]);
-    groups.set(key, [...(groups.get(key) ?? []), p]);
+    const held = groups.get(key);
+    if (held === undefined) groups.set(key, [p]);
+    else held.push(p);
   }
   const before = (x: Preference, y: Preference): boolean =>
     x.invalidated_at === null || epochMicros(ops.effectiveTime(y)) < epochMicros(x.invalidated_at);
@@ -2648,9 +2650,10 @@ async function assemble(
     records.push(record("relation", r.id, line, labels));
   }
 
+  const unmarked = (p: Preference): number => (conflicted.has(p.id) ? 0 : 1);
   const newest = (p: Preference): number => (conflicted.has(p.id) ? -epochMicros(ops.effectiveTime(p)) : 0);
   const prefRank = (a: Preference, b: Preference): number =>
-    distOf(a.subject_entity) - distOf(b.subject_entity) || newest(a) - newest(b);
+    distOf(a.subject_entity) - distOf(b.subject_entity) || unmarked(a) - unmarked(b) || newest(a) - newest(b);
   for (const p of [...preferences].sort(prefRank)) {
     const verb = preferenceEdgeType(p.stance).toLowerCase();
     const since = conflicted.has(p.id) ? `, since ${toIso(ops.effectiveTime(p))?.slice(0, 10)}` : "";

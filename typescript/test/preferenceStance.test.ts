@@ -103,6 +103,12 @@ function suite(spec: StoreSpec) {
     const past = await g.retrieve("Soham", { as_of: "2026-11-15" });
     expect(past.conflicts).toEqual([]);
     expect(past.context).toContain("Soham prefers Neo4j (database)");
+    await g.preferences.create("person:soham", "ide", "company:hydradb", { event_time: "1960-01-01" });
+    await g.preferences.create("person:soham", "ide", "company:neo4j", { event_time: "1965-01-01" });
+    const lines = (await g.retrieve("Soham")).context_records.filter((r) => r.kind === "preference").map((r) => r.text);
+    expect(lines.slice(0, 4).map((t) => t.split(" (")[1]!.slice(0, 3))).toEqual(["dat", "dat", "ide", "ide"]);
+    expect(lines[2]).toContain("since 1965-01-01");
+    expect(lines[3]).toContain("since 1960-01-01");
   });
 
   it("seeds retrieve from decision text and preference keys written as facts", async () => {

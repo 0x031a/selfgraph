@@ -332,6 +332,11 @@ def test_retrieve_marks_the_current_values_of_a_changed_preference_as_a_conflict
     ]
     past = run(g.retrieve("Soham", as_of="2026-11-15"))
     assert past.conflicts == [] and "Soham prefers Neo4j (database)" in past.context
+    run(g.preferences.create("person:soham", "ide", "company:hydradb", event_time="1960-01-01"))
+    run(g.preferences.create("person:soham", "ide", "company:neo4j", event_time="1965-01-01"))
+    marked = [r.text for r in run(g.retrieve("Soham")).context_records if r.kind == "preference"][:4]
+    assert [t.split(" (")[1][:3] for t in marked] == ["dat", "dat", "ide", "ide"]
+    assert "since 1965-01-01" in marked[2] and "since 1960-01-01" in marked[3]
 
 
 def test_retrieve_seeds_from_decision_text_and_preference_keys_written_as_facts():
