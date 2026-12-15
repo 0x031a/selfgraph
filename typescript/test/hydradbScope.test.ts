@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { HydraDBStore, ValidationError } from "../src/index.js";
+import { buildStore, DEFAULT_SETTINGS, ignoredSettings } from "../src/runtime.js";
 
 const databaseOf = (store: HydraDBStore): string => (store as unknown as { database: string }).database;
 
@@ -44,6 +45,24 @@ describe("HydraDB tenant scope", () => {
     }
     expect(caught).toBeInstanceOf(ValidationError);
     const err = caught as ValidationError;
-    expect([err.code, err.field, err.message]).toEqual(["invalid_argument", field, message]);
+    expect([err.code, err.field, err.message]).toEqual(["invalid_setting", field, message]);
+  });
+
+  it("takes tenant settings on the hydradb store and ignores them elsewhere", async () => {
+    const hydradb = {
+      ...DEFAULT_SETTINGS,
+      store: "hydradb",
+      uri: "bolt://127.0.0.1:1",
+      tenant: "acme",
+      sub_tenant: "team-1",
+    };
+    const store = buildStore(hydradb) as HydraDBStore;
+    expect(databaseOf(store)).toBe("default.scope1.YWNtZQ.dGVhbS0x");
+    await store.close();
+    expect(ignoredSettings(hydradb)).toEqual([]);
+    for (const kind of ["neo4j", "cypher", "memgraph", "falkordb", "postgres", "kuzu", "ladybug", "sqlite"]) {
+      const settings = { ...DEFAULT_SETTINGS, store: kind, tenant: "acme", sub_tenant: "team-1" };
+      expect(ignoredSettings(settings).slice(-2), kind).toEqual(["tenant", "sub_tenant"]);
+    }
   });
 });

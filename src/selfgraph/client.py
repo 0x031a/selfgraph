@@ -230,6 +230,8 @@ class _ConnectionOptions(TypedDict, total=False):
     uri: str | None
     auth: str | tuple[str, str] | None
     database: str | None
+    tenant: str | None
+    sub_tenant: str | None
     namespace: str
     llm_provider: str | None
     llm_model: str | None

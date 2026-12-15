@@ -135,11 +135,16 @@ _log = logging.getLogger("selfgraph")
 
 STORES = ("neo4j", "cypher", "memgraph", "hydradb", "falkordb", "postgres", "kuzu", "ladybug", "sqlite")
 _FILE_STORES = ("kuzu", "ladybug", "sqlite")
+_TENANT_SETTINGS = ("tenant", "sub_tenant")
 _IGNORED_BY_STORE = {
-    "kuzu": ("auth", "database"),
-    "ladybug": ("auth", "database"),
-    "sqlite": ("auth", "database"),
-    "postgres": ("auth",),
+    "neo4j": _TENANT_SETTINGS,
+    "cypher": _TENANT_SETTINGS,
+    "memgraph": _TENANT_SETTINGS,
+    "falkordb": _TENANT_SETTINGS,
+    "kuzu": ("auth", "database", *_TENANT_SETTINGS),
+    "ladybug": ("auth", "database", *_TENANT_SETTINGS),
+    "sqlite": ("auth", "database", *_TENANT_SETTINGS),
+    "postgres": ("auth", *_TENANT_SETTINGS),
 }
 _POSTGRES_SCHEMES = ("postgres", "postgresql")
 _FALKOR_SCHEMES = ("redis", "rediss", "falkor", "falkors")
@@ -161,6 +166,8 @@ class GraphSettings:
     uri: str | None = None
     auth: str | tuple[str, str] | None = None
     database: str | None = None
+    tenant: str | None = None
+    sub_tenant: str | None = None
     namespace: str = "default"
     llm_provider: str | None = None
     llm_model: str | None = None
@@ -823,7 +830,13 @@ def _build_store(settings: GraphSettings) -> GraphStore:
         return PgHydraDBStore(settings.uri, graph=settings.database, namespace=settings.namespace or "default")
     from .stores.hydradb import HydraDBStore
 
-    return HydraDBStore(settings.uri, auth=settings.auth, database=settings.database)
+    return HydraDBStore(
+        settings.uri,
+        auth=settings.auth,
+        database=settings.database,
+        tenant=settings.tenant,
+        sub_tenant=settings.sub_tenant,
+    )
 
 
 def _local_store(settings: GraphSettings, read_only: bool) -> GraphStore:
@@ -867,7 +880,13 @@ def _local_store(settings: GraphSettings, read_only: bool) -> GraphStore:
         )
     folder = _default_store_path("hydradb")
     _require_store_file(folder, read_only)
-    local = LocalHydraDBStore(folder, database=settings.database, start=_start_local(settings.start_local))
+    local = LocalHydraDBStore(
+        folder,
+        database=settings.database,
+        tenant=settings.tenant,
+        sub_tenant=settings.sub_tenant,
+        start=_start_local(settings.start_local),
+    )
     if not settings.store and not read_only:
         opened = local.initialize
 

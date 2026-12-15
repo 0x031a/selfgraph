@@ -344,7 +344,10 @@ another tenant's nodes. The store connects to the scoped database
 `{database}.scope1.{tenant}.{sub_tenant}`, each id as URL-safe base64 without
 padding and `_` for no sub-tenant, the name HydraDB itself builds. A tenant
 that is empty or holds a control character, a `sub_tenant` without a `tenant`,
-or a name over 255 bytes raises `ValidationError` naming the option.
+or a name over 255 bytes raises [`invalid_setting`](errors.md#invalid_setting)
+naming the setting. In settings they are `tenant` and `sub_tenant`
+(`SELFGRAPH_TENANT`, `SELFGRAPH_SUB_TENANT`, `--tenant`, `--sub-tenant`), which
+also scope this project's local node; every other store ignores them.
 
 ```python
 HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"), tenant="acme")  # default.scope1.YWNtZQ._

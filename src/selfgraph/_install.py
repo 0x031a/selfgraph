@@ -52,7 +52,14 @@ _WRITE_MEMORY = "references/memory-write.md"
 _RECORD = ".selfgraph-install.json"
 _READINESS = "scripts/readiness.sh"
 _SECRETS = ("auth", "llm_api_key")
-_CONNECTION_ENV = ("SELFGRAPH_URI", "SELFGRAPH_AUTH", "SELFGRAPH_DATABASE", "SELFGRAPH_START_LOCAL")
+_CONNECTION_ENV = (
+    "SELFGRAPH_URI",
+    "SELFGRAPH_AUTH",
+    "SELFGRAPH_DATABASE",
+    "SELFGRAPH_TENANT",
+    "SELFGRAPH_SUB_TENANT",
+    "SELFGRAPH_START_LOCAL",
+)
 _TOML_TABLE = ("mcp_servers", _SERVER)
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 _HOOKS = ("post-commit", "post-merge", "post-checkout")
@@ -289,7 +296,7 @@ def _entry_store(text: str, key: str | None) -> str:
     )
 
 
-_ARG_SETTINGS = ("store", "uri", "database", "namespace")
+_ARG_SETTINGS = ("store", "uri", "database", "tenant", "sub_tenant", "namespace")
 
 
 def _opens_local_node(text: str, key: str | None) -> bool:

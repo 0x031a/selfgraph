@@ -56,6 +56,7 @@ When both forms come from the same place, `--llm-api-key-env` wins.
 | `--uri` | Bolt URI for the Bolt stores. File path for `kuzu`, `ladybug`, and `sqlite`, default one per project. `host:port` or a `redis://`, `rediss://`, `falkor://`, or `falkors://` URL for `falkordb` ([details](backends.md#from-settings)). A `postgresql://` URI with the login for `postgres`. |
 | `--auth` | `user:password`, or a bare token with user `neo4j`. For `falkordb`, `user:password` or a bare password for the default user; it wins over credentials in the URI. |
 | `--database` | Bolt: database name (default: the server default). FalkorDB: graph name (default `selfgraph`). Postgres: the pg_hydradb graph name, required. |
+| `--tenant`, `--sub-tenant` | HydraDB only: the [tenant scope](backends.md#store-options) the store connects to inside `--database`. `--sub-tenant` needs `--tenant`. |
 | `--namespace` | Graph namespace, default `default`. |
 | `--llm-provider`, `--llm-model`, `--llm-api-key`, `--llm-base-url` | LLM settings for `insert text`. A provider-prefixed model such as `openai/gpt-4o-mini` needs no `--llm-provider`. Routers such as `openrouter`, and any `--llm-base-url`, take vendor-prefixed models. |
 | `--llm-timeout` | Seconds to wait for each LLM call, default 120. A positive decimal or exponent number in ASCII digits, such as `30`, `1.5`, or `1e1`; no underscores, no `0x` prefix. |
@@ -95,7 +96,8 @@ first command that opens the graph. `version` and `mcp` still start.
 | Unknown store, mode, timeout, concurrency, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_PIN_NAMESPACE`, `SELFGRAPH_ALLOW_REMOTE_CODE`, `SELFGRAPH_TOOLS`, or `SELFGRAPH_OUTPUT` value | An error. |
 
 `kuzu`, `ladybug`, and `sqlite` ignore `--auth` and `--database`. Passing either flag prints a warning
-such as `warning: --database is ignored by store kuzu` on stderr. The same
+such as `warning: --database is ignored by store kuzu` on stderr. Every store but `hydradb` ignores
+`--tenant` and `--sub-tenant` the same way. The same
 settings from the environment are ignored silently.
 
 A `SELFGRAPH_*` variable that is not a setting but is spelt close to one prints a warning such as `warning: SELFGRAPH_READONLY is not a selfgraph
@@ -223,12 +225,12 @@ resolves to does not open or cannot be read, install fails with the store's own 
 `store_unreachable` or `store_migration_required`, before any file is written. File locations, this
 store check, and the credential rule are in [MCP quick setup](mcp.md#quick-setup).
 
-`SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_DATABASE`, and `SELFGRAPH_NAMESPACE` set in
+`SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_DATABASE`, `SELFGRAPH_TENANT`, `SELFGRAPH_SUB_TENANT`, and `SELFGRAPH_NAMESPACE` set in
 the shell go into the entry too; a flag wins over its variable. A variable that holds a
 credential, such as a `SELFGRAPH_URI` with a password in it, is left out and stays in the
 environment. With `--global`, a relative SQLite, Kuzu, or Ladybug `--uri` is written as an absolute path, resolved against the folder
 install ran in, so every project opens the same file. The Claude Code skill's
-`scripts/readiness.sh` exports the entry's store, uri, database, and namespace, so it checks
+`scripts/readiness.sh` exports the entry's store, uri, database, tenant, sub-tenant, and namespace, so it checks
 the store the server opens. A value that holds a credential is never written there; the
 script reads it from the environment it runs in.
 

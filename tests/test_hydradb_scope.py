@@ -32,4 +32,15 @@ def test_tenant_scopes_the_database_name_as_hydradb_spells_it():
 def test_bad_tenant_is_refused_with_the_option_named(options, field, message):
     with pytest.raises(ValidationError) as err:
         HydraDBStore("bolt://127.0.0.1:1", **options)
-    assert (err.value.code, err.value.field, str(err.value)) == ("invalid_argument", field, message)
+    assert (err.value.code, err.value.field, str(err.value)) == ("invalid_setting", field, message)
+
+
+def test_tenant_settings_reach_the_hydradb_store_and_are_ignored_elsewhere():
+    from selfgraph.runtime import GraphSettings, _build_store, ignored_settings
+
+    hydradb = GraphSettings(store="hydradb", uri="bolt://127.0.0.1:1", tenant="acme", sub_tenant="team-1")
+    assert _build_store(hydradb)._database == "default.scope1.YWNtZQ.dGVhbS0x"
+    assert ignored_settings(hydradb) == []
+    for store in ("neo4j", "cypher", "memgraph", "falkordb", "postgres", "kuzu", "ladybug", "sqlite"):
+        settings = GraphSettings(store=store, tenant="acme", sub_tenant="team-1")
+        assert ignored_settings(settings)[-2:] == ["tenant", "sub_tenant"], store

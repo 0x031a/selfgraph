@@ -519,7 +519,10 @@ function scopeSegment(value: string, field: string): string {
     return code < 0x20 || (code >= 0x7f && code <= 0x9f);
   };
   if (!value || [...value].some(control)) {
-    throw new ValidationError(`HydraDB ${field} must be a nonempty string with no control characters`, { field });
+    throw new ValidationError(`HydraDB ${field} must be a nonempty string with no control characters`, {
+      code: "invalid_setting",
+      field,
+    });
   }
   return Buffer.from(value, "utf8").toString("base64url");
 }
@@ -539,7 +542,7 @@ export function scopedDatabase(tenant: string, sub_tenant?: string | null, base?
   if (size > MAX_DATABASE_BYTES) {
     throw new ValidationError(
       `HydraDB scoped database name is ${size} bytes, over the ${MAX_DATABASE_BYTES}-byte limit; use a shorter tenant or sub_tenant`,
-      { field: "tenant" },
+      { code: "invalid_setting", field: "tenant" },
     );
   }
   return name;
@@ -586,7 +589,8 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   constructor(uri: string, options: HydraDBStoreOptions = {}) {
     super();
     const { auth, database, tenant, sub_tenant, ...config } = options;
-    if (sub_tenant && !tenant) throw new ValidationError("HydraDB sub_tenant needs a tenant", { field: "sub_tenant" });
+    if (sub_tenant && !tenant)
+      throw new ValidationError("HydraDB sub_tenant needs a tenant", { code: "invalid_setting", field: "sub_tenant" });
     this.database = tenant != null ? scopedDatabase(tenant, sub_tenant, database) : database || "default";
     this.driver = hiddenDriver(this, uri, auth, config);
     this.uri = new SecretStr(uri);

@@ -403,7 +403,9 @@ def _scope_segment(value: str, field: str) -> str:
     @return (str): the id as URL-safe base64 without padding.
     """
     if not value or any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
-        raise ValidationError(f"HydraDB {field} must be a nonempty string with no control characters", field=field)
+        raise ValidationError(
+            f"HydraDB {field} must be a nonempty string with no control characters", code="invalid_setting", field=field
+        )
     return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
 
 
@@ -422,6 +424,7 @@ def _scoped_database(tenant: str, sub_tenant: str | None = None, base: str | Non
         raise ValidationError(
             f"HydraDB scoped database name is {size} bytes, over the {_MAX_DATABASE_BYTES}-byte limit; "
             "use a shorter tenant or sub_tenant",
+            code="invalid_setting",
             field="tenant",
         )
     return name
@@ -450,7 +453,7 @@ class HydraDBStore(AutoCommitStore):
         **driver_kwargs: Any,
     ) -> None:
         if sub_tenant and not tenant:
-            raise ValidationError("HydraDB sub_tenant needs a tenant", field="sub_tenant")
+            raise ValidationError("HydraDB sub_tenant needs a tenant", code="invalid_setting", field="sub_tenant")
         if tenant is not None:
             database = _scoped_database(tenant, sub_tenant, database)
         auth = bolt_auth(auth)

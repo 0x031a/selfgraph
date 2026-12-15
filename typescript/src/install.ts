@@ -52,13 +52,20 @@ const READ_ONLY_MEMORY = "references/memory-read-only.md";
 const WRITE_MEMORY = "references/memory-write.md";
 const RECORD = ".selfgraph-install.json";
 const READINESS = "scripts/readiness.sh";
-export const ENTRY_SETTINGS = ["store", "uri", "database", "namespace"];
+export const ENTRY_SETTINGS = ["store", "uri", "database", "tenant", "sub_tenant", "namespace"];
 const PACKAGE = "@hydradb/selfgraph";
 const SECRETS = ["auth", "llm_api_key"];
 export const NO_NODE_LAUNCHER =
   "no Docker or graph-node on PATH, so the MCP server uses the SQLite store; to move to the local HydraDB node " +
   "later, install Docker, then run `selfgraph migrate --start-local` and `selfgraph install --store hydradb`";
-const CONNECTION_ENV = ["SELFGRAPH_URI", "SELFGRAPH_AUTH", "SELFGRAPH_DATABASE", "SELFGRAPH_START_LOCAL"];
+const CONNECTION_ENV = [
+  "SELFGRAPH_URI",
+  "SELFGRAPH_AUTH",
+  "SELFGRAPH_DATABASE",
+  "SELFGRAPH_TENANT",
+  "SELFGRAPH_SUB_TENANT",
+  "SELFGRAPH_START_LOCAL",
+];
 const TOML_TABLE = "mcp_servers.selfgraph";
 const BARE_KEY = /[A-Za-z0-9_-]+/y;
 const HOOKS = ["post-commit", "post-merge", "post-checkout"];

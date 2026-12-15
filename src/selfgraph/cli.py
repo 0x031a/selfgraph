@@ -1252,6 +1252,8 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
                 "ignored by kuzu, ladybug, and sqlite"
             },
         ),
+        ("--tenant", {"help": "HydraDB tenant that scopes the database; ignored by every other store"}),
+        ("--sub-tenant", {"help": "HydraDB sub-tenant within --tenant; ignored by every other store"}),
         ("--namespace", {"help": "graph namespace (default 'default')"}),
         ("--llm-provider", {"help": "any litellm provider, e.g. anthropic, openai, ollama"}),
         ("--llm-model", {"help": "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider"}),
@@ -2401,7 +2403,7 @@ def _env_store(given: Mapping[str, str], settings: GraphSettings) -> dict[str, s
     }
 
 
-_INHERITED_KEYS = ("store", "uri", "database", "read_only")
+_INHERITED_KEYS = ("store", "uri", "database", "tenant", "sub_tenant", "read_only")
 
 
 def server_settings(entry: Mapping[str, str]) -> GraphSettings:
@@ -2416,6 +2418,8 @@ def server_settings(entry: Mapping[str, str]) -> GraphSettings:
         store=entry.get("store"),
         uri=entry.get("uri"),
         database=entry.get("database"),
+        tenant=entry.get("tenant"),
+        sub_tenant=entry.get("sub_tenant"),
         namespace="default" if namespace is None else namespace,
         read_only=entry.get("read_only"),
     )
@@ -2437,7 +2441,15 @@ def check_server_store(settings: GraphSettings, cwd: Any = None) -> None:
         store another process holds, such as the server install set up before, passes.
     """
     kind = store_kind(settings)
-    values = (settings.store, settings.uri, settings.database, settings.namespace, settings.read_only)
+    values = (
+        settings.store,
+        settings.uri,
+        settings.database,
+        settings.tenant,
+        settings.sub_tenant,
+        settings.namespace,
+        settings.read_only,
+    )
     server = kind in STORES and kind not in _CHECKED_STORES
     default = settings.store is None and settings.uri is None
     omitted = (settings.store is None and settings.uri is not None) or (
@@ -2637,7 +2649,7 @@ def main(argv: list[str] | None = None) -> int:
     ignored = ignored_settings(settings) if args.command not in ("version", "migrate") else []
     for key in ignored:
         if getattr(args, key, None) is not None:
-            print(f"warning: --{key} is ignored by store {args.store}", file=sys.stderr)
+            print(f"warning: --{key.replace('_', '-')} is ignored by store {args.store}", file=sys.stderr)
     settings = dataclasses.replace(settings, **dict.fromkeys(ignored))
     misspelt = misspelt_env(settings.llm_api_key_env)
     try:

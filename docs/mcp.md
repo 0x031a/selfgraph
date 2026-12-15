@@ -130,7 +130,7 @@ needs, such as `kuzu`, it fails with code `missing_package` before writing any
 file, and names the command that installs them. It then opens the embedded
 SQLite or Kuzu store that each planned entry resolves to, from the settings in
 its `env` and its `cwd`. A store setting the entry leaves
-unset comes from `SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_DATABASE`, or
+unset comes from `SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_DATABASE`, `SELFGRAPH_TENANT`, `SELFGRAPH_SUB_TENANT`, or
 `SELFGRAPH_READ_ONLY` in your shell, as the server inherits them from the agent.
 It reads the store once, as the [readiness](trust.md#readiness)
 check does. An existing file opens read-only, so the check never changes it; a

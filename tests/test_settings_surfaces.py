@@ -11,6 +11,7 @@ from selfgraph.client import _ConnectionOptions, _GraphOptions
 from selfgraph.runtime import SETTING_KEYS
 
 MCP_ONLY = {"read_only", "pin_namespace", "allow_remote_code", "tools"}
+HYDRADB_ONLY = {"tenant", "sub_tenant"}
 NOT_SETTINGS = {
     "llm",
     "extractor",
@@ -78,7 +79,7 @@ def test_every_graph_setting_is_a_cli_flag_and_a_selfgraph_env_var_for_commands_
     flag = f"--{key.replace('_', '-')}"
     value = action.choices[0] if action.choices else "1"
     given = [flag] if action.nargs == 0 else [flag, value]
-    store = [] if key == "store" else ["--store", "neo4j"]
+    store = [] if key == "store" else ["--store", "hydradb" if key in HYDRADB_ONLY else "neo4j"]
     commands = [["mcp"]] if key in MCP_ONLY else [["init"], ["mcp"]]
     for command in commands:
         settings = _run(captured, [*store, *command, *given])

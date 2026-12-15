@@ -227,6 +227,8 @@ type GlobalOptions = {
   uri?: string;
   auth?: string;
   database?: string;
+  tenant?: string;
+  subTenant?: string;
   namespace?: string;
   llmProvider?: string;
   llmModel?: string;
@@ -505,8 +507,8 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
   const ignored = ignoredSettings(settings);
   const flags = cmd.optsWithGlobals();
   for (const key of ignored) {
-    if (flags[key] !== undefined)
-      process.stderr.write(`warning: --${key} is ignored by store ${resolvedKind(settings)}\n`);
+    if ((flags as Record<string, unknown>)[flag(key)] !== undefined)
+      process.stderr.write(`warning: --${key.replaceAll("_", "-")} is ignored by store ${resolvedKind(settings)}\n`);
   }
   return { ...settings, ...Object.fromEntries(ignored.map((key) => [key, null])) };
 }
@@ -1877,6 +1879,8 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--database <db>",
       "Bolt: database name (default: server default); FalkorDB: graph name (default selfgraph); ignored by kuzu, ladybug, and sqlite",
     )
+    .option("--tenant <tenant>", "HydraDB tenant that scopes the database; ignored by every other store")
+    .option("--sub-tenant <subTenant>", "HydraDB sub-tenant within --tenant; ignored by every other store")
     .option("--namespace <ns>", `graph namespace (default '${DEFAULT_SETTINGS.namespace}')`)
     .option("--llm-provider <provider>", "an AI SDK provider, e.g. anthropic, openai, google, ollama")
     .option("--llm-model <model>", "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider")
