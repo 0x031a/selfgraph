@@ -5950,7 +5950,7 @@ async function pluralSeeds(
  * Number a retrieve's context from 1 and from 4, then check answers with markers, Unicode, and bad input.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
- * @return (Promise<unknown>): both numbered contexts and evidence, each report, and the errors.
+ * @return (Promise<unknown>): both numbered contexts and evidence, each report, the errors, and the unspaced-script reports.
  */
 async function citations(graph: SelfGraph): Promise<unknown> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_cite` });
@@ -5964,6 +5964,22 @@ async function citations(graph: SelfGraph): Promise<unknown> {
   await g.insert.text("Zoë moved to Århus in 2021.\nShe teaches 3 classes.", { source_id: "bio" });
   const first = await g.retrieve("Zoë Århus", { numbered: true });
   const later = await g.retrieve("Zoë", { numbered: 4, budget_tokens: 40 });
+  const unspaced = [
+    { n: 1, kind: "passage", id: "p1", text: "阿克米公司在2021年收购了环球公司。" },
+    { n: 2, kind: "passage", id: "p2", text: "環球公司の本社はパリにあります。" },
+    { n: 3, kind: "passage", id: "p3", text: "บริษัทแอคมีซื้อบริษัทโกลเบ็กซ์ในปี 2021" },
+  ];
+  const unspacedAnswers = [
+    "阿克米公司在2021年收购了环球公司[1]。",
+    "阿克米公司收购了环球公司[1]。",
+    "2021年，阿克米公司收购了环球公司[1]。",
+    "本社はパリにあります[2]。",
+    "บริษัทแอคมีซื้อบริษัทโกลเบ็กซ์ [3].",
+    "阿克米公司在2021年收购了环球公司[1]。环球公司的总部在东京。",
+    "阿克米公司收购了环球公司[1]！阿克米公司收购了苹果公司[1]？",
+    "本社はパリにあります[2]。本社はロンドンにあります[2]。",
+    "บริษัทแอคมีซื้อบริษัทโกลเบ็กซ์ [3]. บริษัทแอคมีซื้อบริษัทแอปเปิล [3].",
+  ];
   const answers = [
     "Zoë lives in Århus [2]. She moved in 2021 [1]!\r\nShe teaches 3 classes.[1][3]",
     "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
@@ -5987,6 +6003,7 @@ async function citations(graph: SelfGraph): Promise<unknown> {
       await errorOf(async () => g.checkCitations("x", await g.retrieve("Zoë"))),
       await errorOf(() => g.checkCitations("x", { evidence: [] })),
     ],
+    unspaced: unspacedAnswers.map((a) => checkCitations(a, unspaced)),
   });
 }
 

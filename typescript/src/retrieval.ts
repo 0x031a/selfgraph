@@ -117,8 +117,8 @@ const SEA =
   "\\u{17dc}-\\u{17dd}\\u{a9e0}-\\u{a9ef}\\u{a9fa}-\\u{a9fe}\\u{aa60}-\\u{aa7f}";
 const PAIRED_PART = new RegExp(`([${CJK}${SEA}]+)|[^${CJK}${SEA}]+`, "gu");
 const SEA_CHAR = new RegExp(`^[${SEA}]$`, "u");
-const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
-const UNSPACED = new RegExp(
+export const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
+export const UNSPACED = new RegExp(
   "[\\u{3005}\\u{3007}\\u{3021}-\\u{3029}\\u{3038}-\\u{303b}\\u{3041}-\\u{30ff}\\u{31f0}-\\u{31ff}\\u{3400}-\\u{4dbf}\\u{4e00}-\\u{9fff}\\u{f900}-\\u{faff}" +
     `\\u{ff66}-\\u{ff9f}\\u{20000}-\\u{323af}${SEA}]`,
   "u",

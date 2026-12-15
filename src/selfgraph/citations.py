@@ -10,14 +10,25 @@ from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern
 from .errors import ValidationError
 from .ids import _word_runs, normalize_text, type_name
 from .models import CitationReport, ContextEvidence, RetrievalResult, UnsupportedSentence
-from .retrieval import _CLITIC, _DASHES, _FILLER, _IRREGULAR, _STOPWORDS, _digit_groups, _fold, _group_search
+from .retrieval import (
+    _CLITIC,
+    _DASHES,
+    _FILLER,
+    _IRREGULAR,
+    _MARK,
+    _STOPWORDS,
+    _UNSPACED,
+    _digit_groups,
+    _fold,
+    _group_search,
+)
 from .terms import stem
 
 __all__ = ["CitationEvidence", "check_citations"]
 
 _MARKER = r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]"
 _MARKERS = re.compile(_MARKER)
-_SENTENCE_END = re.compile(rf"[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)")
+_SENTENCE_END = re.compile(rf"[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)|[。！？]+[”’」』）]*(?:\s*{_MARKER})*")
 _ABBREV = LazyPattern(
     rf"(?:^|[^{WORD_CLASS}.])"
     rf"(?:(?:[A-Z]\.){{2,}}|(?:e\.g|i\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\.D|et\s+al)\.)$"
@@ -70,7 +81,7 @@ def _evidence_texts(evidence: object) -> dict[int, tuple[bool, str]]:
 
 
 def _sentences(answer: str) -> Iterator[str]:
-    """Split an answer into sentences: at line breaks, and after ., !, or ? and any markers that follow it.
+    """Split an answer into sentences: at line breaks, and after ., !, ?, 。, ！, or ？ and any markers that follow it.
 
     @param answer (str): the answer text.
     @return (Iterator[str]): each sentence, stripped, in order; empty ones included.
@@ -105,6 +116,49 @@ def _terms(sentence: str) -> list[str]:
     for group in _digit_groups(text):
         found.setdefault(group, None)
     return list(found)
+
+
+def _pieces(run: str, texts: Sequence[str]) -> bool:
+    """Report whether an unspaced run splits into pieces that each occur in a text, so a dropped phrase still passes.
+
+    @param run (str): the folded run.
+    @param texts (Sequence[str]): the folded cited texts.
+    @return (bool): True when pieces of two or more characters, none cut before a combining mark, cover the run; a run
+        of one character must occur itself.
+    """
+    if len(run) == 1:
+        return any(run in text for text in texts)
+    reach = [True] + [False] * len(run)
+    for i in range(len(run)):
+        if not reach[i]:
+            continue
+        for j in range(i + 2, len(run) + 1):
+            if not any(run[i:j] in text for text in texts):
+                break
+            reach[j] = reach[j] or not (j < len(run) and _MARK.match(run, j))
+    return reach[-1]
+
+
+def _missing(
+    terms: Sequence[tuple[str, str]],
+    pool: Sequence[tuple[bool, set[str], str]],
+) -> list[str]:
+    """List the terms that cited records do not hold: a digit group, a word stem, or an unspaced run's pieces.
+
+    @param terms (Sequence[tuple[str, str]]): each term as written, and its folded stem.
+    @param pool (Sequence[tuple[bool, set[str], str]]): each record's (is_entity, stemmed_words, folded_dashed_text).
+    @return (list[str]): the terms not held, in order.
+    """
+    words = set().union(*(record[1] for record in pool))
+    texts = [record[2] for record in pool]
+    missing: list[str] = []
+    for term, key in terms:
+        if _digit_groups(term) == [term]:
+            if not any(_group_search(term).search(text) for text in texts):
+                missing.append(term)
+        elif key not in words and not (_UNSPACED.search(key) and _pieces(key, texts)):
+            missing.append(term)
+    return missing
 
 
 def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
@@ -148,15 +202,10 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
             if n in texts
         ]
         terms = [(term, stem(_fold(term))) for term in _terms(sentence)]
-
-        def has(record: tuple[bool, set[str], str], term: str, key: str) -> bool:
-            return bool(_group_search(term).search(record[2])) if _digit_groups(term) == [term] else key in record[1]
-
-        if all(record[0] for record in records):
-            best = max(records, key=lambda r: sum(has(r, term, key) for term, key in terms))
-            missing = [term for term, key in terms if not has(best, term, key)]
-        else:
-            missing = [term for term, key in terms if not any(has(r, term, key) for r in records)]
+        pool = (
+            [min(records, key=lambda r: len(_missing(terms, [r])))] if all(record[0] for record in records) else records
+        )
+        missing = _missing(terms, pool)
         if missing:
             unsupported.append(UnsupportedSentence(sentence=sentence, cited=cited, missing=missing))
     return CitationReport(
