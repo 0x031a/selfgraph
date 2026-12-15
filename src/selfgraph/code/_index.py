@@ -305,11 +305,10 @@ class Code:
         files, warnings = await self._write(facts)
         if remove_missing:
             kept = {model.source.source_id for model in models} | {s.path for s in skipped if s.reason in _KEPT_SKIPS}
-            unreadable_dirs = tuple(
-                n.path if not n.path or n.path.endswith("/") else f"{n.path}/"
-                for n in notices
-                if n.code == "unreadable_directory"
-            )
+            # A failed lstat cannot distinguish a file from a directory.
+            unreadable = [n.path for n in notices if n.code == "unreadable_directory"]
+            unreadable.extend(s.path for s in skipped if s.reason == "unreadable")
+            unreadable_dirs = tuple(path if not path or path.endswith("/") else f"{path}/" for path in unreadable)
             removed, notes = await self._remove(kept, unreadable_dirs)
             files.extend(removed)
             warnings.extend(notes)
@@ -692,7 +691,7 @@ class Code:
         """Retire the sources of indexed files that this run did not index or keep.
 
         @param kept (set[str]): the source ids this run indexed or kept after skipping.
-        @param unreadable_dirs (tuple[str, ...]): directory prefixes that could not be listed this run.
+        @param unreadable_dirs (tuple[str, ...]): prefixes of unreadable directories and entries of unknown type.
         @return (tuple[list[CodeFile], list[InsertWarning]]): a removed status per retired file, and the warnings.
         """
         reader = await self._c._reader()

@@ -200,8 +200,10 @@ def test_unreadable_files_and_directories_keep_their_index_and_relations(tmp_pat
             "locked.py": "def helper():\n    pass\n\n\ndef caller():\n    helper()\n",
             "shut/c.py": "def inside():\n    leaf()\n\n\ndef leaf():\n    pass\n",
             "listed/b.py": "def outer():\n    inner()\n\n\ndef inner():\n    pass\n",
+            "listed/inner/x.py": "def nested():\n    leaflet()\n\n\ndef leaflet():\n    pass\n",
             "shut/sub/d.py": "def deep():\n    pass\n",
             "shut_other/gone.py": "def gone():\n    pass\n",
+            "locked.py_extra.py": "def extra():\n    pass\n",
         },
     )
     g = fresh_graph("code-unreadable")
@@ -215,6 +217,7 @@ def test_unreadable_files_and_directories_keep_their_index_and_relations(tmp_pat
         kept = run(g.code.index(str(root)))
         assert [(s.path, s.reason) for s in kept.skipped] == [
             ("listed/b.py", "unreadable"),
+            ("listed/inner", "unreadable"),
             ("locked.py", "unreadable"),
         ]
         assert [(n.path, n.code) for n in kept.notices] == [("shut", "unreadable_directory")]
@@ -222,13 +225,14 @@ def test_unreadable_files_and_directories_keep_their_index_and_relations(tmp_pat
         assert kept.totals.files["removed"] == 0
         assert len(run(g.relations.list(limit=100)).items) == before
         (root / "shut_other" / "gone.py").unlink()
+        (root / "locked.py_extra.py").unlink()
         pruned = run(g.code.index(str(root)))
-        assert statuses(pruned) == {"shut_other/gone.py": "removed"}
-        assert len(run(g.relations.list(limit=100)).items) == before - 1
+        assert statuses(pruned) == {"shut_other/gone.py": "removed", "locked.py_extra.py": "removed"}
+        assert len(run(g.relations.list(limit=100)).items) == before - 2
     finally:
         (root / "locked.py").chmod(0o644)
         (root / "shut").chmod(0o755)
         (root / "listed").chmod(0o755)
     restored = run(g.code.index(str(root)))
     assert (statuses(restored), restored.skipped, restored.notices) == ({}, [], [])
-    assert len(run(g.relations.list(limit=100)).items) == before - 1
+    assert len(run(g.relations.list(limit=100)).items) == before - 2

@@ -37,8 +37,10 @@ describe.skipIf(!parse.available("python"))("skipped code files", () => {
       "locked.py": "def helper():\n    pass\n\n\ndef caller():\n    helper()\n",
       "shut/c.py": "def inside():\n    leaf()\n\n\ndef leaf():\n    pass\n",
       "listed/b.py": "def outer():\n    inner()\n\n\ndef inner():\n    pass\n",
+      "listed/inner/x.py": "def nested():\n    leaflet()\n\n\ndef leaflet():\n    pass\n",
       "shut/sub/d.py": "def deep():\n    pass\n",
       "shut_other/gone.py": "def gone():\n    pass\n",
+      "locked.py_extra.py": "def extra():\n    pass\n",
     };
     for (const [path, text] of Object.entries(files)) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
@@ -55,6 +57,7 @@ describe.skipIf(!parse.available("python"))("skipped code files", () => {
       const kept = await g.code.index(root);
       expect(kept.skipped.map((s) => [s.path, s.reason])).toEqual([
         ["listed/b.py", "unreadable"],
+        ["listed/inner", "unreadable"],
         ["locked.py", "unreadable"],
       ]);
       expect(kept.notices.map((n) => [n.path, n.code])).toEqual([["shut", "unreadable_directory"]]);
@@ -62,9 +65,10 @@ describe.skipIf(!parse.available("python"))("skipped code files", () => {
       expect(kept.totals.files.removed).toBe(0);
       expect((await g.relations.list({ limit: 100 })).items.length).toBe(before);
       rmSync(join(root, "shut_other", "gone.py"));
+      rmSync(join(root, "locked.py_extra.py"));
       const pruned = await g.code.index(root);
-      expect(statuses(pruned)).toEqual({ "shut_other/gone.py": "removed" });
-      expect((await g.relations.list({ limit: 100 })).items.length).toBe(before - 1);
+      expect(statuses(pruned)).toEqual({ "shut_other/gone.py": "removed", "locked.py_extra.py": "removed" });
+      expect((await g.relations.list({ limit: 100 })).items.length).toBe(before - 2);
     } finally {
       chmodSync(join(root, "locked.py"), 0o644);
       chmodSync(join(root, "shut"), 0o755);
@@ -72,7 +76,7 @@ describe.skipIf(!parse.available("python"))("skipped code files", () => {
     }
     const restored = await g.code.index(root);
     expect([statuses(restored), restored.skipped, restored.notices]).toEqual([{}, [], []]);
-    expect((await g.relations.list({ limit: 100 })).items.length).toBe(before - 1);
+    expect((await g.relations.list({ limit: 100 })).items.length).toBe(before - 2);
   });
 
   it("keeps only a language or grammar skip's index and warns when no grammar is installed", async () => {

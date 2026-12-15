@@ -467,9 +467,11 @@ export class Code {
         ...models.map((model) => model.source.source_id),
         ...skipped.filter((s) => KEPT_SKIPS.has(s.reason)).map((s) => s.path),
       ]);
-      const unreadableDirs = notices
-        .filter((n) => n.code === "unreadable_directory")
-        .map((n) => (!n.path || n.path.endsWith("/") ? n.path : `${n.path}/`));
+      // A failed lstat cannot distinguish a file from a directory.
+      const unreadableDirs = [
+        ...notices.filter((n) => n.code === "unreadable_directory"),
+        ...skipped.filter((s) => s.reason === "unreadable"),
+      ].map(({ path }) => (!path || path.endsWith("/") ? path : `${path}/`));
       const [removed, notes] = await this.remove(kept, unreadableDirs);
       files.push(...removed);
       warnings.push(...notes);
@@ -631,7 +633,7 @@ export class Code {
    * Retire the sources of indexed files that this run did not index or keep.
    *
    * @param kept (Set<string>): the source ids this run indexed or kept after skipping.
-   * @param unreadableDirs (readonly string[]): directory prefixes that could not be listed this run.
+   * @param unreadableDirs (readonly string[]): prefixes of unreadable directories and entries of unknown type.
    * @return ([CodeFile[], InsertWarning[]]): a removed status per retired file, and the warnings.
    */
   private async remove(
