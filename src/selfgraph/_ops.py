@@ -6653,14 +6653,13 @@ async def recheck_value_changes(
     @return (list[InsertWarning]): the warnings, each such warning naming only the other values still current, and
         dropped when none is.
     """
-    by_id = {p.id: p for p in preferences}
     out = []
     for w in warnings:
-        pid = w.message.split(" ", 2)[1] if w.code == "preference_value_changed" else None
-        if pid not in by_id:
+        mine = [p for p in preferences if w.message.startswith(f"preference {p.id} gives ")]
+        if w.code != "preference_value_changed" or not mine:
             out.append(w)
             continue
-        pref = by_id[pid]
+        pref = mine[0]
         changed = _value_changed(pref, await _key_rivals(runner, ns, pref))
         out.extend([changed] if changed is not None else [])
     return out

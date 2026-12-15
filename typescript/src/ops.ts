@@ -7273,11 +7273,10 @@ export async function recheckValueChanges(
   preferences: readonly Preference[],
   warnings: readonly InsertWarning[],
 ): Promise<InsertWarning[]> {
-  const byId = new Map(preferences.map((p) => [p.id, p]));
   const out: InsertWarning[] = [];
   for (const w of warnings) {
-    const pref = w.code === "preference_value_changed" ? byId.get(w.message.split(" ")[1] ?? "") : undefined;
-    if (pref === undefined) {
+    const pref = preferences.find((p) => w.message.startsWith(`preference ${p.id} gives `));
+    if (w.code !== "preference_value_changed" || pref === undefined) {
       out.push(w);
       continue;
     }

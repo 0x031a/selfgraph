@@ -136,6 +136,36 @@ function suite(spec: StoreSpec) {
     expect(report.verdict).not.toBe("not_answerable");
   });
 
+  it("collects unlinked decisions and skips records not yet in effect when seeding from records", async () => {
+    const g = open();
+    await g.entities.create("Ana", "Person");
+    await g.entities.create("bun", "Tool");
+    await g.insert.facts({ decisions: [{ title: "Deploy on Fridays" }] });
+    expect((await g.retrieve("deploy fridays")).context).toContain("Decision: Deploy on Fridays");
+    const later = { subject_entity: "person:ana", key: "package_manager", value_entity: "tool:bun" };
+    await g.insert.facts({ preferences: [{ ...later, event_time: "2099-01-01" }] });
+    await g.insert.facts({ decisions: [{ title: "Move billing", event_time: "2099-01-01" }] });
+    expect((await g.retrieve("what package manager")).reason).toBe("no_seeds_matched");
+    expect((await g.checkAnswerable("what about billing")).missing).toContain("billing");
+  });
+
+  it("does not mark a value that replaced another as a conflict over a range", async () => {
+    const g = open();
+    await seed(g);
+    const old = { subject_entity: "person:soham", key: "database", value_entity: "company:neo4j" };
+    await g.insert.text("v1", { source_id: "note:s", facts: { preferences: [old] }, event_time: "2026-01-01" });
+    const changed = await g.insert.text("v2", {
+      source_id: "note:s",
+      facts: { preferences: [{ ...old, value_entity: "company:hydradb", id: "preference:soham db choice" }] },
+      event_time: "2026-02-01",
+      replace_source: true,
+    });
+    expect(changed.warnings.map((w) => w.code)).toEqual(["fact_retired_by_source"]);
+    const ranged = await g.retrieve("Soham", { valid_from: "2026-01-01", valid_to: "2026-03-01" });
+    expect(ranged.context).toContain("Soham prefers Neo4j (database)");
+    expect(ranged.conflicts).toEqual([]);
+  });
+
   it("supersedes an opposite stance on insert and warns once", async () => {
     const g = open();
     await seed(g);

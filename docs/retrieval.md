@@ -185,7 +185,8 @@ GRAPH [conflict] | Ann -[WORKS_AT]-> Acme
 ```
 
 Current preferences of one subject and key with the same stance but different
-values conflict too. Each gets the `conflict` label and shows when it took
+values conflict too. Over a range of time, only values in effect at the same
+time conflict, so a value that replaced another does not. Each gets the `conflict` label and shows when it took
 effect, the newest first, and `conflicts` lists the subject on the `from` side
 with the stance edge and key as the type, such as `PREFERS:package_manager`:
 
@@ -639,8 +640,8 @@ cursor carries the range as given, so pass the same range on every page.
 1. **Seed.** Score entities against the query and take the top `k`, or start
    from the supplied entity ids. A query also scores every source passage, so
    a fact held only in passage text is quoted even when no entity names it,
-   and a preference key or a decision's title, summary, or rationale that holds
-   a query word seeds the entities that record names.
+   and a preference key or a decision's title or rationale that holds a query
+   word seeds the entities that record names. Such a decision is collected too.
 2. **Traverse.** Follow relations up to `depth` hops with BFS, DFS, or
    PageRank ranking. Return up to `max_nodes` entities in the subgraph.
 3. **Assemble.** Order source passages by relevance and graph records by

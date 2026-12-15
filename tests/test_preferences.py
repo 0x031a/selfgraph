@@ -353,6 +353,34 @@ def test_retrieve_seeds_from_decision_text_and_preference_keys_written_as_facts(
     assert "billing" not in report.missing and report.verdict != "not_answerable"
 
 
+def test_record_seeds_collect_unlinked_decisions_and_skip_records_not_yet_in_effect():
+    g = new_graph()
+    create_entities(g, "Person:Ana", "Tool:bun")
+    run(g.insert.facts({"decisions": [{"title": "Deploy on Fridays"}]}))
+    assert "Decision: Deploy on Fridays" in run(g.retrieve("deploy fridays")).context
+    later = {"subject_entity": "person:ana", "key": "package_manager", "value_entity": "tool:bun"}
+    run(g.insert.facts({"preferences": [{**later, "event_time": "2099-01-01"}]}))
+    run(g.insert.facts({"decisions": [{"title": "Move billing", "event_time": "2099-01-01"}]}))
+    assert run(g.retrieve("what package manager")).reason == "no_seeds_matched"
+    assert "billing" in run(g.check_answerable("what about billing")).missing
+
+
+def test_a_value_that_replaced_another_is_no_conflict_over_a_range():
+    g = new_graph()
+    create_entities(g, "Person:Soham", "Company:HydraDB", "Company:Neo4j")
+    old = {"subject_entity": "person:soham", "key": "database", "value_entity": "company:neo4j"}
+    run(g.insert.text("v1", source_id="note:s", facts={"preferences": [old]}, event_time="2026-01-01"))
+    new = {**old, "value_entity": "company:hydradb", "id": "preference:soham db choice"}
+    changed = run(
+        g.insert.text(
+            "v2", source_id="note:s", facts={"preferences": [new]}, event_time="2026-02-01", replace_source=True
+        )
+    )
+    assert [w.code for w in changed.warnings] == ["fact_retired_by_source"]
+    ranged = run(g.retrieve("Soham", valid_from="2026-01-01", valid_to="2026-03-01"))
+    assert "Soham prefers Neo4j (database)" in ranged.context and ranged.conflicts == []
+
+
 def test_an_insert_supersedes_an_opposite_stance_and_warns_once():
     g = new_graph()
     seed(g)
