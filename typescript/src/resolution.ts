@@ -2416,6 +2416,8 @@ async function retiredMoves(
 /**
  * Write every version of some retired relations onto new endpoints, with their evidence, and delete the old ones.
  *
+ * The new rows are written before the old ids are deleted, so a cut-off move loses no version. A relation that keeps its id leaves its old rows to the deletion of the absorbed entity, or, moving back, is parked under another id while its own is deleted and written again, and a retry reads what a cut-off move parked.
+ *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param moves (ReadonlyArray<readonly [MergeRewrite, readonly EdgeRow[]]>): each recorded move with the versions it moves.
@@ -2442,9 +2444,30 @@ async function moveRetired(
       return old ? { ...e, props: { ...e.props, invalidated_by: by.get(old) ?? old } } : e;
     }),
   );
-  if (back) for (const [rid, next] of idMap) if (next === rid) await runner.deleteEdges(ns, rid);
+  const parked = new Map(
+    back ? [...idMap].filter(([rid, next]) => next === rid).map(([rid]) => [rid, parkedId(rid)]) : [],
+  );
+  if (parked.size > 0) {
+    const key = (id: unknown, e: EdgeRow) => JSON.stringify([id, Number(e.props.revision)]);
+    const held = new Set(rows.map((e) => key(e.props.id, e)));
+    const stored = await ops.relationVersions(runner, ns, [...parked.values()]);
+    for (const [rid, temporary] of parked) {
+      for (const e of stored.get(temporary) ?? []) {
+        if (!held.has(key(rid, e))) rows.push({ ...e, props: { ...e.props, id: rid } });
+      }
+    }
+    const end = (eid: string) => ends.get(eid) ?? eid;
+    const copies = rows
+      .filter((e) => parked.has(e.props.id as string))
+      .map(
+        (e): EdgeWrite => [e.type, end(e.from_id), end(e.to_id), { ...e.props, id: parked.get(e.props.id as string)! }],
+      );
+    if (copies.length > 0) await runner.createEdges(ns, L_ENTITY, L_ENTITY, copies);
+    for (const rid of parked.keys()) await runner.deleteEdges(ns, rid);
+  }
   if (rows.length > 0) await moveRelations(runner, ns, rows, ends, null, idMap);
   for (const [rid, next] of idMap) if (next !== rid) await runner.deleteEdges(ns, rid);
+  for (const temporary of parked.values()) await runner.deleteEdges(ns, temporary);
 }
 
 export async function mergeEntities(
@@ -2746,22 +2769,36 @@ async function finishMoves(
 }
 
 /**
+ * The id that holds a moved history while its own id is deleted and written again.
+ *
+ * @param objectId (string): the id that stays the same through the move.
+ * @return (string): the temporary id, the same on every retry.
+ */
+const parkedId = (objectId: string): string => `${objectId}:moving`;
+
+/**
  * Whether a fact written since the merge holds the id a retired move would restore, so unmerge would overwrite it.
  *
- * A move under a new id needs its original id free; one that kept its id needs no version on the absorbed entity.
+ * A move under a new id needs its original id free; one that kept its id needs no version on the absorbed entity. Versions older than the merge are ones it carried, which a cut-off unmerge has already written back.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param rw (MergeRewrite): the retired move.
  * @param absorbedId (string): the entity the unmerge restores.
+ * @param mergedAt (Date): when the merge was made.
  * @return (Promise<boolean>): true when the original id is taken.
  */
-async function restoreTaken(runner: Runner, ns: string, rw: MergeRewrite, absorbedId: string): Promise<boolean> {
+async function restoreTaken(
+  runner: Runner,
+  ns: string,
+  rw: MergeRewrite,
+  absorbedId: string,
+  mergedAt: Date,
+): Promise<boolean> {
   const original = rw.original.id as string;
-  if (original !== rw.id) {
-    return ops.relationExists(runner, ns, original);
-  }
-  return (await runner.listEdgeVersions(ns, original)).some((e) => e.from_id === absorbedId || e.to_id === absorbedId);
+  let versions = (await runner.listEdgeVersions(ns, original)).filter((e) => ops.isRelationType(e.type));
+  if (original === rw.id) versions = versions.filter((e) => e.from_id === absorbedId || e.to_id === absorbedId);
+  return versions.length > 0 && versions.every((e) => ops.relationOf(e).created_at > mergedAt);
 }
 
 /**
@@ -3314,7 +3351,7 @@ export async function unmerge(
     }
   }
   for (const rw of movedBack) {
-    if (await restoreTaken(runner, ns, rw, absorbedId)) {
+    if (await restoreTaken(runner, ns, rw, absorbedId, rec.created_at)) {
       throw new ConflictError(rw.kind[0]!.toUpperCase() + rw.kind.slice(1), rw.original.id as string);
     }
   }

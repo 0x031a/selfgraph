@@ -2382,7 +2382,8 @@ async def _move_retired(
     """Write every version of some retired relations onto new endpoints, with their evidence, and delete the old ones.
 
     The new rows are written before the old ids are deleted, so a cut-off move loses no version. A relation that keeps
-    its id leaves its old rows to the deletion of the absorbed entity, or, moving back, deletes them first.
+    its id leaves its old rows to the deletion of the absorbed entity, or, moving back, is parked under another id
+    while its own is deleted and written again, and a retry reads what a cut-off move parked.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -2407,11 +2408,32 @@ async def _move_retired(
         for _, group in moves
         for e in group
     ]
-    if back:
-        for rid in (rid for rid, new in ids.items() if new == rid):
+    parked = {rid: _parked(rid) for rid, new in ids.items() if new == rid} if back else {}
+    if parked:
+        held = {(e["props"]["id"], _ops._revision(e)) for e in edges}
+        for rid, versions in (await _ops._relation_versions(runner, ns, list(parked.values()))).items():
+            own = next(k for k, v in parked.items() if v == rid)
+            edges += [
+                {**e, "props": {**e["props"], "id": own}} for e in versions if (own, _ops._revision(e)) not in held
+            ]
+        rows = [
+            (
+                e["type"],
+                ends.get(e["from_id"], e["from_id"]),
+                ends.get(e["to_id"], e["to_id"]),
+                {**e["props"], "id": parked[e["props"]["id"]]},
+            )
+            for e in edges
+            if e["props"]["id"] in parked
+        ]
+        if rows:
+            await runner.create_edges(ns, L_ENTITY, L_ENTITY, rows)
+        for rid in parked:
             await runner.delete_edges(ns, rid)
     if edges:
         await move_relations(runner, ns, edges, ends, ids=ids)
+    for rid in parked.values():
+        await runner.delete_edges(ns, rid)
     for rid in (rid for rid, new in ids.items() if new != rid):
         await runner.delete_edges(ns, rid)
 
@@ -2478,21 +2500,33 @@ async def _finish_moves(
     return kept, recorded
 
 
-async def _restore_taken(runner: Any, ns: str, rw: MergeRewrite, absorbed_id: str) -> bool:
+def _parked(object_id: str) -> str:
+    """The id that holds a moved history while its own id is deleted and written again.
+
+    @param object_id (str): the id that stays the same through the move.
+    @return (str): the temporary id, the same on every retry.
+    """
+    return f"{object_id}:moving"
+
+
+async def _restore_taken(runner: Any, ns: str, rw: MergeRewrite, absorbed_id: str, merged_at: datetime) -> bool:
     """Whether a fact written since the merge holds the id a retired move would restore, so unmerge would overwrite it.
 
     A move under a new id needs its original id free; one that kept its id needs no version on the absorbed entity.
+    Versions older than the merge are ones it carried, which a cut-off unmerge has already written back.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param rw (MergeRewrite): the retired move.
     @param absorbed_id (str): the entity the unmerge restores.
+    @param merged_at (datetime): when the merge was made.
     @return (bool): True when the original id is taken.
     """
     original = str(rw.original["id"])
-    if original != rw.id:
-        return await _ops.relation_exists(runner, ns, original)
-    return any(absorbed_id in (e["from_id"], e["to_id"]) for e in await runner.list_edge_versions(ns, original))
+    versions = [e for e in await runner.list_edge_versions(ns, original) if _ops._is_relation_type(e["type"])]
+    if original == rw.id:
+        versions = [e for e in versions if absorbed_id in (e["from_id"], e["to_id"])]
+    return bool(versions) and min(_ops._relation_of(e).created_at for e in versions) > merged_at
 
 
 async def merge_bridges(
@@ -3024,7 +3058,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
                 f"relation {rw.id} is certified, and unmerging {merge_id!r} would change it", code="relation_certified"
             )
     for rw in moved_back:
-        if await _restore_taken(runner, ns, rw, absorbed_id):
+        if await _restore_taken(runner, ns, rw, absorbed_id, rec.created_at):
             raise ConflictError(rw.kind.capitalize(), str(rw.original["id"]))
     at = now()
     owned = _split_evidence(await _evidence_rows(runner, ns, rec.survivor_id), rec.id, rec.id, earlier)
