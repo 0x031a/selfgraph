@@ -491,6 +491,7 @@ export class SelfGraph {
       writes ||= Object.keys(result.counters).length > 0;
     } finally {
       this.graph.seedIndex.clear();
+      this.graph.answerIndex.clear();
       this.graph.schedule.clear();
       if (writes) await this.graph.write(async () => undefined);
     }

@@ -135,7 +135,8 @@ def _where_equals(alias: str, equals: dict | None, where: list[str], params: lis
 
 
 def _nodes_from(indexed: frozenset[str], equals: dict | None, any_of: dict | None) -> str:
-    """The FROM clause of a node read, pinned to the property index of the first indexed key it filters on.
+    """The FROM clause of a node read, pinned to the property index of the first indexed key it filters on,
+    else to the label index unless it filters on ids.
 
     @param indexed (frozenset[str]): the keys whose property index exists in the file.
     @param equals (dict | None): property name to required value.
@@ -145,7 +146,11 @@ def _nodes_from(indexed: frozenset[str], equals: dict | None, any_of: dict | Non
     filtered = {k for k, v in (equals or {}).items() if v is not None and not isinstance(v, dict | list)}
     filtered.update(k for k, v in (any_of or {}).items() if v)
     key = next((k for k in _INDEXED if k in filtered and k in indexed), None)
-    return "nodes n" if key is None else f"nodes n INDEXED BY nodes_{key}"
+    if key is not None:
+        return f"nodes n INDEXED BY nodes_{key}"
+    if "id" in filtered:
+        return "nodes n"
+    return "nodes n INDEXED BY nodes_label"
 
 
 def _while_locked(call: Callable[[], Any]) -> Any:
@@ -722,6 +727,29 @@ class SQLiteStore(AutoCommitStore):
             "relation_types": list(dict.fromkeys(r["type"] for r in edges)),
             "keys": list(dict.fromkeys(r["key"] for r in (*nodes, *edges) if r["key"] is not None)),
         }
+
+    async def count_nodes_in_ns(self, ns: str, label: str) -> int:
+        """Count nodes of one label in a namespace.
+
+        @param ns (str): namespace to read.
+        @param label (str): node label.
+        @return (int): node count.
+        """
+        rows = await self._rows("SELECT count(*) AS n FROM nodes WHERE ns = ? AND label = ?", (ns, label))
+        return rows[0]["n"]
+
+    async def count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]:
+        """Group one namespace's edges by endpoint labels and current status.
+
+        @param ns (str): namespace to read.
+        @return (dict): counts keyed by source label, target label and whether the version is current.
+        """
+        rows = await self._rows(
+            f"SELECT a.label AS fl, b.label AS tl, r.is_current IS 1 AS active, count(*) AS n FROM {_JOIN} "
+            "WHERE r.ns = ? GROUP BY a.label, b.label, active",
+            (ns,),
+        )
+        return {(r["fl"], r["tl"], bool(r["active"])): r["n"] for r in rows}
 
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace.
