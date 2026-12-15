@@ -148,7 +148,7 @@ function suite(spec: StoreSpec): void {
       const t2 = new Date(t1.getTime() + 3600_000);
       const between = new Date(t1.getTime() + 1800_000);
 
-      vi.useFakeTimers();
+      vi.useFakeTimers({ toFake: ["Date"] });
       try {
         vi.setSystemTime(t1);
         const original = g.store.createEdges.bind(g.store);
