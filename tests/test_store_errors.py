@@ -1,10 +1,34 @@
 import json
+from datetime import datetime, timezone
 
 import pytest
 from helpers import HYDRADB, KUZU, fresh_graph, run
 
 from selfgraph import StoreError, ValidationError
+from selfgraph._serde import _stored_json, decode_entity
 from selfgraph.runtime import checked_cypher
+
+
+def _stored(g, label, id):
+    return run(g.store.get_node(g.namespace, label, id))
+
+
+def _document(g, label, id):
+    return {key: value for key, value in (_stored(g, label, id) or {}).items() if not key.startswith("_")}
+
+
+def _corrupt(g, label, id, key, text):
+    props = _stored(g, label, id)
+    assert props is not None
+    run(g.store.upsert_node(g.namespace, label, id, {**props, key: text}))
+
+
+def _assert_coded(raised, field, id, g):
+    assert raised.value.code == "invalid_stored_data"
+    assert raised.value.field == field
+    assert field in str(raised.value)
+    assert id in str(raised.value)
+    assert g.namespace in str(raised.value)
 
 
 @pytest.mark.skipif(not KUZU, reason="stored JSON documents use Kuzu's generic tables")
@@ -49,6 +73,87 @@ def test_certification_surrogate_is_coded_and_does_not_write():
     assert str(raised.value) == "certified_by cannot contain unpaired surrogate characters"
     assert run(g.relations.get(rel.id)).certified_by is None
     assert run(g.relations.certify(rel.id, by="Ada 😀")).certified_by == "Ada 😀"
+
+
+@pytest.mark.parametrize("text", ['{"title": "v4"', "[]", "5"])
+def test_malformed_properties_json_is_coded_on_read_and_write_and_keeps_the_document(text):
+    g = fresh_graph("bad-properties")
+    run(g.entities.create("Ada", "Person"))
+    run(g.entities.update("person:ada", properties={"title": "v2"}))
+    _corrupt(g, "Entity", "person:ada", "properties_json", text)
+    corrupt = _document(g, "Entity", "person:ada")
+    with pytest.raises(StoreError) as raised:
+        run(g.entities.get("person:ada"))
+    _assert_coded(raised, "properties_json", "person:ada", g)
+    with pytest.raises(StoreError) as raised:
+        run(g.entities.update("person:ada", properties={"title": "v4"}))
+    _assert_coded(raised, "properties_json", "person:ada", g)
+    assert _document(g, "Entity", "person:ada") == corrupt
+
+
+def test_malformed_history_json_fails_the_next_write_before_it_erases_the_history():
+    g = fresh_graph("bad-history")
+    run(g.entities.create("Ada", "Person"))
+    run(g.entities.update("person:ada", properties={"title": "v1"}))
+    run(g.entities.update("person:ada", properties={"title": "v2"}))
+    _corrupt(g, "Entity", "person:ada", "history_json", '[{"properties": {"title": "v1"}, "until": ')
+    corrupt = _document(g, "Entity", "person:ada")
+    facts = {"entities": [{"id": "person:ada", "type": "Person", "name": "Ada", "properties": {"title": "v3"}}]}
+    with pytest.raises(StoreError) as raised:
+        run(g.insert.facts(facts))
+    _assert_coded(raised, "history_json", "person:ada", g)
+    assert _document(g, "Entity", "person:ada") == corrupt
+
+
+def test_malformed_history_json_is_coded_on_an_as_of_read():
+    g = fresh_graph("bad-history-read")
+    run(g.entities.create("Ada", "Person"))
+    run(g.entities.update("person:ada", properties={"title": "v1"}))
+    _corrupt(g, "Entity", "person:ada", "history_json", "{")
+    with pytest.raises(StoreError) as raised:
+        run(g.retrieve("Ada", as_of=datetime.now(timezone.utc)))
+    _assert_coded(raised, "history_json", "person:ada", g)
+
+
+def test_malformed_merge_absorbed_json_is_coded_and_unmerge_keeps_the_document():
+    g = fresh_graph("bad-merge")
+    ada = run(g.entities.create("Ada", "Person"))
+    lovelace = run(g.entities.create("Ada Lovelace", "Person"))
+    merge = run(g.entities.merge(ada.id, lovelace.id)).merges[0]
+    _corrupt(g, "EntityMerge", merge.id, "absorbed_json", "{oops")
+    corrupt = _document(g, "EntityMerge", merge.id)
+    with pytest.raises(StoreError) as raised:
+        run(g.entities.unmerge(merge.id))
+    _assert_coded(raised, "absorbed_json", merge.id, g)
+    assert _document(g, "EntityMerge", merge.id) == corrupt
+
+
+def test_malformed_source_replacements_json_is_coded():
+    g = fresh_graph("bad-replacements")
+    inserted = run(g.insert.text("Ada met Bob.", source_id="s1"))
+    assert inserted.source_version is not None
+    _corrupt(g, "SourceVersion", inserted.source_version, "replacements_json", "[")
+    corrupt = _document(g, "SourceVersion", inserted.source_version)
+    with pytest.raises(StoreError) as raised:
+        run(g.retrieve("Ada", as_of=datetime.now(timezone.utc)))
+    _assert_coded(raised, "replacements_json", inserted.source_version, g)
+    assert _document(g, "SourceVersion", inserted.source_version) == corrupt
+
+
+def test_absent_json_fields_still_take_their_defaults():
+    assert _stored_json({"id": "person:ada", "ns": "absent"}, "properties_json", {}, dict) == {}
+    assert _stored_json({"id": "person:ada", "ns": "absent"}, "history_json", [], list) == []
+    entity = decode_entity(
+        {
+            "id": "person:ada",
+            "ns": "absent",
+            "type": "Person",
+            "name": "Ada",
+            "created_at": "2024-01-01T00:00:00+00:00",
+            "updated_at": "2024-01-01T00:00:00+00:00",
+        }
+    )
+    assert (entity.external_ids, entity.properties) == ({}, {})
 
 
 @pytest.mark.skipif(not HYDRADB, reason="HydraDB size guard")
