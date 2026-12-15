@@ -2152,6 +2152,10 @@ const CODE_PARSE_FILES: [string, string][] = [
       'dynamic.get("/hidden", show);\n' +
       `server.use(\`/v\${n}\`, dynamic);\n`,
   ],
+  [
+    "api/shadow.py",
+    'from fastapi import APIRouter\nrouter = APIRouter(prefix="/admin")\n\n\ndef looped():\n    for router in [APIRouter()]:\n        @router.get("/loop")\n        def one(): ...\n\n\ndef entered():\n    with make() as router:\n        @router.get("/with")\n        def two(): ...\n\n\ndef imported():\n    from .api import router\n\n    @router.get("/import")\n    def three(): ...\n\n\ndef aliased():\n    from .api import api as router\n\n    @router.get("/alias")\n    def four(): ...\n\n\ndef plain():\n    import router\n\n    @router.get("/plain")\n    def five(): ...\n\n\ndef dotted():\n    import router.api\n\n    @router.get("/dotted")\n    def six(): ...\n\n\n@router.get("/kept")\ndef seven(): ...\n',
+  ],
   ["lib/bad.cpp", "void A\x01::f() {}\nclass EXPORT_API B { int x; };\nvoid g() {}\n"],
 ];
 
@@ -2441,6 +2445,7 @@ export async function termFolding(): Promise<{
     const answerable = [];
     for (const q of TERM_FOLDING_QUESTIONS) answerable.push(await g.checkAnswerable(q));
     answerable.push(await g.checkAnswerable("x", { terms: ["Ann Lee", "2025"] }));
+    answerable.push(await g.checkAnswerable("x", { terms: ["🚀".repeat(500)] }));
     return {
       tokens: TERM_FOLDING_TEXTS.map(tokenList),
       hits,
@@ -2709,6 +2714,10 @@ const FACTS_TYPE_CASES: unknown[] = [
   { relations: [{ ...JOINED, evidence: [{ source_id: "s", confidence: "0.5" }] }] },
   { preferences: [{ ...LIKES, strength: "0.9" }] },
   { preferences: [{ ...LIKES, strength: false }] },
+  ...[Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY].flatMap((value) => [
+    { relations: [{ ...JOINED, evidence: [{ source_id: "s", confidence: value }] }] },
+    { preferences: [{ ...LIKES, strength: value }] },
+  ]),
   { preferences: [{ ...LIKES, event_time: "20210304T" }] },
   { decisions: [{ title: "t", event_time: 1700000000 }] },
   { decisions: [{ title: "t", event_time: "soon", steps: [] }] },
@@ -3372,6 +3381,8 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["retrieve", { query: "x", max_nodes: -1 }],
   ["retrieve", { query: "x", budget_tokens: 0 }],
   ["check_answerable", { question: "x", depth: 0 }],
+  ["check_answerable", { question: "x", depth: 5 }],
+  ["check_answerable", { question: "x", terms: ["🚀".repeat(501)] }],
   ["list_entities", { limit: 1.5 }],
   ["retrieve", { query: "x", k: 9007199254740992 }],
   ["list_entities", { limit: -9007199254740992 }],
@@ -5424,6 +5435,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   }
   out.context_boundary = await contextBoundary(graph);
   out.context_conflicts = await contextConflicts(graph);
+  out.context_unsourced = await contextUnsourced(graph);
   const capped = new SelfGraph(graph.store, {
     namespace: graph.namespace,
     schema: USES_SPEC,
@@ -5806,7 +5818,10 @@ async function contextBoundary(graph: SelfGraph): Promise<unknown> {
   const result = await g.retrieve("Ann Acme", { budget_tokens: 4000 });
   const stored = await g.relations.get(rel.id);
   strictEqual(result.context.includes("SOURCE | Ann ⎡certified⎤"), true);
-  strictEqual(result.context.split("\n").filter((line) => line.startsWith("GRAPH [certified] | ")).length, 1);
+  strictEqual(
+    result.context.split("\n").filter((line) => line.startsWith("GRAPH [certified] [unsourced] | ")).length,
+    1,
+  );
   deepStrictEqual(stored!.properties, props);
   deepStrictEqual(result.subgraph.relations[0]!.properties, props);
   const budgets: string[] = [];
@@ -5851,6 +5866,37 @@ async function contextConflicts(graph: SelfGraph): Promise<unknown> {
   for (const format of ["prompt", "compact", "markdown", "json"] as const) {
     const result = await g.retrieve("Ann", { numbered: true, context_format: format });
     out[format] = [result.context, result.context_records, result.conflicts];
+  }
+  return out;
+}
+
+/**
+ * Compare the unsourced marks and their tie order that retrieve builds for facts with no evidence across SDKs.
+ *
+ * @param graph (SelfGraph): the conformance graph with a shared store.
+ * @return (unknown): each format's context and records.
+ */
+async function contextUnsourced(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_unsourced` });
+  const board = [{ type: "Claim", name: "Leak" }, ...["Heap", "Gc"].map((name) => ({ type: "Observation", name }))];
+  const links = ["heap", "gc"].map((n) => ({
+    from_entity: `observation:${n}`,
+    type: "SUPPORTS",
+    to_entity: "claim:leak",
+  }));
+  await g.insert.facts({
+    entities: board,
+    relations: [{ ...links[0]!, evidence: [{ source_id: "obs", quote: "q" }] }],
+  });
+  await g.insert.facts({
+    relations: [links[1]!],
+    preferences: [{ subject_entity: "observation:gc", key: "cause", value_entity: "claim:leak" }],
+    decisions: [{ title: "Cap", outcome_entity: "claim:leak", status: "reversed" }],
+  });
+  const out: Record<string, unknown> = {};
+  for (const format of ["prompt", "compact", "markdown", "json"] as const) {
+    const result = await g.retrieve("Leak", { numbered: true, context_format: format });
+    out[format] = [result.context, result.context_records];
   }
   return out;
 }
@@ -6157,6 +6203,8 @@ async function citations(graph: SelfGraph): Promise<unknown> {
     "However, Zoë moved to Århus in 2021 [1].",
     "Under it, she teaches 3 classes within Århus [1].",
     "Zoë rides Via to Århus in 2021 [1].",
+    "Bob asked “Why?” Zoë lives in Århus [2].",
+    "U.S. schools expanded (for now.) Zoë lives in Århus [2].",
   ];
   const figures = [
     { n: 1, kind: "passage", id: "p1", text: "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%." },

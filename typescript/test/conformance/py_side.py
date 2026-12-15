@@ -1897,6 +1897,10 @@ CODE_PARSE_FILES = [
         'dynamic.get("/hidden", show);\n'
         "server.use(`/v${n}`, dynamic);\n",
     ),
+    (
+        "api/shadow.py",
+        'from fastapi import APIRouter\nrouter = APIRouter(prefix="/admin")\n\n\ndef looped():\n    for router in [APIRouter()]:\n        @router.get("/loop")\n        def one(): ...\n\n\ndef entered():\n    with make() as router:\n        @router.get("/with")\n        def two(): ...\n\n\ndef imported():\n    from .api import router\n\n    @router.get("/import")\n    def three(): ...\n\n\ndef aliased():\n    from .api import api as router\n\n    @router.get("/alias")\n    def four(): ...\n\n\ndef plain():\n    import router\n\n    @router.get("/plain")\n    def five(): ...\n\n\ndef dotted():\n    import router.api\n\n    @router.get("/dotted")\n    def six(): ...\n\n\n@router.get("/kept")\ndef seven(): ...\n',
+    ),
     ("lib/bad.cpp", "void A\x01::f() {}\nclass EXPORT_API B { int x; };\nvoid g() {}\n"),
 ]
 
@@ -2143,6 +2147,7 @@ async def term_folding():
         hits = [(await g.search(q)).hits for q in TERM_FOLDING_QUERIES]
         answerable = [await g.check_answerable(q) for q in TERM_FOLDING_QUESTIONS]
         answerable.append(await g.check_answerable("x", terms=["Ann Lee", "2025"]))
+        answerable.append(await g.check_answerable("x", terms=["🚀" * 500]))
     return {
         "tokens": [_token_list(text) for text in TERM_FOLDING_TEXTS],
         "hits": [[[h.kind, h.id, h.score, h.matched] for h in found] for found in hits],
@@ -2590,6 +2595,14 @@ FACTS_TYPE_CASES = [
     {"relations": [{**_JOINED, "evidence": [{"source_id": "s", "confidence": "0.5"}]}]},
     {"preferences": [{**_LIKES, "strength": "0.9"}]},
     {"preferences": [{**_LIKES, "strength": False}]},
+    *[
+        case
+        for value in (float("nan"), float("inf"), float("-inf"))
+        for case in (
+            {"relations": [{**_JOINED, "evidence": [{"source_id": "s", "confidence": value}]}]},
+            {"preferences": [{**_LIKES, "strength": value}]},
+        )
+    ],
     {"preferences": [{**_LIKES, "event_time": "20210304T"}]},
     {"decisions": [{"title": "t", "event_time": 1700000000}]},
     {"decisions": [{"title": "t", "event_time": "soon", "steps": []}]},
@@ -2701,6 +2714,8 @@ MCP_ARGUMENT_CASES = [
     ["retrieve", {"query": "x", "max_nodes": -1}],
     ["retrieve", {"query": "x", "budget_tokens": 0}],
     ["check_answerable", {"question": "x", "depth": 0}],
+    ["check_answerable", {"question": "x", "depth": 5}],
+    ["check_answerable", {"question": "x", "terms": ["🚀" * 501]}],
     ["list_entities", {"limit": 1.5}],
     ["retrieve", {"query": "x", "k": 9007199254740992}],
     ["list_entities", {"limit": -9007199254740992}],
@@ -4601,6 +4616,7 @@ async def write(graph):
     )
     out["context_boundary"] = await context_boundary(graph)
     out["context_conflicts"] = await context_conflicts(graph)
+    out["context_unsourced"] = await context_unsourced(graph)
     capped = SelfGraph(store=graph.store, namespace=graph.namespace, schema=USES_SPEC, contradiction="supersede")
     await capped.insert.facts(
         {"entities": [{"type": "Person", "name": "Ann"}, *({"type": "Tool", "name": n} for n in "abcd")]}
@@ -5467,7 +5483,7 @@ async def context_boundary(graph):
     result = await g.retrieve("Ann Acme", budget_tokens=4000)
     stored = await g.relations.get(rel.id)
     assert "SOURCE | Ann ⎡certified⎤" in result.context
-    assert sum(line.startswith("GRAPH [certified] | ") for line in result.context.splitlines()) == 1
+    assert sum(line.startswith("GRAPH [certified] [unsourced] | ") for line in result.context.splitlines()) == 1
     assert stored.properties == props
     assert result.subgraph.relations[0].properties == props
     rendered = {}
@@ -5506,6 +5522,32 @@ async def context_conflicts(graph):
     for format in ("prompt", "compact", "markdown", "json"):
         result = await g.retrieve("Ann", numbered=True, context_format=format)
         out[format] = to_jsonable([result.context, result.context_records, result.conflicts])
+    return out
+
+
+async def context_unsourced(graph):
+    """Compare the unsourced marks and their tie order that retrieve builds for facts with no evidence across SDKs.
+
+    @param graph (SelfGraph): the conformance graph with a shared store.
+    @return (dict): each format's context and records.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_unsourced")
+    board = [{"type": "Claim", "name": "Leak"}, *({"type": "Observation", "name": n} for n in ("Heap", "Gc"))]
+    links = [{"from_entity": f"observation:{n}", "type": "SUPPORTS", "to_entity": "claim:leak"} for n in ("heap", "gc")]
+    await g.insert.facts(
+        {"entities": board, "relations": [{**links[0], "evidence": [{"source_id": "obs", "quote": "q"}]}]}
+    )
+    await g.insert.facts(
+        {
+            "relations": [links[1]],
+            "preferences": [{"subject_entity": "observation:gc", "key": "cause", "value_entity": "claim:leak"}],
+            "decisions": [{"title": "Cap", "outcome_entity": "claim:leak", "status": "reversed"}],
+        }
+    )
+    out = {}
+    for format in ("prompt", "compact", "markdown", "json"):
+        result = await g.retrieve("Leak", numbered=True, context_format=format)
+        out[format] = to_jsonable([result.context, result.context_records])
     return out
 
 
@@ -6279,6 +6321,8 @@ async def citations(graph):
         "However, Zoë moved to Århus in 2021 [1].",
         "Under it, she teaches 3 classes within Århus [1].",
         "Zoë rides Via to Århus in 2021 [1].",
+        "Bob asked “Why?” Zoë lives in Århus [2].",
+        "U.S. schools expanded (for now.) Zoë lives in Århus [2].",
     ]
     figures = [
         {"n": 1, "kind": "passage", "id": "p1", "text": "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%."}

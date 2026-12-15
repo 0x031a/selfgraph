@@ -17,7 +17,7 @@ import {
   cypherWrites,
 } from "./internal/cypherGuard.js";
 import { EmbeddingCache } from "./internal/embeddingCache.js";
-import { isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
+import { cpLen, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, now } from "./internal/time.js";
 import {
   neighborsAttributes,
@@ -81,8 +81,11 @@ import {
   type FindPathOptions,
   findPath,
   listNeighbors,
+  MAX_TERM_CHARS,
+  MAX_TERMS,
   type NeighborsOptions,
   type RetrieveOptions,
+  requireHops,
   retrieve,
   type SearchOptions,
   search,
@@ -574,10 +577,21 @@ export class SelfGraph {
         throw new ValidationError("terms must be a non-empty list of non-empty strings");
       }
       terms = [...new Set(options.terms.map((t) => pyStrip(t)))];
+      if (terms.length > MAX_TERMS) {
+        throw new ValidationError(`terms must name at most ${MAX_TERMS} phrases, got ${terms.length}`, {
+          field: "terms",
+        });
+      }
+      const long = terms.find((t) => cpLen(t) > MAX_TERM_CHARS);
+      if (long !== undefined) {
+        throw new ValidationError(
+          `a term is too long (${cpLen(long)} characters); keep terms at most ${MAX_TERM_CHARS} characters`,
+          { field: "terms" },
+        );
+      }
     }
     const depth = options.depth ?? 3;
-    requireInt("depth", depth);
-    if (depth < 1) throw new ValidationError(`depth must be >= 1, got ${depth}`, { field: "depth" });
+    requireHops("depth", depth);
     const asOf = ops.parseAsOf(options.as_of, options.known_at);
     const report = await this.graph.read(async (store, ns) =>
       checkAnswerable(
