@@ -557,6 +557,8 @@ def test_unanchored_match_edges_seeks_etype_and_label_against_hydradb():
     assert trace == [] and len(trace_queries) == 1 and "{`fl`: $seek}" in trace_queries[0]
     assert sorted(r["props"]["id"] for r in all_e) == ["r:1", "r:2", "r:3"]
     assert len(all_queries) == 1 and "seek_limit" not in all_queries[0]
+
+
 def test_drop_counts_only_the_requested_namespace_in_one_edge_read(monkeypatch):
     target, other = fresh_graph("drop-grouped"), fresh_graph("drop-unrelated")
     for graph in (target, other):
