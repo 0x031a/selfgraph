@@ -588,6 +588,29 @@ function suite(spec: StoreSpec) {
     },
   );
 
+  it("moves nothing back when the moved preference was deleted and stated again", async () => {
+    const g = open({ resolver: "exact" });
+    await g.insert.facts({ entities: ENTITIES });
+    const vendor = { subject_entity: ADA, key: "vendor" };
+    const first = { ...vendor, value_entity: ACME_W, event_time: "2010-01-01" };
+    await g.insert.facts({ preferences: [first] }, { source_id: "s1" });
+    await g.sources.retire("s1");
+    const merge = (await g.entities.merge(ACME, ACME_W)).merges[0]!;
+    const [moved, old] = [ACME, ACME_W].map((value) => preferenceId(ADA, "preference", "vendor", value)) as [
+      string,
+      string,
+    ];
+    await g.preferences.delete(moved);
+    const again = { ...vendor, value_entity: ACME, event_time: "2020-01-01" };
+    await g.insert.facts({ preferences: [again] }, { source_id: "s3" });
+    await g.entities.unmerge(merge.id);
+    expect(await g.preferences.get(old)).toBeNull();
+    const kept = await g.preferences.versions(moved);
+    expect(kept.map((p) => [p.value_entity, p.is_current, p.event_time!.getUTCFullYear()])).toEqual([
+      [ACME, true, 2020],
+    ]);
+  });
+
   it("refuses to overwrite a preference written since under a moved id", async () => {
     const g = open({ resolver: "exact" });
     await g.insert.facts({ entities: ENTITIES });

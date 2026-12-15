@@ -624,6 +624,22 @@ def test_a_merge_or_unmerge_cut_off_at_any_write_keeps_a_retired_preference_and_
         assert history(g, old) == [(ACME_INC, ACME_INC, False)], f"cut at write {cut}: {undoing[cut]}"
 
 
+def test_unmerge_moves_nothing_back_when_the_moved_preference_was_deleted_and_stated_again():
+    g = fresh_graph("merge", resolver="exact")
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    vendor = {"subject_entity": ADA, "key": "vendor"}
+    first = {**vendor, "value_entity": ACME_INC, "event_time": "2010-01-01"}
+    run(g.insert.facts({"preferences": [first]}, source_id="s1"))
+    run(g.sources.retire("s1"))
+    merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    run(g.preferences.delete(preference_id(ADA, "preference", "vendor", ACME)))
+    run(g.insert.facts({"preferences": [{**vendor, "value_entity": ACME, "event_time": "2020-01-01"}]}, source_id="s3"))
+    run(g.entities.unmerge(merge.id))
+    ids = [preference_id(ADA, "preference", "vendor", value) for value in (ACME, ACME_INC)]
+    kept = [p for pid in ids if run(g.preferences.get(pid)) for p in run(g.preferences.versions(pid))]
+    assert [(p.value_entity, p.is_current, p.event_time.year) for p in kept] == [(ACME, True, 2020)]
+
+
 @pytest.mark.parametrize("explicit", [{}, {"id": "preference:vendor"}], ids=["moved", "kept id"])
 def test_unmerge_leaves_a_retired_preference_stated_again_since_on_the_survivor(monkeypatch, explicit):
     vendor = {"subject_entity": ADA, "key": "vendor"}
