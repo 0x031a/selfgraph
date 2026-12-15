@@ -79,16 +79,35 @@ function suite(spec: StoreSpec) {
   });
 
   it.skipIf(spec.name === "sqlite")("drops the schedule another graph kept after a raw Cypher write", async () => {
-    for (const query of ["CREATE (n)", "match (n) set n.a = 1", "MATCH (n)DETACH DELETE n", "MERGE (n) RETURN n"]) {
-      expect(cypherWrites(query)).toBe(true);
+    for (const query of [
+      "CREATE (n)",
+      "match (n) set n.a = 1",
+      "MATCH (n)DETACH DELETE n",
+      "MERGE (n) RETURN n",
+      "MATCH (set) SET set.a = 1",
+      "MATCH (n) WITH * CREATE (m)",
+      "UNWIND [1] AS x CREATE(:T {id: x})",
+      "MATCH (n) FOREACH (x IN [1] | SET n.a = x)",
+      "MATCH (n) SET `n`.a = 1",
+      "MATCH (create) DELETE create",
+      "CALL { CREATE (n) } RETURN 1",
+      "DROP TABLE T",
+    ]) {
+      expect([query, cypherWrites(query)]).toEqual([query, true]);
     }
     for (const query of [
       "MATCH (n:Set) RETURN n.delete, $create",
       "MATCH (n {set: 1}) RETURN 'DELETE' // DROP",
       "RETURN 1 AS `merge`",
       "MATCH (n) RETURN n.created",
+      "MATCH (set) RETURN set",
+      "MATCH (set) RETURN count(set) AS c",
+      "MATCH (n) RETURN n.name AS create ORDER BY create LIMIT 5",
+      "MATCH (n), (set) WHERE set IS NOT NULL AND n.a = set.a RETURN DISTINCT set ORDER BY n.a",
+      "UNWIND [1] AS delete RETURN delete + 1 AS remove",
+      "MATCH (a)-[set:R]->(b) WITH set MATCH (c) RETURN c",
     ]) {
-      expect(cypherWrites(query)).toBe(false);
+      expect([query, cypherWrites(query)]).toEqual([query, false]);
     }
     const g1 = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
     await scheduled(g1, ahead());

@@ -246,12 +246,31 @@ def test_a_raw_cypher_write_drops_the_schedule_another_graph_kept():
 
 
 def test_cypher_writes_reads_clauses_not_names():
-    for query in ("CREATE (n)", "match (n) set n.a = 1", "MATCH (n)DETACH DELETE n", "MERGE (n) RETURN n"):
-        assert cypher_writes(query)
+    for query in (
+        "CREATE (n)",
+        "match (n) set n.a = 1",
+        "MATCH (n)DETACH DELETE n",
+        "MERGE (n) RETURN n",
+        "MATCH (set) SET set.a = 1",
+        "MATCH (n) WITH * CREATE (m)",
+        "UNWIND [1] AS x CREATE(:T {id: x})",
+        "MATCH (n) FOREACH (x IN [1] | SET n.a = x)",
+        "MATCH (n) SET `n`.a = 1",
+        "MATCH (create) DELETE create",
+        "CALL { CREATE (n) } RETURN 1",
+        "DROP TABLE T",
+    ):
+        assert cypher_writes(query), query
     for query in (
         "MATCH (n:Set) RETURN n.delete, $create",
         "MATCH (n {set: 1}) RETURN 'DELETE' // DROP",
         "RETURN 1 AS `merge`",
         "MATCH (n) RETURN n.created",
+        "MATCH (set) RETURN set",
+        "MATCH (set) RETURN count(set) AS c",
+        "MATCH (n) RETURN n.name AS create ORDER BY create LIMIT 5",
+        "MATCH (n), (set) WHERE set IS NOT NULL AND n.a = set.a RETURN DISTINCT set ORDER BY n.a",
+        "UNWIND [1] AS delete RETURN delete + 1 AS remove",
+        "MATCH (a)-[set:R]->(b) WITH set MATCH (c) RETURN c",
     ):
-        assert not cypher_writes(query)
+        assert not cypher_writes(query), query
