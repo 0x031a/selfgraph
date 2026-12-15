@@ -784,7 +784,7 @@ async def _seed_index(graph: SelfGraph, ns: str) -> list[tuple[Entity, str, int,
     held = graph._seed_index.get(ns)
     if held is not None and held[0] == token:
         return held[1]
-    entries: list[tuple[Entity, str, int, dict[str, int], str]] | None = []
+    entries: list[tuple[Entity, str, int, dict[str, int], str]] | None = _seedscan.SeedEntries()
     async for rows in _ops.scan_nodes(graph.store, ns, L_ENTITY, page=_SEED_PAGE):
         for entity in map(decode_entity, rows):
             folded, tokens = _entity_doc(entity)
@@ -816,7 +816,7 @@ def _index_scores(
     terms = _stems(query_tokens)
     tab = _seedscan.tables(entries)
     if tab is not None:
-        return _table_scores(tab, query_tokens, terms, exact, keep)
+        return _table_scores(tab, entries, query_tokens, terms, exact, keep)
     n, total, df = 0, 0, dict.fromkeys(terms, 0)
     hits = []
     for entry in entries:
@@ -843,6 +843,7 @@ def _index_scores(
 
 def _table_scores(
     tab: _seedscan.SeedTables,
+    entries: list[tuple[Entity, str, int, dict[str, int], str]],
     query_tokens: set[str],
     terms: set[str],
     exact: set[str],
@@ -853,7 +854,7 @@ def _table_scores(
     An entry holding no query stem has a BM25 part of exactly 0.0, so only the posting lists need BM25; grep and
     exact-name hits come from their own lookups.
     """
-    flags, n, total = tab.kept(keep)
+    flags, n, total = tab.kept(keep, entries)
     df = dict.fromkeys(terms, 0)
     stem_docs: set[int] = set()
     for t in terms:
@@ -873,7 +874,7 @@ def _table_scores(
     for i in sorted(stem_docs | named | grep.keys()):
         if flags is not None and not flags[i]:
             continue
-        entity, _folded, length, counts, name = tab.entries[i]
+        entity, _folded, length, counts, name = entries[i]
         if terms and i in stem_docs:
             tf = {t: f for t, f in counts.items() if t in terms}
             bm25 = _bm25_counts(terms, idf, (length, tf), avgdl)

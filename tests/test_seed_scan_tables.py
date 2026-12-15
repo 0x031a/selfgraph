@@ -1,4 +1,6 @@
+import gc
 import random
+import weakref
 
 from helpers import fresh_graph, run
 
@@ -79,3 +81,30 @@ def test_seed_tables_score_exactly_like_the_entry_loop(monkeypatch):
 def test_seed_tables_refuse_documents_holding_nul():
     entries = [(None, "a\x00b", 2, {}, "a")]
     assert _seedscan.tables(entries) is None
+
+
+class _Typed:
+    type = "Person"
+
+
+def _entries(word, n):
+    out = _seedscan.SeedEntries()
+    out.extend((_Typed(), f"{word} {i}", 2, {word: 1, str(i): 1}, f"{word} {i}") for i in range(n))
+    return out
+
+
+def test_seed_tables_stay_with_each_index_when_searches_alternate():
+    a, b = _entries("card", 50), _entries("acme", 50)
+    ta, tb = _seedscan.tables(a), _seedscan.tables(b)
+    assert ta is not None and tb is not None and ta is not tb
+    for _ in range(3):
+        assert _seedscan.tables(a) is ta
+        assert _seedscan.tables(b) is tb
+
+
+def test_seed_tables_are_dropped_with_their_index():
+    entries = _entries("card", 50)
+    held = weakref.ref(_seedscan.tables(entries))
+    del entries
+    gc.collect()
+    assert held() is None
