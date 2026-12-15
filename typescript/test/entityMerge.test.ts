@@ -329,6 +329,20 @@ function suite(spec: StoreSpec) {
       ]),
     );
 
+  it("moves nothing back when the moved relation was deleted and stated again", async () => {
+    const g = await movedJob();
+    const merge = (await g.entities.merge(ACME, ACME_W)).merges[0]!;
+    await g.relations.delete(relationId(ADA, "WORKS_AT", ACME));
+    const again = { from_entity: ADA, type: "WORKS_AT", to_entity: ACME, event_time: "2020-01-01" };
+    await g.insert.facts({ relations: [again] }, { source_id: "s3" });
+    await g.entities.unmerge(merge.id);
+    const jobs = (await g.relations.list({ from_entity: ADA, include_invalidated: true })).items;
+    expect(jobs.map((r) => [r.to_entity, r.is_current, r.event_time!.getUTCFullYear()]).sort()).toEqual([
+      [ACME, true, 2020],
+      [GLOBEX, false, 2015],
+    ]);
+  });
+
   it("refuses to unmerge over a fact written since under a moved retired id", async () => {
     const g = await movedJob();
     const merge = (await g.entities.merge(ACME, ACME_W)).merges[0]!;

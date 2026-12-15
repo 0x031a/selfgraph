@@ -4236,7 +4236,7 @@ async def write(graph):
         "rewrites": sorted(f"{rw.kind} {int(rw.retired)}" for rw in kept_merge.rewrites),
         "merged": kept_merged,
         "unmerged": kept_unmerged,
-        "carried": sorted([rw.id, rw.carried] for rw in second.rewrites),
+        "carried": sorted([rw.id, [v["revision"] for v in rw.carried]] for rw in second.rewrites),
         "stated_since": kept_since,
         "evidence": sorted([e["target_id"], e["source_id"] == "later", e.get("via")] for e in kept_evidence),
     }

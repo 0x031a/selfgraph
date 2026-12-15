@@ -2410,7 +2410,7 @@ async function retiredMoves(
         evidence: [],
         evidence_via: [],
         retired: true,
-        carried: group.map((e) => ({ revision: ops.revisionOf(e) })),
+        carried: group.map((e) => ({ revision: ops.revisionOf(e), created_at: e.props.created_at as string })),
       },
       group,
     ]);
@@ -2851,7 +2851,7 @@ async function broughtBack(
 /**
  * Split a moved retired relation between what the merge carried and what was stated since.
  *
- * The evidence rows the merge tagged go back, and every other one stays. The versions the merge recorded go back with any later ones that only continue them, and the survivor keeps the versions from the first later statement on, or a copy of the newest one when the later evidence wrote no version.
+ * The evidence rows the merge tagged go back, and every other one stays. The versions the merge recorded go back with any later ones that only continue them, and the survivor keeps the versions from the first later statement on, or a copy of the newest one when the later evidence wrote no version. A version is one the merge recorded when its revision and its creation time both match, since a relation deleted and stated again starts at revision 1 again. When none of them is still stored, nothing moves back.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -2871,7 +2871,11 @@ async function partRetired(
     (a, b) => ops.revisionOf(a) - ops.revisionOf(b),
   );
   const out: Parted = { rw, back: group, stay: [], carried: [], stated: [], stayId: rw.id, taken: false };
-  if (!rw.carried.length || !group.length) return out;
+  const key = (revision: number, createdAt: unknown): string => JSON.stringify([revision, createdAt]);
+  const held = new Set(rw.carried.map((v) => key(Number(v.revision), v.created_at)));
+  const carried = (e: EdgeRow): boolean => held.has(key(ops.revisionOf(e), e.props.created_at));
+  if (held.size && !group.some(carried)) return { ...out, back: [] };
+  if (!held.size) return out;
   for (const row of await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [rw.id])) {
     const statements = ops.evidenceVia(row);
     const hit = statements.filter((held) => held.split(" ").includes(mergeId));
@@ -2884,11 +2888,10 @@ async function partRetired(
       if (kept.length) rows.push({ ...row, via: deepEqual(kept, [ops.DIRECT]) ? null : kept });
     }
   }
-  const held = new Set(rw.carried.map((v) => Number(v.revision)));
   const stamps = new Set(out.stated.map((row) => row.created_at));
   let cut = -1;
   for (const [i, e] of group.entries()) {
-    if (i === 0 || held.has(ops.revisionOf(e))) continue;
+    if (i === 0 || carried(e)) continue;
     if (stamps.has(e.props.created_at) || !(await broughtBack(runner, ns, rw, group[i - 1]!, e))) {
       cut = i;
       break;
@@ -2900,10 +2903,10 @@ async function partRetired(
   const last = out.back[out.back.length - 1]!;
   const newest = out.stay[out.stay.length - 1]!;
   const props: Props = { ...last.props };
-  if (!held.has(ops.revisionOf(last)) && !props.invalidated_at) props.is_current = true;
+  if (!carried(last) && !props.invalidated_at) props.is_current = true;
   if ("source_count" in props) {
-    const carried = new Set(out.carried.map((row) => row.source_id)).size;
-    props.source_count = Math.min(Number(props.source_count), carried);
+    const sources = new Set(out.carried.map((row) => row.source_id)).size;
+    props.source_count = Math.min(Number(props.source_count), sources);
     const count = (await ops.liveSources(runner, ns, out.stated)).get(rw.id)?.size ?? 0;
     out.stay = [...out.stay.slice(0, -1), { ...newest, props: { ...newest.props, source_count: count } }];
   }
@@ -3720,7 +3723,8 @@ export async function unmerge(
   const at = now();
   const parted: Parted[] = [];
   for (const rw of relationsBack) parted.push(await partRetired(runner, ns, rw, found.get(rw.id) ?? [], rec.id));
-  const parts = await planned(runner, ns, props, parted, at);
+  const parts = (await planned(runner, ns, props, parted, at)).filter((part) => part.back.length);
+  const relationsMoved = parts.map((part) => part.rw);
   const owned = splitEvidence(
     await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [rec.survivor_id]),
     rec.id,
@@ -3753,7 +3757,7 @@ export async function unmerge(
       .filter((rw) => rw.kind === "relation" && !(rw.existed || rw.dropped))
       .map((rw) => [rw.id, ridOf(parseOrThrow(RelationInput, rw.original, "relation"))] as const),
   );
-  const returned = new Map(relationsBack.map((rw) => [rw.id, rw.original.id as string] as const));
+  const returned = new Map(relationsMoved.map((rw) => [rw.id, rw.original.id as string] as const));
   const staying = new Map(parts.filter((part) => part.stay.length).map((part) => [part.rw.id, part.stayId] as const));
   const stepsTo = new Map([...returned].map(([rid, original]) => [rid, staying.get(rid) ?? original] as const));
   const stepping = [...(await ops.tracesTouchingRelations(runner, ns, [...returned.keys()])).keys()];
