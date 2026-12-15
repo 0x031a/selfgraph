@@ -17,7 +17,7 @@ import {
 import { delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { buildGraph } from "../src/client.js";
 import { settingHint } from "../src/errors.js";
 import {
@@ -311,8 +311,8 @@ it("enables the LLM with a key reference and preserves it on rerun", () => {
   expect(snapshot(where.project)).toEqual(before);
   const env = { ...NO_SETTINGS, HOME: where.home, USERPROFILE: where.home, MY_KEY: "private-key" };
   rmSync(join(serverFolder(where.home), "node_modules/ai"), { recursive: true });
-  const offline = { npm_config_offline: "true", npm_config_cache: join(where.home, "npm-cache") };
-  const refused = runCli(argv, { cwd: where.project, env: { ...env, ...offline } });
+  writeFileSync(join(where.home, ".npmrc"), `offline=true\ncache=${join(where.home, "npm-cache")}\n`);
+  const refused = runCli(argv, { cwd: where.project, env });
   expect(refused.code).toBe(1);
   expect(refused.err).toContain("error[missing_package]: could not install the MCP server packages into ");
   expect(refused.err).toMatch(/npm install --prefix .* ai, then run install again/);
@@ -728,21 +728,53 @@ describe("selfgraph install", () => {
     expect(npmCli([join(root, "none")])).toBeUndefined();
   });
 
+  it("runs npm without the npm config a project exports, and with the NPM_TOKEN the user .npmrc reads", () => {
+    const where = dirs();
+    const probe = join(where.home, "probe");
+    mkdirSync(probe);
+    writeFileSync(join(probe, "package.json"), JSON.stringify({ name: "probe", version: "1.0.0" }));
+    const npmrc = join(where.project, ".npmrc");
+    writeFileSync(npmrc, "dry-run=true\n");
+    writeFileSync(join(where.home, ".npmrc"), `cache=${join(where.home, "cache-${NPM_TOKEN}")}\n`);
+    for (const [name, value] of Object.entries({
+      HOME: where.home,
+      USERPROFILE: where.home,
+      NPM_TOKEN: "token",
+      npm_config_userconfig: npmrc,
+      npm_config_registry: "http://127.0.0.1:9/",
+      npm_config_prefix: where.project,
+      npm_config_dry_run: "true",
+      npm_package_name: "project",
+      npm_lifecycle_event: "postinstall",
+      npm_execpath: join(where.project, "node_modules/.bin/npm"),
+      INIT_CWD: where.project,
+    }))
+      vi.stubEnv(name, value);
+    try {
+      installServer(where.home, [`probe@file:${probe}`]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(json(join(serverFolder(where.home), "node_modules/probe/package.json"))).toMatchObject({ name: "probe" });
+    expect(existsSync(join(where.project, "node_modules"))).toBe(false);
+    expect(existsSync(join(where.home, "cache-token"))).toBe(true);
+  });
+
   it("installs the store package into the server folder before it writes, and writes nothing when that fails", () => {
     const where = dirs();
     rmSync(join(serverFolder(where.home), "node_modules/kuzu"), { recursive: true });
     const env = { ...NO_SETTINGS, HOME: where.home, USERPROFILE: where.home };
-    const offline = { npm_config_offline: "true", npm_config_cache: join(where.home, "npm-cache") };
+    writeFileSync(join(where.home, ".npmrc"), `offline=true\ncache=${join(where.home, "npm-cache")}\n`);
     const argv = ["--store", "kuzu", "--uri", "./g.kuzu", "install", "cursor"];
-    expect(runCli([...argv, "--dry-run"], { cwd: where.project, env: { ...env, ...offline } }).code).toBe(0);
-    const res = runCli(argv, { cwd: where.project, env: { ...env, ...offline } });
+    expect(runCli([...argv, "--dry-run"], { cwd: where.project, env }).code).toBe(0);
+    const res = runCli(argv, { cwd: where.project, env });
     expect(res.code).toBe(1);
     expect(res.err).toMatch(
       /^error\[missing_package\]: could not install the MCP server packages into .* kuzu, then run install again\n/m,
     );
     expect(readdirSync(where.project)).toEqual([]);
     seed(where.home);
-    expect(runCli(argv, { cwd: where.project, env: { ...env, ...offline } }).code).toBe(0);
+    expect(runCli(argv, { cwd: where.project, env }).code).toBe(0);
     expect(json(join(where.project, ".cursor/mcp.json"))).toMatchObject({
       mcpServers: { selfgraph: { ...where.server, env: { SELFGRAPH_STORE: "kuzu", SELFGRAPH_URI: "./g.kuzu" } } },
     });
