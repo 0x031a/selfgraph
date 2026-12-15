@@ -31,8 +31,10 @@ import { checkLlmTasks } from "./llm/tasks.js";
 import {
   buildLlm,
   DEFAULT_SETTINGS,
+  defaultStorePath,
   FILE_STORES,
   type GraphSettings,
+  legacyFile,
   parseJson,
   SETTING_KEYS,
   settingsFromEnv,
@@ -41,6 +43,7 @@ import {
   toolsSetting,
   version,
 } from "./runtime.js";
+import { canStartNode } from "./stores/localHydradb.js";
 
 const SERVER = "selfgraph";
 const SKILL = ".claude/skills/selfgraph/SKILL.md";
@@ -52,6 +55,9 @@ const READINESS = "scripts/readiness.sh";
 export const ENTRY_SETTINGS = ["store", "uri", "database", "namespace"];
 const PACKAGE = "@hydradb/selfgraph";
 const SECRETS = ["auth", "llm_api_key"];
+export const NO_NODE_LAUNCHER =
+  "no Docker or graph-node on PATH, so the MCP server uses the SQLite store; to move to the local HydraDB node " +
+  "later, install Docker, then run `selfgraph migrate --start-local` and `selfgraph install --store hydradb`";
 const CONNECTION_ENV = ["SELFGRAPH_URI", "SELFGRAPH_AUTH", "SELFGRAPH_DATABASE", "SELFGRAPH_START_LOCAL"];
 const TOML_TABLE = "mcp_servers.selfgraph";
 const BARE_KEY = /[A-Za-z0-9_-]+/y;
@@ -929,6 +935,7 @@ export function planInstall(
   const secret = secretOf(given);
   const roots: Record<Scope, string> = { project: options.cwd, user: options.home };
   const changes: Change[] = [];
+  const printed = new Set<string>();
   for (const name of pickAgents(names, options.user, roots)) {
     const agent = AGENT_SPECS[name]!;
     if (options.user && !agent.files.user)
@@ -990,7 +997,8 @@ export function planInstall(
             ...profileFlags(previousArgs(old, agent.key, shown), options.tools ?? null, options.readOnly === true),
           ];
         text = write(entry);
-        if (entry && text !== null) text = settledEntry(entry, old, text, agent.key, write, !options.existingOnly);
+        if (entry && text !== null)
+          text = settledEntry(entry, old, text, agent.key, write, !options.existingOnly, printed);
         if (entry && text !== null) {
           packages = entryPackages(entryEnv(text, agent.key), entryCli(text, agent.key));
           memory = entryMemory(text, agent.key);
@@ -1025,6 +1033,7 @@ export function planInstall(
         });
     }
   }
+  process.stderr.write([...printed].map((note) => `note: ${note}\n`).join(""));
   return changes;
 }
 
@@ -1324,7 +1333,9 @@ export function hookBlock(
   commits = false,
 ): string {
   const flags = Object.entries(settings).flatMap(([key, value]) =>
-    SWITCHES.has(key) ? [`--${key.replaceAll("_", "-")}`] : [`--${key.replaceAll("_", "-")}`, value],
+    SWITCHES.has(key)
+      ? [`--${value === "0" ? "no-" : ""}${key.replaceAll("_", "-")}`]
+      : [`--${key.replaceAll("_", "-")}`, value],
   );
   const roots = directories.length ? directories : ["."];
   const steps = [["code", "index", ...roots], ...(commits ? [["code", "commits", ...roots]] : [])];
@@ -1838,8 +1849,25 @@ function entryStore(env: Record<string, string>, args: string[] = []): string {
 }
 
 /**
+ * Whether the project's local node folder holds a graph: the migrated marker, or anything in its store folder.
+ *
+ * @return (boolean): true when the project already uses the node.
+ */
+function nodeHoldsData(): boolean {
+  const node = defaultStorePath("hydradb");
+  if (existsSync(join(node, "migrated"))) return true;
+  try {
+    return readdirSync(join(node, "store")).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Merge an entry again when its store moved, clearing the old connection env, or when it opens this project's local
- * HydraDB node and leaves start_local unset, adding SELFGRAPH_START_LOCAL=1.
+ * HydraDB node and leaves start_local unset, adding SELFGRAPH_START_LOCAL=1. When the entry names no store, the
+ * project's local node holds no data and no older graph file holds its graph, and neither graph-node nor docker is on
+ * PATH, it adds SELFGRAPH_STORE=sqlite instead.
  *
  * @param entry (ServerEntry): the entry install writes; its env gains the settings added.
  * @param old (string | null): the config as it was read.
@@ -1847,6 +1875,7 @@ function entryStore(env: Record<string, string>, args: string[] = []): string {
  * @param key (string | null): the object that holds the servers, or null for a TOML file.
  * @param write ((entry: ServerEntry) => string | null): merges an entry into the config as it was read.
  * @param fresh (boolean): install is adding the entry, not only updating an existing one.
+ * @param printed (Set<string>): gains the note install prints when the entry gets the SQLite store.
  * @return (string | null): the config text.
  */
 function settledEntry(
@@ -1856,6 +1885,7 @@ function settledEntry(
   key: string | null,
   write: (entry: ServerEntry) => string | null,
   fresh: boolean,
+  printed: Set<string>,
 ): string | null {
   const store = (config: string) => entryStore(entryEnv(config, key), entryCli(config, key));
   if (old?.trim() && store(text) !== store(old)) {
@@ -1866,7 +1896,11 @@ function settledEntry(
   }
   const env = entryConnection(entryEnv(text, key), entryCli(text, key));
   if (!fresh || store(text) !== "hydradb" || env.SELFGRAPH_URI || env.SELFGRAPH_START_LOCAL !== undefined) return text;
-  entry.env = { ...entry.env, SELFGRAPH_START_LOCAL: "1" };
+  const unused = !nodeHoldsData() && legacyFile(DEFAULT_SETTINGS) === null;
+  if (!env.SELFGRAPH_STORE && unused && !canStartNode()) {
+    entry.env = { ...entry.env, SELFGRAPH_STORE: "sqlite" };
+    printed.add(NO_NODE_LAUNCHER);
+  } else entry.env = { ...entry.env, SELFGRAPH_START_LOCAL: "1" };
   return write(entry);
 }
 

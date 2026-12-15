@@ -3,7 +3,17 @@ import { normalizeText, wordRuns } from "./ids.js";
 import { PY_WS_CLASS, pyStrip } from "./internal/py.js";
 import { DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import type { CitationReport, RetrievalResult, UnsupportedSentence } from "./models.js";
-import { CLITIC, DASHES, digitGroups, FILLER, fold, groupSearch, IRREGULAR, STOPWORDS } from "./retrieval.js";
+import {
+  CLITIC,
+  DASHES,
+  digitGroups,
+  FILLER,
+  figureRuns,
+  fold,
+  groupSearch,
+  IRREGULAR,
+  STOPWORDS,
+} from "./retrieval.js";
 import { stem } from "./terms.js";
 import { typeName } from "./validate.js";
 
@@ -124,7 +134,7 @@ function isCommon(word: string, first: boolean): boolean {
 function terms(sentence: string): string[] {
   const found = new Set<string>();
   const text = normalizeText(sentence.replace(MARKERS, " "));
-  const runs = wordRuns(text.replace(SPLIT, " ").replace(ENDING, "").replace(ELISION, ""));
+  const runs = figureRuns(text.replace(SPLIT, " ").replace(ENDING, "").replace(ELISION, ""));
   for (const [i, word] of runs.entries()) {
     if (DIGIT.test(word) || !isCommon(word, i === 0)) found.add(word);
   }
@@ -165,7 +175,7 @@ export function checkCitations(answer: string, evidence: RetrievalResult | unkno
         ? [
             {
               entity: record[0],
-              words: new Set(wordRuns(fold(record[1]).replace(ELISION, "").replace(CLITIC, "")).map(stem)),
+              words: new Set(figureRuns(fold(record[1]).replace(ELISION, "").replace(CLITIC, "")).map(stem)),
               text: fold(record[1]).replace(DASHES, "-"),
             },
           ]
