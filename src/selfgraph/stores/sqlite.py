@@ -49,7 +49,11 @@ _DIRTY = (
     "(SELECT 1 FROM entity_terms_v3_dirty WHERE ns = {0}.ns AND id = {0}.id);"
 )
 _TERMS = (
-    *(f"DROP TABLE IF EXISTS {name}{part}" for name in ("entity_terms", "entity_terms_v2", "entity_terms_v3") for part in ("", "_dirty")),
+    *(
+        f"DROP TABLE IF EXISTS {name}{part}"
+        for name in ("entity_terms", "entity_terms_v2", "entity_terms_v3")
+        for part in ("", "_dirty")
+    ),
     *(
         f"DROP TRIGGER IF EXISTS {name}_{event}"
         for name in ("entity_terms", "entity_terms_v2", "entity_terms_v3")

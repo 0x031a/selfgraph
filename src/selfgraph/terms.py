@@ -44,7 +44,11 @@ _KEEP_S = frozenset({"alias", "atlas", "bias", "canvas", "gas", "iris"})
 _NOT_US = frozenset(
     {
         "gurus",
+        "bemuses",
         "haikus",
+        "hypotenuses",
+        "recuses",
+        "sudokus",
         "menus",
         "accuses",
         "confuses",
@@ -60,6 +64,7 @@ _NOT_US = frozenset(
         "refuses",
     }
 )
+_NOT_US_ENDINGS = ("menus", "fuses")
 _ES_AFTER = ("ss", "sh", "x", "zz", "tz")
 _SIS_PLURALS = ("yses", "theses", "gnoses")
 _VOWELS = "aeiou"
@@ -92,6 +97,7 @@ def _keeps_s(token: str) -> bool:
         and len(token) > 4
         and any(c in _VOWELS for c in token[:-2])
         and token not in _NOT_US
+        and not token.endswith(_NOT_US_ENDINGS)
     )
 
 
@@ -115,7 +121,7 @@ def stem(token: str) -> str:
         token.endswith("es")
         and _keeps_s(token[:-2])
         and token not in _NOT_US
-        and not token.endswith(("ouses", "euses"))
+        and not token.endswith(("ouses", "euses", "fuses"))
     ):
         return token[:-2]
     if token.endswith("ies") and len(token) > 4:

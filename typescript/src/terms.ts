@@ -27,8 +27,13 @@ const SINGULARS = new Map([
   ["species", "species"],
 ]);
 const KEEP_S = new Set(["alias", "atlas", "bias", "canvas", "gas", "iris"]);
+const NOT_US_ENDINGS = ["menus", "fuses"];
 const NOT_US = new Set([
   "gurus",
+  "bemuses",
+  "hypotenuses",
+  "recuses",
+  "sudokus",
   "haikus",
   "menus",
   "accuses",
@@ -75,7 +80,8 @@ function keepsS(token: string): boolean {
     !token.endsWith("aus") &&
     cpLen(token) > 4 &&
     Array.from(token.slice(0, -2)).some((c) => VOWELS.includes(c)) &&
-    !NOT_US.has(token)
+    !NOT_US.has(token) &&
+    !NOT_US_ENDINGS.some((end) => token.endsWith(end))
   );
 }
 
@@ -99,7 +105,8 @@ export function stem(token: string): string {
     keepsS(token.slice(0, -2)) &&
     !NOT_US.has(token) &&
     !token.endsWith("ouses") &&
-    !token.endsWith("euses")
+    !token.endsWith("euses") &&
+    !token.endsWith("fuses")
   ) {
     return token.slice(0, -2);
   }

@@ -71,5 +71,11 @@
   ["ellipses", "ellipse"],
   ["axes", "axe"],
   ["addresses", "address"],
-  ["classes", "class"]
+  ["classes", "class"],
+  ["submenus", "submenu"],
+  ["defuses", "defuse"],
+  ["hypotenuses", "hypotenuse"],
+  ["sudokus", "sudoku"],
+  ["recuses", "recuse"],
+  ["bemuses", "bemuse"]
 ]
