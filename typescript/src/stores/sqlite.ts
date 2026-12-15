@@ -147,7 +147,7 @@ function whereEquals(alias: string, equals: Props | null | undefined, where: str
 }
 
 /**
- * The FROM clause of a node read, pinned to the property index of the first indexed key it filters on.
+ * Prefer a matching property index, then the label index unless the read filters on ids.
  *
  * @param indexed (ReadonlySet<string>): the keys whose property index exists in the file.
  * @param equals (Props | null | undefined): property name to required value.
@@ -166,7 +166,8 @@ function nodesFrom(
   );
   for (const [key, values] of Object.entries(anyOf ?? {})) if (values.length) filtered.add(key);
   const key = INDEXED.find((k) => filtered.has(k) && indexed.has(k));
-  return key === undefined ? "nodes n" : `nodes n INDEXED BY nodes_${key}`;
+  if (key !== undefined) return `nodes n INDEXED BY nodes_${key}`;
+  return filtered.has("id") ? "nodes n" : "nodes n INDEXED BY nodes_label";
 }
 
 /**
