@@ -424,20 +424,38 @@ def test_relation_prune_keeps_relations_a_decision_uses_as_steps():
     assert sorted(r.id for r in run(g.relations.list()).items) == sorted([job, knows])
 
 
-def test_applied_prune_keeps_a_relation_a_decision_took_as_a_step_since_the_scan(monkeypatch):
-    g = employment_graph("mt")
-    job = run(g.relations.create("person:ann", "WORKS_AT", "company:acme")).id
-    run(g.decisions.create("Hire Ann", steps=[job], actor_entity="person:ann"))
+def _steps_unseen_by_the_plan(monkeypatch, lookups):
     real, calls = _m.stepped_relations, []
 
     async def unseen(runner, ns, rids):
         calls.append(rids)
-        return set() if len(calls) == 1 else await real(runner, ns, rids)
+        return set() if len(calls) <= lookups else await real(runner, ns, rids)
 
     monkeypatch.setattr(_m, "stepped_relations", unseen)
+
+
+def test_applied_prune_keeps_a_relation_a_decision_took_as_a_step_since_the_scan(monkeypatch):
+    g = employment_graph("mt")
+    job = run(g.relations.create("person:ann", "WORKS_AT", "company:acme")).id
+    run(g.decisions.create("Hire Ann", steps=[job], actor_entity="person:ann"))
+    _steps_unseen_by_the_plan(monkeypatch, 1)
     done = run(g.maintenance.prune(older_than=_later(0.0005), relation_types=["WORKS_AT"], dry_run=False))
     assert (done.relation_ids, done.decision_steps, done.deleted.deleted_decisions) == ([], [job], 0)
     assert run(g.relations.get(job)) is not None
+
+
+def test_applied_history_prune_keeps_a_retired_relation_a_decision_took_as_a_step_since_the_scan(monkeypatch):
+    g = employment_graph("mt", contradiction="supersede")
+    acme, globex = (
+        run(g.insert.facts({"relations": [works_at(c, year)]})).relations[0].id
+        for c, year in (("acme", 2020), ("globex", 2021))
+    )
+    run(g.decisions.create("Move to Globex", steps=[acme, globex], actor_entity="person:ann"))
+    _steps_unseen_by_the_plan(monkeypatch, 2)
+    done = run(g.maintenance.prune(retired_before=_later(0.0005), orphaned=True, dry_run=False))
+    assert (done.entity_ids, done.relation_ids, done.decision_steps) == ([], [], [acme])
+    assert done.deleted.deleted_decisions == 0
+    assert [v.is_current for v in run(g.relations.versions(acme))] == [False]
 
 
 def test_orphan_prune_keeps_history_retired_after_retired_before():
