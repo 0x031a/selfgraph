@@ -229,6 +229,7 @@ _EMBED_BATCH = 64
 _PASSAGE_CACHE = 20_000
 _passage_docs: dict[str, tuple[int, dict[str, int], bytes]] = {}
 _SPAN_END = 0xFFFFFFFF
+_SPAN_MARK = "A"
 _passage_stems: dict[str, set[str]] = {}
 _RRF_K = 60
 _PHRASE_BREAK = re.compile(r"[.!?;](?=[ \t\r\n]|$)|[\n\u3002\uff01\uff1f\uff1b]")
@@ -724,7 +725,7 @@ def _passage_score(
 
 
 def _passage_doc(section: str, text: str) -> tuple[int, dict[str, int], bytes]:
-    """Tokenize each sentence or line of a chunk once per process, camelCase split in place, for BM25 and phrase pairs.
+    """Tokenize a chunk once per process, camelCase split in place, _SPAN_MARK at each sentence or line break.
 
     @param section (str): the chunk's section, or "".
     @param text (str): the chunk's stripped text.
@@ -736,20 +737,27 @@ def _passage_doc(section: str, text: str) -> tuple[int, dict[str, int], bytes]:
     key = content_hash(identity.encode())
     doc = _passage_docs.get(key)
     if doc is None:
+        split = _CASE_BREAK.sub(" ", identity)
+        marked = f" {_SPAN_MARK} ".join(_PHRASE_BREAK.split(_fold(split)))
         counts: dict[str, int] = {}
         ids: dict[str, int] = {}
+        stems: dict[str, str] = {}
         seq = array("I")
-        length = 0
-        for span in _PHRASE_BREAK.split(identity):
-            for token in map(stem, _token_list(_CASE_BREAK.sub(" ", span))):
-                counts[token] = counts.get(token, 0) + 1
-                seq.append(ids.setdefault(token, len(ids)))
-                length += 1
-            seq.append(_SPAN_END)
-        for word in (w for w in _word_runs(identity) if _CASE_BREAK.search(w)):
-            for token in map(stem, _token_list(word)):
-                counts[token] = counts.get(token, 0) + 1
-                length += 1
+        for word in (g for run in _plain_runs(marked) for g in _grams(run)):
+            if word == _SPAN_MARK:
+                seq.append(_SPAN_END)
+                continue
+            token = stems.get(word) or stems.setdefault(word, stem(word))
+            counts[token] = counts.get(token, 0) + 1
+            seq.append(ids.setdefault(token, len(ids)))
+        length = len(seq) - seq.count(_SPAN_END)
+        wholes: dict[str, int] = {}
+        for whole in (w for w in _word_runs(identity) if _CASE_BREAK.search(w)) if split != identity else ():
+            wholes[whole] = wholes.get(whole, 0) + 1
+        for whole, times in wholes.items():
+            for token in map(stem, _token_list(whole)):
+                counts[token] = counts.get(token, 0) + times
+                length += times
         doc = length, counts, seq.tobytes()
         if len(_passage_docs) >= _PASSAGE_CACHE:
             _passage_docs.clear()

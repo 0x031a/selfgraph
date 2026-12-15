@@ -184,6 +184,7 @@ const PASSAGE_CACHE = 20_000;
 type CountedDoc = [length: number, counts: Map<string, number>];
 type PassageDoc = [length: number, counts: Map<string, number>, seq: Uint32Array];
 const SPAN_END = 0xffffffff;
+const SPAN_MARK = "A";
 export type SeedDoc = [entity: Entity, folded: string, length: number, counts: Map<string, number>, name: string];
 export type AnswerIndex = [owners: Map<string, Map<string, Entity>>, vocabulary: AnswerVocabulary];
 type AnswerReads = [
@@ -696,7 +697,7 @@ function follows(seq: Uint32Array, first: number, second: number): boolean {
 }
 
 /**
- * Tokenize each sentence or line of a chunk once per process, camelCase split in place, for BM25 and phrase pairs.
+ * Tokenize a chunk once per process, camelCase split in place, SPAN_MARK at each sentence or line break.
  *
  * @param section (string): the chunk's section, or "".
  * @param text (string): the chunk's stripped text.
@@ -707,25 +708,35 @@ function passageDoc(section: string, text: string): PassageDoc {
   const key = contentHash(new TextEncoder().encode(identity));
   let doc = passageDocs.get(key);
   if (doc === undefined) {
+    const split = identity.replace(CASE_BREAK, " ");
+    const marked = fold(split).split(PHRASE_BREAK).join(` ${SPAN_MARK} `);
     const counts = new Map<string, number>();
     const ids = new Map<string, number>();
+    const stems = new Map<string, string>();
     const seq: number[] = [];
     let length = 0;
-    for (const span of identity.split(PHRASE_BREAK)) {
-      for (const word of tokenList(span.replace(CASE_BREAK, " "))) {
-        const token = stem(word);
-        counts.set(token, (counts.get(token) ?? 0) + 1);
-        if (!ids.has(token)) ids.set(token, ids.size);
-        seq.push(ids.get(token)!);
-        length += 1;
+    for (const word of plainRuns(marked).flatMap(grams)) {
+      if (word === SPAN_MARK) {
+        seq.push(SPAN_END);
+        continue;
       }
-      seq.push(SPAN_END);
+      let token = stems.get(word);
+      if (token === undefined) stems.set(word, (token = stem(word)));
+      counts.set(token, (counts.get(token) ?? 0) + 1);
+      let id = ids.get(token);
+      if (id === undefined) ids.set(token, (id = ids.size));
+      seq.push(id);
+      length += 1;
     }
-    for (const whole of wordRuns(identity).filter((w) => w.search(CASE_BREAK) >= 0)) {
+    const wholes = new Map<string, number>();
+    for (const whole of split !== identity ? wordRuns(identity).filter((w) => w.search(CASE_BREAK) >= 0) : []) {
+      wholes.set(whole, (wholes.get(whole) ?? 0) + 1);
+    }
+    for (const [whole, times] of wholes) {
       for (const word of tokenList(whole)) {
         const token = stem(word);
-        counts.set(token, (counts.get(token) ?? 0) + 1);
-        length += 1;
+        counts.set(token, (counts.get(token) ?? 0) + times);
+        length += times;
       }
     }
     doc = [length, counts, Uint32Array.from(seq)];
