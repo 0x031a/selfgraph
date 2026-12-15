@@ -814,7 +814,7 @@ def _build_store(settings: GraphSettings) -> GraphStore:
         from .stores.cypher import CypherStore, Neo4jStore
 
         store_cls = Neo4jStore if kind == "neo4j" else CypherStore
-        return store_cls(settings.uri, auth=settings.auth, database=settings.database)
+        return store_cls(settings.uri, auth=settings.auth, database=settings.database, read_only=read_only)
     if kind == "falkordb":
         return _falkor_store(settings.uri, settings)
     if kind == "postgres":
