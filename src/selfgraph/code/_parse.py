@@ -682,7 +682,11 @@ def _mounted(
     here = innermost(at)
     starts = []
     for b in bindings:
-        if b.kind in ("var", "walrus") and b.name == name and b.span.start < at:
+        bound = b.name
+        if b.kind == "import" and not bound:
+            module, separator, member = b.value.partition("#")
+            bound = member if separator else module.partition(".")[0]
+        if b.kind in ("var", "walrus", "loop", "enter", "import") and bound == name and b.span.start < at:
             scope = innermost(b.span.start)
             if scope == here or (scope[0] <= at < scope[1] and scope not in classes):
                 starts.append(b.span.start)
