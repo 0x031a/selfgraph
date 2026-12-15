@@ -5,7 +5,7 @@ import { ConflictError, NotFoundError, RETYPE_HINT, StoreError, TransientError, 
 import * as ids from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { warnSchema } from "./internal/execution.js";
-import { dumps, loads } from "./internal/json.js";
+import { dumps, loads, loadsStored } from "./internal/json.js";
 import { comparePy, deepEqual, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
 import { epochMicros, fromIso, jsonIso, now, toIso } from "./internal/time.js";
 import { ALNUM_CLASS, lower } from "./internal/unicode.js";
@@ -1259,7 +1259,7 @@ export async function preserveEntityWrites(
         ["external_ids", Object.keys(fields.external_ids ?? {})],
       ] as const) {
         const column = `added_${key}_json`;
-        props[column] = dumps(loads<string[]>(props[column], []).filter((v) => !values.includes(v)));
+        props[column] = dumps(loadsStored<string[]>(props, column, [], "array").filter((v) => !values.includes(v)));
       }
     }
     if (!deepEqual(props, row)) {
@@ -4771,7 +4771,7 @@ export async function relationsAsOf(
  */
 function replacedBy(version: Props | undefined, known: Date): boolean {
   if (version === undefined) return false;
-  return loads<Array<Record<string, string | null>>>(version.replacements_json, []).some(
+  return loadsStored<Array<Record<string, string | null>>>(version, "replacements_json", [], "array").some(
     (r) => knownBy(fromIso(r.known_at!), known) && !(r.until && knownBy(fromIso(r.until), known)),
   );
 }
@@ -4828,8 +4828,8 @@ export function propertyHistory(
   at: Date | null = null,
 ): Props {
   if (stored === undefined) return {};
-  const history = loads<PropertyVersion[]>(stored.history_json, []);
-  const old = loads<JsonObject>(stored.properties_json, {});
+  const history = loadsStored<PropertyVersion[]>(stored, "history_json", [], "array");
+  const old = loadsStored<JsonObject>(stored, "properties_json", {}, "object");
   if (properties !== null && at !== null && !deepEqual(old, properties))
     history.push({ properties: old, until: toIso(at)! });
   return history.length ? { history_json: dumps(history) } : {};
@@ -4857,7 +4857,7 @@ export async function entitiesAsOf(runner: Runner, ns: string, entities: Entity[
     entities.map((e) => e.id),
   );
   const out = entities.map((e) => {
-    const history = loads<PropertyVersion[]>(stored.get(e.id)?.history_json, []);
+    const history = loadsStored<PropertyVersion[]>(stored.get(e.id) ?? {}, "history_json", [], "array");
     const held = history.find((h) => fromIso(h.until)! > cutoff);
     return held === undefined ? e : { ...e, properties: held.properties };
   });
@@ -5122,7 +5122,7 @@ export async function markSynced(runner: Runner, ns: string, sourceId: string, f
  */
 export async function storedSchema(runner: Runner, ns: string): Promise<JsonObject | null> {
   const props = await runner.getNode(ns, L_SCHEMA, L_SCHEMA);
-  return props === null ? null : loads<JsonObject | null>(props.schema_json, null);
+  return props === null ? null : loadsStored<JsonObject | null>(props, "schema_json", null, "object");
 }
 
 /**
@@ -5513,7 +5513,7 @@ async function supersedeSource(
   const rows = await versionNodes(runner, ns, sourceId);
   for (const row of rows) {
     const replacedBy = row.replaced_by ?? null;
-    const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+    const history = loadsStored<Array<Record<string, string | null>>>(row, "replacements_json", [], "array");
     if (row.id === keep && replacedBy !== null) {
       history.at(-1)!.until = knownAt;
       history.at(-1)!.valid_until = toIso(at);
