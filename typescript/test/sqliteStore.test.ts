@@ -203,11 +203,12 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await g.close();
   });
 
-  it("reads each evidence record once when judging retired and live entities together", async () => {
+  it("reads each evidence record once and stops at a live record when judging entities together", async () => {
     const g = new SelfGraph(new SQLiteStore(join(dir, "mixed.sqlite")), { namespace: "mixed" });
     for (let i = 0; i < 300; i++) {
       await g.insert.facts({ entities: [{ type: "Thing", name: "Old" }] }, { source_id: `old${i}` });
       await g.sources.retire(`old${i}`);
+      await g.insert.facts({ entities: [{ type: "Thing", name: "Hub" }] }, { source_id: `hub${i}` });
     }
     await g.insert.facts(
       {
@@ -225,9 +226,11 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       if (label === "Evidence") seen.push(...found.map((row) => row.id as string));
       return found;
     });
-    const retired = await retiredEntities(g.store, g.namespace, ["thing:old", "thing:live", "thing:kept"]);
+    const retired = await retiredEntities(g.store, g.namespace, ["thing:old", "thing:hub", "thing:live", "thing:kept"]);
     expect([...retired]).toEqual(["thing:old"]);
-    expect([seen.length, new Set(seen).size]).toEqual([302, 302]);
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen.length).toBeGreaterThanOrEqual(302);
+    expect(seen.length).toBeLessThan(302 + 300);
     await g.close();
   });
 
