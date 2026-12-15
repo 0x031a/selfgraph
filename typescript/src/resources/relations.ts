@@ -6,6 +6,7 @@ import { warnSchema } from "../internal/execution.js";
 import { pyStrip } from "../internal/py.js";
 import { now, toIso } from "../internal/time.js";
 import type {
+  CorrectedRelation,
   DateTimeInput,
   DeleteResult,
   Evidence,
@@ -17,9 +18,20 @@ import type {
 } from "../models.js";
 import * as ops from "../ops.js";
 import type { Redactor } from "../redact.js";
-import { type ContradictionMode, canonicalRelationType, relationTypeForms } from "../schema.js";
+import { aliasRefs, type ContradictionMode, canonicalRelationType, relationTypeForms } from "../schema.js";
 import { checkOptions, keysOf, parseTime, requireBool, requireList } from "../validate.js";
-import { PAGE_KEYS, type PageOptions, paginate, parseEvidence, Resource, VERSIONS_KEYS } from "./common.js";
+import {
+  CORRECT_KEYS,
+  type CorrectOptions,
+  GET_KEYS,
+  type GetOptions,
+  PAGE_KEYS,
+  type PageOptions,
+  paginate,
+  parseEvidence,
+  Resource,
+  VERSIONS_KEYS,
+} from "./common.js";
 
 export interface RelationCreateOptions {
   id?: string | null;
@@ -37,6 +49,8 @@ export interface RelationListOptions {
   cursor?: string | null;
   limit?: number;
   include_invalidated?: boolean;
+  as_of?: DateTimeInput | null;
+  known_at?: DateTimeInput | null;
   valid_from?: DateTimeInput | null;
   valid_to?: DateTimeInput | null;
   valid_mode?: ops.ValidMode;
@@ -65,6 +79,8 @@ const LIST_KEYS = keysOf<RelationListOptions>({
   cursor: true,
   limit: true,
   include_invalidated: true,
+  as_of: true,
+  known_at: true,
   valid_from: true,
   valid_to: true,
   valid_mode: true,
@@ -124,10 +140,11 @@ export class Relations extends Resource {
     const warnings: InsertWarning[] = [];
     const rel = await this.graph.write(async (tx, ns) => {
       warnings.length = 0;
+      const [from, to] = await aliasRefs(tx, ns, [fromEntity, toEntity], this.graph.schema);
       const fields = {
-        from_entity: fromEntity,
+        from_entity: from!,
         type: rtype,
-        to_entity: toEntity,
+        to_entity: to!,
         id: options.id,
         properties: options.properties ?? null,
         event_time: eventTime,
@@ -150,26 +167,37 @@ export class Relations extends Resource {
   }
 
   /**
-   * Fetch the current version of a relation.
+   * Fetch the current version of a relation, or the version valid at a point in time.
    *
    * @param id (string): the relation id.
+   * @param options (GetOptions): as_of, fetch the version valid then, as retrieve reads it; known_at, read only what the graph held at that time (alone, it also sets as_of).
    * @return (Relation | null): the current version, or null when the id is unknown, a contradiction retired it, or it is scheduled for later; versions and list({ include_invalidated: true }) still return a retired relation.
    */
-  async get(id: string): Promise<Relation | null> {
+  async get(id: string, options: GetOptions = {}): Promise<Relation | null> {
+    checkOptions("relations.get", options, GET_KEYS);
     ops.validateOwnId("relation", id);
-    return this.graph.read(async (store, ns) => ops.getRelationCurrent(store, ns, id, await ops.readAt(store, ns)));
+    const asOf = ops.parseAsOf(options.as_of, options.known_at);
+    return this.graph.read(async (store, ns) =>
+      ops.getRelationCurrent(store, ns, id, await ops.readAtHeld(store, ns, asOf, this.graph.heldSchedule())),
+    );
   }
 
   /**
    * List current relations, optionally filtered by endpoints and type.
    *
-   * @param options (RelationListOptions): from_entity, type, to_entity, cursor, limit, and include_invalidated; with a schema, a type or alias matches the type and every alias of it, so relations stored under a type that later became an alias are listed too. valid_from (inclusive) and valid_to (exclusive) list instead the versions valid at some time in that event-time range, either bound alone open on the other side; valid_mode "starts" keeps only those that took effect in it.
+   * @param options (RelationListOptions): from_entity, type, to_entity, cursor, limit, and include_invalidated; with a schema, a type or alias matches the type and every alias of it, so relations stored under a type that later became an alias are listed too. as_of lists instead the versions valid at that time, and known_at only what the graph held then. valid_from (inclusive) and valid_to (exclusive) list instead the versions valid at some time in that event-time range, either bound alone open on the other side; valid_mode "starts" keeps only those that took effect in it.
    * @return (Page<Relation>): relations ordered by id.
    */
   async list(options: RelationListOptions = {}): Promise<Page<Relation>> {
     checkOptions("relations.list", options, LIST_KEYS);
     requireBool("include_invalidated", options.include_invalidated ?? false);
-    const given = ops.parseAsOf(null, null, options.valid_from, options.valid_to, options.valid_mode);
+    const given = ops.parseAsOf(
+      options.as_of,
+      options.known_at,
+      options.valid_from,
+      options.valid_to,
+      options.valid_mode,
+    );
     await this.graph.ensureReady();
     const named = typeof options.type === "string" && pyStrip(options.type) ? options.type : null;
     const rtype = named === null ? options.type : normalizeRelType(canonicalRelationType(named, this.graph.schema));
@@ -181,6 +209,9 @@ export class Relations extends Resource {
       options.include_invalidated ?? false,
       ...[options.valid_from, options.valid_to].map((v) => (typeof v === "string" ? v : toIso(v))),
       options.valid_mode ?? "overlaps",
+      ...((options.as_of ?? options.known_at ?? null) === null
+        ? []
+        : [options.as_of, options.known_at].map((v) => (typeof v === "string" ? v : toIso(v)))),
     ];
     return this.pageById("relation", options, scope, async (store, ns, window) =>
       ops.listRelations(store, ns, {
@@ -189,7 +220,7 @@ export class Relations extends Resource {
         aliases: forms,
         to_entity: options.to_entity,
         include_invalidated: options.include_invalidated,
-        at: await ops.readAt(store, ns, given),
+        at: await ops.readAtHeld(store, ns, given, this.graph.heldSchedule()),
         ...window,
       }),
     );
@@ -198,7 +229,7 @@ export class Relations extends Resource {
   /**
    * Yield every match across pages, following the list cursor.
    *
-   * @param options (object): the list filters, and limit: the page size per fetch, not a cap; iteration yields every match; with a schema, an alias matches its type.
+   * @param options (object): the list filters, and limit: the page size per fetch, not a cap; iteration yields every match; with a schema, an alias matches its type. as_of and known_at read the graph at that time, as list does.
    * @return (AsyncGenerator<Relation>): every matching relation.
    */
   iterate(
@@ -227,6 +258,25 @@ export class Relations extends Resource {
     const { contradiction, caps } = this.graph.contradictionFor(null, this.graph.schema);
     return this.graph.write((tx, ns) =>
       ops.updateRelation(tx, ns, id, args, this.graph.schemaCheck, { contradiction, caps }),
+    );
+  }
+
+  /**
+   * Correct when a revision of a relation took effect, in place, instead of adding a later version.
+   *
+   * update with event_time says the new values start later, so the old version still answers until then. correct says the old start was wrong: the revision answers only from the new time, and under supersede the relations it retired are retired from the new time instead, so reads as_of between the two times return them again. Moving the start earlier retires what the revision now overlaps at a max_count endpoint, as an insert at that time would. A read with known_at before the correction still sees the old time.
+   *
+   * @param id (string): the relation id.
+   * @param options (CorrectOptions): event_time, when the revision really took effect, and revision, the one to correct (default the current one).
+   * @return (CorrectedRelation): the corrected revision, and the ids of the relations whose validity changed; throws ValidationError for a retired relation or an unknown revision.
+   */
+  async correct(id: string, options: CorrectOptions): Promise<CorrectedRelation> {
+    checkOptions("relations.correct", options, CORRECT_KEYS);
+    ops.validateOwnId("relation", id);
+    await this.graph.ensureReady();
+    const { contradiction, caps } = this.graph.contradictionFor(null, this.graph.schema);
+    return this.graph.write((tx, ns) =>
+      ops.correctRelation(tx, ns, id, options.event_time, options.revision ?? null, { contradiction, caps }),
     );
   }
 

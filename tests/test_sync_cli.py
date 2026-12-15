@@ -7,8 +7,8 @@ import sys
 import pytest
 from helpers import cli, fresh_graph, run
 
-from selfgraph import ValidationError
-from selfgraph.cli import _watch, build_parser, dispatch
+from selfgraph import InsertWarning, SyncResult, ValidationError
+from selfgraph.cli import _diagnostics, _watch, build_parser, dispatch
 from selfgraph.runtime import sync_glob as _glob
 
 
@@ -231,16 +231,28 @@ def test_cli_sync_rejects_a_missing_directory_and_a_bad_interval(tmp_path):
     with pytest.raises(ValidationError, match="is not a directory$") as missing:
         cli(g, ["sync", str(tmp_path / "nope")], None)
     assert missing.value.field == "directory"
-    with pytest.raises(ValidationError, match=r"^--watch expects a positive number of seconds, got '0'$") as bad:
-        build_parser().parse_args(["sync", str(tmp_path), "--watch", "0"])
-    assert bad.value.field == "watch"
+    with pytest.raises(
+        ValidationError, match=r"^--watch-interval expects a positive number of seconds, got '0'$"
+    ) as bad:
+        build_parser().parse_args(["sync", str(tmp_path), "--watch", "--watch-interval", "0"])
+    assert bad.value.field == "watch_interval"
+    with pytest.raises(ValidationError, match=r"^--watch-interval needs --watch$") as alone:
+        cli(g, ["sync", str(tmp_path), "--watch-interval", "1"], None)
+    assert alone.value.field == "watch_interval"
+
+
+def test_cli_sync_reads_the_word_after_watch_as_the_directory(tmp_path):
+    g = fresh_graph("sync-cli-watch-order", extraction="regex")
+    with pytest.raises(ValidationError, match="is not a directory$") as missing:
+        cli(g, ["sync", "--watch", str(tmp_path / "nope")], None)
+    assert missing.value.field == "directory"
 
 
 def test_watch_syncs_a_changed_file(tmp_path):
     (tmp_path / "a.md").write_text("Alice works at Acme.", encoding="utf-8")
     (tmp_path / "b.md").write_text("Bob knows Carol.", encoding="utf-8")
     g = fresh_graph("sync-watch", extraction="regex")
-    args = build_parser().parse_args(["sync", str(tmp_path), "--watch", "0.01"])
+    args = build_parser().parse_args(["sync", "--watch", "--watch-interval", "0.01", str(tmp_path)])
     lines = _watch(g, args)
     assert [run(anext(lines)) for _ in range(2)] == [
         "added vault/a.md (1 added, 0 kept, 0 retired)",
@@ -263,7 +275,7 @@ def test_watch_logs_a_failed_sync_and_keeps_going(tmp_path, caplog, monkeypatch)
         return await sync(sources, **options)
 
     monkeypatch.setattr(g.insert, "sync", flaky)
-    lines = _watch(g, build_parser().parse_args(["sync", str(tmp_path), "--watch", "0.01"]))
+    lines = _watch(g, build_parser().parse_args(["sync", str(tmp_path), "--watch", "--watch-interval", "0.01"]))
     assert run(asyncio.wait_for(anext(lines), 10)) == "added vault/a.md (1 added, 0 kept, 0 retired)"
     run(lines.aclose())
     assert "sync failed: RuntimeError: store hiccup" in caplog.messages
@@ -281,7 +293,9 @@ def test_watch_retires_a_file_deleted_while_another_failed(tmp_path, monkeypatch
         return await text(body, **options)
 
     monkeypatch.setattr(g.insert, "_text", flaky)
-    lines = _watch(g, build_parser().parse_args(["sync", str(tmp_path), "--watch", "0.01", "--remove-missing"]))
+    lines = _watch(
+        g, build_parser().parse_args(["sync", str(tmp_path), "--watch", "--watch-interval", "0.01", "--remove-missing"])
+    )
     assert run(asyncio.wait_for(anext(lines), 10)) == "added vault/a.md (1 added, 0 kept, 0 retired)"
     assert run(asyncio.wait_for(anext(lines), 10)) == "added vault/b.md (1 added, 0 kept, 0 retired)"
     (tmp_path / "b.md").unlink()
@@ -308,7 +322,9 @@ def test_watch_retires_a_file_deleted_while_its_directory_was_locked(tmp_path, m
         return await sync(sources, **options)
 
     monkeypatch.setattr(g.insert, "sync", unlock)
-    lines = _watch(g, build_parser().parse_args(["sync", str(tmp_path), "--watch", "0.01", "--remove-missing"]))
+    lines = _watch(
+        g, build_parser().parse_args(["sync", str(tmp_path), "--watch", "--watch-interval", "0.01", "--remove-missing"])
+    )
     assert run(asyncio.wait_for(anext(lines), 10)) == "added vault/a.md (1 added, 0 kept, 0 retired)"
     assert run(asyncio.wait_for(anext(lines), 10)) == "added vault/locked/c.md (1 added, 0 kept, 0 retired)"
     locked.chmod(0)
@@ -366,3 +382,62 @@ def test_cli_sync_remove_missing_keeps_the_notes_of_another_folder_with_the_same
         )
     ]
     assert {r.from_entity for r in run(g.relations.list()).items if r.is_current} == {"thing:ann-lee", "thing:zed-ray"}
+
+
+def _warned(err: str) -> list[list[str]]:
+    """The code and the next part of each warning line a sync printed on stderr.
+
+    @param err (str): the captured stderr.
+    @return (list[list[str]]): the code and the part after it of each warning line, in order.
+    """
+    lines = [line for line in err.splitlines() if not line.startswith(("selfgraph: syncing", "hint: "))]
+    return [line.split(": ", 3)[1:3] for line in lines]
+
+
+def test_cli_sync_prints_a_warning_many_files_gave_once_with_the_file_count(capsys, tmp_path):
+    secret = "ghp_0123456789abcdefABCDEF0123456789abcd"
+    for i in range(3):
+        (tmp_path / f"n{i}.md").write_text(f"{secret if i < 2 else ''}\nAlice Brown met Bob Stone.", encoding="utf-8")
+    g = fresh_graph("sync-cli-warn-once", extraction="regex")
+    args = build_parser().parse_args(["sync", str(tmp_path)])
+    with _diagnostics(args):
+        run(dispatch(g, args))
+    printed = capsys.readouterr()
+    assert _warned(printed.err) == [["basic_extraction", "3 files"], ["redacted", "2 files"]]
+    assert "selfgraph: redacted: 2 files: masked 1 secret and 0 private blocks before the text" in printed.err
+    out = json.loads(printed.out)
+    assert [[w["code"] for w in s["result"]["warnings"]] for s in out["sources"]] == [
+        ["basic_extraction", "redacted"],
+        ["basic_extraction", "redacted"],
+        ["basic_extraction"],
+    ]
+    (tmp_path / "n3.md").write_text("Carol Diaz met Dan Evans.", encoding="utf-8")
+    (tmp_path / "n4.md").write_text("Erin Fox met Gus Hale.", encoding="utf-8")
+    args = build_parser().parse_args(["sync", "--watch", "--watch-interval", "0.01", str(tmp_path)])
+    with _diagnostics(args):
+        lines = _watch(g, args)
+        assert run(anext(lines)) == "added vault/n3.md (1 added, 0 kept, 0 retired)"
+        run(lines.aclose())
+    assert _warned(capsys.readouterr().err) == [["basic_extraction", "2 files"]]
+
+
+def test_cli_sync_counts_the_files_that_gave_a_warning_not_its_copies(capsys, monkeypatch, tmp_path):
+    (tmp_path / "a.md").write_text("Ann Lee works at Acme.", encoding="utf-8")
+    g = fresh_graph("sync-cli-warn-files", extraction="regex")
+
+    def warning(message, source_id=None):
+        return InsertWarning(code="unknown_type", message=message, source_id=source_id)
+
+    async def fake(sources, **options):
+        given = [("twice", "vault/a.md"), ("twice", "vault/a.md"), ("shared", "vault/a.md"), ("shared", "vault/b.md")]
+        return SyncResult(sources=[], warnings=[*(warning(*w) for w in given), warning("once"), warning("once")])
+
+    monkeypatch.setattr(g.insert, "sync", fake)
+    args = build_parser().parse_args(["sync", str(tmp_path)])
+    with _diagnostics(args):
+        run(dispatch(g, args))
+    assert _warned(capsys.readouterr().err) == [
+        ["unknown_type", "twice"],
+        ["unknown_type", "2 files"],
+        ["unknown_type", "once"],
+    ]

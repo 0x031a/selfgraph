@@ -8,6 +8,7 @@ from helpers import fresh_graph, mcp_session, run
 
 from selfgraph import ValidationError
 from selfgraph.cli import _code_watch, build_parser, dispatch
+from selfgraph.errors import install_command
 
 pytest.importorskip("tree_sitter_python")
 
@@ -107,13 +108,23 @@ def test_retirements_warn_once_per_file_and_the_result_has_run_totals(tmp_path):
     }
 
 
+def test_code_index_runs_when_git_is_not_on_the_path(tmp_path, monkeypatch, capsys):
+    root = tree(tmp_path, {"a.py": "def a():\n    pass\n"})
+    monkeypatch.setenv("PATH", str(tmp_path / "no-git-here"))
+    g = fresh_graph("code-no-git")
+    run(dispatch(g, build_parser().parse_args(["code", "index", str(root), "--language", "python"])))
+    assert [f["status"] for f in json.loads(capsys.readouterr().out)["files"]] == ["added"]
+
+
 def test_cli_code_index_runs_once_watches_and_rejects_a_bad_limit(tmp_path, capsys):
     root = tree(tmp_path, {"a.py": "def a():\n    pass\n", "b.py": "def b():\n    pass\n"})
     g = fresh_graph("code-cli")
     run(dispatch(g, build_parser().parse_args(["code", "index", str(root), "--language", "python"])))
     assert [f["status"] for f in json.loads(capsys.readouterr().out)["files"]] == ["added", "added"]
     watched = fresh_graph("code-watch")
-    lines = _code_watch(watched, build_parser().parse_args(["code", "index", str(root), "--watch", "0.01"]))
+    lines = _code_watch(
+        watched, build_parser().parse_args(["code", "index", "--watch", "--watch-interval", "0.01", str(root)])
+    )
     assert [run(anext(lines)) for _ in range(2)] == [
         "added a.py (1 added, 0 kept, 0 retired)",
         "added b.py (1 added, 0 kept, 0 retired)",
@@ -158,8 +169,9 @@ def test_only_a_language_or_grammar_skip_keeps_its_index_and_a_run_without_gramm
     assert [(w.code, w.message) for w in bare.warnings] == [
         (
             "grammar_missing",
-            'no file was parsed because no grammar is installed for Python; install them with pip install "selfgraph'
-            '[code]" in Python, or npm install web-tree-sitter and the grammar packages of your languages in TypeScript',
+            "no file was parsed because no grammar is installed for Python; install them with "
+            f"{install_command('code')} in Python, or npm install web-tree-sitter and the grammar packages of your "
+            "languages in TypeScript",
         )
     ]
     monkeypatch.undo()
@@ -174,3 +186,53 @@ def test_only_a_language_or_grammar_skip_keeps_its_index_and_a_run_without_gramm
     assert sorted((s.path, s.reason) for s in changed.skipped) == [("b.py", "too_large"), ("d.py", "binary")]
     assert statuses(changed) == {"b.py": "removed", "d.py": "removed"}
     assert run(g.relations.list(limit=100)).items == []
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="permissions do not bind root or Windows",
+)
+def test_unreadable_files_and_directories_keep_their_index_and_relations(tmp_path):
+    root = tree(
+        tmp_path,
+        {
+            "a.py": "def top():\n    pass\n",
+            "locked.py": "def helper():\n    pass\n\n\ndef caller():\n    helper()\n",
+            "shut/c.py": "def inside():\n    leaf()\n\n\ndef leaf():\n    pass\n",
+            "listed/b.py": "def outer():\n    inner()\n\n\ndef inner():\n    pass\n",
+            "listed/inner/x.py": "def nested():\n    leaflet()\n\n\ndef leaflet():\n    pass\n",
+            "shut/sub/d.py": "def deep():\n    pass\n",
+            "shut_other/gone.py": "def gone():\n    pass\n",
+            "locked.py_extra.py": "def extra():\n    pass\n",
+        },
+    )
+    g = fresh_graph("code-unreadable")
+    run(g.code.index(str(root)))
+    before = len(run(g.relations.list(limit=100)).items)
+    assert before > 0
+    (root / "locked.py").chmod(0)
+    (root / "shut").chmod(0)
+    (root / "listed").chmod(0o444)
+    try:
+        kept = run(g.code.index(str(root)))
+        assert [(s.path, s.reason) for s in kept.skipped] == [
+            ("listed/b.py", "unreadable"),
+            ("listed/inner", "unreadable"),
+            ("locked.py", "unreadable"),
+        ]
+        assert [(n.path, n.code) for n in kept.notices] == [("shut", "unreadable_directory")]
+        assert statuses(kept) == {}
+        assert kept.totals.files["removed"] == 0
+        assert len(run(g.relations.list(limit=100)).items) == before
+        (root / "shut_other" / "gone.py").unlink()
+        (root / "locked.py_extra.py").unlink()
+        pruned = run(g.code.index(str(root)))
+        assert statuses(pruned) == {"shut_other/gone.py": "removed", "locked.py_extra.py": "removed"}
+        assert len(run(g.relations.list(limit=100)).items) == before - 2
+    finally:
+        (root / "locked.py").chmod(0o644)
+        (root / "shut").chmod(0o755)
+        (root / "listed").chmod(0o755)
+    restored = run(g.code.index(str(root)))
+    assert (statuses(restored), restored.skipped, restored.notices) == ({}, [], [])
+    assert len(run(g.relations.list(limit=100)).items) == before - 2

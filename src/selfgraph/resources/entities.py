@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import AsyncIterator, Mapping
+from datetime import date
 from functools import partial
 from typing import Any, Literal, TypedDict, overload
 
@@ -16,6 +18,7 @@ from ..models import (
     EntityMatch,
     Evidence,
     InsertResult,
+    InsertWarning,
     JsonValue,
     MergeRecord,
     Page,
@@ -24,7 +27,8 @@ from ..models import (
     _NoOptions,
     check_options,
 )
-from ..schema import canonical_entity_ref, canonical_entity_type
+from ..retrieval import entity_at
+from ..schema import alias_refs, canonical_entity_ref, canonical_entity_type
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
 
 __all__ = ["Entities"]
@@ -87,10 +91,29 @@ class Entities(Resource):
             schema_check=self._c._schema_check,
         )
 
-    async def get(self, id: str, **options: Unpack[_NoOptions]) -> Entity | None:
-        """Look up an entity by its id. Return None if the entity is absent."""
-        check_options("entities.get", options, [])
-        return await _ops.get_entity(await self._c._reader(), self._c.namespace, id)
+    async def get(
+        self,
+        id: str,
+        *,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
+        **options: Unpack[_NoOptions],
+    ) -> Entity | None:
+        """Look up an entity by its id or a schema type alias, now or as it stood at a point in time.
+
+        Args:
+            id: the entity id.
+            as_of: read the entity as retrieve does at this valid time, with the properties stored then.
+            known_at: read only what the graph held at this time; alone, it also sets as_of.
+
+        Returns:
+            the entity, or None when it is absent or was not visible at as_of.
+        """
+        check_options("entities.get", options, ["as_of", "known_at"])
+        at = _ops.parse_as_of(as_of, known_at)
+        reader, ns = await self._c._reader(), self._c.namespace
+        entity = await _ops.get_entity(reader, ns, (await alias_refs(reader, ns, [id], self._c.schema))[0])
+        return entity if entity is None or at is None else await entity_at(self._c, entity, at)
 
     async def list(
         self,
@@ -164,7 +187,7 @@ class Entities(Resource):
         or external id.
 
         Args:
-            name: the name or alias, matched ignoring letter case; give this or external_id.
+            name: the name or alias, matched ignoring case, then accents, or by its id; give this or external_id.
             external_id: one {system: id} pair, matched exactly.
             type: keep only this type, ignoring letter case; with a schema, an alias matches its type.
             fuzzy: also return names whose similarity reaches the default resolver threshold.
@@ -246,7 +269,15 @@ class Entities(Resource):
         """
         check_options("entities.merge", options, [])
         await self._c._ensure_ready()
-        return await self._c._write(resolution.merge_entities, survivor_id, absorbed_id, self._c.schema)
+        schema = self._c.schema
+
+        async def merge(tx: Any, ns: str) -> InsertResult:
+            """Merge, then stamp what the merge wrote. @param tx (Any): transaction. @return (InsertResult): result."""
+            since = _ops.now()
+            result = await resolution.merge_entities(tx, ns, survivor_id, absorbed_id, schema)
+            return _ops.insert_outcomes(result, [], since)
+
+        return await self._c._write(merge)
 
     async def unmerge(self, merge_id: str, **options: Unpack[_NoOptions]) -> UnmergeResult:
         """Reverse one merge: recreate the absorbed entity, drop the aliases it added, and move its references back.
@@ -331,12 +362,19 @@ class Entities(Resource):
             id: the entity id.
             fields: name, type, aliases, external_ids, properties, remove_aliases, remove_properties.
 
+        A new name keeps the old one as an alias, and a name another entity of the same type
+        already has adds a duplicate_name warning.
+
         Returns:
             the updated entity.
         """
         await self._c._ensure_ready()
+        check_options("entities.update", fields, _ops._ENTITY_UPDATE_FIELDS)
         self._canonical_type(fields)
-        return await self._c._write(_ops.update_entity, id, **self._update_options(), **fields)
+        renamed: dict[str, str] = {}
+        entity = await self._c._write(_ops.update_entity, id, **self._update_options(), renamed=renamed, **fields)
+        await self._warn_duplicate_names([entity], renamed)
+        return entity
 
     async def update_many(self, updates: list[Mapping[str, Any]], **options: Unpack[_NoOptions]) -> list[Entity]:
         """Update many entities in one write, reading and writing them in batches, as update does for one.
@@ -357,7 +395,48 @@ class Entities(Resource):
             self._canonical_type(fields)
         if not pairs:
             return []
-        return await self._c._write(_ops.update_entities, pairs, **self._update_options())
+        renamed: dict[str, str] = {}
+        entities = await self._c._write(_ops.update_entities, pairs, **self._update_options(), renamed=renamed)
+        await self._warn_duplicate_names(entities, renamed)
+        return entities
+
+    async def _warn_duplicate_names(self, entities: list[Entity], renamed: Mapping[str, str]) -> None:
+        """Add a duplicate_name warning to each renamed entity whose new name is the name of another of its type.
+
+        @param entities (list[Entity]): the updated entities, given warnings in place.
+        @param renamed (Mapping[str, str]): the new name of each renamed entity, by id.
+        @return (None): nothing.
+        """
+        if not renamed:
+            return
+        reader = await self._c._reader()
+        canonical = partial(canonical_entity_type, schema=self._c.schema)
+        for entity in entities:
+            if entity.id not in renamed:
+                continue
+            matches = await resolution.find_entities(
+                reader,
+                self._c.namespace,
+                entity.name,
+                type=entity.type,
+                fuzzy=False,
+                limit=sys.maxsize,
+                canonical=canonical,
+            )
+            own = _ids.entity_id(entity.type, entity.name)
+            others = [
+                m.entity.id
+                for m in matches
+                if m.entity.id != entity.id and _ids.entity_id(m.entity.type, m.entity.name) == own
+            ]
+            if others:
+                entity.warnings.append(
+                    InsertWarning(
+                        code="duplicate_name",
+                        message=f"entity {entity.id!r} was renamed to {entity.name!r}, the name of "
+                        f"{others[0]!r} of the same type; a lookup by that name finds both",
+                    )
+                )
 
     def _canonical_type(self, fields: _EntityUpdate | dict[str, Any]) -> None:
         """Rewrite a type naming a schema type or alias in update fields to the schema's type name, in place.

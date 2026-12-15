@@ -26,6 +26,8 @@ near = await graph.neighbors("file:src/app.py", direction="out", depth=2)
 ```
 
 ```ts
+import { KuzuStore, SelfGraph } from "@hydradb/selfgraph";
+
 const graph = new SelfGraph(new KuzuStore("code.kuzu"), { namespace: "myapp" });
 const result = await graph.code.index("./myapp", { languages: ["typescript"] });
 ```
@@ -41,7 +43,7 @@ namespace.
 | `ref` | remote default branch | Branch, tag or commit for every remote root; rejected when all roots are local. |
 | `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`; `typescript` also selects `.tsx` files. Files of other languages are skipped as `not_selected`. |
 | `ignore` | none | Extra patterns in `.gitignore` syntax, applied at each root after its `.gitignore` and `.selfgraphignore` files. |
-| `remove_missing` | `True` | Retire the files indexed before that this run did not index, except the ones skipped for their language or grammar. See [Incremental runs](#incremental-runs). |
+| `remove_missing` | `True` | Retire the files indexed before that this run did not index, except the ones skipped for their language, grammar, or being unreadable, and files under an unreadable directory. See [Incremental runs](#incremental-runs). |
 | `limits` | `files` 5000, `file_bytes` 1 MiB, `total_bytes` 50 MiB, `entries` 200000, `entities` 200000, `relations` 500000 | Bounds on the run. Pass only the ones to change. A file over `file_bytes` is skipped; going over any other bound raises before anything is written. |
 
 ## Remote repositories
@@ -132,7 +134,7 @@ what the parser recovered, and each error line is reported as a notice.
 |-------------|----|------|------------|
 | `File` | `file:<path>` | the path | `path`, `language`, `lines`, `digest` |
 | `Function`, `Method`, `Class`, `Interface`, `Struct`, `Enum`, `Type`, `Namespace` | `<type>:<path>:<qualified name>` | the qualified name, such as `Service.run`; the plain name is an alias | `path`, `language`, `line`, `column`, `end_line`, `end_column`, `signature` (the first line, up to 500 characters) |
-| `Module` | `module:<language>:<name>` | the module as imported; a relative import is named by the path it leads to | `language`, `relative` |
+| `Module` | `module:<language>:<name>` | the module as imported; a Python relative import inside a package that sits at the top of a root or of `src/` is named by its dotted module name, so `from .core import x` and `import pkg.core` share one module, and any other relative import by the path it leads to | `language`, `relative` |
 | `Table` | `table:<path>:<model qualified name>` | the mapped table name | `path`, `language` |
 | `CallSite` | `callsite:<path>:<callee>` | the callee as written, such as `self.store.get` | `path`, `language` |
 | `Endpoint` | `endpoint:<METHOD> <path>` | the method and path, such as `GET /users/{id}` | `method`, `path` |
@@ -171,12 +173,19 @@ module. Nothing is matched by a name's spelling alone.
 An import that names a file inside the roots links the two files with `IMPORTS`,
 or `REEXPORTS` for a re-export, and `resolution` is `path`. The file is found the
 way the language finds it: Python reads leading dots and packages with their
-`__init__.py`, JavaScript and TypeScript try the usual extensions and `index`
+`__init__.py` and looks for a module next to the importing file, in its parent
+folders, at the top of the roots, and in a top-level `src/` folder, so tests
+reach a package kept under `src/`; JavaScript and TypeScript try the usual extensions and `index`
 files. An import that names a declaration rather than a file, such as a Java,
 Kotlin, or PHP class or a Rust function, links to the file that declares it. A
 plain Python import of a standard library module, such as `import json`, is
 looked up only at the top of the roots, never next to the importing file, so a
-sibling `json.py` inside a package does not capture it.
+sibling `json.py` inside a package does not capture it. A Python import whose
+first name is a top-level package folder in the index (one with an `__init__.py`
+whose parent holds none, so a stub-only folder such as `typings/requests` does
+not count) but that reaches no indexed file, as for a package kept under
+a folder other than `src/`, gives an `unresolved_import` notice, since calls
+through it are not linked.
 
 A call is linked to a declaration only when the scopes around it determine the
 target: a plain name such as `helper()` resolves to the nearest declaration of
@@ -326,11 +335,16 @@ instead of an id. It takes unified diff text, such as `git diff` prints, or
 each path's changed `[start, end]` line ranges, and the same options as
 `impact`. Each changed range maps to the innermost declarations whose `line`
 to `end_line` it overlaps, or to the `File` when it falls in none. A hunk that
-only deletes lines maps to the declaration around the place it deleted from.
+only deletes lines maps to the declaration around the place it deleted from. A
+file the diff reports as renamed counts as changed in full, and the declarations
+indexed under its old path as deleted.
 The walk then starts from all of them at once.
 
 ```python
+import subprocess
+
 result = await graph.code.change_impact({"src/stats.py": [(2, 2)]})
+diff_text = subprocess.run(["git", "diff"], capture_output=True, text=True, check=True).stdout
 result = await graph.code.change_impact(diff_text, max_depth=2)
 ```
 
@@ -464,19 +478,47 @@ relation from its handler, whose evidence quotes the line that registers it:
 | Language | Routes | Method |
 |----------|--------|--------|
 | Python | `@<router>.get`, `.post`, `.put`, `.patch`, `.delete`, or `.route` on a function, such as `@app.get("/items/{id}")` | the decorator name; `route` reads `methods=[...]` and is `GET` without it |
-| JavaScript, TypeScript | `app.get("/p", handler)` and `router.get(...)`, and `post`, `put`, `patch`, `delete`, on `app`, `router`, or any name the file binds to a call of `express`, `express.Router`, or `Router` as imported from `"express"`, such as `const api = express.Router()` | the method name |
+| JavaScript, TypeScript | `app.get("/p", handler)` and `router.get(...)`, and `post`, `put`, `patch`, `delete`, on `app`, `router`, or any name the file binds to a call of `express`, `express.Router`, or `Router` as imported from `"express"`, such as `const api = express.Router()`; also each of those verbs chained off `.route("/p")` on such a name, as in `app.route("/p").get(h).post(h)` | the method name |
 | Java | `@GetMapping`, `@PostMapping`, `@PutMapping`, `@PatchMapping`, `@DeleteMapping`, `@RequestMapping` on a method, after the class's `@RequestMapping` path | the annotation; `@RequestMapping` reads `method = RequestMethod.X` |
-| Go | `http.HandleFunc("/p", h)`, `mux.HandleFunc`, and `Handle` on any receiver | a `"GET /p"` pattern, or `.Methods("GET")` chained on the call |
+| Go | `http.HandleFunc("/p", h)`, `mux.HandleFunc`, and `Handle` on any receiver | a `"GET /p"` pattern, or `.Methods("GET")` or `.Methods(http.MethodGet)` chained on the call |
 
-The path comes from the first string literal, or `value =` or `path =` in a Java
-annotation. Parameters written `:name`, `<name>`, or `<int:name>` become `{name}`,
-so `/users/:id` and `/users/<int:id>` both give `/users/{id}`. A route that takes
-every method, such as `http.HandleFunc` without a method or `@RequestMapping`
-without `method`, has the method `ANY`. Nothing is guessed: a route whose path,
-methods, or class prefix is not a plain literal, such as an f-string, a template
-with `${...}`, or `methods=METHODS`, gives no endpoint. A Java path without a
-leading `/` gets one, as the mapping annotations add it; in other languages such
-a path is not a route.
+The path comes from the first string literal, a JavaScript template literal
+without `${...}`, or `value =` or `path =` in a Java annotation. A Java mapping
+that lists its paths, such as `@GetMapping({"/", "/home"})`, gives a route for
+each, and so does each path a class `@RequestMapping` lists. Parameters written
+`:name`, `<name>`, `<int:name>`, or with a pattern as `{name:[0-9]+}` or
+`{name:path}` become `{name}`, so `/users/:id`, `/users/<int:id>`, and
+`/users/{id:[0-9]+}` all give `/users/{id}`. An Express router the same file
+mounts with `app.use("/api", api)` serves its routes under that prefix, so
+`api.get("/items", h)` gives `/api/items`. Middleware before the router, as in
+`app.use("/api", auth, api)`, is skipped, a list of paths mounts it at each, a
+router mounted on a router joins both prefixes, and a router mounted twice
+serves each path. `app.use(api)` mounts it at the root. A first argument that
+can only be a path, or a list of them, is read as the path: a string, a
+template, a regular expression, a sum such as `base + "/v1"`, or a choice that
+can give one, such as `flag ? "/a" : "/b"` or `BASE || "/api"`. Anything else
+first, such as a name, a call, `new`, or `await`, as in `app.use(auth, api)`,
+`app.use(express.json(), api)`, or `app.use([cors()], api)`, is read as
+middleware, so the router is mounted at the root, even when the name holds a
+path. A route that takes every method, such as `http.HandleFunc` without a
+method or `@RequestMapping` without `method`, has the method `ANY`. Nothing is
+guessed: a route whose path, methods, or prefix is not a plain literal, such as
+an f-string, a template with `${...}`, or `methods=METHODS`, gives no endpoint.
+A Java path without a leading `/` gets one, as the mapping annotations add it;
+in other languages such a path is not a route. A Java mapping that sets no path,
+such as `@PostMapping()` or `@GetMapping(produces = "application/json")`, serves
+the class path, and a class `@RequestMapping` with no path, such as
+`@RequestMapping(produces = "application/json")`, adds nothing to the paths of
+its routes.
+
+A literal `prefix` on the FastAPI `APIRouter` or `url_prefix` on the Flask
+`Blueprint` a route is registered on starts its path, when the file that
+registers the route creates the router: `@router.get("/{id}")` after
+`router = APIRouter(prefix="/users")` is `GET /users/{id}`. A router created with
+`**options` or `*args` and no `prefix` of its own may hold one, so its routes give no
+endpoint. A prefix given where
+a router is mounted, such as `include_router(router, prefix="/api")`, is not
+read.
 
 The handler is the decorated or annotated function. A handler passed by name,
 such as `getUser` or `s.getItem`, resolves the way a call to that name would, and
@@ -490,7 +532,7 @@ A client call whose URL is a string literal links its caller to an endpoint with
 
 | Language | Client calls | Method |
 |----------|--------------|--------|
-| JavaScript, TypeScript | `fetch("/p")`, `fetch("/p", { method: "POST" })`, `axios.get("/p")` and `post`, `put`, `patch`, `delete` | `GET` for `fetch` without a `method`; unknown when the options are not an object literal or `method` is not a literal |
+| JavaScript, TypeScript | `fetch("/p")`, `fetch("/p", { method: "POST" })`, `axios.get("/p")` and `post`, `put`, `patch`, `delete` | the `method` key, plain or quoted as in `{ "method": "POST" }`, and `GET` for `fetch` without one; unknown when the options are not an object literal, spread another object, have a computed key, or give `method` as shorthand or a non-literal |
 | Python | `requests.get("/p")` and `httpx.get`, and `post`, `put`, `patch`, `delete` | the function name |
 | Java | `RestTemplate` `getForObject`, `getForEntity`, `postForObject`, `postForEntity`, `postForLocation`, `patchForObject`, and `WebClient` `.get().uri("/p")` and the other methods | the method name |
 
@@ -562,7 +604,9 @@ Ids follow the usual [id rules](resources.md#ids): they are canonical, so they a
 lowercase with whitespace turned into `-`. An id does not depend on line numbers,
 so moving a function within its file keeps its id. Two declarations that would
 share an id, such as overloads or names that differ only in case, are told apart
-in document order: the second gets `#2`, the third `#3`. An id longer than 1000
+in document order: the second gets `#2`, the third `#3`. A Python `@overload`
+signature is numbered after the other declarations of its name, so the
+implementation keeps the plain id. An id longer than 1000
 bytes is cut and ends with `~` and a digest of the whole.
 
 ## Sources and evidence
@@ -577,7 +621,8 @@ count characters in the file, so `text[start_offset:end_offset]` is the quote.
 The result lists every file with its `status` (`added`, `updated`, `unchanged`,
 or `removed`, see [Incremental runs](#incremental-runs)), `language`, `source_version`, `entities` and `relations`
 counts, and `source_diff`. `notices` lists syntax errors, declarations skipped
-because their name holds a control character, unreadable ignore files, and
+because their name holds a control character, Python imports of an indexed
+package that reach no indexed file, unreadable ignore files, and
 nested `go.mod` and `Cargo.toml` files that resolution does not read,
 `ignored` counts the paths the ignore rules excluded, `totals` counts the run
 (`files` by status, `skipped`, the `entities` and `relations` the indexed files
@@ -615,11 +660,12 @@ Run `graph.code.index` again after an edit and only what changed is written:
 - A new file is `added`.
 - With `remove_missing` (the default), a file indexed before that this run did
   not index, because it was deleted, renamed, ignored, or skipped as
-  `too_large`, `binary`, `not_utf8`, `unreadable`, or `unparsable`, is
+  `too_large`, `binary`, `not_utf8`, or `unparsable`, is
   `removed`: its source is retired like a replaced source with no facts. Its
   entities stay, but no current relation reaches them through it, and `search`,
   `retrieve`, and `entities.find` leave out one that nothing else still states.
-- A file this run skipped as `not_selected`, `no_grammar`, or `grammar_missing`
+- A file this run skipped as `not_selected`, `no_grammar`, `grammar_missing`, or
+  `unreadable`, or any file under a directory that raised `unreadable_directory`,
   keeps what an earlier run indexed for it, since its text was not read.
 
 Each file that retired relations adds one `fact_retired_by_source` warning that
@@ -789,7 +835,8 @@ files: its `separator`, the `suffixes` to try, where to `search`, `relative`
 dots, `directory` packages, `anchors` such as `crate`, a major `version` suffix
 the local name skips, and the project `configs` it reads. Outside `resolve`, a
 language's `arguments` names the argument list and trailing lambda nodes a call
-counts, a call entry's `prefix` names the unary node a callee unwraps, and
+counts, a call entry's `prefix` names the unary node a callee unwraps, `stubs`
+names the decorators that mark a signature-only declaration, and
 `branches` keeps only the first branch of each `#if` block. The resolver is one generic function per SDK over these captures and this
 table, so a language gains resolution by adding queries and data. It must stay
 deterministic and identical in both SDKs, and must never pick a target by a

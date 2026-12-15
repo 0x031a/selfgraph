@@ -3,11 +3,14 @@ from __future__ import annotations
 import errno
 import functools
 import json
+import os
 import re
 import socket
+import sys
 import unicodedata
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote
 
 __all__ = [
     "ErrorCode",
@@ -33,6 +36,7 @@ ErrorCode = Literal[
     "embedder_required",
     "schema_required",
     "schema_violation",
+    "schema_outdated",
     "immutable_identity",
     "external_id_conflict",
     "unknown_reference",
@@ -46,6 +50,7 @@ ErrorCode = Literal[
     "read_only_query",
     "remote_code_disabled",
     "profile_required",
+    "tool_not_served",
     "cypher_query_limit",
     "cypher_run_limit",
     "scan_too_large",
@@ -118,6 +123,11 @@ HINTS: dict[ErrorCode, str] = {
         "endpoints, or relation counts identified in the message and retry the write. Ask the user before "
         "changing the schema or its mode."
     ),
+    "schema_outdated": (
+        "A newer schema version is stored in the namespace, and this graph's older schema would replace it, "
+        "so the write was refused. Open the graph with the stored schema or a newer version of it, or without "
+        "a schema to use the stored one. Ask the user before lowering the stored schema's version."
+    ),
     "immutable_identity": (
         "The change touches a field that is part of the object's id: an entity's type, a relation's endpoints "
         "and type, or a preference's subject, stance, key, and value. Create a new object instead of updating "
@@ -169,6 +179,11 @@ HINTS: dict[ErrorCode, str] = {
         "This MCP server's tool profile does not allow the argument named by `field`. Leave the argument out, or ask "
         "the user to restart the server with the `--tools` profile the message names or `SELFGRAPH_TOOLS`."
     ),
+    "tool_not_served": (
+        "This MCP server leaves the tool out on purpose: it is read-only, or it keeps every session in one "
+        "namespace. Do not retry the call under another name; use the tools it lists, or ask the user to restart "
+        "the server with the flag the message names."
+    ),
     "cypher_query_limit": "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
     "cypher_run_limit": (
         "The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap or the server's "
@@ -207,8 +222,8 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "llm_model_not_found": "The provider does not know the model. Check the model name and the provider.",
     "invalid_llm_output": (
-        "The model, or a custom LLM client, returned output that does not match the pass's schema. Use "
-        "another model, or fix the client."
+        "The model, or a custom LLM client, returned output that does not match the pass's schema, or a reply "
+        "cut off at `max_tokens`. Raise `max_tokens`, use another model, or fix the client."
     ),
     "invalid_prompt_template": (
         "A prompt template is malformed. Keep `{text}` in the user template and use no placeholder other than "
@@ -231,8 +246,8 @@ HINTS: dict[ErrorCode, str] = {
         "before making another call."
     ),
     "store_closed": (
-        "This store instance has been closed, possibly by closing its graph. Create a new store for the new "
-        "graph; do not reuse the closed store."
+        "This store instance has been closed because the last SelfGraph using it closed or close() was called "
+        "on the store. Open a new store for the next graph; do not reuse the closed store."
     ),
     "store_unreachable": (
         "The connection to the backend failed. Check the host, port, and reason in the message, verify the "
@@ -246,14 +261,16 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "store_migration_required": (
         "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run "
-        "`selfgraph migrate` to copy the graph into HydraDB with its history, or set the store to `kuzu` to keep "
-        "using that file. Do not delete the Kuzu file."
+        "the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph "
+        "migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent "
+        "so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the "
+        "Kuzu file."
     ),
     "store_not_started": (
         "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the "
-        "message names, if any, then run the start command in the message, or set `start_local` (`--start-local`, "
-        "`SELFGRAPH_START_LOCAL=1`) so SelfGraph starts the node with HydraDB's `graph-node` or Docker from PATH, "
-        "then reconnect. Do not switch the store to `sqlite` unless the user asks."
+        "message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node "
+        "(`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start "
+        "command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks."
     ),
     "store_auth_failed": (
         "The backend credentials are missing or were rejected. Supply valid credentials with `auth`, "
@@ -379,6 +396,10 @@ WARNING_HINTS: dict[str, str] = {
         "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under "
         "that id. Insert or create the entity with that id to fill it in."
     ),
+    "duplicate_name": (
+        "An entity was renamed to a name another entity of the same type already has, so a lookup by that name "
+        "finds both. Merge them with `entities.merge` if they are one entity, or give one of them another name."
+    ),
     "rows_folded": (
         "Differing entity or relation rows in one insert share an id, so they were stored as one and later "
         "properties won. Give each row its own `id` to keep them apart, or merge the rows yourself."
@@ -425,6 +446,11 @@ WARNING_HINTS: dict[str, str] = {
         "other extraction settings, and what the new extraction no longer yields was retired. Sync a graph with the "
         "same settings everywhere: pin `extraction` on every host, to `regex` when Python and TypeScript share it, "
         "since spaCy runs only in Python. After a change you made on purpose, this shows once."
+    ),
+    "source_unchanged": (
+        "`insert.text` made no extraction and no writes, because a current, complete version of its `source_id` "
+        "already holds this exact text, with the same `event_time` and metadata, extracted with the same extraction "
+        "settings. Pass `force` to extract it again."
     ),
     "grammar_missing": (
         "`code.index` parsed no file, because no grammar is installed for the languages of the files it found. "
@@ -610,7 +636,9 @@ CLOSED_WRITE_MESSAGE = (
 LLM_HINT = "pass llm= to SelfGraph (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL)"
 EMBEDDER_HINT = "pass embedder= to SelfGraph"
 RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings"
-STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph"
+STORE_CLOSED_MESSAGE = (
+    "this store is closed because its last SelfGraph closed or close() was called on it; open a new store"
+)
 TOKEN_HINT = "pass auth=TOKEN to HydraDBStore (or set SELFGRAPH_AUTH)"
 STORE_KUZU_HINT = 'pass store="kuzu" (or SELFGRAPH_STORE=kuzu)'
 STORE_HYDRADB_HINT = 'pass store="hydradb" (or SELFGRAPH_STORE=hydradb)'
@@ -619,6 +647,71 @@ OTHER_ENGINE_HINT = 'pass store="neo4j" (or store="memgraph")'
 DECAY_HINT = "run maintenance.decay(dry_run=False) first"
 RETYPE_HINT = "use entities.retype to change its type"
 KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
+
+
+def on_path(name: str) -> str | None:
+    """Find an executable in the non-empty PATH entries only.
+
+    shutil.which reads an empty entry, such as a trailing colon, as the working folder, so a cloned repo's own
+    `./docker` would run; this lookup skips those entries, as the TypeScript SDK does.
+
+    @param name (str): the command, such as docker.
+    @return (str | None): the path of the first executable file with that name, or None when no entry holds one.
+    """
+    suffixes = os.environ.get("PATHEXT", ".EXE").split(";") if sys.platform == "win32" else [""]
+    for folder in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        for suffix in suffixes if folder else ():
+            path = os.path.join(folder, name + suffix)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
+def pip_command() -> list[str]:
+    """The command that installs packages into this interpreter, through uv when it is on the path.
+
+    @return (list[str]): the command, before the package specs.
+    """
+    uv = on_path("uv")
+    return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
+
+
+def install_command(*extras: str) -> str:
+    """The shell command that adds selfgraph extras the way this selfgraph was installed: uv tool, pipx, or pip.
+
+    A uv tool or pipx environment keeps a receipt in its folder, and a plain pip install there is lost on the next
+    tool upgrade, so the command goes through the tool instead. Any other environment gets a pip command bound to
+    this interpreter, because agents run <venv>/bin/selfgraph without activating the venv, and a bare pip there
+    can belong to another environment.
+
+    @param extras (str): the extras to add, such as kuzu.
+    @return (str): the command, such as `uv tool install "selfgraph[mcp,kuzu]" --force`.
+    """
+    prefix = Path(sys.prefix)
+    try:
+        receipt = (prefix / "uv-receipt.toml").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        receipt = None
+    if receipt is not None:
+        entry = re.search(r'\{\s*name\s*=\s*"selfgraph"[^}]*\}', receipt)
+        kept = re.search(r"extras\s*=\s*\[([^\]]*)\]", entry.group(0)) if entry else None
+        names = dict.fromkeys([*re.findall(r'"([^"]+)"', kept.group(1) if kept else ""), *extras])
+        return f'uv tool install "selfgraph[{",".join(names)}]" --force'
+    if (prefix / "pipx_metadata.json").is_file():
+        from importlib.metadata import PackageNotFoundError, requires
+
+        try:
+            requirements = requires("selfgraph") or []
+        except PackageNotFoundError:
+            requirements = []
+        wanted = [
+            requirement.split(";")[0].strip()
+            for requirement in requirements
+            if any(re.search(rf"extra\s*==\s*['\"]{re.escape(extra)}['\"]", requirement) for extra in extras)
+        ]
+        return "pipx inject selfgraph " + " ".join(f'"{name}"' for name in wanted or extras)
+    pip = " ".join(f'"{part}"' if " " in part else part for part in pip_command())
+    return f'{pip} "selfgraph[{",".join(extras)}]"'
 
 
 def needs_llm(what: str) -> ValidationError:
@@ -705,7 +798,7 @@ _SURFACE_HINTS = (
     (KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"),
     *(
         (setting_hint(key), f"--{key.replace('_', '-')} (or SELFGRAPH_{key.upper()})")
-        for key in ("uri", "llm_provider", "llm_model", "llm_api_key_env", "start_local")
+        for key in ("uri", "llm_provider", "llm_model", "llm_api_key_env", "llm_max_tokens", "start_local")
     ),
 )
 _MCP_HINTS = (
@@ -826,36 +919,79 @@ def _uri_userinfo(uri: str) -> tuple[int, str]:
     return len(uri) - len(rest), authority[: max(end, 0)]
 
 
-def mask_uri(uri: str) -> str:
-    """Hide the user and password of a URI so a message can show it.
+_URL_WITH_PARAMS = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s\"<>]+")
+_URL = re.compile(
+    r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://"
+    r"(?:(?!(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://)"
+    r"(?:[^\s\"'<>]|'(?![^A-Za-z0-9\s\"'<>]*'[A-Za-z][A-Za-z0-9+.-]*://)(?=[^\s\"<>])))+"
+)
+_PARAM = re.compile(r"[?&#;]([^?&#;=\s'\"]*)=")
+_PARAM_VALUE = re.compile(r"(?:[^&#\s\"']|'(?=[^&#\s\"]))+")
+_SECRET_NAME = re.compile(r"(?:key|token|secret|password|passwd|pwd|signature|sig|auth|credential)s?$")
 
-    @param uri (str): the URI, such as redis://user:pass@host:6379.
-    @return (str): the URI with its userinfo replaced by ***, such as redis://***@host:6379.
+
+def _mask_params(text: str) -> str:
+    """Replace the value of each query or fragment parameter whose decoded name looks like a credential with ***.
+
+    @param text (str): a URI, or text that holds one.
+    @return (str): the text with those values hidden; a parameter name is read after percent-decoding, text is kept.
+    """
+    out: list[str] = []
+    kept = scan = 0
+    while found := _PARAM.search(text, scan):
+        scan = found.end()
+        name = re.sub(r"[^a-z0-9]", "", unquote(found[1]).lower())
+        if not _SECRET_NAME.search(name):
+            continue
+        value = _PARAM_VALUE.match(text, scan)
+        if value:
+            out += [text[kept:scan], "***"]
+            kept = scan = value.end()
+    return "".join(out) + text[kept:]
+
+
+def mask_uri(uri: str) -> str:
+    """Hide the user and password of a URI, and the value of a credential query parameter, so a message can show it.
+
+    @param uri (str): the URI, such as redis://user:pass@host:6379 or https://host/v1?key=abc.
+    @return (str): the URI with its userinfo replaced by ***, such as redis://***@host:6379, and the value of each
+        parameter named like a key, token, secret, password, signature, or auth replaced by ***.
     """
     start, userinfo = _uri_userinfo(uri)
-    return f"{uri[:start]}***{uri[start + len(userinfo) :]}" if userinfo else uri
+    hidden = f"{uri[:start]}***{uri[start + len(userinfo) :]}" if userinfo else uri
+    return _mask_params(hidden)
 
 
 def redact_uri(text: str, uri: str | None) -> str:
-    """Replace the user and password of a URI with *** wherever a message shows them, raw or escaped.
+    """Replace the user, password, and credential query values of a URI with *** wherever a message shows them.
 
     @param text (str): the message, which may quote the URI or repeat a driver's text about it.
     @param uri (str | None): the configured URI.
     @return (str): the message with each raw, repr, or JSON rendering of the whole URI replaced by the same rendering
         of the masked URI, then each such rendering of the userinfo before its separator replaced by ***.
     """
-    if not uri:
-        return text
-    start, userinfo = _uri_userinfo(uri)
-    if not userinfo:
+    if not uri or mask_uri(uri) == uri:
         return text
     masked = mask_uri(uri)
     for render in (repr, lambda s: json.dumps(s, ensure_ascii=False), str):
         text = text.replace(render(uri), render(masked))
-    at = uri[start + len(userinfo)]
-    for form in (userinfo, repr(userinfo)[1:-1], json.dumps(userinfo, ensure_ascii=False)[1:-1]):
-        text = text.replace(f"{form}{at}", f"***{at}")
+    start, userinfo = _uri_userinfo(uri)
+    if userinfo:
+        at = uri[start + len(userinfo)]
+        for form in (userinfo, repr(userinfo)[1:-1], json.dumps(userinfo, ensure_ascii=False)[1:-1]):
+            text = text.replace(f"{form}{at}", f"***{at}")
     return text
+
+
+def redact_urls(text: str) -> str:
+    """Mask the credentials of every URI a message quotes, whether or not the caller knows which URI it configured.
+
+    @param text (str): the message.
+    @return (str): the message with the userinfo and the credential query values of each scheme://... URI replaced
+        by *** (see mask_uri).
+    """
+    text = _URL_WITH_PARAMS.sub(lambda m: mask_uri(m[0]), text)
+    return _URL.sub(lambda m: mask_uri(m[0]), text)
 
 
 def redact_uris(text: str, *uris: str | None) -> str:

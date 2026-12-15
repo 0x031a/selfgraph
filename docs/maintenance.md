@@ -65,7 +65,7 @@ compacts history with `retired_before`. At least one of `min_relevance`,
 
 | Argument | Matches |
 |----------|---------|
-| `min_relevance` | Items whose `relevance` is below this, a number in `[0, 1]`. Items never scored do not match. |
+| `min_relevance` | Items whose `relevance` is below this, a number in `[0, 1]`. Items never scored, or written since `decay` scored them, do not match. A current relation like that keeps both its endpoints. |
 | `older_than` | Items whose latest timestamp is before this time. A relation, current or retired, whose latest timestamp is not before it keeps both its endpoints. A time more than one minute ahead raises `ValidationError`. |
 | `orphaned` | Entities that no current relation, current preference, decision, live merge record, or evidence record references. No relation matches. With `retired_before`, a relation version retired at or after that time keeps both its endpoints. |
 | `types` | Narrows the entities to these entity types, ignoring letter case; with a schema, an alias matches its type. Not a criterion on its own. |
@@ -90,6 +90,12 @@ is current or a [contradiction](schema.md#contradictions) retired it. An old
 entity that a new relation touches stays, and so does the new relation. The
 check runs again under the locks of an applied prune, so a relation created
 since the scan keeps its endpoints too.
+
+A score is a snapshot from the last `decay`. An entity updated after its
+`relevance_at`, say by a new mention, and a relation version created after its
+`relevance_at` count as unscored until the next `decay`. With `min_relevance`, a
+current relation like that keeps both its endpoints, so a fact added since the
+last `decay` never goes with an entity that `decay` scored low.
 
 This covers relations only. A preference or decision created after the cutoff
 does not keep its old subject, value, or actor entity, so it goes with that
@@ -125,6 +131,17 @@ one minute ahead raises `ValidationError`.
   deleted, so a run cut off part way, on any store, never touches a version that
   stays, and running the same prune again removes the rest.
 - `relations.versions` and `as_of` reads no longer see a removed version.
+
+A relation a [decision](resources.md#decisions) uses as a step is never matched
+directly by `min_relevance` or `older_than`, or removed by `retired_before`,
+current or retired. The plan leaves it out of `relation_ids` and lists it in
+`decision_steps` instead. A prune
+deletes a decision only with an entity it removes, which takes its relations
+and their decisions as `entities.delete` does. An applied prune reads the steps
+again after it takes its locks, so a decision made since the plan keeps its
+steps too. If Ann's move from Acme to Globex is a decision with both jobs as
+steps, the scheduled `--orphaned --retired-before 30d` keeps the retired
+`WORKS_AT` and Acme for as long as the decision stays.
 
 With `orphaned` and `retired_before`, a relation version a contradiction
 retired at or after that time keeps both its endpoints, so the history the
