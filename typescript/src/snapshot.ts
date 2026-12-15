@@ -16,6 +16,7 @@ import {
   L_WRITE_GENERATION,
   LABELS,
   preferenceStanceOf,
+  R_HAS_PROFILE,
 } from "./labels.js";
 import type { DropNamespaceResult } from "./models.js";
 import * as ops from "./ops.js";
@@ -253,8 +254,10 @@ export async function holdsRows(runner: GraphPrimitives, ns: string): Promise<bo
   return false;
 }
 
-/** Identify a stored row independently of property order. */
+/** Ignore top-level null properties, which native Cypher removes on write. */
 function fingerprint(...parts: unknown[]): string {
+  const props = parts.pop() as Props;
+  parts.push(Object.fromEntries(Object.entries(props).filter(([, value]) => value !== null)));
   const value = JSON.stringify(parts, (_, item) =>
     isPlainObject(item)
       ? Object.fromEntries(
@@ -267,17 +270,17 @@ function fingerprint(...parts: unknown[]): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-/** Track completed restore batches so cleanup leaves other writers' rows alone. */
+/** Track attempted batches and match only persisted rows during rollback. */
 export class ImportReceipt {
   readonly nodes = new Set<string>();
   readonly edges = new Set<string>();
 
-  /** Record a completed node batch. */
+  /** Record a pending node batch. */
   recordNodes(label: string, rows: NodeRow[]): void {
     for (const [, props] of rows) this.nodes.add(fingerprint(label, local(props)));
   }
 
-  /** Record a completed edge batch. */
+  /** Record a pending edge batch. */
   recordEdges(from: string, to: string, rows: EdgeWrite[]): void {
     for (const [type, src, dst, props] of rows) {
       this.edges.add(fingerprint(from, to, type, src, dst, local(props)));
@@ -289,7 +292,7 @@ export class ImportReceipt {
     if (!this.nodes.size) return;
     const nodes = new Map<string, string>();
     const protectedIds = new Set<string>();
-    const versions: [string, number][] = [];
+    const imported: SnapshotEdge[] = [];
     for (const row of await snapshotRows(tx, ns)) {
       if (row.kind === "node" && this.nodes.has(fingerprint(row.label, row.props))) {
         nodes.set(row.props.id as string, row.label);
@@ -298,20 +301,33 @@ export class ImportReceipt {
         if (!this.edges.has(key)) {
           protectedIds.add(row.from_id);
           protectedIds.add(row.to_id);
-        } else if (typeof row.props.id === "string" && typeof row.props.revision === "number") {
-          versions.push([row.props.id, row.props.revision]);
+        } else {
+          imported.push(row);
         }
       }
     }
-    for (const [id, revision] of versions) await tx.deleteEdges(ns, id, [revision]);
+    if (!nodes.size && !imported.length) return;
+    for (const edge of imported) {
+      const { id, revision } = edge.props;
+      if (edge.type === R_HAS_PROFILE && (protectedIds.has(edge.to_id) || !nodes.has(edge.to_id))) {
+        protectedIds.add(edge.from_id);
+      } else if (typeof id === "string" && typeof revision === "number") {
+        await tx.deleteEdges(ns, id, [revision]);
+      }
+    }
+    for (const id of protectedIds) nodes.delete(id);
+    await this.deleteNodes(tx, ns, nodes);
+    await ops.bumpWriteGeneration(tx, ns);
+  }
+
+  /** Group unchanged nodes by label for deletion. */
+  private async deleteNodes(tx: GraphPrimitives, ns: string, nodes: Map<string, string>): Promise<void> {
     const batches = new Map<string, string[]>();
     for (const [id, label] of nodes) {
-      if (protectedIds.has(id)) continue;
       if (!batches.has(label)) batches.set(label, []);
       batches.get(label)!.push(id);
     }
     for (const [label, ids] of batches) await tx.deleteNodes(ns, label, ids);
-    await ops.bumpWriteGeneration(tx, ns);
   }
 }
 
@@ -359,12 +375,12 @@ export async function restoreRows(
   for (const group of edges.values()) ops.precheckEdges(runner, ns, group.from, group.to, group.rows);
   const receipt = migrationReceipt.getStore();
   for (const group of nodes.values()) {
-    await runner.upsertNodes(ns, group.label, group.rows, { extra_label: group.extra });
     receipt?.recordNodes(group.label, group.rows);
+    await runner.upsertNodes(ns, group.label, group.rows, { extra_label: group.extra });
   }
   for (const group of edges.values()) {
-    await runner.createEdges(ns, group.from, group.to, group.rows);
     receipt?.recordEdges(group.from, group.to, group.rows);
+    await runner.createEdges(ns, group.from, group.to, group.rows);
   }
   const count = (groups: Map<string, { rows: unknown[] }>) =>
     [...groups.values()].reduce((n, g) => n + g.rows.length, 0);
