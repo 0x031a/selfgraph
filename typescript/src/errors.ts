@@ -88,7 +88,7 @@ export const HINTS = {
   store_locked:
     "Another process has the embedded database open. Stop the process holding that database, or use a different database path, then open the store again. Do not delete database files to release the lock.",
   store_migration_required:
-    "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run `selfgraph migrate` to copy the graph into HydraDB with its history, or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.",
+    "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.",
   store_not_started:
     "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node (`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks.",
   store_auth_failed:

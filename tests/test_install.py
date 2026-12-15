@@ -12,7 +12,7 @@ from helpers import mcp_session, run
 
 from selfgraph import SelfGraph, _install
 from selfgraph.cli import check_server_store, main
-from selfgraph.errors import ExtractionError, StoreError, ValidationError, setting_hint
+from selfgraph.errors import ExtractionError, StoreError, ValidationError, install_command, setting_hint
 from selfgraph.runtime import SETTING_KEYS
 from selfgraph.runtime import _default_store_path as default_store_path
 
@@ -302,7 +302,7 @@ def test_an_unset_or_empty_key_reference_names_the_variable(capsys, monkeypatch,
 
 def test_llm_extra_targets_the_running_interpreter(monkeypatch):
     calls = []
-    monkeypatch.setattr(_install, "on_path", lambda _: "uv")
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda _: "uv")
     monkeypatch.setattr(_install.subprocess, "run", lambda args, **kwargs: calls.append(args))
     _install.install_llm()
     assert calls == [["uv", "pip", "install", "--python", sys.executable, "selfgraph[llm]"]]
@@ -597,6 +597,7 @@ def test_fails_when_a_server_package_is_missing(capsys, dirs, monkeypatch, argv,
         monkeypatch.setenv(name, value)
     monkeypatch.setattr("selfgraph.cli.missing_server_packages", _install.missing_server_packages)
     monkeypatch.setattr(_install, "on_path", lambda name: None)
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda name: None)
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name in absent else real(name, *a))
     python = f'"{sys.executable}"' if " " in sys.executable else sys.executable
@@ -811,6 +812,7 @@ def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkey
     monkeypatch.setattr("selfgraph.cli.missing_store_package", _install.missing_store_package)
     monkeypatch.setattr("selfgraph.cli.install_llm", lambda: None)
     monkeypatch.setattr(_install, "on_path", lambda name: None)
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda name: None)
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "falkordb" else real(name, *a))
     argv = ["--store", "falkordb", "--uri", "127.0.0.1:6379", "llm", "enable", "openai/gpt-4o-mini", "cursor"]
@@ -818,7 +820,7 @@ def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkey
     err = capsys.readouterr().err.splitlines()
     assert [line for line in err if "package" in line] == [
         "warning: The falkordb store needs the falkordb package, and the Python that runs the server does not have "
-        f'it. Run {_install._pip_command()[0]} -m pip install "selfgraph[falkordb]".'
+        f'it. Run {sys.executable} -m pip install "selfgraph[falkordb]".'
     ]
 
 
@@ -828,15 +830,14 @@ def test_a_bare_folder_in_the_working_directory_does_not_count_as_a_package(monk
         monkeypatch.delitem(sys.modules, name, raising=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "path", [""])
-    pip = _install._pip_text()
 
     assert _install.missing_store_package("kuzu") == (
         "The kuzu store needs the kuzu package, and the Python that runs the server does not have it. "
-        f'Run {pip} "selfgraph[kuzu]".'
+        f"Run {install_command('kuzu')}."
     )
     assert _install.missing_server_packages(["kuzu"]) == (
         "the Python that runs the MCP server does not have the mcp and kuzu packages; "
-        f'run {pip} "selfgraph[mcp,kuzu]", then run install again'
+        f"run {install_command('mcp', 'kuzu')}, then run install again"
     )
 
 
