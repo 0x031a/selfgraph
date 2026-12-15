@@ -22,6 +22,7 @@ import {
   kuzuStatements,
   kuzuValues,
   kuzuVersions,
+  localNode,
   misspeltEnvCases,
   pgStore,
   pinnedUnicode,
@@ -54,6 +55,12 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       "accepted",
       "accepted",
     ]);
+  });
+
+  it("starts the local node with the same Docker command and certificate in both languages", () => {
+    const result = localNode();
+    expect(result).toEqual(py("local_node", "-", "-"));
+    expect(result[0]![1]).toContain("GRAPH_TLS_CERTIFICATE=/data/tls/node.crt");
   });
 
   it.skipIf(!live.get("sqlite"))("writes byte-identical SQLite files that the other SDK reads", async () => {
