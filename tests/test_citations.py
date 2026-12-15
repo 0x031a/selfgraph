@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 
 import pytest
 from helpers import cli, fresh_graph, mcp_session, run, unique_ns
@@ -127,6 +128,21 @@ def test_check_citations_rejects_two_evidence_records_with_one_number_in_either_
             "evidence has more than one record numbered 1; give each record its own number, as a numbered retrieve does",
             "evidence",
         )
+
+
+def test_check_citations_reads_a_whole_float_number_as_that_integer():
+    record = {"kind": "passage", "id": "p1", "text": "The fee is 25 dollars."}
+    for n in (1.0, 1e0):
+        assert check_citations("The fee is 25 dollars [1].", [{**record, "n": n}]).ok
+    with pytest.raises(ValidationError) as caught:
+        check_citations("The fee is 25 dollars [1].", [{**record, "n": 1}, {**record, "n": 1.0}])
+    assert str(caught.value) == (
+        "evidence has more than one record numbered 1; give each record its own number, as a numbered retrieve does"
+    )
+    for bad in (1.5, float("nan"), float("inf"), "1", True):
+        with pytest.raises(ValidationError) as caught:
+            check_citations("The fee is 25 dollars [1].", [{**record, "n": bad}])
+        assert str(caught.value).startswith("evidence must be a retrieve result")
 
 
 def test_check_citations_exits_1_when_not_ok_and_an_empty_answer_is_not_ok(capsys, tmp_path):
@@ -266,3 +282,16 @@ def test_check_citations_keeps_a_number_with_a_decimal_or_group_separator_whole(
     assert check_citations("收入增长3.5%[1]", glued).ok
     assert [u.missing for u in check_citations("收入增长5.3%[1]", glued).unsupported] == [["5.3"]]
     assert [u.missing for u in check_citations("v5.3 [1]", glued).unsupported] == [["v5", "3"]]
+
+
+def test_check_citations_splits_a_long_run_of_sentence_stops_in_linear_time():
+    evidence = [{"n": 1, "kind": "passage", "id": "p1", "text": "Acme hired 40 engineers."}]
+    for stop in ".!?":
+        start = time.perf_counter()
+        report = check_citations(stop * 20_000 + "Z", evidence)
+        assert time.perf_counter() - start < 2 and not report.ok
+    for unit in ("Dr. a ", "U.S. a "):
+        start = time.perf_counter()
+        report = check_citations(unit * 4_000, evidence)
+        assert time.perf_counter() - start < 2 and not report.ok
+    assert check_citations("Acme hired 40 engineers... [1] Acme hired 40 engineers?! [1]", evidence).ok
