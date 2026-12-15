@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from functools import partial
-from typing import Any, NamedTuple, TypeVar, get_args
+from typing import Any, NamedTuple, TypeVar, cast, get_args
 
 from . import ids as _ids
 from ._serde import (
@@ -2339,6 +2339,79 @@ async def _delete_nodes_where(runner: Any, ns: str, label: str, key: str, values
         await runner.delete_nodes(ns, label, batch)
 
 
+def _when(value: Any) -> datetime:
+    """Read a stored time as an aware datetime.
+
+    @param value (Any): the stored ISO text.
+    @return (datetime): the time, naive values read as UTC.
+    """
+    return aware(cast(datetime, from_iso(value)))
+
+
+def _first_created(edges: Iterable[dict]) -> dict[str, datetime]:
+    """Return the oldest created_at time stored for each relation id.
+
+    @param edges (Iterable[dict]): edge rows with id and created_at props.
+    @return (dict[str, datetime]): each relation id to its earliest created_at.
+    """
+    first: dict[str, datetime] = {}
+    for edge in edges:
+        props = edge["props"]
+        rid, created = props["id"], _when(props["created_at"])
+        if rid not in first or created < first[rid]:
+            first[rid] = created
+    return first
+
+
+async def _pending_tombstones(runner: Any, ns: str, kind: str, written: Mapping[str, datetime]) -> list[dict]:
+    """Return every tombstone written at or after a still-stored target's first write time.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param kind (str): "entity" or "relation".
+    @param written (Mapping[str, datetime]): when each still stored target was first written.
+    @return (list[dict]): matching tombstone rows.
+    """
+    if not written:
+        return []
+    rows = await _nodes_where(runner, ns, L_TOMBSTONE, "target_id", sorted(written), equals={"kind": kind})
+    return [row for row in rows if _when(row["deleted_at"]) >= aware(written[row["target_id"]])]
+
+
+async def clear_pending_tombstones(runner: Any, ns: str, kind: str, written: Mapping[str, datetime]) -> None:
+    """Remove pending tombstones for targets moved or removed without burying them.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param kind (str): "entity" or "relation".
+    @param written (Mapping[str, datetime]): when each still stored target was first written.
+    @return (None): nothing.
+    """
+    rows = await _pending_tombstones(runner, ns, kind, written)
+    for batch in _batches([row["id"] for row in rows]):
+        await runner.delete_nodes(ns, L_TOMBSTONE, batch)
+
+
+async def _interrupted(runner: Any, ns: str, kind: str, written: Mapping[str, datetime]) -> dict[str, dict]:
+    """Find the targets a cut-off delete already buried, so a retry of that delete keeps their tombstones.
+
+    A tombstone belongs to an interrupted delete when its target is still stored and was first written at or before the
+    tombstone's deleted_at; a target written after it was created again since an earlier delete.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param kind (str): "entity" or "relation".
+    @param written (Mapping[str, datetime]): when each still stored target was first written.
+    @return (dict[str, dict]): the latest matching tombstone for each target.
+    """
+    found: dict[str, dict] = {}
+    for row in await _pending_tombstones(runner, ns, kind, written):
+        target = row["target_id"]
+        if target not in found or _when(row["deleted_at"]) > _when(found[target]["deleted_at"]):
+            found[target] = row
+    return found
+
+
 async def bury(
     runner: Any,
     ns: str,
@@ -2348,18 +2421,22 @@ async def bury(
     deleted_at: datetime | None = None,
     history: Iterable[dict] = (),
 ) -> None:
-    """Write a tombstone for each deleted entity and relation, a relation's carrying its versions so a diff keeps them.
+    """Write a tombstone for each entity and relation about to be deleted, a relation's carrying its versions.
+
+    Call it before the first delete, since a relation's versions exist nowhere else once they are deleted. A target
+    that an earlier, cut-off delete already buried keeps that tombstone, so retrying the delete adds no second one.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param cause (str): "delete", "prune", or "dedupe".
-    @param entities (Iterable[dict]): the deleted entity nodes.
-    @param relations (Iterable[dict]): one edge row of each deleted relation.
+    @param entities (Iterable[dict]): the stored entity nodes.
+    @param relations (Iterable[dict]): one edge row of each relation, its newest version.
     @param deleted_at (datetime | None): the delete time, shared with the restores it causes, or None for now.
-    @param history (Iterable[dict]): every deleted version of those relations, in any order and possibly repeated.
+    @param history (Iterable[dict]): every version of those relations, in any order and possibly repeated.
     @return (None): nothing.
     """
-    at = to_iso(deleted_at or now())
+    at = cast(str, to_iso(deleted_at or now()))
+    entities, relations, history = list(entities), list(relations), list(history)
     versions: dict[str, dict[int, dict]] = {}
     for edge in history:
         props = {k: v for k, v in edge["props"].items() if k != "ns"}
@@ -2376,9 +2453,20 @@ async def bury(
         if row["target_id"] in versions:
             row["versions_json"] = _dumps([v for _, v in sorted(versions[row["target_id"]].items())])
         rows.append(row)
+    kept_entities = await _interrupted(runner, ns, "entity", {e["id"]: _when(e["created_at"]) for e in entities})
+    kept_relations = await _interrupted(runner, ns, "relation", _first_created([*relations, *history]))
     nodes = []
     for row in rows:
-        tid = _ids.tombstone_id(row["kind"], row["target_id"], at)
+        target = row["target_id"]
+        previous = (kept_entities if row["kind"] == "entity" else kept_relations).get(target)
+        if previous:
+            if row["kind"] == "relation" and target in versions:
+                merged = {int(v["revision"]): v for v in _loads(previous.get("versions_json"), [])}
+                merged.update(versions[target])
+                updated = {**previous, "versions_json": _dumps([v for _, v in sorted(merged.items())])}
+                nodes.append((previous["id"], updated))
+            continue
+        tid = _ids.tombstone_id(row["kind"], target, at)
         nodes.append((tid, {**row, "id": tid, "ns": ns, "cause": cause, "deleted_at": at}))
     for batch in _batches(nodes):
         await runner.upsert_nodes(ns, L_TOMBSTONE, batch)
@@ -2428,6 +2516,11 @@ async def delete_entities(
     seen = {(edge["props"]["id"], _revision(edge)) for edge in versions}
     rids = _dedup_list(rid for rid, _ in seen)
     counts["deleted_relation_versions"] = len(seen)
+    newest: dict[str, dict] = {}
+    for edge in versions:
+        _keep_newest(newest, edge)
+    at = now()
+    await bury(runner, ns, cause, stored.values(), newest.values(), at, versions)
     profiles = list(found_profiles)
     gone_profiles = set(profiles)
     merges = _dedup_list(n["id"] for n in (*survived, *absorbed))
@@ -2481,12 +2574,7 @@ async def delete_entities(
     for batch in _batches(merges):
         await runner.delete_nodes(ns, L_MERGE, batch)
     counts["deleted_entities"] = len(eids)
-    newest: dict[str, dict] = {}
-    for edge in versions:
-        _keep_newest(newest, edge)
     counts["warnings"] = _certified_deleted(newest.values())
-    at = now()
-    await bury(runner, ns, cause, stored.values(), newest.values(), at, versions)
     counts["restored_relations"] = await resettle_endpoints(runner, ns, newest.values(), caps, at)
     return counts
 
@@ -2512,6 +2600,9 @@ async def delete_relations(
     if not versions:
         return counts
     found = list(versions)
+    newest = [max(versions[rid], key=_revision) for rid in found]
+    at = now()
+    await bury(runner, ns, cause, [], newest, at, (e for edges in versions.values() for e in edges))
     counts["deleted_decisions"] = await _delete_traces(runner, ns, await _traces_touching_relations(runner, ns, found))
     delete_from = getattr(runner, "delete_edges_from", None)
     for batch in _batches(found, _RELATION_ID_BATCH):
@@ -2522,10 +2613,7 @@ async def delete_relations(
             sources = [e["from_id"] for rid in batch for e in versions[rid]]
             counts["deleted_relation_versions"] += await delete_from(ns, batch, sources)
     await _delete_nodes_where(runner, ns, L_EVIDENCE, "target_id", found)
-    newest = [max(versions[rid], key=_revision) for rid in found]
     counts["warnings"] = _certified_deleted(newest)
-    at = now()
-    await bury(runner, ns, cause, [], newest, at, (e for edges in versions.values() for e in edges))
     counts["restored_relations"] = await resettle_endpoints(runner, ns, newest, caps, at)
     return counts
 
