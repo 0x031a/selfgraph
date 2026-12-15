@@ -2667,15 +2667,18 @@ async def _planned(runner: Any, ns: str, node: dict[str, Any], parts: list[_Part
             await runner.upsert_nodes(ns, L_MERGE, [(node["id"], {**node, "undo_json": undo})])
         return parts
     since, out = from_iso(saved["at"]), []
+
+    def later(stamp: str) -> bool:
+        known = from_iso(stamp)
+        return known is not None and since is not None and known > since
+
     for part in parts:
         held = saved["parts"].get(str(part.rw.original["id"]))
         if held is not None:
             rows = [*part.back, *part.stay]
-            later = [e for e in rows if from_iso(e["props"]["created_at"]) > since]
-            stated = [row for row in part.stated if from_iso(row["created_at"]) > since]
-            part = _Parted(
-                rw=part.rw, **{**held, "stay": [*held["stay"], *later], "stated": [*held["stated"], *stated]}
-            )
+            new = [e for e in rows if later(e["props"]["created_at"])]
+            stated = [row for row in part.stated if later(row["created_at"])]
+            part = _Parted(rw=part.rw, **{**held, "stay": [*held["stay"], *new], "stated": [*held["stated"], *stated]})
         out.append(part)
     return out
 
