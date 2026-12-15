@@ -543,3 +543,16 @@ def test_the_local_store_speaks_bolt_only_over_tls_with_the_projects_certificate
     run(store.close())
     server.close()
     assert seen and all(first[:1] == b"\x16" for first in seen)
+
+
+@needs_openssl
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake graph-node is a shebang script")
+def test_graph_node_counts_as_a_launcher_only_with_openssl(project):
+    from selfgraph import _install
+
+    fake = project / "graph-node"
+    fake.write_text("#!/bin/sh\nexit 1\n")
+    fake.chmod(0o755)
+    assert _install._can_start_node() is False
+    (project / "openssl").symlink_to(OPENSSL)
+    assert _install._can_start_node() is True

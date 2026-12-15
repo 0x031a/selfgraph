@@ -18,7 +18,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
+import { createServer, type Socket } from "node:net";
 import { delimiter, join } from "node:path";
 import { connect as connectTls } from "node:tls";
 import { STORE_SQLITE_HINT, StoreError, settingHint, TransientError } from "../errors.js";
@@ -53,6 +53,8 @@ const CERT_SCRIPT =
   `openssl ${CERT_ARGS.join(" ")} -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 ` +
   "-keyout $t/node.key -out $t/node.crt 2>/dev/null && mv -T $t /data/tls || rm -rf $t; }; exec graph-node";
 const QUIET_TLS_ERRORS = ["ECONNRESET", "ECONNREFUSED", "EPIPE"];
+
+type Relay = { port: number; close: () => void };
 
 /**
  * The Bolt port of a project's local HydraDB node, derived from its folder so both SDKs find the same node.
@@ -192,7 +194,9 @@ async function listening(port: number, folder: string): Promise<boolean> {
       host: "127.0.0.1",
       port,
       timeout: 1000,
-      ...(known ? { ca: readFileSync(cert) } : { rejectUnauthorized: false }),
+      rejectUnauthorized: true,
+      minVersion: "TLSv1.2",
+      ...(known ? { ca: readFileSync(cert) } : {}),
     });
     let reply = 0;
     const finish = (up: boolean | null) => {
@@ -251,13 +255,13 @@ function handshakeLength(reply: Buffer): number | null {
  *
  * @param port (number): the node's port on 127.0.0.1.
  * @param folder (string): the project's HydraDB folder, holding the certificate.
- * @return (Promise<Server>): the relay, listening on a free port on 127.0.0.1.
+ * @return (Promise<Relay>): the relay's port on 127.0.0.1, and close, which drops its connections and stops it.
  */
-async function openRelay(port: number, folder: string): Promise<Server> {
+async function openRelay(port: number, folder: string): Promise<Relay> {
   const ca = readFileSync(nodeCert(folder));
   const peers = new Set<Socket>();
   const server = createServer((client) => {
-    const node = connectTls({ host: "127.0.0.1", port, ca });
+    const node = connectTls({ host: "127.0.0.1", port, ca, rejectUnauthorized: true, minVersion: "TLSv1.2" });
     let reply: Buffer | null = Buffer.alloc(0);
     for (const socket of [client, node]) {
       peers.add(socket);
@@ -268,23 +272,30 @@ async function openRelay(port: number, folder: string): Promise<Server> {
       });
       socket.on("error", () => {});
     }
-    node.on("data", (chunk: Buffer) => {
-      if (reply === null) {
-        client.write(chunk);
-        return;
+    const forward = (chunk: Buffer) => {
+      if (!client.write(chunk)) {
+        node.pause();
+        client.once("drain", () => node.resume());
       }
+    };
+    node.on("data", (chunk: Buffer) => {
+      if (reply === null) return forward(chunk);
       reply = Buffer.concat([reply, chunk]);
       if (handshakeLength(reply) === null) return;
-      client.write(reply);
+      forward(reply);
       reply = null;
     });
     client.pipe(node);
   });
-  server.on("close", () => {
-    for (const socket of peers) socket.destroy();
-  });
   await new Promise<void>((done, fail) => server.once("error", fail).listen(0, "127.0.0.1", done));
-  return server.unref();
+  server.unref();
+  return {
+    port: (server.address() as { port: number }).port,
+    close: () => {
+      server.close();
+      for (const socket of peers) socket.destroy();
+    },
+  };
 }
 
 /**
@@ -341,12 +352,12 @@ function which(name: string): string | null {
 }
 
 /**
- * Whether graph-node or docker is on PATH, so the MCP server can start the local node.
+ * Whether docker, or graph-node with openssl for its certificate, is on PATH to start the local node.
  *
  * @return (boolean): true when either is found.
  */
 export function canStartNode(): boolean {
-  return which("graph-node") !== null || which("docker") !== null;
+  return (which("graph-node") !== null && which("openssl") !== null) || which("docker") !== null;
 }
 
 /**
@@ -415,8 +426,19 @@ async function launch(folder: string, port: number, log: string): Promise<boolea
     GRAPH_HTTP_ADDR: "127.0.0.1:0",
     GRAPH_ADMIN_ADDR: "127.0.0.1:0",
   };
-  const node = which("graph-node");
+  let node = which("graph-node");
   const docker = which("docker");
+  const openssl = which("openssl");
+  if (node !== null && openssl === null && !existsSync(nodeCert(folder))) {
+    if (docker === null) {
+      throw new StoreError(
+        "graph-node needs openssl on PATH to make the TLS certificate of this project's HydraDB node at " +
+          `bolt://${address}; install OpenSSL, or Docker, and retry`,
+        { code: "store_not_started", field: "store" },
+      );
+    }
+    node = null;
+  }
   if (node === null && docker === null) return false;
   process.stderr.write(
     `selfgraph: starting this project's HydraDB node with ${node !== null ? "graph-node" : "docker"} at bolt://${address}\n`,
@@ -424,17 +446,7 @@ async function launch(folder: string, port: number, log: string): Promise<boolea
   const out = openSync(log, "a");
   try {
     if (node !== null) {
-      if (!existsSync(nodeCert(folder))) {
-        const openssl = which("openssl");
-        if (openssl === null) {
-          throw new StoreError(
-            "graph-node needs openssl on PATH to make the TLS certificate of this project's HydraDB node " +
-              `at bolt://${address}; install OpenSSL and retry`,
-            { code: "store_not_started", field: "store" },
-          );
-        }
-        makeCert(folder, openssl);
-      }
+      if (openssl !== null && !existsSync(nodeCert(folder))) makeCert(folder, openssl);
       spawn(node, [], { env: { ...process.env, ...env }, stdio: ["ignore", out, out], detached: true }).unref();
     } else {
       if (await runDocker([docker!, "image", "inspect", IMAGE], "ignore", DOCKER_LIMITS.other, address, false)) {
@@ -511,7 +523,7 @@ export class LocalHydraDBStore extends HydraDBStore {
   readonly folder: string;
   readonly port: number;
   readonly start: boolean;
-  private relay: Server | null = null;
+  private relay: Promise<Relay> | null = null;
 
   /**
    * A HydraDB store on this project's local node, which initialize finds, or starts when allowed.
@@ -544,13 +556,8 @@ export class LocalHydraDBStore extends HydraDBStore {
     const uri = `bolt://127.0.0.1:${this.port}`;
     const log = join(this.folder, "node.log");
     const started = await ensureNode(this.folder, this.port, this.start);
-    if (this.relay === null) {
-      this.relay = await openRelay(this.port, this.folder);
-      const relayed = this.driver;
-      const address = this.relay.address() as { port: number };
-      this.driver = hiddenDriver(this, `bolt://127.0.0.1:${address.port}`, nodeToken(this.folder), {});
-      await relayed.close();
-    }
+    this.relay ??= this.useRelay();
+    await this.relay;
     const deadline = Date.now() + START_SECONDS * 1000;
     const waitForWrites = started || this.start;
     let initialized = false;
@@ -587,8 +594,31 @@ export class LocalHydraDBStore extends HydraDBStore {
     }
   }
 
+  /**
+   * Open the relay and move the driver onto it, once for every initialize call.
+   *
+   * @return (Promise<Relay>): the relay; on failure the next initialize tries again.
+   */
+  private async useRelay(): Promise<Relay> {
+    try {
+      const relay = await openRelay(this.port, this.folder);
+      const direct = this.driver;
+      this.driver = hiddenDriver(this, `bolt://127.0.0.1:${relay.port}`, nodeToken(this.folder), {});
+      await direct.close();
+      return relay;
+    } catch (exc) {
+      this.relay = null;
+      throw exc;
+    }
+  }
+
   override async close(): Promise<void> {
-    await super.close();
-    this.relay?.close();
+    const relay = this.relay;
+    this.relay = null;
+    try {
+      await super.close();
+    } finally {
+      (await relay?.catch(() => null))?.close();
+    }
   }
 }

@@ -178,22 +178,20 @@ def _listening(port: int, folder: str) -> bool:
         bolt = socket.create_connection(("127.0.0.1", port), timeout=1)
     except OSError:
         return False
-    cert = node_cert(folder)
-    known = os.path.exists(cert)
-    context = ssl.create_default_context(cafile=cert if known else None)
-    if not known:
-        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
-    try:
-        with context.wrap_socket(bolt, server_hostname="127.0.0.1") as tls:
-            if known:
-                tls.sendall(_HANDSHAKE)
-                return len(tls.recv(4)) == 4
-    except (ssl.SSLEOFError, ssl.SSLZeroReturnError, ConnectionError, TimeoutError):
-        return False
-    except ssl.SSLError:
-        pass
-    finally:
-        bolt.close()
+    with bolt:
+        cert = node_cert(folder)
+        known = os.path.exists(cert)
+        try:
+            context = ssl.create_default_context(cafile=cert if known else None)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            with context.wrap_socket(bolt, server_hostname="127.0.0.1") as tls:
+                if known:
+                    tls.sendall(_HANDSHAKE)
+                    return len(tls.recv(4)) == 4
+        except (ssl.SSLEOFError, ssl.SSLZeroReturnError, ConnectionError, TimeoutError):
+            return False
+        except ssl.SSLError:
+            pass
     raise StoreError(
         f"a server on bolt://127.0.0.1:{port} did not prove with this project's TLS certificate that it is this "
         f"project's HydraDB node, so SelfGraph did not send it the project's token; another project's node or another "
@@ -270,6 +268,16 @@ def _launch(folder: str, port: int, log: str) -> bool:
         "GRAPH_ADMIN_ADDR": "127.0.0.1:0",
     }
     node, docker = on_path("graph-node"), on_path("docker")
+    openssl = on_path("openssl")
+    if node is not None and openssl is None and not os.path.exists(node_cert(folder)):
+        if docker is None:
+            raise StoreError(
+                f"graph-node needs openssl on PATH to make the TLS certificate of this project's HydraDB node at "
+                f"bolt://{address}; install OpenSSL, or Docker, and retry",
+                code="store_not_started",
+                field="store",
+            )
+        node = None
     if node is None and docker is None:
         return False
     print(
@@ -279,15 +287,7 @@ def _launch(folder: str, port: int, log: str) -> bool:
     )
     with open(log, "ab") as out:
         if node is not None:
-            openssl = on_path("openssl")
-            if not os.path.exists(node_cert(folder)):
-                if openssl is None:
-                    raise StoreError(
-                        f"graph-node needs openssl on PATH to make the TLS certificate of this project's HydraDB node "
-                        f"at bolt://{address}; install OpenSSL and retry",
-                        code="store_not_started",
-                        field="store",
-                    )
+            if openssl is not None and not os.path.exists(node_cert(folder)):
                 _make_cert(folder, openssl)
             subprocess.Popen(
                 [node],

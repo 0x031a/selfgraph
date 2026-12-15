@@ -522,6 +522,7 @@ function notThisNode(port: number): string {
 }
 
 it.skipIf(!openssl)("never sends a Bolt message to a server without the project's certificate", async () => {
+  vi.stubEnv("NODE_TLS_REJECT_UNAUTHORIZED", "0");
   const folder = defaultStorePath("hydradb");
   nodeToken(folder);
   const other = projectCert(join(tempDir("selfgraph-other-"), "other.hydradb"));
@@ -541,6 +542,14 @@ it.skipIf(!openssl)("never sends a Bolt message to a server without the project'
     ]);
     expect(seen.some((first) => first.subarray(0, 4).toString("hex") === "6060b017")).toBe(false);
   }
+});
+
+it.skipIf(process.platform === "win32" || !openssl)("counts graph-node as a launcher only with openssl", () => {
+  writeFileSync(join(bin, "graph-node"), "#!/bin/sh\nexit 1\n");
+  chmodSync(join(bin, "graph-node"), 0o755);
+  expect(canStartNode()).toBe(false);
+  symlinkSync(openssl!, join(bin, "openssl"));
+  expect(canStartNode()).toBe(true);
 });
 
 it.skipIf(!openssl)("speaks Bolt to the local node only over TLS with the project's certificate", async () => {
@@ -582,17 +591,13 @@ it.skipIf(!openssl)("relays the node's split handshake reply to the driver in on
   ) as LocalHydraDBStore;
   (store as { port: number }).port = (node.address() as { port: number }).port;
   await store.initialize();
-  const relay = (store as unknown as { relay: Server }).relay.address() as { port: number };
-  const reads = await new Promise<string[]>((done) => {
-    const chunks: string[] = [];
-    const socket = connect(relay.port, "127.0.0.1", () => socket.write(Buffer.from("6060b017", "hex")));
-    socket.on("data", (chunk) => chunks.push(chunk.toString("hex")));
-    setTimeout(() => {
-      socket.destroy();
-      done(chunks);
-    }, 300);
-  });
-  node.close();
+  const relay = await (store as unknown as { relay: Promise<{ port: number }> }).relay;
+  const chunks: string[] = [];
+  const socket = connect(relay.port, "127.0.0.1", () => socket.write(Buffer.from("6060b017", "hex")));
+  socket.on("data", (chunk) => chunks.push(chunk.toString("hex")));
+  await new Promise((done) => setTimeout(done, 300));
+  const closed = new Promise<boolean>((done) => socket.once("close", () => done(true)));
   await store.close();
-  expect(reads).toEqual(["000001ff01000805050000"]);
+  node.close();
+  expect([chunks, await closed]).toEqual([["000001ff01000805050000"], true]);
 });
