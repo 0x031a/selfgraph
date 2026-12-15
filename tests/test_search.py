@@ -306,6 +306,27 @@ def test_corpus_statistics_count_each_section_identity():
     assert score([(same, "a"), (same, "b")]) != score([(same, "a"), (other, "b")])
 
 
+LONG_NOTE = "Ann keeps the API docs in the wiki. The key for the vault is with Bob. Linear holds the tickets. " * 5
+PHRASE_NOTE = "The Linear API key is in the vault."
+
+
+def _phrase_graph():
+    g = fresh_graph("search")
+    for i in range(8):
+        run(g.insert.text(f"Note {i}. {LONG_NOTE}", source_id=f"long-{i}"))
+    run(g.insert.text(PHRASE_NOTE, source_id="phrase"))
+    return g
+
+
+def test_a_passage_with_the_query_words_together_ranks_above_long_passages_with_them_apart():
+    g = _phrase_graph()
+    found = run(g.search("linear api key", kinds=["passage"])).hits
+    assert found[0].passage.source_id == "phrase"
+    assert found[0].score > found[1].score
+    assert run(g.search("api docs wiki", kinds=["passage"])).hits[0].passage.source_id.startswith("long-")
+    assert PHRASE_NOTE in run(g.retrieve("where is the linear api key")).context
+
+
 def test_search_and_retrieve_tokenize_each_passage_once(monkeypatch):
     g = fresh_graph("search")
     texts = ["Ann charges every card on Monday.", "Bob paints murals in Zurich on Fridays."]

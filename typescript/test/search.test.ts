@@ -294,6 +294,20 @@ function suite(spec: StoreSpec): void {
     expect(found.evidence![0].text).toBe(short);
   });
 
+  it("a passage with the query words together ranks above long passages with them apart", async () => {
+    const g = open();
+    const long =
+      "Ann keeps the API docs in the wiki. The key for the vault is with Bob. Linear holds the tickets. ".repeat(5);
+    const phrase = "The Linear API key is in the vault.";
+    for (let i = 0; i < 8; i++) await g.insert.text(`Note ${i}. ${long}`, { source_id: `long-${i}` });
+    await g.insert.text(phrase, { source_id: "phrase" });
+    const found = (await g.search("linear api key", { kinds: ["passage"] })).hits;
+    expect(found[0].passage!.source_id).toBe("phrase");
+    expect(found[0].score).toBeGreaterThan(found[1].score);
+    expect((await g.search("api docs wiki", { kinds: ["passage"] })).hits[0].passage!.source_id).toMatch(/^long-/);
+    expect((await g.retrieve("where is the linear api key")).context).toContain(phrase);
+  });
+
   it("duplicate passage ties choose the lowest chunk id", async () => {
     const g = open();
     const text = "Ann works at Acme.";

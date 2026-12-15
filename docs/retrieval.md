@@ -434,7 +434,10 @@ found.hits[0].id  # "function:billing.chargecard"
   score. `types` keeps only those types, ignoring case, a schema alias matching
   its type. `kinds` takes `entity`, `passage`, or both (the default).
 - Passages are the chunks of every source version `retrieve` could quote,
-  scored by BM25 against the chunk text. A text in several versions is listed
+  scored by BM25 against the chunk text. A passage that holds two query words
+  next to each other, in the query's order, gets a bonus for each such pair, so
+  a short note with the exact phrase ranks above long notes that use the words
+  apart. A text in several versions is listed
   once. Its `id` is the chunk id, and `passage` holds `source_id`,
   `source_version`, and `text`.
 - Matching ignores letter case and accents on Latin letters, so `cafe` finds

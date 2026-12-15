@@ -175,8 +175,9 @@ const PPR_TOLERANCE = 1e-6;
 const EMBED_BATCH = 64;
 const PASSAGE_CACHE = 20_000;
 type CountedDoc = [length: number, counts: Map<string, number>];
+type PassageDoc = [length: number, counts: Map<string, number>, pairs: Set<string>];
 export type SeedDoc = [entity: Entity, folded: string, length: number, counts: Map<string, number>, name: string];
-export const passageDocs = new Map<string, CountedDoc>();
+export const passageDocs = new Map<string, PassageDoc>();
 const passageStems = new Map<string, Set<string>>();
 const RRF_K = 60;
 const CASE_BREAK = /(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[a-z])/g;
@@ -477,11 +478,15 @@ function corpusStats(query: Set<string>, docs: Iterable<string[]>, stats: Corpus
  * Accumulate corpus statistics like corpusStats from documents already counted by stem.
  *
  * @param terms (Set<string>): the query stems.
- * @param docs (Iterable<CountedDoc>): each document's token count and stem counts.
+ * @param docs (Iterable<CountedDoc | PassageDoc>): each document's token count and stem counts, then anything else it carries.
  * @param stats (CorpusStats | null): the statistics so far, or null to start.
  * @return (CorpusStats): the document count, total length, and each query stem's document frequency.
  */
-function countStats(terms: Set<string>, docs: Iterable<CountedDoc>, stats: CorpusStats | null = null): CorpusStats {
+function countStats(
+  terms: Set<string>,
+  docs: Iterable<CountedDoc | PassageDoc>,
+  stats: CorpusStats | null = null,
+): CorpusStats {
   const out = stats ?? { n: 0, total: 0, df: new Map([...terms].map((t) => [t, 0])) };
   for (const [length, counts] of docs) {
     out.n += 1;
@@ -561,24 +566,75 @@ function bm25Counts(terms: Set<string>, idf: Map<string, number>, doc: CountedDo
 }
 
 /**
+ * List the distinct pairs of different stems that stand next to each other, in first-occurrence order.
+ *
+ * @param stems (string[]): the stems in text order.
+ * @return (Array<[string, string]>): each adjacent pair, first stem first.
+ */
+function stemPairs(stems: string[]): Array<[string, string]> {
+  const seen = new Map<string, [string, string]>();
+  for (let i = 1; i < stems.length; i++) {
+    const [a, b] = [stems[i - 1]!, stems[i]!];
+    if (a !== b && !seen.has(`${a} ${b}`)) seen.set(`${a} ${b}`, [a, b]);
+  }
+  return [...seen.values()];
+}
+
+/**
+ * List the adjacent query stem pairs that earn a passage the phrase bonus.
+ *
+ * @param words (string[]): the query's content tokens in order, from tokenList.
+ * @return (Array<[string, string]>): each adjacent pair of different stems, in query order.
+ */
+function queryPairs(words: string[]): Array<[string, string]> {
+  return stemPairs(words.map(stem));
+}
+
+/**
+ * Score a passage by BM25 plus, for each query stem pair it holds next to each other, the mean weight of the two.
+ *
+ * @param terms (Set<string>): the query stems.
+ * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs.
+ * @param idf (Map<string, number>): each query stem's weight, from weights.
+ * @param doc (PassageDoc): the passage's passageDoc.
+ * @param avgdl (number): the corpus's average document length.
+ * @return (number): the score.
+ */
+function passageScore(
+  terms: Set<string>,
+  pairs: Array<[string, string]>,
+  idf: Map<string, number>,
+  doc: PassageDoc,
+  avgdl: number,
+): number {
+  const score = bm25Counts(terms, idf, [doc[0], doc[1]], avgdl);
+  let bonus = 0;
+  let held = false;
+  for (const [a, b] of pairs) {
+    if (!doc[2].has(`${a} ${b}`)) continue;
+    bonus += ((idf.get(a) ?? 0) + (idf.get(b) ?? 0)) / 2;
+    held = true;
+  }
+  return held ? roundScore(score + bonus) : score;
+}
+
+/**
  * Tokenize a chunk for BM25 once per process, kept by its section and text, so a later query reuses the counts.
  *
  * @param section (string): the chunk's section, or "".
  * @param text (string): the chunk's stripped text.
- * @return (CountedDoc): the chunk's token count and stem counts in first-occurrence order.
+ * @return (PassageDoc): the chunk's token count, stem counts in first-occurrence order, and adjacent stem pairs joined by a space.
  */
-function passageDoc(section: string, text: string): CountedDoc {
+function passageDoc(section: string, text: string): PassageDoc {
   const identity = `${section}\n${text}`;
   const key = contentHash(new TextEncoder().encode(identity));
   let doc = passageDocs.get(key);
   if (doc === undefined) {
     const words = tokenList(codeWords(identity));
+    const stems = words.map(stem);
     const counts = new Map<string, number>();
-    for (const word of words) {
-      const token = stem(word);
-      counts.set(token, (counts.get(token) ?? 0) + 1);
-    }
-    doc = [words.length, counts];
+    for (const token of stems) counts.set(token, (counts.get(token) ?? 0) + 1);
+    doc = [words.length, counts, new Set(stemPairs(stems).map(([a, b]) => `${a} ${b}`))];
     if (passageDocs.size >= PASSAGE_CACHE) passageDocs.clear();
     passageDocs.set(key, doc);
   }
@@ -1902,6 +1958,7 @@ async function chunkTexts(
  * @param dist (Map<string, number>): each entity's closeness rank to the query, lower first (hops, or PageRank rank).
  * @param queryTokens (Set<string>): the content tokens from the query.
  * @param asOf (ops.AsOf | null): skip source versions that took effect after its valid time or were written after its known time.
+ * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs, for the phrase bonus.
  * @return (Map<string, string>): passage texts and their chunk ids, most query-relevant first; a version replaced by a newer one of its source (insert.text with replace_source) by then is skipped.
  */
 async function collectPassages(
@@ -1911,6 +1968,7 @@ async function collectPassages(
   dist: Map<string, number>,
   queryTokens: Set<string>,
   asOf: ops.AsOf | null = null,
+  pairs: Array<[string, string]> = [],
 ): Promise<Map<string, string>> {
   const distOf = distanceIn(dist);
   const terms = stemSet(queryTokens);
@@ -1948,7 +2006,7 @@ async function collectPassages(
   let stats: CorpusStats | null = null;
   const seenTexts = new Set<string>();
   for (const batch of ops.batches([...svDist.keys()])) {
-    const docs: CountedDoc[] = [];
+    const docs: PassageDoc[] = [];
     for (const texts of (await chunkTexts(store, ns, batch)).values()) {
       for (const [section, text] of texts) {
         const passage = quoted(section, text);
@@ -1970,7 +2028,7 @@ async function collectPassages(
   for (const batch of ops.batches([...svDist.keys()])) {
     for (const [sv, texts] of await chunkTexts(store, ns, batch)) {
       for (const [section, text, cid] of texts) {
-        const score = bm25Counts(terms, idf, passageDoc(section, text), avgdl);
+        const score = passageScore(terms, pairs, idf, passageDoc(section, text), avgdl);
         const passage = quoted(section, text);
         const key: [number, number, string] = [-score, svDist.get(sv)!, cid];
         const prev = best.get(passage);
@@ -2577,8 +2635,12 @@ async function run(
   const capped = new Set([...stepped, ...named.map((d) => d.id)]);
   decisions = decisions.filter((d) => capped.has(d.id));
   const shown = new Map(entities.map((e) => [e.id, e]));
-  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf);
-  if (query !== null) passages = fusePassages(passages, await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf));
+  const pairs = query !== null ? queryPairs(tokenList(query)) : [];
+  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf, pairs);
+  if (query !== null) {
+    const namespaceHits = await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf, false, pairs);
+    passages = fusePassages(passages, namespaceHits);
+  }
   const names = new Map(entities.map((e) => [e.id, displayName(e)]));
   const mentioned = new Set<string>();
   for (const p of preferences) mentioned.add(p.subject_entity).add(p.value_entity);
@@ -2686,6 +2748,7 @@ function matched(found: Set<string>, folded: string, stems: Set<string> | Map<st
  * @param k (number): the most passages to keep.
  * @param asOf (AsOf | null): read only the source versions quotable at this time, as retrieve does.
  * @param lone (boolean): also keep a chunk when it holds a lone unspaced-script query character.
+ * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs, for the phrase bonus.
  * @return (SearchHit[]): the best k passage hits, ties by chunk id.
  */
 async function passageHits(
@@ -2695,14 +2758,15 @@ async function passageHits(
   k: number,
   asOf: ops.AsOf | null,
   lone = false,
+  pairs: Array<[string, string]> = [],
 ): Promise<SearchHit[]> {
   const terms = stemSet(queryTokens);
   let stats: CorpusStats | null = null;
-  const found = new Map<string, [string, SearchPassage, CountedDoc]>();
+  const found = new Map<string, [string, SearchPassage, PassageDoc]>();
   const seenTexts = new Set<string>();
   for await (const page of ops.scanNodes(store, ns, L_SOURCE_VERSION)) {
     const versions = new Map(page.filter((v) => quotable(v, asOf)).map((v) => [v.id as string, v]));
-    const docs: CountedDoc[] = [];
+    const docs: PassageDoc[] = [];
     for (const [sv, chunks] of await chunkTexts(store, ns, [...versions.keys()])) {
       for (const [section, text, cid] of chunks) {
         const doc = passageDoc(section, text);
@@ -2726,7 +2790,7 @@ async function passageHits(
   if (stats === null) return [];
   const [idf, avgdl] = weights(stats);
   const hits = [...found.values()].map(([id, passage, doc]): SearchHit => {
-    const score = bm25Counts(terms, idf, doc, avgdl);
+    const score = passageScore(terms, pairs, idf, doc, avgdl);
     return { kind: "passage", id, score, matched: matched(queryTokens, "", doc[1]), entity: null, passage };
   });
   return hits.sort((a, b) => b.score - a.score || comparePy(a.id, b.id)).slice(0, k);
@@ -2796,7 +2860,10 @@ export async function search(graph: GraphAccess, query: string, options: SearchO
         hits.push({ kind: "entity", id: entity.id, score, matched: hit, entity, passage: null });
       }
     }
-    if (wanted.includes("passage")) hits.push(...(await passageHits(store, ns, tokens(codeWords(query)), k, asOf)));
+    if (wanted.includes("passage")) {
+      const words = tokenList(codeWords(query));
+      hits.push(...(await passageHits(store, ns, new Set(words), k, asOf, false, queryPairs(words))));
+    }
     if (rerank !== "off" && hits.length) {
       const texts = hits.map((h) => (h.entity ? entityText(h.entity) : h.passage!.text));
       const scores = await rerankScores(graph, rerank, query, texts);
