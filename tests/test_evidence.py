@@ -226,7 +226,7 @@ _RETRY_GAP = "only an auto-commit store leaves the gap between the count and the
 
 
 @pytest.mark.skipif(not AUTO_COMMIT, reason=_RETRY_GAP)
-@pytest.mark.parametrize("earlier", [0, 1, 2])
+@pytest.mark.parametrize("earlier", [0, 1, 2, 17])
 def test_an_insert_retried_after_its_evidence_write_failed_counts_each_source_once(monkeypatch, earlier):
     g = fresh_graph("ev")
     for i in range(earlier):
@@ -245,7 +245,7 @@ def test_an_insert_retried_after_its_evidence_write_failed_counts_each_source_on
 
 
 @pytest.mark.skipif(not AUTO_COMMIT, reason=_RETRY_GAP)
-@pytest.mark.parametrize("earlier", [0, 2])
+@pytest.mark.parametrize("earlier", [0, 2, 17])
 def test_a_relation_only_insert_retried_after_its_evidence_write_failed_counts_each_source_once(monkeypatch, earlier):
     g = fresh_graph("ev")
     run(g.insert.facts(FACTS, source_id="base"))
@@ -274,3 +274,62 @@ def test_a_relation_update_retried_after_its_evidence_write_failed_counts_each_s
     assert retried.source_count == 2
     assert run(g.relations.get(REL)).source_count == 2
     assert len(_all(g.relations.evidence, REL)) == 2
+
+
+def _evidence_rows_read(g, monkeypatch, write):
+    """Run one write and count the Evidence rows it reads.
+
+    @param g (SelfGraph): the graph.
+    @param monkeypatch (Any): the pytest monkeypatch fixture.
+    @param write (Coroutine): the write to run.
+    @return (int): the Evidence rows its reads returned.
+    """
+    real, rows = g.store.match_nodes, []
+
+    async def counted(ns, label, *args, **kwargs):
+        """Read nodes, counting the Evidence rows returned.
+
+        @param ns (str): namespace.
+        @param label (str): node label.
+        @param args (Any): the store's other arguments.
+        @param kwargs (Any): the store's other options.
+        @return (list[dict]): the rows.
+        """
+        found = await real(ns, label, *args, **kwargs)
+        if label == "Evidence":
+            rows.append(len(found))
+        return found
+
+    monkeypatch.setattr(g.store, "match_nodes", counted)
+    run(write)
+    monkeypatch.setattr(g.store, "match_nodes", real)
+    return sum(rows)
+
+
+def test_an_insert_naming_a_known_entity_or_relation_reads_evidence_that_does_not_grow_with_its_mentions(monkeypatch):
+    g = fresh_graph("ev")
+
+    def mention(name):
+        person = f"person:{name.lower()}"
+        return {
+            "entities": [{"type": "Person", "name": name}, {"type": "Company", "name": "Acme"}],
+            "relations": [{"from_entity": person, "type": "WORKS_AT", "to_entity": "company:acme"}],
+        }
+
+    reads, written = [], 0
+    for mentions in (20, 40):
+        while written < mentions:
+            run(g.insert.facts(mention(f"P{written}"), source_id=f"s{written}"))
+            run(g.insert.facts(FACTS, source_id=f"s{written}"))
+            written += 1
+        probe = f"probe{mentions}"
+        hub = _evidence_rows_read(g, monkeypatch, g.insert.facts(mention(f"Probe{mentions}"), source_id=probe))
+        same = _evidence_rows_read(g, monkeypatch, g.insert.facts(FACTS, source_id=probe))
+        reads.append((hub, same))
+        assert run(g.entities.get("company:acme")).source_count == mentions + len(reads)
+        assert run(g.relations.get(REL)).source_count == mentions + len(reads)
+        assert len(_all(g.relations.evidence, REL)) == mentions + len(reads)
+    assert reads[0] == reads[1]
+    assert run(g.store.match_nodes(g.namespace, "SourceCountWitness")) != []
+    run(g.drop_namespace())
+    assert run(g.store.match_nodes(g.namespace, "SourceCountWitness")) == []

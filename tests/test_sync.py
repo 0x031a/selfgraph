@@ -143,6 +143,23 @@ def test_a_removed_or_replaced_source_stops_counting_toward_source_counts():
     assert current() == (2, 3)
 
 
+def test_a_source_removed_from_a_widely_stated_fact_stops_counting_before_the_next_insert_adds_to_it():
+    g = fresh_graph("sync-count-hub", extractor=CountingExtractor())
+    files = {f"{i}.md": "ann KNOWS bob" for i in range(17)}
+    rid = run(g.insert.sync(files)).sources[0].result.relations[0].id
+
+    def current():
+        return run(g.relations.get(rid)).source_count, run(g.entities.get("thing:ann")).source_count
+
+    assert current() == (17, 17)
+    run(g.insert.sync({"0.md": ""}))
+    assert current() == (16, 16)
+    run(g.insert.sync({"new.md": "ann KNOWS bob"}))
+    assert current() == (17, 17)
+    run(g.insert.sync({"0.md": "ann KNOWS bob"}))
+    assert current() == (18, 18)
+
+
 def test_an_as_of_read_before_a_removal_still_quotes_the_removed_source():
     g = fresh_graph("sync-count-as-of", extractor=CountingExtractor())
     first = run(g.insert.sync({"a.md": "ann KNOWS bob"}))

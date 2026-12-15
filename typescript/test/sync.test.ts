@@ -235,6 +235,23 @@ function suite(spec: StoreSpec): void {
     expect(await current()).toEqual([2, 3]);
   });
 
+  it("stops counting a source removed from a widely stated fact before the next insert adds to it", async () => {
+    const g = open({ extractor: countingExtractor() });
+    const files = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`${i}.md`, "ann KNOWS bob"]));
+    const rid = (await g.insert.sync(files)).sources[0]!.result!.relations[0]!.id;
+    const current = async () => [
+      (await g.relations.get(rid))!.source_count,
+      (await g.entities.get("thing:ann"))!.source_count,
+    ];
+    expect(await current()).toEqual([17, 17]);
+    await g.insert.sync({ "0.md": "" });
+    expect(await current()).toEqual([16, 16]);
+    await g.insert.sync({ "new.md": "ann KNOWS bob" });
+    expect(await current()).toEqual([17, 17]);
+    await g.insert.sync({ "0.md": "ann KNOWS bob" });
+    expect(await current()).toEqual([18, 18]);
+  });
+
   it("still quotes a removed source in an as_of read from before the removal", async () => {
     const g = open({ extractor: countingExtractor() });
     const first = await g.insert.sync({ "a.md": "ann KNOWS bob" });

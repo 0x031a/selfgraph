@@ -24,6 +24,7 @@ from ._serde import (
     L_SCHEDULE,
     L_SCHEMA,
     L_SOURCE,
+    L_SOURCE_COUNT,
     L_SOURCE_VERSION,
     L_STEP,
     L_TOMBSTONE,
@@ -961,6 +962,66 @@ def moved_via(row: dict[str, Any], statements: Iterable[str]) -> list[str]:
     return _dedup_list(via_of([*held.split(), *s.split()]) for held in evidence_via(row) for s in statements)
 
 
+_WITNESS_FROM = 16
+
+
+def _witness_id(target: str) -> str:
+    """The id of a target's source count witness (see _witnessed).
+
+    @param target (str): the entity or relation id.
+    @return (str): the witness id.
+    """
+    return f"{L_SOURCE_COUNT}:{target}"
+
+
+async def _witnessed(runner: Any, ns: str, held: Mapping[str, int]) -> set[str]:
+    """List the targets whose stored source count the write that last raised it finished, so it can be added to.
+
+    A write that raises a target's count first stores a witness with the new count and the evidence it adds. The
+    count can be added to when it still equals the witness's and that evidence is all stored; a write stopped before
+    its evidence, or a count changed since by another path, sends the target back to a full recount.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param held (Mapping[str, int]): each target's stored source count.
+    @return (set[str]): the targets whose stored count is whole.
+    """
+    stored = await _nodes_by_id(runner, ns, L_SOURCE_COUNT, [_witness_id(t) for t in held])
+    marks = {t: m for t in held if (m := stored.get(_witness_id(t))) and m.get("count") == held[t]}
+    found = await _nodes_by_id(runner, ns, L_EVIDENCE, _dedup_list(e for m in marks.values() for e in m["evidence"]))
+    return {t for t, m in marks.items() if all(e in found for e in m["evidence"])}
+
+
+async def _held_sources(
+    runner: Any, ns: str, targets: list[str], sources: list[str], held: Mapping[str, int]
+) -> tuple[dict[str, set[str]], dict[str, int]]:
+    """Read what the targets' counts start from: the live sources of a target with a whole stored count among the
+    given sources only, and every live source of any other target.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param targets (list[str]): the targets that gain an evidence record.
+    @param sources (list[str]): the sources of the records they gain.
+    @param held (Mapping[str, int]): the stored source count of each target the caller read.
+    @return (tuple[dict[str, set[str]], dict[str, int]]): each target's live sources read, and the count of its live
+        sources left unread.
+    """
+    whole = await _witnessed(runner, ns, {t: held[t] for t in targets if held.get(t, 0) >= _WITNESS_FROM})
+    rest = [t for t in targets if t not in whole]
+    sources_of = await _live_sources(runner, ns, await _nodes_where(runner, ns, L_EVIDENCE, "target_id", rest))
+    rows: list[dict] = []
+    for batch in _batches(list(whole)):
+        for of in _batches(sources):
+            fetch = partial(runner.match_nodes, ns, L_EVIDENCE, any_of={"target_id": batch, "source_id": of})
+            rows += await _paged(fetch, page=_BATCH)
+    live = await _live_sources(runner, ns, rows)
+    unread: dict[str, int] = {}
+    for t in whole:
+        sources_of[t] = live.get(t, set())
+        unread[t] = held[t] - len(sources_of[t])
+    return sources_of, unread
+
+
 async def _plan_evidence(
     runner: Any,
     ns: str,
@@ -968,14 +1029,18 @@ async def _plan_evidence(
     *,
     new_targets: set[str],
     via: list[list[str]] | None = None,
+    held: Mapping[str, int] | None = None,
+    count: bool = True,
 ) -> tuple[list[tuple[str, dict]], dict[str, int]]:
     """Find which evidence records are not stored yet and how many distinct sources each target then holds.
 
     Records are looked up by id first; only a target missing a record is then read for the sources it already has.
     Evidence from a replaced source version does not count, so a removed source stops counting.
-    The count is the distinct sources the target's evidence will hold, not an increment on the stored count, so a
-    write retried after one that stopped between the count and the evidence ends on the same number. A target with
-    no stored version has no stored evidence, so targets in new_targets skip both lookups.
+    The count is the distinct sources the target's evidence will hold, not an increment on a count read before a
+    write that may have stopped, so a write retried after one that stopped between the count and the evidence ends
+    on the same number. A target with a whole stored count in held (see _witnessed) reads only its evidence from the
+    records' sources and adds the new ones to that count; any other target reads all its evidence. A target with no
+    stored version has no stored evidence, so targets in new_targets skip both lookups.
     Each record also lists the statements that wrote it (see evidence_via), so an unmerge moves exactly the rows a
     merge carried; a stored record that gains a statement is rewritten with its original created_at.
 
@@ -984,6 +1049,8 @@ async def _plan_evidence(
     @param items (list[tuple[str, Evidence]]): (target id, evidence) pairs to record.
     @param new_targets (set[str]): targets known to have no stored evidence.
     @param via (list[list[str]] | None): each item's statements, as via_of gives them; None for all direct.
+    @param held (Mapping[str, int] | None): the stored source count of targets the caller read under its lock.
+    @param count (bool): count sources; False skips the reads for a caller that stores no count.
     @return (tuple[list[tuple[str, dict]], dict[str, int]]): the records to write, and the source count of each target
         that gains a source.
     """
@@ -995,25 +1062,43 @@ async def _plan_evidence(
         pending.setdefault(evid, (target, ev, {}))[2].update(dict.fromkeys([DIRECT] if via is None else via[i]))
     known = [evid for evid, (target, *_) in pending.items() if target not in new_targets]
     stored = await _nodes_by_id(runner, ns, L_EVIDENCE, known)
-    unstored = _dedup_list(pending[evid][0] for evid in known if evid not in stored)
-    sources_of = await _live_sources(runner, ns, await _nodes_where(runner, ns, L_EVIDENCE, "target_id", unstored))
+    unstored = [evid for evid in known if evid not in stored]
+    sources_of: dict[str, set[str]] = {}
+    unread: dict[str, int] = {}
+    if count and unstored:
+        sources_of, unread = await _held_sources(
+            runner,
+            ns,
+            _dedup_list(pending[evid][0] for evid in unstored),
+            _dedup_list(pending[evid][1].source_id for evid in unstored),
+            held or {},
+        )
     records: list[tuple[str, dict]] = []
     counts: dict[str, int] = {}
+    added: dict[str, list[str]] = {}
     for evid, (target, ev, statements) in pending.items():
         if evid in stored:
-            held = evidence_via(stored[evid])
-            added = [s for s in statements if s not in held]
-            if added:
-                records.append((evid, {**stored[evid], "via": [*held, *added]}))
+            held_via = evidence_via(stored[evid])
+            new_via = [s for s in statements if s not in held_via]
+            if new_via:
+                records.append((evid, {**stored[evid], "via": [*held_via, *new_via]}))
             continue
         props = encode_evidence_props(ns=ns, id=evid, target_id=target, evidence=ev)
         if list(statements) != [DIRECT]:
             props["via"] = list(statements)
         records.append((evid, props))
+        added.setdefault(target, []).append(evid)
         sources = sources_of.setdefault(target, set())
-        if ev.source_id not in sources:
+        if count and ev.source_id not in sources:
             sources.add(ev.source_id)
-            counts[target] = len(sources)
+            counts[target] = unread.get(target, 0) + len(sources)
+    marks = [
+        (_witness_id(t), {"id": _witness_id(t), "ns": ns, "target_id": t, "count": n, "evidence": added[t]})
+        for t, n in counts.items()
+        if n >= _WITNESS_FROM
+    ]
+    for batch in _batches(marks):
+        await runner.upsert_nodes(ns, L_SOURCE_COUNT, batch)
     return records, counts
 
 
@@ -1030,7 +1115,9 @@ async def record_evidence(
     @param known (datetime): the write's timestamp.
     @return (None): nothing.
     """
-    records, _ = await _plan_evidence(runner, ns, [(t, ev) for t in targets for ev in evidence], new_targets=set())
+    records, _ = await _plan_evidence(
+        runner, ns, [(t, ev) for t in targets for ev in evidence], new_targets=set(), count=False
+    )
     await _write_evidence(runner, ns, records, known)
 
 
@@ -1561,6 +1648,7 @@ async def upsert_entities(
         via=None
         if via is None
         else [list(via[eid][i]) if eid in via else [DIRECT] for eid in eids for i in range(len(evidence))],
+        held={eid: e.source_count for eid, e in stored.items()},
     )
 
     current: dict[str, Entity] = dict(stored)
@@ -4118,6 +4206,7 @@ async def upsert_relations(
         [(rid, ev) for rid, _, _, evidence in keyed for ev in evidence],
         new_targets=set(rids) - set(stored),
         via=None if via is None else [records for *_, item in folded for records in item],
+        held={rid: _relation_of(edge).source_count for rid, edge in stored.items()},
     )
     tracker, existing = await _contradiction_check(
         runner, ns, contradiction, caps, [(rtype, rel.from_entity, rel.to_entity) for _, rtype, rel, _ in keyed]
@@ -4329,7 +4418,11 @@ async def create_relation(
             raise ConflictError("Relation", rid)
         _require_same_ends(rid, (prior.from_entity, prior.type, prior.to_entity), (from_entity, rtype, to_entity))
     records, counts = await _plan_evidence(
-        runner, ns, [(rid, ev) for ev in evidence], new_targets=set() if prior else {rid}
+        runner,
+        ns,
+        [(rid, ev) for ev in evidence],
+        new_targets=set() if prior else {rid},
+        held={rid: prior.source_count} if prior else None,
     )
     created_at = now()
     props = encode_relation_props(

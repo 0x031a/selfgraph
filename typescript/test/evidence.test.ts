@@ -193,8 +193,50 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it("reads evidence that does not grow with the mentions of a known entity or relation", async () => {
+    const g = open();
+    const mention = (name: string) => ({
+      entities: [
+        { type: "Person", name },
+        { type: "Company", name: "Acme" },
+      ],
+      relations: [{ from_entity: `person:${name.toLowerCase()}`, type: "WORKS_AT", to_entity: "company:acme" }],
+    });
+    const evidenceRowsRead = async (write: () => Promise<unknown>): Promise<number> => {
+      const original = g.store.matchNodes.bind(g.store);
+      let rows = 0;
+      const spy = vi.spyOn(g.store, "matchNodes").mockImplementation(async (ns, label, options) => {
+        const found = await original(ns, label, options);
+        if (label === "Evidence") rows += found.length;
+        return found;
+      });
+      await write();
+      spy.mockRestore();
+      return rows;
+    };
+    const reads: [number, number][] = [];
+    let written = 0;
+    for (const mentions of [20, 40]) {
+      for (; written < mentions; written++) {
+        await g.insert.facts(mention(`P${written}`), { source_id: `s${written}` });
+        await g.insert.facts(FACTS, { source_id: `s${written}` });
+      }
+      const probe = `probe${mentions}`;
+      const hub = await evidenceRowsRead(() => g.insert.facts(mention(`Probe${mentions}`), { source_id: probe }));
+      const same = await evidenceRowsRead(() => g.insert.facts(FACTS, { source_id: probe }));
+      reads.push([hub, same]);
+      expect((await g.entities.get("company:acme"))!.source_count).toBe(mentions + reads.length);
+      expect((await g.relations.get(REL))!.source_count).toBe(mentions + reads.length);
+      expect(await all((id, o) => g.relations.evidence(id, o), REL)).toHaveLength(mentions + reads.length);
+    }
+    expect(reads[0]).toEqual(reads[1]);
+    expect(await g.store.matchNodes(g.namespace, "SourceCountWitness")).not.toEqual([]);
+    await g.dropNamespace();
+    expect(await g.store.matchNodes(g.namespace, "SourceCountWitness")).toEqual([]);
+  });
+
   describe.skipIf(spec.transactional)("a write retried after its evidence write failed", () => {
-    it.each([0, 1, 2])("counts an insert once, with %i earlier sources", async (earlier) => {
+    it.each([0, 1, 2, 17])("counts an insert once, with %i earlier sources", async (earlier) => {
       const g = open();
       for (let i = 0; i < earlier; i++) await g.insert.facts(FACTS, { source_id: `earlier-${i}` });
       failNextEvidenceWrite(g);
@@ -209,7 +251,7 @@ function suite(spec: StoreSpec) {
       expect(await all((id, o) => g.relations.evidence(id, o), REL)).toHaveLength(expected);
     });
 
-    it.each([0, 2])("counts a relation-only insert once, with %i earlier sources", async (earlier) => {
+    it.each([0, 2, 17])("counts a relation-only insert once, with %i earlier sources", async (earlier) => {
       const g = open();
       const relationOnly = { relations: FACTS.relations };
       await g.insert.facts(FACTS, { source_id: "base" });
