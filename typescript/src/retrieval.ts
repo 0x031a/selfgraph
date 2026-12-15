@@ -51,6 +51,7 @@ import type {
 import * as ops from "./ops.js";
 import type { AnswerVocabulary, EdgeRow, Embedder, GraphPrimitives, Props } from "./protocols.js";
 import { canonicalEntityType, type ParsedSchema, relationTypeForms } from "./schema.js";
+import { lookupSeeds, typeKeep } from "./seedScan.js";
 import { decodeEntity } from "./serde.js";
 import { definitionIndex, expandTokens, groundedTerms, relationPhrases, schemaForms, spells, stem } from "./terms.js";
 import type { RerankTier, SeedTier } from "./tiers.js";
@@ -685,8 +686,13 @@ function bestSeeds(scored: Array<[Entity, number]>, k: number): Array<[Entity, n
  */
 export function grepScore(terms: Set<string>, text: string): number {
   let n = 0;
-  for (const t of terms) if ((cpLen(t) >= GREP_MIN_ASCII || NON_ASCII.test(t)) && text.includes(t)) n++;
+  for (const t of terms) if (grepTerm(t) && text.includes(t)) n++;
   return n;
+}
+
+/** Check whether a term can score a substring match. @param term (string): query token. @return (boolean): eligible. */
+function grepTerm(term: string): boolean {
+  return cpLen(term) >= GREP_MIN_ASCII || NON_ASCII.test(term);
 }
 
 /**
@@ -796,15 +802,7 @@ async function seedIndex(
   if (held !== undefined && held[0] === token) return held[1];
   let entries: SeedDoc[] | null = [];
   for await (const page of decodedPages(ops.scanNodes(store, ns, L_ENTITY, SEED_PAGE))) {
-    for (const entity of page) {
-      const [folded, words] = entityDoc(entity);
-      const counts = new Map<string, number>();
-      for (const word of words) {
-        const token = stem(word);
-        counts.set(token, (counts.get(token) ?? 0) + 1);
-      }
-      entries.push([entity, folded, words.length, counts, plain(entity.name)]);
-    }
+    for (const entity of page) entries.push(seedDocument(entity));
     if (entries.length > SEED_INDEX_MAX) {
       entries = null;
       break;
@@ -812,6 +810,22 @@ async function seedIndex(
   }
   index.set(ns, [token, entries]);
   return entries;
+}
+
+/**
+ * Count an entity's stems in first-occurrence order.
+ *
+ * @param entity (Entity): stored entity.
+ * @return (SeedDoc): its indexed seeding document.
+ */
+export function seedDocument(entity: Entity): SeedDoc {
+  const [folded, words] = entityDoc(entity);
+  const counts = new Map<string, number>();
+  for (const word of words) {
+    const token = stem(word);
+    counts.set(token, (counts.get(token) ?? 0) + 1);
+  }
+  return [entity, folded, words.length, counts, plain(entity.name)];
 }
 
 /**
@@ -823,13 +837,43 @@ async function seedIndex(
  * @param keep (((e: Entity) => boolean) | null): score only the entities it accepts, or null for all.
  * @return (Array<[Entity, number]>): the entities with a positive score, with it.
  */
-function indexScores(
+export function indexScores(
   entries: SeedDoc[],
   queryTokens: Set<string>,
   exact: Set<string>,
   keep: ((e: Entity) => boolean) | null,
 ): Array<[Entity, number]> {
   const terms = stemSet(queryTokens);
+  const { stats, hits } =
+    lookupSeeds(entries, terms, exact, [...queryTokens].filter(grepTerm), keep) ??
+    scanEntries(entries, terms, exact, queryTokens, keep);
+  const [idf, avgdl] = weights(stats);
+  const scored: Array<[Entity, number]> = [];
+  for (const [entity, folded, length, counts, name] of hits) {
+    const lexical = terms.size ? bm25Counts(terms, idf, [length, counts], avgdl) : 0;
+    const score = lexical + GREP_WEIGHT * (grepScore(queryTokens, folded) + (exact.has(name) ? 1 : 0));
+    if (score > 0) scored.push([entity, score / naturalLog(Math.E + entity.source_count)]);
+  }
+  return scored;
+}
+
+/**
+ * Collect seed candidates directly when folded texts cannot share a string.
+ *
+ * @param entries (SeedDoc[]): the namespace's seeding documents.
+ * @param terms (Set<string>): query stems.
+ * @param exact (Set<string>): query tokens matching whole names.
+ * @param queryTokens (Set<string>): query tokens for substring matches.
+ * @param keep (function | null): optional entity filter.
+ * @return (object): corpus statistics and candidate documents in index order.
+ */
+function scanEntries(
+  entries: SeedDoc[],
+  terms: Set<string>,
+  exact: Set<string>,
+  queryTokens: Set<string>,
+  keep: ((e: Entity) => boolean) | null,
+): { stats: CorpusStats; hits: SeedDoc[] } {
   const stats: CorpusStats = { n: 0, total: 0, df: new Map([...terms].map((t) => [t, 0])) };
   const hits: SeedDoc[] = [];
   for (const entry of entries) {
@@ -846,15 +890,7 @@ function indexScores(
     }
     if (held || exact.has(name) || grepScore(queryTokens, folded) > 0) hits.push(entry);
   }
-  const [idf, avgdl] = weights(stats);
-  const scored: Array<[Entity, number]> = [];
-  for (const [entity, folded, length, counts, name] of hits) {
-    const tf = new Map([...counts].filter(([t]) => terms.has(t)));
-    const lexical = terms.size ? bm25Counts(terms, idf, [length, tf], avgdl) : 0;
-    const score = lexical + GREP_WEIGHT * (grepScore(queryTokens, folded) + (exact.has(name) ? 1 : 0));
-    if (score > 0) scored.push([entity, score / naturalLog(Math.E + entity.source_count)]);
-  }
-  return scored;
+  return { stats, hits };
 }
 
 /**
@@ -2827,7 +2863,7 @@ export async function search(graph: GraphAccess, query: string, options: SearchO
       const valid = asked === null ? null : await ops.preferencesAsOf(store, ns, asked);
       const key = (etype: string): string => ops.entityTypeKey(etype, (t) => canonicalEntityType(t, graph.schema));
       const keys = types === null ? null : new Set(types.map(key));
-      const keep = keys === null ? null : (e: Entity): boolean => keys.has(key(e.type));
+      const keep = keys === null ? null : typeKeep(key, keys);
       const [scored, ran, found] = await seed(graph, store, ns, query, k, seeds, asked, valid, keep, true);
       tier = ran;
       for (const [entity, score] of scored) {
