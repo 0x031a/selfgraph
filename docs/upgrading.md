@@ -19,10 +19,14 @@ selfgraph migrate
 or keep using the Kuzu file by naming the store:
 
 ```python
+from selfgraph import SelfGraph
+
 graph = SelfGraph.connect(store="kuzu", uri="graph.kuzu")
 ```
 
 ```ts
+import { SelfGraph } from "@hydradb/selfgraph";
+
 const graph = SelfGraph.connect({ store: "kuzu", uri: "graph.kuzu" });
 ```
 
@@ -60,6 +64,8 @@ details. Do not delete the Kuzu file before the migration finishes.
   message names.
 
   ```python
+  from selfgraph import SelfGraph, ValidationError
+
   try:
       SelfGraph.connect(namespce="work")
   except ValidationError as error:
