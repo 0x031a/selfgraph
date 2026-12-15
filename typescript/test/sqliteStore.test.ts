@@ -163,6 +163,46 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await g.close();
   });
 
+  it("reads each new evidence record of a named entity once in search and retrieve", async () => {
+    const g = new SelfGraph(new SQLiteStore(join(dir, "hub.sqlite")), { namespace: "hub" });
+    const original = g.store.matchNodes.bind(g.store);
+    const seen: string[] = [];
+    vi.spyOn(g.store, "matchNodes").mockImplementation(async (ns, label, options) => {
+      const found = await original(ns, label, options);
+      if (label === "Evidence") seen.push(...found.map((row) => row.id as string));
+      return found;
+    });
+    const reads = new Map<string, [number, number]>();
+    let written = 0;
+    for (const mentions of [270, 400]) {
+      for (; written < mentions; written++) {
+        await g.insert.facts(
+          {
+            entities: [
+              { type: "Person", name: `P${written}` },
+              { type: "Company", name: "Acme" },
+            ],
+            relations: [{ from_entity: `person:p${written}`, type: "WORKS_AT", to_entity: "company:acme" }],
+          },
+          { source_id: `s${written}` },
+        );
+      }
+      for (const [name, call] of [
+        ["search", () => g.search("Acme", { kinds: ["entity"] })],
+        ["retrieve", () => g.retrieve("Who works at Acme?")],
+      ] as const) {
+        seen.length = 0;
+        await call();
+        reads.set(`${name} ${mentions}`, [seen.length, new Set(seen).size]);
+      }
+    }
+    expect(reads.get("search 400")).toEqual(reads.get("search 270"));
+    const [before, after] = [reads.get("retrieve 270")!, reads.get("retrieve 400")!];
+    expect(after[0] - before[0]).toBe(after[1] - before[1]);
+    expect(after[1]).toBeGreaterThan(before[1]);
+    await g.close();
+  });
+
   it("reads through the endpoint indexes, not the whole namespace", async () => {
     const store = new SQLiteStore(":memory:");
     const g = new SelfGraph(store, { namespace: "sq" });

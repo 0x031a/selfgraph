@@ -520,6 +520,7 @@ export function aliasList(name: string, items: readonly string[]): string[] {
 export const PAGE = 500;
 const BATCH = 1000;
 const LIVE_SLACK = 16;
+const LIVE_PAGE = 256;
 const RELATION_ID_BATCH = 256;
 const EXISTS_BATCH = 256;
 const WRITE_GENERATION_SLOTS = 16;
@@ -6314,7 +6315,8 @@ const unreplaced = (rows: Props[]): string[] =>
 /**
  * List the entities with evidence only from replaced source versions and no current relation, as a removed file's.
  *
- * An entity with no evidence, such as one written by hand, is never retired.
+ * An entity with no evidence, such as one written by hand, is never retired. Reading an entity's evidence stops at
+ * its first record from a version not replaced, so an entity named by many sources costs about one page.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -6322,22 +6324,31 @@ const unreplaced = (rows: Props[]): string[] =>
  * @return (Set<string>): the retired entity ids.
  */
 export async function retiredEntities(runner: Runner, ns: string, entityIds: readonly string[]): Promise<Set<string>> {
-  const support = new Map<string, Array<string | null>>();
-  for (const row of await nodesWhere(runner, ns, L_EVIDENCE, "target_id", entityIds)) {
-    const held = support.get(row.target_id as string) ?? [];
-    held.push((row.source_version as string | undefined) ?? null);
-    support.set(row.target_id as string, held);
+  const held = new Set<string>();
+  const live = new Set<string>();
+  const replaced = new Map<string, boolean>();
+  for (const batch of batches(dedupList(entityIds))) {
+    let open = batch;
+    let skip = 0;
+    while (open.length) {
+      const rows = await runner.matchNodes(ns, L_EVIDENCE, { any_of: { target_id: open }, skip, limit: LIVE_PAGE });
+      const unseen = dedupList(
+        rows
+          .map((row) => (row.source_version as string | null | undefined) ?? "")
+          .filter((sv) => sv && !replaced.has(sv)),
+      );
+      const found = await nodesById(runner, ns, L_SOURCE_VERSION, unseen);
+      for (const sv of unseen) replaced.set(sv, (found.get(sv)?.replaced_by ?? null) !== null);
+      for (const row of rows) {
+        held.add(row.target_id as string);
+        if (!replaced.get((row.source_version as string | null | undefined) ?? "")) live.add(row.target_id as string);
+      }
+      if (rows.length < LIVE_PAGE) break;
+      const still = open.filter((eid) => !live.has(eid));
+      [open, skip] = still.length < open.length ? [still, 0] : [open, skip + rows.length];
+    }
   }
-  const versions = [...new Set([...support.values()].flat().filter((v): v is string => !!v))];
-  const replaced = new Set(
-    [...(await nodesById(runner, ns, L_SOURCE_VERSION, versions))]
-      .filter(([, row]) => (row.replaced_by ?? null) !== null)
-      .map(([sv]) => sv),
-  );
-  const stale = [...support]
-    .filter(([, held]) => held.every((v) => v !== null && replaced.has(v)))
-    .map(([eid]) => eid)
-    .sort(comparePy);
+  const stale = [...held].filter((eid) => !live.has(eid)).sort(comparePy);
   const linked = new Set<string>();
   const page = (filter: { from_in?: string[]; to_in?: string[] }) => (skip: number, limit: number) =>
     listRelations(runner, ns, { skip, limit, ...filter });

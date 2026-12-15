@@ -578,3 +578,34 @@ def test_sqlite_label_scans_read_the_label_index():
         plan = " ".join(row[3] for row in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params))
         assert "INDEX nodes_label" in plan, (sql, plan)
     run(g.close())
+
+
+def test_sqlite_search_and_retrieve_read_each_new_evidence_record_of_a_named_entity_once(tmp_path):
+    g = SelfGraph(store=SQLiteStore(str(tmp_path / "hub.sqlite")), namespace="hub")
+    real, seen = g.store.match_nodes, []
+
+    async def counted(ns, label, *args, **kwargs):
+        found = await real(ns, label, *args, **kwargs)
+        if label == "Evidence":
+            seen.extend(row["id"] for row in found)
+        return found
+
+    g.store.match_nodes = counted
+    reads, written = {}, 0
+    for mentions in (270, 400):
+        while written < mentions:
+            person = f"person:p{written}"
+            facts = {
+                "entities": [{"type": "Person", "name": f"P{written}"}, {"type": "Company", "name": "Acme"}],
+                "relations": [{"from_entity": person, "type": "WORKS_AT", "to_entity": "company:acme"}],
+            }
+            run(g.insert.facts(facts, source_id=f"s{written}"))
+            written += 1
+        for name, call in (("search", lambda: g.search("Acme", kinds=["entity"])), ("retrieve", g.retrieve)):
+            seen.clear()
+            run(call("Who works at Acme?") if name == "retrieve" else call())
+            reads[name, mentions] = (len(seen), len(set(seen)))
+    assert reads["search", 400] == reads["search", 270]
+    grown = [b - a for a, b in zip(reads["retrieve", 270], reads["retrieve", 400], strict=True)]
+    assert grown[0] == grown[1] > 0
+    run(g.close())
