@@ -5921,6 +5921,7 @@ async function citations(graph: SelfGraph): Promise<unknown> {
     "Zoë is in Århus [4, 5].",
     "Zoë s'est installée à Århus en 2021 [1].",
     "Zoë l'enseigne d'Oslo, die 3 classes qu’elle a [1].",
+    "Für Zoë à Oslo, the UN met Ed [1].",
   ];
   return toJsonable({
     numbered: [first, later].map((r) => [r.context, r.evidence]),

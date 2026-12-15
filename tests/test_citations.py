@@ -232,3 +232,24 @@ def test_check_citations_ignores_romance_and_german_function_words_and_elisions(
     assert [u.missing for u in check_citations("Cells need l'_2 oxygen [1].", two).unsupported] == [["l"]]
     modifier = [{"n": 1, "kind": "passage", "id": "p1", "text": "L\u02bcenfant dort."}]
     assert check_citations("L\u02bcenfant dort [1].", modifier).ok
+
+
+@pytest.mark.parametrize(
+    ("answer", "text", "missing"),
+    [
+        (
+            "Le plafond est fixé à 32 600 € par enfant pour les familles [1].",
+            "Plafond fixé 32 600 € enfant.",
+            ["familles"],
+        ),
+        ("Für einen Antrag mit einem Formular [1].", "Antrag Formular", []),
+        ("Les familles ont un plafond [1].", "Familles plafond", []),
+        ("À Paris, une famille per ora [1].", "Paris famille ora", []),
+        ("The UN sanctioned Iran [1].", "The EU sanctioned Iran.", ["UN"]),
+        ("UN sanctioned Iran [1].", "The EU sanctioned Iran.", ["UN"]),
+        ("Ed met Al about Y, OS and NAS [1].", "Met.", ["Ed", "Al", "Y", "OS", "NAS"]),
+    ],
+)
+def test_check_citations_skips_function_words_but_not_acronyms_and_names(answer, text, missing):
+    report = check_citations(answer, [{"n": 1, "kind": "passage", "id": "p1", "text": text}])
+    assert [w for u in report.unsupported for w in u.missing] == missing
