@@ -20,7 +20,7 @@ import { typeName } from "./validate.js";
 const WS = `[${PY_WS_CLASS}]`;
 const MARKER = `\\[${WS}*[0-9]+(?:${WS}*,${WS}*[0-9]+)*${WS}*\\]`;
 const MARKERS = new RegExp(MARKER, "gu");
-const SENTENCE_END = new RegExp(`[.!?]+(?:${WS}*${MARKER})*(?=${WS}+([^${PY_WS_CLASS}])|$)`, "gu");
+const SENTENCE_END = new RegExp(`(?<![.!?])[.!?]+(?:${WS}*${MARKER})*(?=${WS}+([^${PY_WS_CLASS}])|$)`, "gu");
 const ABBREV = new RegExp(
   `(?:^|[^${WORD_CLASS}.])(?:(?:[A-Z]\\.){2,}|(?:e\\.g|i\\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\\.D|et${WS}+al)\\.)$`,
   "u",

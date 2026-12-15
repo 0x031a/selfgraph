@@ -27,7 +27,7 @@ __all__ = ["CitationEvidence", "check_citations"]
 
 _MARKER = r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]"
 _MARKERS = re.compile(_MARKER)
-_SENTENCE_END = re.compile(rf"[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)")
+_SENTENCE_END = re.compile(rf"(?<![.!?])[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)")
 _ABBREV = LazyPattern(
     rf"(?:^|[^{WORD_CLASS}.])"
     rf"(?:(?:[A-Z]\.){{2,}}|(?:e\.g|i\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\.D|et\s+al)\.)$"
