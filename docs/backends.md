@@ -238,8 +238,8 @@ node:
   within Docker's 10-second stop timeout, also while an MCP server or another
   client stays connected, so the node keeps writing after a restart. If a node
   that answers still fails every write with an internal error, the first call
-  raises [`store_not_started`](errors.md#store_not_started) with the
-  `docker stop` command that clears it.
+  raises [`store_not_started`](errors.md#store_not_started) that names
+  `node.log` and the `docker stop` command that clears a leftover lease.
 
 To use your own HydraDB server, pass its URI and token as below.
 

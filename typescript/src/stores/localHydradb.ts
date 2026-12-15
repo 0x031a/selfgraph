@@ -391,13 +391,13 @@ export class LocalHydraDBStore extends HydraDBStore {
             { cause: exc, code: "store_not_started", field: "store" },
           );
         }
-        if (waitForWrites && exc.message.toLowerCase().includes(LEFTOVER_LEASE)) {
+        if (initialized && exc.message.toLowerCase().includes(LEFTOVER_LEASE)) {
           throw new StoreError(
-            `the HydraDB node for this project at ${uri} answers but fails every write with an internal error, ` +
-              "which happens when a node stopped without a clean shutdown left its write lease in " +
-              `${pyRepr(join(this.folder, "store"))}; stop the node (a node SelfGraph started with docker stops ` +
-              `with: docker stop selfgraph-hydradb-${this.port}), and SelfGraph deletes the lease and starts it ` +
-              `again on the next call; see ${pyRepr(log)}`,
+            `the HydraDB node for this project at ${uri} answers but fails every write with an internal error; ` +
+              `${pyRepr(log)} names the cause, most often a write lease that a node stopped without a clean ` +
+              `shutdown left in ${pyRepr(join(this.folder, "store"))}; for that, stop the node (a node SelfGraph ` +
+              `started with docker stops with: docker stop selfgraph-hydradb-${this.port}), and SelfGraph deletes ` +
+              "the lease and starts it again on the next call",
             { cause: exc, code: "store_not_started", field: "store" },
           );
         }

@@ -409,7 +409,6 @@ describe("a started node accepting writes", () => {
     const server = await handshakeServer();
     const store = probeStore(server.port);
     const raised = await store.initialize().catch((exc: unknown) => exc);
-    server.close();
     const port = server.port;
     expect([(raised as StoreError).code, (raised as StoreError).field, calls.length]).toEqual([
       "store_not_started",
@@ -418,12 +417,22 @@ describe("a started node accepting writes", () => {
     ]);
     expect((raised as StoreError).message).toBe(
       `the HydraDB node for this project at bolt://127.0.0.1:${port} answers but fails every write with an ` +
-        "internal error, which happens when a node stopped without a clean shutdown left its write lease in " +
-        `${pyRepr(join(store.folder, "store"))}; stop the node (a node SelfGraph started with docker stops with: ` +
-        `docker stop selfgraph-hydradb-${port}), and SelfGraph deletes the lease and starts it again on the next ` +
-        `call; see ${pyRepr(join(store.folder, "node.log"))}`,
+        `internal error; ${pyRepr(join(store.folder, "node.log"))} names the cause, most often a write lease that ` +
+        "a node stopped without a clean shutdown left in " +
+        `${pyRepr(join(store.folder, "store"))}; for that, stop the node (a node SelfGraph started with docker ` +
+        `stops with: docker stop selfgraph-hydradb-${port}), and SelfGraph deletes the lease and starts it again ` +
+        "on the next call",
     );
     await store.close();
+
+    vi.spyOn(HydraDBStore.prototype, "initialize").mockRejectedValue(
+      new StoreError("HydraDB query failed: {message: internal query execution error}", { code: "query_failed" }),
+    );
+    const reading = probeStore(port);
+    const failed = await reading.initialize().catch((exc: unknown) => exc);
+    expect((failed as StoreError).code).toBe("query_failed");
+    await reading.close();
+    server.close();
   });
 
   it.skipIf(process.platform === "win32")("gives a slow launch its own listen and write budget", async () => {

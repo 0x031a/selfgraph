@@ -439,16 +439,26 @@ def test_a_node_that_fails_every_write_with_an_internal_error_names_the_leftover
     store = _probe_store(project, server.getsockname()[1])
     with pytest.raises(StoreError) as raised:
         run(store.initialize())
-    server.close()
     port, folder = store.port, store.folder
     assert (raised.value.code, raised.value.field, len(calls)) == ("store_not_started", "store", 1)
     assert str(raised.value) == (
         f"the HydraDB node for this project at bolt://127.0.0.1:{port} answers but fails every write with an "
-        "internal error, which happens when a node stopped without a clean shutdown left its write lease in "
-        f"{os.path.join(folder, 'store')!r}; stop the node (a node SelfGraph started with docker stops with: docker "
-        f"stop selfgraph-hydradb-{port}), and SelfGraph deletes the lease and starts it again on the next call; "
-        f"see {os.path.join(folder, 'node.log')!r}"
+        f"internal error; {os.path.join(folder, 'node.log')!r} names the cause, most often a write lease that a node "
+        f"stopped without a clean shutdown left in {os.path.join(folder, 'store')!r}; for that, stop the node (a "
+        f"node SelfGraph started with docker stops with: docker stop selfgraph-hydradb-{port}), and SelfGraph "
+        "deletes the lease and starts it again on the next call"
     )
+    run(store.close())
+
+    async def failed_read(self):
+        await leftover_lease(self, "RETURN 1")
+
+    monkeypatch.setattr(HydraDBStore, "initialize", failed_read)
+    store = _probe_store(project, server.getsockname()[1])
+    with pytest.raises(StoreError) as raised:
+        run(store.initialize())
+    server.close()
+    assert raised.value.code == "query_failed"
     run(store.close())
 
 

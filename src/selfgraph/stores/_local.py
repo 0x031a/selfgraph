@@ -301,13 +301,13 @@ class LocalHydraDBStore(HydraDBStore):
                         code="store_not_started",
                         field="store",
                     ) from exc
-                if wait_for_writes and _LEFTOVER_LEASE in str(exc).lower():
+                if initialized and _LEFTOVER_LEASE in str(exc).lower():
                     raise StoreError(
                         f"the HydraDB node for this project at {uri} answers but fails every write with an internal "
-                        f"error, which happens when a node stopped without a clean shutdown left its write lease in "
-                        f"{os.path.join(self.folder, 'store')!r}; stop the node (a node SelfGraph started with docker "
-                        f"stops with: docker stop selfgraph-hydradb-{self.port}), and SelfGraph deletes the lease "
-                        f"and starts it again on the next call; see {log!r}",
+                        f"error; {log!r} names the cause, most often a write lease that a node stopped without a clean "
+                        f"shutdown left in {os.path.join(self.folder, 'store')!r}; for that, stop the node (a node "
+                        f"SelfGraph started with docker stops with: docker stop selfgraph-hydradb-{self.port}), and "
+                        f"SelfGraph deletes the lease and starts it again on the next call",
                         code="store_not_started",
                         field="store",
                     ) from exc
