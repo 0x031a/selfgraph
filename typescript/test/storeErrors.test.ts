@@ -1,7 +1,37 @@
 import { expect, it } from "vitest";
-import { StoreError, ValidationError } from "../src/index.js";
+import { type SelfGraph, StoreError, ValidationError } from "../src/index.js";
 import { checkedCypher } from "../src/runtime.js";
+import { decodeEntity } from "../src/serde.js";
 import { forEachStore, freshGraphs } from "./helpers.js";
+
+async function stored(g: SelfGraph, label: string, id: string): Promise<Record<string, unknown> | null> {
+  return g.store.getNode(g.namespace, label, id);
+}
+
+async function document(g: SelfGraph, label: string, id: string): Promise<Record<string, unknown>> {
+  const props = (await stored(g, label, id)) ?? {};
+  return Object.fromEntries(Object.entries(props).filter(([key]) => !key.startsWith("_")));
+}
+
+async function corrupt(g: SelfGraph, label: string, id: string, key: string, text: string): Promise<void> {
+  const props = await stored(g, label, id);
+  expect(props).not.toBeNull();
+  await g.store.upsertNode(g.namespace, label, id, { ...props, [key]: text });
+}
+
+async function coded(run: () => Promise<unknown>, field: string, id: string, g: SelfGraph): Promise<void> {
+  const caught = await run().then(
+    () => undefined,
+    (exc: unknown) => exc,
+  );
+  expect(caught).toBeInstanceOf(StoreError);
+  const error = caught as StoreError;
+  expect(error.code).toBe("invalid_stored_data");
+  expect(error.field).toBe(field);
+  expect(error.message).toContain(field);
+  expect(error.message).toContain(id);
+  expect(error.message).toContain(g.namespace);
+}
 
 await forEachStore("store errors", (spec) => {
   const open = freshGraphs(spec, "store_errors");
@@ -51,6 +81,72 @@ await forEachStore("store errors", (spec) => {
     });
     expect((await g.relations.get(rel.id))!.certified_by).toBeNull();
     expect((await g.relations.certify(rel.id, { by: "Ada 😀" })).certified_by).toBe("Ada 😀");
+  });
+  it.each(['{"title": "v4"', "[]", "5"])(
+    "codes malformed properties_json %s on read and write and keeps the document",
+    async (text) => {
+      const g = open();
+      await g.entities.create("Ada", "Person");
+      await g.entities.update("person:ada", { properties: { title: "v2" } });
+      await corrupt(g, "Entity", "person:ada", "properties_json", text);
+      const before = await document(g, "Entity", "person:ada");
+      await coded(() => g.entities.get("person:ada"), "properties_json", "person:ada", g);
+      await coded(
+        () => g.entities.update("person:ada", { properties: { title: "v4" } }),
+        "properties_json",
+        "person:ada",
+        g,
+      );
+      expect(await document(g, "Entity", "person:ada")).toEqual(before);
+    },
+  );
+  it("fails the next write on malformed history_json before it erases the history", async () => {
+    const g = open();
+    await g.entities.create("Ada", "Person");
+    await g.entities.update("person:ada", { properties: { title: "v1" } });
+    await g.entities.update("person:ada", { properties: { title: "v2" } });
+    await corrupt(g, "Entity", "person:ada", "history_json", '[{"properties": {"title": "v1"}, "until": ');
+    const before = await document(g, "Entity", "person:ada");
+    const facts = {
+      entities: [{ id: "person:ada", type: "Person", name: "Ada", properties: { title: "v3" } }],
+    };
+    await coded(() => g.insert.facts(facts), "history_json", "person:ada", g);
+    expect(await document(g, "Entity", "person:ada")).toEqual(before);
+  });
+  it("codes malformed history_json on an as_of read", async () => {
+    const g = open();
+    await g.entities.create("Ada", "Person");
+    await g.entities.update("person:ada", { properties: { title: "v1" } });
+    await corrupt(g, "Entity", "person:ada", "history_json", "{");
+    await coded(() => g.retrieve("Ada", { as_of: new Date() }), "history_json", "person:ada", g);
+  });
+  it("codes malformed merge absorbed_json and keeps the document when unmerge fails", async () => {
+    const g = open();
+    const ada = await g.entities.create("Ada", "Person");
+    const lovelace = await g.entities.create("Ada Lovelace", "Person");
+    const merge = (await g.entities.merge(ada.id, lovelace.id)).merges[0]!;
+    await corrupt(g, "EntityMerge", merge.id, "absorbed_json", "{oops");
+    const before = await document(g, "EntityMerge", merge.id);
+    await coded(() => g.entities.unmerge(merge.id), "absorbed_json", merge.id, g);
+    expect(await document(g, "EntityMerge", merge.id)).toEqual(before);
+  });
+  it("codes malformed source replacements_json", async () => {
+    const g = open();
+    const inserted = await g.insert.text("Ada met Bob.", { source_id: "s1" });
+    expect(inserted.source_version).not.toBeNull();
+    await corrupt(g, "SourceVersion", inserted.source_version!, "replacements_json", "[");
+    const before = await document(g, "SourceVersion", inserted.source_version!);
+    await coded(() => g.retrieve("Ada", { as_of: new Date() }), "replacements_json", inserted.source_version!, g);
+    expect(await document(g, "SourceVersion", inserted.source_version!)).toEqual(before);
+  });
+  it("takes the default for an absent json field", async () => {
+    const g = open();
+    await g.entities.create("Ada", "Person");
+    const props = await stored(g, "Entity", "person:ada");
+    expect(props).not.toBeNull();
+    const entity = decodeEntity(Object.fromEntries(Object.entries(props!).filter(([key]) => !key.endsWith("_json"))));
+    expect(entity.external_ids).toEqual({});
+    expect(entity.properties).toEqual({});
   });
   it.runIf(spec.name === "hydradb")("codes surrogates in the HydraDB size guard", async () => {
     const g = open();
