@@ -1,7 +1,9 @@
-import pytest
-from helpers import cli, fresh_graph, mcp_session, run
+from contextlib import suppress
 
-from selfgraph import NotFoundError, ValidationError, relation_id
+import pytest
+from helpers import AUTO_COMMIT, cli, cut_store_write, fresh_graph, mcp_session, run
+
+from selfgraph import ConflictError, NotFoundError, ValidationError, relation_id
 
 ACME, ACME_INC, ADA, GLOBEX = "company:acme", "company:acme-widgets", "person:ada", "company:globex"
 WORKS = {"from_entity": ADA, "type": "WORKS_AT", "to_entity": ACME_INC, "evidence": [{"source_id": "s1", "quote": "q"}]}
@@ -272,3 +274,134 @@ def test_merge_moves_a_retired_relation_with_its_history_and_unmerge_moves_it_ba
     assert [(e.source_id, e.quote) for e in run(g.relations.evidence(old.id)).items] == [("s1", "q")]
     run(g.entities.unmerge(res.merges[0].id))
     assert _state(g) == before
+
+
+ONE_EMPLOYER = {
+    "entities": [{"name": "Person"}, {"name": "Company"}],
+    "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Company"]}}],
+}
+
+
+def _moved_job():
+    g = fresh_graph("merge", resolver="exact", schema=ONE_EMPLOYER, contradiction="supersede")
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    run(g.insert.facts({"relations": [{**WORKS, "event_time": "2010-01-01"}]}, source_id="s1"))
+    run(g.insert.facts({"relations": [{**WORKS, "to_entity": GLOBEX, "event_time": "2015-01-01"}]}, source_id="s2"))
+    return g
+
+
+def _jobs(g):
+    rels = run(g.relations.list(from_entity=ADA, include_invalidated=True)).items
+    return sorted((r.to_entity, r.is_current, r.event_time.year) for r in rels)
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+def test_a_merge_cut_off_at_any_write_keeps_the_retired_history_and_a_retry_moves_it(monkeypatch):
+    g = _moved_job()
+    with cut_store_write(g, monkeypatch) as writes:
+        run(g.entities.merge(ACME, ACME_INC))
+    whole = _jobs(g)
+    assert whole == [(ACME, False, 2010), (GLOBEX, True, 2015)]
+    for cut in range(len(writes)):
+        g = _moved_job()
+        with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+            run(g.entities.merge(ACME, ACME_INC))
+        with suppress(NotFoundError):
+            run(g.entities.merge(ACME, ACME_INC))
+        assert _jobs(g) == whole, f"cut at write {cut}: {writes[cut]}"
+
+
+def test_unmerge_refuses_to_overwrite_a_fact_written_since_under_a_moved_retired_id():
+    g = _moved_job()
+    merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    run(g.entities.create("Acme Widgets", "Company"))
+    run(g.insert.facts({"relations": [{**WORKS, "event_time": "2020-01-01"}]}, source_id="s3"))
+    held = _jobs(g)
+    with pytest.raises(ConflictError):
+        run(g.entities.unmerge(merge.id))
+    assert _jobs(g) == held
+
+
+def test_unmerge_refuses_a_certified_reassertion_of_a_moved_retired_relation():
+    g = _moved_job()
+    merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    [back] = run(
+        g.insert.facts({"relations": [{**WORKS, "to_entity": ACME, "event_time": "2020-01-01"}]}, source_id="s3")
+    ).relations
+    run(g.relations.certify(back.id, by="ops"))
+    with pytest.raises(ValidationError) as exc:
+        run(g.entities.unmerge(merge.id))
+    assert exc.value.code == "relation_certified"
+
+
+def test_unmerge_moves_back_a_retired_relation_that_came_back_without_being_stated_again():
+    job = {**WORKS, "evidence": []}
+    for undo in (
+        lambda g: g.relations.delete(relation_id(ADA, "WORKS_AT", GLOBEX)),
+        lambda g: g.sources.retire("s2"),
+    ):
+        g = fresh_graph("merge", resolver="exact", schema=ONE_EMPLOYER, contradiction="supersede")
+        run(g.insert.facts({"entities": FACTS["entities"]}))
+        run(g.insert.facts({"relations": [{**job, "event_time": "2010-01-01"}]}, source_id="s1"))
+        run(g.insert.facts({"relations": [{**job, "to_entity": GLOBEX, "event_time": "2015-01-01"}]}, source_id="s2"))
+        merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+        run(undo(g))
+        assert [r.to_entity for r in run(g.relations.list(from_entity=ADA)).items] == [ACME]
+        run(g.entities.unmerge(merge.id))
+        assert [r.to_entity for r in run(g.relations.list(from_entity=ADA)).items] == [ACME_INC]
+        with pytest.raises(NotFoundError):
+            run(g.relations.versions(relation_id(ADA, "WORKS_AT", ACME)))
+
+
+def test_a_decision_step_on_a_retired_relation_follows_it_through_a_merge_and_back():
+    g = _moved_job()
+    old, kept = relation_id(ADA, "WORKS_AT", ACME_INC), relation_id(ADA, "WORKS_AT", GLOBEX)
+    run(g.insert.facts({"decisions": [{"title": "pick", "actor_entity": ADA, "steps": [old, kept]}]}, source_id="s4"))
+    before = _state(g)
+    merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    moved = relation_id(ADA, "WORKS_AT", ACME)
+
+    def steps():
+        return {d.title: [(s.relation_id, s.to_entity) for s in d.steps] for d in run(g.decisions.list(limit=10)).items}
+
+    assert steps() == {"pick": [(moved, ACME), (kept, GLOBEX)]}
+    run(g.entities.unmerge(merge.id))
+    assert _state(g) == before
+    assert steps() == {"pick": [(old, ACME_INC), (kept, GLOBEX)]}
+    merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    run(g.decisions.create("later", actor_entity=ADA, steps=[moved]))
+    run(g.entities.unmerge(merge.id))
+    assert steps() == {"pick": [(old, ACME_INC), (kept, GLOBEX)], "later": [(old, ACME_INC)]}
+
+
+def test_a_retired_relation_names_the_relation_that_retired_it_after_both_move_and_move_back():
+    ada_l = "person:ada-l"
+    facts = {"entities": [*FACTS["entities"], {"type": "Person", "name": "Ada L"}]}
+    job = {"from_entity": ada_l, "type": "WORKS_AT", "to_entity": ACME, "event_time": "2010-01-01"}
+
+    def retirer(g, who):
+        return [v.invalidated_by for v in run(g.relations.versions(relation_id(who, "WORKS_AT", ACME)))]
+
+    g = fresh_graph("merge", resolver="exact", schema=ONE_EMPLOYER, contradiction="supersede")
+    run(g.insert.facts(facts))
+    run(g.insert.facts({"relations": [job]}, source_id="s1"))
+    run(g.insert.facts({"relations": [{**job, "to_entity": GLOBEX, "event_time": "2015-01-01"}]}, source_id="s2"))
+    before = _state(g)
+    merge = run(g.entities.merge(ADA, ada_l)).merges[0]
+    assert retirer(g, ADA) == [relation_id(ADA, "WORKS_AT", GLOBEX)]
+    run(g.entities.unmerge(merge.id))
+    assert _state(g) == before
+    assert retirer(g, ada_l) == [relation_id(ada_l, "WORKS_AT", GLOBEX)]
+    run(g.relations.delete(relation_id(ada_l, "WORKS_AT", GLOBEX)))
+    assert [r.to_entity for r in run(g.relations.list(from_entity=ada_l)).items] == [ACME]
+
+
+def test_a_merged_retired_relation_comes_back_when_the_relation_that_retired_it_is_removed():
+    g = fresh_graph("merge", resolver="exact", schema=ONE_EMPLOYER, contradiction="supersede")
+    run(g.insert.facts({"entities": [*FACTS["entities"], {"type": "Person", "name": "Ada L"}]}))
+    job = {"from_entity": "person:ada-l", "type": "WORKS_AT", "to_entity": ACME, "event_time": "2010-01-01"}
+    run(g.insert.facts({"relations": [job]}, source_id="s1"))
+    run(g.insert.facts({"relations": [{**job, "to_entity": GLOBEX, "event_time": "2015-01-01"}]}, source_id="s2"))
+    run(g.entities.merge(ADA, "person:ada-l"))
+    run(g.sources.retire("s2"))
+    assert [r.to_entity for r in run(g.relations.list(from_entity=ADA)).items] == [ACME]
