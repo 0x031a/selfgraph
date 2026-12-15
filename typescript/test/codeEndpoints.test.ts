@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -9,6 +10,7 @@ import { resolve } from "../src/code/resolve.js";
 import { freshGraphs, KUZU_SPEC } from "./helpers.js";
 
 const ENDPOINTS = fileURLToPath(new URL("../../tests/fixtures/code-endpoints", import.meta.url));
+const SPRING = fileURLToPath(new URL("../../tests/fixtures/code-spring/Mappings.java", import.meta.url));
 const ROUTERS = `from fastapi import APIRouter
 import flask
 
@@ -199,6 +201,85 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
         .map((r) => r.to_entity)
         .sort(),
     ).toEqual(["endpoint:get-/items/{id}", "endpoint:get-/users/{user_id}", "endpoint:put-/orders/{id}"]);
+  });
+
+  it("reads net/http method constants chained in a Go route's Methods", async () => {
+    const text =
+      'package main\n\nimport (\n\t"net/http"\n\n\t"github.com/gorilla/mux"\n)\n\n' +
+      "func h(w http.ResponseWriter, r *http.Request) {}\n\nfunc main() {\n\tr := mux.NewRouter()\n" +
+      '\tr.HandleFunc("/a", h).Methods(http.MethodGet)\n' +
+      '\tr.HandleFunc("/b", h).Methods(http.MethodPost, http.MethodPut)\n' +
+      '\tr.HandleFunc("/c", h).Methods("DELETE")\n' +
+      '\tr.HandleFunc("/d", h).Methods(http.MethodFetch)\n}\n';
+    const model = await parseFile({ root: 0, path: "main.go", source_id: "main.go", language: "go", text });
+    expect(model.routes.map((r) => [r.method, r.path])).toEqual([
+      ["GET", "/a"],
+      ["POST", "/b"],
+      ["PUT", "/b"],
+      ["DELETE", "/c"],
+    ]);
+  });
+
+  it("gives Spring mappings with no path or a list of paths their routes", async () => {
+    const text = readFileSync(SPRING, "utf8");
+    const model = await parseFile({
+      root: 0,
+      path: "Mappings.java",
+      source_id: "Mappings.java",
+      language: "java",
+      text,
+    });
+    expect(model.routes.map((r) => [r.method, r.path])).toEqual([
+      ["GET", "/items/{id}"],
+      ["GET", "/api"],
+      ["POST", "/api"],
+      ["PUT", "/api"],
+      ["GET", "/v1/orders/"],
+      ["GET", "/v1/orders/home"],
+      ["GET", "/v2/orders/"],
+      ["GET", "/v2/orders/home"],
+      ["POST", "/v1/orders/a"],
+      ["POST", "/v1/orders/b"],
+      ["POST", "/v2/orders/a"],
+      ["POST", "/v2/orders/b"],
+      ["DELETE", "/v1/orders"],
+      ["DELETE", "/v2/orders"],
+      ["GET", "/shop"],
+      ["GET", "/store"],
+      ["GET", "/cm/a"],
+      ["GET", "/cm/b"],
+      ["POST", "/cm/c"],
+    ]);
+  });
+
+  it("keeps Spring routes whose path array follows a comment", async () => {
+    const text = [
+      "package demo;",
+      "import org.springframework.web.bind.annotation.*;",
+      "@RestController",
+      '@RequestMapping(/* prefix */ {"/api", "/v1"})',
+      "class Api {",
+      '  @GetMapping(/* paths */ {"/a", "/b"})',
+      '  String a() { return ""; }',
+      '  @PostMapping(/* p */ "/c")',
+      '  String c() { return ""; }',
+      "}",
+    ].join("\n");
+    const model = await parseFile({
+      root: 0,
+      path: "Api.java",
+      source_id: "Api.java",
+      language: "java",
+      text,
+    });
+    expect(model.routes.map((r) => [r.method, r.path])).toEqual([
+      ["GET", "/api/a"],
+      ["GET", "/api/b"],
+      ["GET", "/v1/a"],
+      ["GET", "/v1/b"],
+      ["POST", "/api/c"],
+      ["POST", "/v1/c"],
+    ]);
   });
 
   it("registers Express routes on any receiver the file binds to an app or router", async () => {
