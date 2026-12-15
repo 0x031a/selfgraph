@@ -1898,6 +1898,34 @@ function suite(spec: StoreSpec): void {
     expect((await g.search("Ann", { as_of: second })).hits[0]!.entity!.properties).toEqual({ title: "CTO" });
   });
 
+  it("reads entity property edits on checkAnswerable as of and known at a time", async () => {
+    const g = open();
+    await g.insert.facts({ entities: [{ type: "Person", name: "Ann", properties: { title: "Engineer" } }] });
+    const first = await instant();
+    await g.entities.update("person:ann", { properties: { salary: 100 }, remove_properties: ["title"] });
+    const second = await instant();
+    await g.maintenance.migrateAttributes("Person", "rename", {
+      from_key: "salary",
+      to_key: "compensation",
+      dry_run: false,
+    });
+    const judge = async (question: string, at: { as_of?: Date; known_at?: Date } = {}) => {
+      const report = await g.checkAnswerable(question, at);
+      return [report.verdict, report.missing] as const;
+    };
+    expect(await judge("what is Ann's title", { as_of: first })).toEqual(["answerable", []]);
+    expect(await judge("what is Ann's salary", { as_of: first })).toEqual(["partial", ["salary"]]);
+    expect(await judge("what is Ann's title", { known_at: first })).toEqual(["answerable", []]);
+    expect(await judge("what is Ann's salary", { known_at: first })).toEqual(["partial", ["salary"]]);
+    expect(await judge("what is Ann's title", { as_of: second, known_at: first })).toEqual(["answerable", []]);
+    expect(await judge("what is Ann's salary", { as_of: second, known_at: first })).toEqual(["partial", ["salary"]]);
+    expect(await judge("what is Ann's salary", { as_of: second })).toEqual(["answerable", []]);
+    expect(await judge("what is Ann's title", { as_of: second })).toEqual(["partial", ["title"]]);
+    expect(await judge("what is Ann's compensation", { as_of: second })).toEqual(["partial", ["compensation"]]);
+    expect(await judge("what is Ann's compensation")).toEqual(["answerable", []]);
+    expect(await judge("what is Ann's salary")).toEqual(["partial", ["salary"]]);
+  });
+
   it("takes as_of and known_at on point reads like retrieve", async () => {
     const g = open();
     await g.insert.facts({ entities: [{ type: "Person", name: "Ann", properties: { title: "Engineer" } }] });
