@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 
-import { NotFoundError, type RetrieveOptions, relationId, ValidationError } from "../src/index.js";
+import { NotFoundError, preferenceId, type RetrieveOptions, relationId, ValidationError } from "../src/index.js";
 import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
 const PEOPLE = [
@@ -122,6 +122,55 @@ function suite(spec: StoreSpec): void {
       expect((await g.sources.get("doc2"))!.source_version !== null).toBe(mode === "replace");
     }
   });
+  it.runIf(!spec.transactional)(
+    "keeps the retirement time when preference stance restore is retried later",
+    async () => {
+      const g = open();
+      const liked = {
+        subject_entity: "person:ann",
+        key: "company",
+        value_entity: "company:acme",
+        stance: "preference" as const,
+      };
+      const avoided = { ...liked, stance: "disinterest" as const };
+      await g.insert.text("Ann prefers Acme.", {
+        source_id: "doc1",
+        event_time: "2020-01-01",
+        facts: { entities: PEOPLE.slice(0, 2), preferences: [liked] },
+      });
+      await g.insert.text("Ann avoids Acme.", {
+        source_id: "doc2",
+        event_time: "2024-01-01",
+        facts: { entities: PEOPLE.slice(0, 2), preferences: [avoided] },
+      });
+      const likedId = preferenceId("person:ann", "preference", "company", "company:acme");
+      const t1 = new Date(Math.floor(Date.now() / 1000) * 1000 - 2 * 3600_000);
+      const t2 = new Date(t1.getTime() + 3600_000);
+      const between = new Date(t1.getTime() + 1800_000);
+
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(t1);
+        const original = g.store.createEdges.bind(g.store);
+        const crash = vi.spyOn(g.store, "createEdges").mockImplementation(async (ns, fromLabel, toLabel, rows) => {
+          if (rows.some((row) => row[3].id === likedId)) throw new Error("store disconnected");
+          return original(ns, fromLabel, toLabel, rows);
+        });
+        await expect(g.sources.retire("doc2")).rejects.toThrow("store disconnected");
+        crash.mockRestore();
+
+        vi.setSystemTime(t2);
+        await g.sources.retire("doc2");
+
+        const restored = await g.preferences.get(likedId);
+        expect(restored).not.toBeNull();
+        expect(restored!.event_time?.getTime()).toBe(t1.getTime());
+        expect((await g.retrieve("Ann", { as_of: between })).context).toContain("prefers Acme");
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 }
 
 await forEachStore("sources", suite);

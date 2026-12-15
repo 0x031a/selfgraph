@@ -3,7 +3,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from helpers import AUTO_COMMIT, WORKS_AT_SPEC, fresh_graph, run
 
-from selfgraph import NotFoundError, ValidationError, _ops, relation_id
+import selfgraph.resources.sources as sources_mod
+from selfgraph import NotFoundError, ValidationError, _ops, preference_id, relation_id
 
 PEOPLE = [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}, {"type": "Company", "name": "Globex"}]
 WORKS = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
@@ -134,3 +135,51 @@ def test_a_retire_or_replace_cut_off_before_restore_finishes_on_retry(monkeypatc
     assert [r.to_entity for r in run(g.relations.list()).items] == ["company:acme"]
     assert run(g.relations.get(relation_id(**globex))) is None
     assert (run(g.sources.get("doc2")).source_version is not None) is (mode == "replace")
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="auto-commit stores keep earlier writes when restore fails")
+def test_a_preference_retire_cut_off_before_restore_keeps_retirement_time(monkeypatch):
+    g = fresh_graph("sources-pref-restore")
+    liked = {"subject_entity": "person:ann", "key": "company", "value_entity": "company:acme", "stance": "preference"}
+    avoided = {**liked, "stance": "disinterest"}
+    run(
+        g.insert.text(
+            "Ann prefers Acme.",
+            source_id="doc1",
+            event_time="2020-01-01",
+            facts={"entities": PEOPLE[:2], "preferences": [liked]},
+        )
+    )
+    run(
+        g.insert.text(
+            "Ann avoids Acme.",
+            source_id="doc2",
+            event_time="2024-01-01",
+            facts={"entities": PEOPLE[:2], "preferences": [avoided]},
+        )
+    )
+    liked_id = preference_id("person:ann", "preference", "company", "company:acme")
+    t1 = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+    t2 = t1 + timedelta(hours=1)
+    between = t1 + timedelta(minutes=30)
+    original = g.store.create_edges
+
+    async def flaky(ns, from_label, to_label, rows):
+        if any(row[3].get("id") == liked_id for row in rows):
+            raise ConnectionError("store disconnected")
+        return await original(ns, from_label, to_label, rows)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(g.store, "create_edges", flaky)
+        patch.setattr(sources_mod, "now", lambda: t1)
+        with pytest.raises(ConnectionError, match="store disconnected"):
+            run(g.sources.retire("doc2"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sources_mod, "now", lambda: t2)
+        run(g.sources.retire("doc2"))
+
+    restored = run(g.preferences.get(liked_id))
+    assert restored is not None
+    assert restored.event_time == t1
+    assert "prefers Acme" in run(g.retrieve("Ann", as_of=between)).context

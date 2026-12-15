@@ -6173,6 +6173,7 @@ async def _restore_stances(
     ids = [edge["props"]["id"] for edge in stale]
     rows, active = await support(ids)
     hand = await _written_by_hand(runner, ns, ids, rows)
+    retired_at = {e["props"]["id"]: from_iso(e["props"].get("invalidated_at")) or at for e in retired}
     restored = [
         (
             edge["type"],
@@ -6181,7 +6182,9 @@ async def _restore_stances(
             {
                 **edge["props"],
                 "revision": _revision(edge) + 1,
-                "event_time": to_iso(max(effective_time(_preference_of(edge)), at)),
+                "event_time": to_iso(
+                    max(effective_time(_preference_of(edge)), retired_at.get(edge["props"].get("invalidated_by"), at))
+                ),
                 "created_at": to_iso(known),
                 "is_current": True,
                 "invalidated_at": None,

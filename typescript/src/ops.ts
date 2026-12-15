@@ -6672,15 +6672,17 @@ async function restoreStances(
   const ids = stale.map((edge) => idOf(edge.props));
   const [rows, active] = await support(ids);
   const hand = await writtenByHand(runner, ns, ids, rows);
+  const retiredAt = new Map(retired.map((e) => [idOf(e.props), fromIso(e.props.invalidated_at) ?? at]));
   const restored: EdgeWrite[] = [];
   for (const edge of stale) {
     const pid = idOf(edge.props);
     if (!hand.has(pid) && !(rows.get(pid) ?? []).some(active)) continue;
     const start = effectiveTime(preferenceOf(edge));
+    const when = retiredAt.get(edge.props.invalidated_by as string) ?? at;
     const props = {
       ...edge.props,
       revision: revisionOf(edge) + 1,
-      event_time: toIso(start > at ? start : at),
+      event_time: toIso(start > when ? start : when),
       created_at: toIso(known),
       is_current: true,
       invalidated_at: null,
