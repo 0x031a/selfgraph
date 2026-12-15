@@ -7,7 +7,7 @@ import type { Driver, Session } from "neo4j-driver";
 import { errorMessage, OTHER_ENGINE_HINT, SelfGraphError, StoreError, TOKEN_HINT, TransientError } from "../errors.js";
 import { comparePy, pyJsonDumps, pyRepr, pyStr, utf8 } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
-import { L_ENTITY, L_EVIDENCE, L_MERGE } from "../labels.js";
+import { L_ENTITY, L_EVIDENCE, L_MERGE, LABELS } from "../labels.js";
 import { type CypherResult, type CypherRow, SecretStr } from "../models.js";
 import { batches } from "../ops.js";
 import {
@@ -178,6 +178,51 @@ function engineLabel(label: string | null | undefined): string | null {
  */
 function sortKey(ns: string, label: string): string {
   return `k_${label}_${surrogateKey(ns, label)}`;
+}
+
+/**
+ * The string property holding an edge version's list order for one source label in one namespace.
+ *
+ * @param ns (string): the namespace.
+ * @param fromLabel (string): the source node label.
+ * @return (string): the property name.
+ */
+function edgeSortKey(ns: string, fromLabel: string): string {
+  return `k_${EDGE}_${fromLabel}_${surrogateKey(ns, EDGE + fromLabel)}`;
+}
+
+/**
+ * Encode an edge version's id, revision, endpoints and type as one string that sorts in the order lists return.
+ *
+ * @param sid (unknown): the stored relation id, or null, which sorts last.
+ * @param revision (unknown): the revision, or null, which sorts last among one id's versions.
+ * @param fromId (string): the source node id.
+ * @param toId (string): the destination node id.
+ * @param type (string): the edge type.
+ * @return (string): the sort key.
+ */
+function edgeOrder(sid: unknown, revision: unknown, fromId: string, toId: string, type: string): string {
+  const rev = typeof revision === "bigint" ? Number(revision) : revision;
+  const whole = typeof rev === "number" && Number.isInteger(rev) && rev >= 0 && rev < 1e12;
+  return [
+    sid == null ? "\u{10ffff}" : String(sid),
+    whole ? String(rev).padStart(12, "0") : "z",
+    fromId,
+    toId,
+    type,
+  ].join("\u0000");
+}
+
+/**
+ * Whether an edge read pages a namespace in id order with no endpoint or property filter, which the sort key serves.
+ *
+ * @param options (MatchEdgesOptions): the read's filters.
+ * @return (boolean): true when no endpoint is anchored and no equality filter is given.
+ */
+function walksSortKey(options: MatchEdgesOptions): boolean {
+  const { from_id, to_id, from_in, to_in, equals } = options;
+  const unanchored = from_id == null && to_id == null && from_in == null && to_in == null;
+  return unanchored && (equals == null || Object.keys(equals).length === 0);
 }
 
 function scalars(props: Props): Props {
@@ -398,6 +443,7 @@ function edgeWriteRow(
     id: edgeId(ns, fromId, type, toId, sid, props.revision),
     ns,
     etype: type,
+    [edgeSortKey(ns, fromLabel)]: edgeOrder(sid, props.revision, fromId, toId, type),
     doc: docOf(props),
   };
   if (sid != null) row.sid = sid;
@@ -607,6 +653,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   private readonly dirty = new Set<bigint>();
   private readonly retiring = new Set<bigint>();
   private readonly pendingNodes = new Set<string>();
+  private readonly keyed = new Map<string, boolean>();
   private failure: unknown = null;
   private draining: Promise<void> | null = null;
   private readonly leaseMs = WRITE_LEASE_MS;
@@ -1784,6 +1831,9 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       id_gt,
     } = options;
     if (emptyEdgeFilter(from_in, to_in)) return [];
+    if (walksSortKey(options) && (await this.allKeyed(ns, options.from_label))) {
+      return this.walkEdges(ns, options, skip, limit);
+    }
     const params: Props = { ns, skip, limit };
     const where: string[] = [];
     let { apat, bpat, unwind, split } = edgeEnds(ns, options, params, where);
@@ -1836,6 +1886,66 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       "RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, r.fa AS fa, r.tb AS tb, r.etype AS et, r.`sid` AS __ob, r.revision AS __rev " +
       "ORDER BY __ob, __rev, fa, tb, et SKIP $skip LIMIT $limit";
     return (await this.ordered(query, params, split, ["__ob", "__rev", "fa", "tb", "et"])).map(edgeRow);
+  }
+
+  /**
+   * Whether every edge from one source label in a namespace has its sort key, so a list may walk it. One read of the namespace's edges answers it for every known source label at once.
+   * @param ns (string): the namespace.
+   * @param fromLabel (string): the source node label.
+   * @return (boolean): false when an edge written before the key existed is stored there.
+   */
+  private async allKeyed(ns: string, fromLabel: string): Promise<boolean> {
+    const slot = (label: string): string => JSON.stringify([ns, label]);
+    if (!this.keyed.has(slot(fromLabel))) {
+      const labels = [...new Set([...LABELS, fromLabel])].sort(comparePy);
+      const params: Props = { ns };
+      const lacking = labels.map((label, i) => {
+        params[`l${i}`] = label;
+        return `(r.fl = $l${i} AND r.\`${edgeSortKey(ns, label)}\` IS NULL)`;
+      });
+      const res = await this._run(
+        `MATCH ()-[r:${EDGE} {ns: $ns}]->() WHERE ${lacking.join(" OR ")} RETURN DISTINCT r.fl AS fl`,
+        params,
+      );
+      const legacy = new Set(res.rows.map((row) => row.fl));
+      for (const label of labels) this.keyed.set(slot(label), !legacy.has(label));
+    }
+    return this.keyed.get(slot(fromLabel))!;
+  }
+
+  /**
+   * Page a namespace's edges from one source label in id order by walking their sort key's index.
+   *
+   * @param ns (string): the namespace.
+   * @param options (MatchEdgesOptions): the source and destination labels, type, current_only and id_gt filters.
+   * @param skip (number): rows to skip.
+   * @param limit (number): most rows to return.
+   * @return (EdgeRow[]): the edge rows.
+   */
+  private async walkEdges(ns: string, options: MatchEdgesOptions, skip: number, limit: number): Promise<EdgeRow[]> {
+    const key = edgeSortKey(ns, options.from_label);
+    const params: Props = { skip, limit };
+    let where = [`r.\`${key}\` STARTS WITH ''`];
+    if (options.id_gt != null) {
+      where = [`r.\`${key}\` > $id_gt`, "NOT r.sid <= $id_gt"];
+      params.id_gt = options.id_gt;
+    }
+    for (const [name, value] of [
+      ["tl", options.to_label],
+      ["etype", options.type],
+    ] as const) {
+      if (value == null) continue;
+      where.push(same("r", name, name));
+      params[name] = value;
+    }
+    if (options.current_only) where.push("NOT r.is_current <> true");
+    const res = await this._run(
+      `MATCH ()-[r:${EDGE}]->() WHERE ${where.join(" AND ")} ` +
+        "RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, r.fa AS fa, r.tb AS tb, r.etype AS et " +
+        `ORDER BY r.\`${key}\` SKIP $skip LIMIT $limit`,
+      params,
+    );
+    return res.rows.map(edgeRow);
   }
 
   async childNodes(

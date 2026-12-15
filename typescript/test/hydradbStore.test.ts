@@ -774,7 +774,7 @@ await other.close();`;
     }
   });
 
-  it.runIf(spec.name === "hydradb")("seeks edge type and source label in unanchored matches", async () => {
+  it.runIf(spec.name === "hydradb")("walks the sort key in unanchored matches", async () => {
     const store = spec.make() as HydraDBStore;
     const ns = uniqueNs("edge_seek");
     const queries: string[] = [];
@@ -832,19 +832,26 @@ await other.close();`;
       const traceQueries = queries.splice(0);
       const all = await store.matchEdges(ns, { from_label: "Entity", to_label: "Entity", current_only: true });
       const allQueries = queries.splice(0);
+      const walk = (label: string) => `MATCH ()-[r:RELATES]->() WHERE r.\`k_RELATES_${label}_`;
       expect(owns.map((r) => r.props.id)).toEqual(["r:3"]);
-      expect(ownsQueries.some((q) => q.includes("{`etype`: $seek}"))).toBe(true);
+      expect(ownsQueries).toHaveLength(2);
+      expect(ownsQueries[0]).toContain("IS NULL");
+      expect(ownsQueries[1]).toContain(walk("Entity"));
       expect(missing).toEqual([]);
       expect(missingQueries).toHaveLength(1);
-      expect(missingQueries[0]).toContain("{`etype`: $seek}");
+      expect(missingQueries[0]).toContain(walk("Entity"));
       expect(pref.map((r) => r.props.id)).toEqual(["r:4"]);
-      expect(prefQueries.some((q) => q.includes("{`fl`: $seek}"))).toBe(true);
+      expect(prefQueries).toHaveLength(1);
+      expect(prefQueries[0]).toContain(walk("Profile"));
       expect(trace).toEqual([]);
       expect(traceQueries).toHaveLength(1);
-      expect(traceQueries[0]).toContain("{`fl`: $seek}");
+      expect(traceQueries[0]).toContain(walk("DecisionTrace"));
       expect(all.map((r) => r.props.id).sort()).toEqual(["r:1", "r:2", "r:3"]);
       expect(allQueries).toHaveLength(1);
-      expect(allQueries[0]).not.toContain("seek_limit");
+      expect(allQueries[0]).toContain(walk("Entity"));
+      for (const q of [...ownsQueries, ...missingQueries, ...prefQueries, ...traceQueries]) {
+        expect(q).not.toContain("seek_limit");
+      }
     } finally {
       await store.close();
     }
@@ -969,6 +976,75 @@ await other.close();`;
         await graph.dropNamespace().catch(() => undefined);
       }
       await store.close();
+    }
+  });
+
+  it.runIf(spec.name === "hydradb")(
+    "walks the edge sort key in the same order as the filtered read",
+    async () => {
+      const store = spec.make() as HydraDBStore;
+      const ns = uniqueNs("walk");
+      const graph = new SelfGraph(store, { namespace: ns });
+      try {
+        const names = Array.from({ length: 30 }, (_, i) => `w${i}`);
+        const relations = Array.from({ length: 60 }, (_, i) => ({
+          from_entity: `person:${names[i % 30]}`,
+          type: i % 2 ? "LIKES" : "KNOWS",
+          to_entity: `person:${names[(i * 7 + 3) % 30]}`,
+        }));
+        await graph.insert.facts({ entities: names.map((name) => ({ type: "Person", name })), relations });
+        const first = (await graph.relations.list({ limit: 10 })).items;
+        for (const relation of first.slice(0, 4)) {
+          await graph.relations.update(relation.id, { set_properties: { note: "x" } });
+        }
+        const cases = [
+          {},
+          { skip: 25 },
+          { current_only: true },
+          { type: "KNOWS" },
+          { to_label: "Entity", current_only: true, skip: 5 },
+          { id_gt: first[2]!.id },
+          { id_gt: first[1]!.id, current_only: true, limit: 7 },
+        ];
+        for (const extra of cases) {
+          const options = { from_label: "Entity", limit: 40, ...extra };
+          const walked = await store.matchEdges(ns, options);
+          expect(walked.length).toBeGreaterThan(0);
+          expect(walked).toEqual(await store.matchEdges(ns, { ...options, equals: { ns } }));
+        }
+        await graph.dropNamespace();
+      } finally {
+        await store.close();
+      }
+    },
+    120_000,
+  );
+
+  it.runIf(spec.name === "hydradb")("lists and exports edges stored without the sort key", async () => {
+    const ns = uniqueNs("keyless");
+    const writer = new SelfGraph(spec.make(), { namespace: ns });
+    const store = spec.make() as HydraDBStore;
+    const reader = new SelfGraph(store, { namespace: ns });
+    const runner = writer.store as unknown as { _run: (query: string, params?: Props) => Promise<unknown> };
+    const key = `k_RELATES_Entity_${surrogateKey(ns, "RELATESEntity")}`;
+    try {
+      await writer.insert.facts({
+        entities: ["Ann", "Bob", "Cy"].map((name) => ({ type: "Person", name })),
+        relations: [
+          { from_entity: "person:ann", type: "KNOWS", to_entity: "person:bob" },
+          { from_entity: "person:bob", type: "KNOWS", to_entity: "person:cy" },
+        ],
+      });
+      await runner._run(`MATCH ()-[r:RELATES]->() WHERE NOT r.ns <> $ns REMOVE r.\`${key}\``, { ns });
+      expect((await reader.relations.list()).items).toHaveLength(2);
+      expect((await reader.exportSnapshot()).filter((row) => row.kind === "edge")).toHaveLength(2);
+      const walked = await store.matchEdges(ns, { from_label: "Entity" });
+      expect(walked).toHaveLength(2);
+      expect(walked).toEqual(await store.matchEdges(ns, { from_label: "Entity", equals: { ns } }));
+      await reader.dropNamespace();
+    } finally {
+      await writer.close();
+      await reader.close();
     }
   });
 }
@@ -1097,6 +1173,7 @@ describe("matchEdges unanchored seek", () => {
   it("seeks etype before fl and a scalar equals before etype, else scans the namespace", async () => {
     const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
     const exec = spyExec(store).mockResolvedValue({ rows: [] });
+    vi.spyOn(store as unknown as { allKeyed: () => Promise<boolean> }, "allKeyed").mockResolvedValue(false);
     try {
       expect(
         await store.matchEdges("versions", {
@@ -1257,7 +1334,7 @@ it("filters version reads after selecting sources", async () => {
   const driver = store as unknown as { exec: (query: string) => Promise<{ rows: unknown[] }> };
   driver.exec = async (query) => {
     queries.push(query);
-    return { rows: queries.length === 1 ? Array.from({ length: 257 }, () => ({ source: 1 })) : [] };
+    return { rows: [] };
   };
   try {
     await store.matchEdges("versions", {
@@ -1274,11 +1351,14 @@ it("filters version reads after selecting sources", async () => {
     await store.close();
   }
   expect(queries).toHaveLength(6);
-  const [currentSeed, current, history, byId, versions, batch] = queries;
-  expect(currentSeed).toContain("{`etype`: $seek}");
-  expect(current).toContain("(a:Entity {ns: $ns})");
-  expect(current).toContain("NOT r.`ns` <> $eq0");
-  expect(current).toContain("NOT r.`etype` <> $eq1");
+  const [keyless, current, history, byId, versions, batch] = queries;
+  expect(keyless).toContain("MATCH ()-[r:RELATES {ns: $ns}]->()");
+  expect(keyless).toContain("` IS NULL");
+  expect(keyless).toContain("RETURN DISTINCT r.fl AS fl");
+  expect(current).toContain("MATCH ()-[r:RELATES]->() WHERE r.`k_RELATES_Entity_");
+  expect(current).toContain("STARTS WITH ''");
+  expect(current).toContain("NOT r.`tl` <> $tl");
+  expect(current).toContain("NOT r.`etype` <> $etype");
   expect(current).toContain("NOT r.is_current <> true");
   expect(history).toContain("UNWIND $fiids_in AS __a MATCH (a:Entity {id: __a})");
   expect(history).toContain("NOT r.`ns` <> $eq0");

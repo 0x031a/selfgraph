@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from typing import Any
 
 from .._ops import _batches
-from .._serde import L_ENTITY, L_EVIDENCE, L_MERGE, decode_entity
+from .._serde import L_ENTITY, L_EVIDENCE, L_MERGE, LABELS, decode_entity
 from ..errors import OTHER_ENGINE_HINT, TOKEN_HINT, SelfGraphError, StoreError, TransientError
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult
@@ -127,6 +127,36 @@ def _sort_key(ns: str, label: str) -> str:
     @return (str): the property name.
     """
     return f"k_{label}_{_sk(ns, label)}"
+
+
+def _edge_sort_key(ns: str, from_label: str) -> str:
+    """The string property holding an edge version's list order for one source label in one namespace.
+
+    @param ns (str): namespace.
+    @param from_label (str): the source node label.
+    @return (str): the property name.
+    """
+    return f"k_{_EDGE}_{from_label}_{_sk(ns, _EDGE + from_label)}"
+
+
+def _edge_order(sid: Any, revision: Any, from_id: str, to_id: str, type: str) -> str:
+    """Encode an edge version's id, revision, endpoints and type as one string that sorts in the order lists return.
+
+    @param sid (Any): the stored relation id, or None, which sorts last.
+    @param revision (Any): the revision, or None, which sorts last among one id's versions.
+    @param from_id (str): the source node id.
+    @param to_id (str): the destination node id.
+    @param type (str): the edge type.
+    @return (str): the sort key.
+    """
+    whole = (
+        isinstance(revision, (int, float))
+        and not isinstance(revision, bool)
+        and 0 <= revision < 10**12
+        and revision == int(revision)
+    )
+    rev = f"{int(revision):012d}" if whole else "z"
+    return "\x00".join(("\U0010ffff" if sid is None else str(sid), rev, from_id, to_id, type))
 
 
 def _scalars(props: dict) -> dict:
@@ -320,6 +350,7 @@ def _edge_write_row(ns: str, type: str, from_label: str, from_id: str, to_label:
         "id": _edge_id(ns, from_id, type, to_id, sid, props.get("revision")),
         "ns": ns,
         "etype": type,
+        _edge_sort_key(ns, from_label): _edge_order(sid, props.get("revision"), from_id, to_id, type),
         "doc": _doc(props),
     }
     if sid is not None:
@@ -439,6 +470,7 @@ class HydraDBStore(AutoCommitStore):
         self._dirty: set[int] = set()
         self._retiring: set[int] = set()
         self._pending_nodes: set[tuple[str, int]] = set()
+        self._keyed: dict[tuple[str, str], bool] = {}
         self._failure: BaseException | None = None
         self._draining = asyncio.Lock()
         self._lease_seen: tuple[tuple[int, str], float] | None = None
@@ -1436,6 +1468,9 @@ class HydraDBStore(AutoCommitStore):
     ) -> list[dict]:
         if (from_in is not None and not from_in) or (to_in is not None and not to_in):
             return []
+        unanchored = from_id is None and to_id is None and from_in is None and to_in is None
+        if unanchored and order_by == "id" and not equals and await self._all_keyed(ns, from_label):
+            return await self._walk_edges(ns, from_label, to_label, type, current_only, skip, limit, id_gt)
         params: dict[str, Any] = {"ns": ns, "skip": skip, "limit": limit}
         apat = f"a:{from_label}"
         bpat = f"b:{to_label}" if to_label else "b"
@@ -1508,6 +1543,72 @@ class HydraDBStore(AutoCommitStore):
         )
         split = split if order_by == "id" else None
         return [edge_row(r) for r in await self._ordered(query, params, split, ("__ob", "__rev", "fa", "tb", "et"))]
+
+    async def _all_keyed(self, ns: str, from_label: str) -> bool:
+        """Whether every edge from one source label in a namespace has its sort key, so a list may walk it.
+
+        One read of the namespace's edges answers it for every known source label at once.
+
+        @param ns (str): namespace.
+        @param from_label (str): the source node label.
+        @return (bool): False when an edge written before the key existed is stored there.
+        """
+        if (ns, from_label) not in self._keyed:
+            labels = sorted({*LABELS, from_label})
+            params: dict[str, Any] = {"ns": ns}
+            lacking = []
+            for i, label in enumerate(labels):
+                lacking.append(f"(r.fl = $l{i} AND r.`{_edge_sort_key(ns, label)}` IS NULL)")
+                params[f"l{i}"] = label
+            res = await self._run(
+                f"MATCH ()-[r:{_EDGE} {{ns: $ns}}]->() WHERE {' OR '.join(lacking)} RETURN DISTINCT r.fl AS fl", params
+            )
+            legacy = {row["fl"] for row in res.rows}
+            self._keyed.update(((ns, label), label not in legacy) for label in labels)
+        return self._keyed[(ns, from_label)]
+
+    async def _walk_edges(
+        self,
+        ns: str,
+        from_label: str,
+        to_label: str | None,
+        type: str | None,
+        current_only: bool,
+        skip: int,
+        limit: int,
+        id_gt: str | None,
+    ) -> list[dict]:
+        """Page a namespace's edges from one source label in id order by walking their sort key's index.
+
+        @param ns (str): namespace.
+        @param from_label (str): the source node label.
+        @param to_label (str | None): the destination node label, or None for any.
+        @param type (str | None): the edge type, or None for any.
+        @param current_only (bool): keep only current versions.
+        @param skip (int): rows to skip.
+        @param limit (int): most rows to return.
+        @param id_gt (str | None): the id to resume after, or None.
+        @return (list[dict]): the edge rows.
+        """
+        key = _edge_sort_key(ns, from_label)
+        params: dict[str, Any] = {"skip": skip, "limit": limit}
+        where = [f"r.`{key}` STARTS WITH ''"]
+        if id_gt is not None:
+            where = [f"r.`{key}` > $id_gt", "NOT r.sid <= $id_gt"]
+            params["id_gt"] = id_gt
+        for name, value in (("tl", to_label), ("etype", type)):
+            if value is not None:
+                where.append(_same("r", name, name))
+                params[name] = value
+        if current_only:
+            where.append("NOT r.is_current <> true")
+        res = await self._run(
+            f"MATCH ()-[r:{_EDGE}]->() WHERE {' AND '.join(where)} "
+            "RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, r.fa AS fa, r.tb AS tb, r.etype AS et "
+            f"ORDER BY r.`{key}` SKIP $skip LIMIT $limit",
+            params,
+        )
+        return [edge_row(r) for r in res.rows]
 
     async def child_nodes(
         self,

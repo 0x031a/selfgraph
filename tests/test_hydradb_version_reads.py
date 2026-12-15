@@ -11,7 +11,7 @@ from selfgraph.stores.hydradb import _edge_id, _sk
 def test_hydradb_version_reads_filter_after_selecting_sources(monkeypatch):
     async def go():
         store = HydraDBStore("bolt://127.0.0.1:1", auth=("neo4j", "unused"))
-        execute = AsyncMock(side_effect=[CypherResult(rows=[{"source": 1}] * 257), *[CypherResult()] * 5])
+        execute = AsyncMock(return_value=CypherResult())
         monkeypatch.setattr(store, "_exec", execute)
         try:
             await store.match_edges("versions", from_label="Entity", to_label="Entity", type="KNOWS", current_only=True)
@@ -21,10 +21,11 @@ def test_hydradb_version_reads_filter_after_selecting_sources(monkeypatch):
             assert await store.edge_versions("versions", "Entity", "Entity", ["relation:b", "relation:a"]) == []
         finally:
             await store.close()
-        current_seed, current, history, by_id, versions, batch = (call.args[0] for call in execute.await_args_list)
-        assert "{`etype`: $seek}" in current_seed
-        assert "(a:Entity {ns: $ns})" in current
-        assert "NOT r.`ns` <> $eq0" in current and "NOT r.`etype` <> $eq1" in current
+        keyless, current, history, by_id, versions, batch = (call.args[0] for call in execute.await_args_list)
+        assert "MATCH ()-[r:RELATES {ns: $ns}]->()" in keyless and "` IS NULL" in keyless
+        assert "RETURN DISTINCT r.fl AS fl" in keyless
+        assert "MATCH ()-[r:RELATES]->() WHERE r.`k_RELATES_Entity_" in current and "STARTS WITH ''" in current
+        assert "NOT r.`tl` <> $tl" in current and "NOT r.`etype` <> $etype" in current
         assert "NOT r.is_current <> true" in current
         assert "UNWIND $fiids_in AS __a MATCH (a:Entity {id: __a})" in history and "NOT r.`ns` <> $eq0" in history
         assert "r.is_current" not in history
@@ -319,6 +320,7 @@ def test_unanchored_match_edges_seeks_the_edge_type_then_label_then_scan(monkeyp
         store = HydraDBStore("bolt://127.0.0.1:1", auth=("neo4j", "unused"))
         execute = AsyncMock(return_value=CypherResult())
         monkeypatch.setattr(store, "_exec", execute)
+        monkeypatch.setattr(store, "_all_keyed", AsyncMock(return_value=False))
         try:
             assert (
                 await store.match_edges(
