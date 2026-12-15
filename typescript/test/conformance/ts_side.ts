@@ -4987,12 +4987,9 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
       .sort(comparePy);
   const keptMerge = (await keeps.entities.merge("person:robert", "person:rob")).merges[0]!;
   const keptMerged = await keptHistory();
-  const keptPrefs: string[] = [];
-  for (const rw of keptMerge.rewrites.filter((r) => r.kind === "preference")) {
-    for (const p of await keeps.preferences.versions(rw.id)) {
-      keptPrefs.push(`${p.subject_entity} ${p.value_entity} ${Number(p.is_current)}`);
-    }
-  }
+  const prefRewrites = keptMerge.rewrites.filter((r) => r.kind === "preference");
+  const prefVersions = await Promise.all(prefRewrites.map((rw) => keeps.preferences.versions(rw.id)));
+  const keptPrefs = prefVersions.flat().map((p) => `${p.subject_entity} ${p.value_entity} ${Number(p.is_current)}`);
   await keeps.entities.unmerge(keptMerge.id);
   const keptUnmerged = await keptHistory();
   const again = { from_entity: "person:robert", type: "USES", to_entity: "tool:a", event_time: "2023-01-01" };

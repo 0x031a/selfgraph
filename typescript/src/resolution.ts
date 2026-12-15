@@ -3833,6 +3833,23 @@ function laterMerges(rec: MergeRecord, live: Props[], entries: Map<string, Props
 }
 
 /**
+ * The original id of each relation or preference a merge rewrote under a new one.
+ *
+ * @param rec (MergeRecord): the merge record.
+ * @param kind ("relation" | "preference"): the kind to list.
+ * @return (Map<string, string>): each rewritten id to its original id.
+ */
+function originalIds(rec: MergeRecord, kind: "relation" | "preference"): Map<string, string> {
+  const idOf = (rw: MergeRewrite): string =>
+    kind === "relation"
+      ? ridOf(parseOrThrow(RelationInput, rw.original, "relation"))
+      : pidOf(parseOrThrow(PreferenceInput, rw.original, "preference"));
+  return new Map(
+    rec.rewrites.filter((rw) => rw.kind === kind && !(rw.existed || rw.dropped)).map((rw) => [rw.id, idOf(rw)]),
+  );
+}
+
+/**
  * Reverse one merge: recreate the absorbed entity, drop what it added to the survivor, and move references back.
  *
  * The record is replayed exactly: the absorbed entity gets back the created_at of the merge and the evidence the merge wrote on the survivor, which restores its source_count and leaves the survivor the evidence it had without the merge, a relation the merge dropped as a self-loop is restored with the evidence its rewrite recorded, and a relation the merge created on the survivor is removed with all its
@@ -3965,11 +3982,7 @@ export async function unmerge(
     new Map([[absorbedId, owned.carried.map(([, statements]) => statements)]]),
   );
   await leaveEntityEvidence(runner, ns, rec.survivor_id, owned);
-  const refs = new Map(
-    rec.rewrites
-      .filter((rw) => rw.kind === "relation" && !(rw.existed || rw.dropped))
-      .map((rw) => [rw.id, ridOf(parseOrThrow(RelationInput, rw.original, "relation"))] as const),
-  );
+  const refs = originalIds(rec, "relation");
   const returned = new Map(relationsMoved.map((rw) => [rw.id, rw.original.id as string] as const));
   const staying = new Map(parts.filter((part) => part.stay.length).map((part) => [part.rw.id, part.stayId] as const));
   const stepsTo = new Map([...returned].map(([rid, original]) => [rid, staying.get(rid) ?? original] as const));
@@ -3999,11 +4012,7 @@ export async function unmerge(
   );
   const stances = plan.filter((part) => part.rw.kind === "preference");
   const stancesBack = stances.map((part) => [part.rw, part.back] as const);
-  const prefIds = new Map(
-    rec.rewrites
-      .filter((rw) => rw.kind === "preference" && !(rw.existed || rw.dropped))
-      .map((rw) => [rw.id, pidOf(parseOrThrow(PreferenceInput, rw.original, "preference"))] as const),
-  );
+  const prefIds = originalIds(rec, "preference");
   await moveRetiredPreferences(runner, ns, stancesBack, rec.survivor_id, absorbedId, rec.created_at, true, prefIds);
   await partEvidence(runner, ns, stances);
   await keepStated(runner, ns, stances, rec.created_at);
