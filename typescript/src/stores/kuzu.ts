@@ -955,9 +955,19 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
    *
    * @param ns (string): the namespace.
    * @param keys (Iterable<string>): the match keys, as lookupKeys derives them.
+   * A read-only store deletes nothing, and scans when its database has no key table.
+   *
    * @return (Props[]): the matching entities' properties.
    */
   async entitiesMatching(ns: string, keys: Iterable<string>): Promise<Props[]> {
+    const readOnly = DATABASE_OPTIONS.get(this.cacheKey)?.read_only ?? false;
+    if (readOnly && !(await this._run("CALL show_tables() RETURN name")).rows.some((r) => r.name === "K")) {
+      const res = await this._run(
+        "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label RETURN n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns",
+        { ns, label: L_ENTITY },
+      );
+      return docs(res.rows);
+    }
     const hits: [string, string, string][] = [];
     for (const batch of batches([...new Set(keys)].sort(comparePy), SEEK_BATCH)) {
       const res = await this._run(
@@ -976,8 +986,10 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     }
     const held = new Map([...found].map(([eid, props]) => [eid, entityKeys(props)]));
     const stale = hits.filter(([, key, eid]) => !held.get(eid)?.has(key)).map(([id]) => id);
-    for (const batch of batches(stale, SEEK_BATCH)) {
-      await this._run("MATCH (k:K) WHERE k.pk IN $pks DELETE k", { pks: batch });
+    if (!readOnly) {
+      for (const batch of batches(stale, SEEK_BATCH)) {
+        await this._run("MATCH (k:K) WHERE k.pk IN $pks DELETE k", { pks: batch });
+      }
     }
     return [...found.values()];
   }
@@ -1251,7 +1263,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
    */
   async catalog(ns: string): Promise<[string[], string[]]> {
     const entities = await this._run(
-      "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label AND starts_with(n.doc, '{') " +
+      "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label AND json_valid(n.doc) " +
         "RETURN DISTINCT CAST(json_extract(n.doc, 'type') AS STRING) AS t",
       { ns, label: L_ENTITY },
     );
@@ -1262,8 +1274,8 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     );
     const types = entities.rows.flatMap((row) => {
       const value = row.t;
-      if (typeof value !== "string") return [];
-      const unquoted = value.startsWith('"') ? value.slice(1, -1) : value;
+      if (typeof value !== "string" || !value.startsWith('"')) return [];
+      const unquoted = value.slice(1, -1);
       return unquoted ? [unquoted] : [];
     });
     return [types, relations.rows.flatMap((row) => (typeof row.t === "string" ? [row.t] : []))];

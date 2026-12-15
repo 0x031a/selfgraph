@@ -753,7 +753,8 @@ class SQLiteStore(AutoCommitStore):
         @return (tuple[list[str], list[str]]): the entity types, and the current relation types between entities.
         """
         entities = await self._rows(
-            "SELECT DISTINCT json_extract(doc, '$.type') AS t FROM nodes WHERE ns = ? AND label = ? AND doc LIKE '{%'",
+            "SELECT DISTINCT CASE WHEN json_valid(doc) THEN json_extract(doc, '$.type') END AS t "
+            "FROM nodes WHERE ns = ? AND label = ?",
             (ns, L_ENTITY),
         )
         relations = await self._rows(
@@ -762,7 +763,7 @@ class SQLiteStore(AutoCommitStore):
             (ns, L_ENTITY, L_ENTITY),
         )
         return (
-            [r["t"] for r in entities if r["t"] is not None],
+            [r["t"] for r in entities if isinstance(r["t"], str)],
             [r["t"] for r in relations if r["t"] is not None],
         )
 

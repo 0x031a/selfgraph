@@ -3,12 +3,12 @@ import json
 import pytest
 from helpers import HYDRADB, KUZU, fresh_graph, run
 
-from selfgraph import StoreError, ValidationError
+from selfgraph import KuzuStore, SelfGraph, StoreError, ValidationError
 from selfgraph.runtime import checked_cypher
 
 
 @pytest.mark.skipif(not KUZU, reason="stored JSON documents use Kuzu's generic tables")
-@pytest.mark.parametrize("doc", ["x", "{}", "[]", "null", "missing_fields"])
+@pytest.mark.parametrize("doc", ["x", "{}", "[]", "null", "missing_fields", "{", "numeric_type"])
 @pytest.mark.parametrize("edge", [False, True])
 def test_malformed_stored_document_is_coded(doc, edge):
     g = fresh_graph("bad-doc")
@@ -25,6 +25,8 @@ def test_malformed_stored_document_is_coded(doc, edge):
         reads = [lambda: g.entities.get(id), lambda: g.entities.list()]
     if doc == "missing_fields":
         doc = json.dumps({"id": id, "ns": g.namespace})
+    elif doc == "numeric_type":
+        doc = json.dumps({"id": id, "ns": g.namespace, "type": 123, "name": "Ada"})
     run(g.run_cypher(query, {"ns": g.namespace, "id": id, "doc": doc}))
     for read in reads:
         with pytest.raises(StoreError) as raised:
@@ -34,6 +36,24 @@ def test_malformed_stored_document_is_coded(doc, edge):
         assert id in str(raised.value)
         assert g.namespace in str(raised.value)
     assert run(checked_cypher(g, "MATCH (n:N) WHERE false RETURN n", None)).warnings == []
+
+
+@pytest.mark.skipif(not KUZU, reason="read-only Kuzu stores use Kuzu's generic tables")
+def test_read_only_kuzu_entities_matching_keeps_stale_key_rows(tmp_path):
+    path = str(tmp_path / "graph.kuzu")
+    g = SelfGraph(store=KuzuStore(path), namespace="sq")
+    run(g.entities.create("Ann", "Person"))
+    run(g.run_cypher("MATCH (n:N) WHERE n.ns = $ns AND n.id = $id DELETE n", {"ns": "sq", "id": "person:ann"}))
+    run(g.close())
+    store = KuzuStore(path, read_only=True)
+    run(store.initialize())
+    assert run(store.entities_matching("sq", ["form:ann"])) == []
+    assert run(store._run("MATCH (k:K) RETURN count(*) AS n")).rows[0]["n"] >= 1
+    ro = SelfGraph(store=store, namespace="sq")
+    with pytest.raises(StoreError) as raised:
+        run(checked_cypher(ro, "MATCH (p:Persn {name: 'ann'}) RETURN p", None))
+    assert "Persn" in str(raised.value) and "refuses writes" not in str(raised.value)
+    run(store.close())
 
 
 @pytest.mark.skipif(not (KUZU or HYDRADB), reason="regression backends")

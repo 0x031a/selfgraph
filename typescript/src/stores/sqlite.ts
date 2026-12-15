@@ -727,7 +727,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
    */
   async catalog(ns: string): Promise<[string[], string[]]> {
     const entities = await this.read(
-      "SELECT DISTINCT json_extract(doc, '$.type') AS t FROM nodes WHERE ns = ? AND label = ? AND doc LIKE '{%'",
+      "SELECT DISTINCT CASE WHEN json_valid(doc) THEN json_extract(doc, '$.type') END AS t FROM nodes WHERE ns = ? AND label = ?",
       [ns, L_ENTITY],
     );
     const relations = await this.read(
