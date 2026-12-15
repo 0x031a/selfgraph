@@ -335,6 +335,13 @@ function suite(spec: StoreSpec): void {
     expect(vault.camel).toBe(vault.twin);
   });
 
+  it("a camelCase word with a soft hyphen inside still matches its parts", async () => {
+    const g = open();
+    await g.insert.text("alpha\u00adBeta notes.", { source_id: "soft" });
+    const found = (await g.search("alpha beta", { kinds: ["passage"] })).hits;
+    expect(found.map((h) => [h.passage!.source_id, h.matched])).toEqual([["soft", ["alpha", "beta"]]]);
+  });
+
   it("duplicate passage ties choose the lowest chunk id", async () => {
     const g = open();
     const text = "Ann works at Acme.";

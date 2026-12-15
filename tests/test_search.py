@@ -354,6 +354,13 @@ def test_phrase_bonus_needs_the_words_next_to_each_other_in_one_sentence_as_writ
     assert vault["camel"] == vault["twin"]
 
 
+def test_a_camelcase_word_with_a_soft_hyphen_inside_still_matches_its_parts():
+    g = fresh_graph("search")
+    run(g.insert.text("alpha\u00adBeta notes.", source_id="soft"))
+    found = run(g.search("alpha beta", kinds=["passage"])).hits
+    assert [(h.passage.source_id, h.matched) for h in found] == [("soft", ["alpha", "beta"])]
+
+
 def test_search_and_retrieve_tokenize_each_passage_once(monkeypatch):
     g = fresh_graph("search")
     texts = ["Ann charges every card on Monday.", "Bob paints murals in Zurich on Fridays."]

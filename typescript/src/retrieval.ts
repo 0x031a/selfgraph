@@ -6,7 +6,7 @@ import { readAtCommit } from "./code/git.js";
 import { constructs } from "./code/languages.js";
 import { type ContextFormat, type ContextRenderer, fitContext, promptLine, validateContextFormat } from "./context.js";
 import { ValidationError } from "./errors.js";
-import { canonicalEntityId, contentHash, embeddingKey, normalizeText, profileId, wordRuns } from "./ids.js";
+import { canonicalEntityId, contentHash, embeddingKey, FORMAT, normalizeText, profileId, wordRuns } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { loads } from "./internal/json.js";
 import { MARK_CLASS } from "./internal/marks.js";
@@ -708,7 +708,8 @@ function passageDoc(section: string, text: string): PassageDoc {
   const key = contentHash(new TextEncoder().encode(identity));
   let doc = passageDocs.get(key);
   if (doc === undefined) {
-    const split = identity.replace(CASE_BREAK, " ");
+    const plain = identity.replaceAll("\u200b", " ").replace(FORMAT, "");
+    const split = plain.replace(CASE_BREAK, " ");
     const marked = fold(split).split(PHRASE_BREAK).join(` ${SPAN_MARK} `);
     const counts = new Map<string, number>();
     const ids = new Map<string, number>();
@@ -720,16 +721,15 @@ function passageDoc(section: string, text: string): PassageDoc {
         seq.push(SPAN_END);
         continue;
       }
-      let token = stems.get(word);
-      if (token === undefined) stems.set(word, (token = stem(word)));
+      const token = stems.get(word) ?? stem(word);
+      stems.set(word, token);
       counts.set(token, (counts.get(token) ?? 0) + 1);
-      let id = ids.get(token);
-      if (id === undefined) ids.set(token, (id = ids.size));
-      seq.push(id);
+      if (!ids.has(token)) ids.set(token, ids.size);
+      seq.push(ids.get(token)!);
       length += 1;
     }
     const wholes = new Map<string, number>();
-    for (const whole of split !== identity ? wordRuns(identity).filter((w) => w.search(CASE_BREAK) >= 0) : []) {
+    for (const whole of split !== plain ? wordRuns(identity).filter((w) => w.search(CASE_BREAK) >= 0) : []) {
       wholes.set(whole, (wholes.get(whole) ?? 0) + 1);
     }
     for (const [whole, times] of wholes) {

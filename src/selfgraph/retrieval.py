@@ -36,7 +36,7 @@ from ._serde import (
 from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern, casefold
 from .errors import ValidationError
 from .extraction.chunking import count_tokens
-from .ids import _word_runs, content_hash, embedding_key, normalize_text, profile_id
+from .ids import _FORMAT, _word_runs, content_hash, embedding_key, normalize_text, profile_id
 from .models import (
     AnswerabilityReport,
     ContextData,
@@ -737,7 +737,8 @@ def _passage_doc(section: str, text: str) -> tuple[int, dict[str, int], bytes]:
     key = content_hash(identity.encode())
     doc = _passage_docs.get(key)
     if doc is None:
-        split = _CASE_BREAK.sub(" ", identity)
+        plain = _FORMAT.sub("", identity.replace("\u200b", " "))
+        split = _CASE_BREAK.sub(" ", plain)
         marked = f" {_SPAN_MARK} ".join(_PHRASE_BREAK.split(_fold(split)))
         counts: dict[str, int] = {}
         ids: dict[str, int] = {}
@@ -752,7 +753,7 @@ def _passage_doc(section: str, text: str) -> tuple[int, dict[str, int], bytes]:
             seq.append(ids.setdefault(token, len(ids)))
         length = len(seq) - seq.count(_SPAN_END)
         wholes: dict[str, int] = {}
-        for whole in (w for w in _word_runs(identity) if _CASE_BREAK.search(w)) if split != identity else ():
+        for whole in (w for w in _word_runs(identity) if _CASE_BREAK.search(w)) if split != plain else ():
             wholes[whole] = wholes.get(whole, 0) + 1
         for whole, times in wholes.items():
             for token in map(stem, _token_list(whole)):

@@ -54,7 +54,7 @@ function memo(cache: Map<string, string>, args: readonly unknown[], derive: () =
 }
 
 const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
-const FORMAT = new RegExp(`[${FORMAT_CLASS}]`, "gu");
+export const FORMAT = new RegExp(`[${FORMAT_CLASS}]`, "gu");
 const PUNCT = new RegExp(`[^${WORD_CLASS}${PY_WS_CLASS}${MARK_CLASS}${SYMBOL_CLASS}]+`, "gu");
 const SYMBOL = new RegExp(`[${SYMBOL_CLASS}]+`, "gu");
 const TRADE_MARKS = /[\u00a9\u00ae\u2120\u2122]/gu;
