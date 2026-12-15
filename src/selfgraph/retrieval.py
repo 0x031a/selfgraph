@@ -1985,7 +1985,9 @@ async def _record_seeds(
     if not terms or len(scored) >= k:
         return scored, []
     prefs = valid if valid is not None else await _ops.preferences_as_of(graph.store, ns, as_of)
-    records = [(len(terms & _stems(_tokens(p.key))), p.id, [p.subject_entity, p.value_entity], None) for p in prefs]
+    records: list[tuple[int, str, list[str], DecisionTrace | None]] = [
+        (len(terms & _stems(_tokens(p.key))), p.id, [p.subject_entity, p.value_entity], None) for p in prefs
+    ]
     for d in await _decisions_at(graph, ns, as_of):
         records.append((len(terms & _stems(_tokens(_decision_text(d)))), d.id, _decision_refs(d), d))
     records = [r for r in sorted(records, key=lambda r: (-r[0], r[1])) if r[0]]
