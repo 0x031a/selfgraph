@@ -10,7 +10,7 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from helpers import empty_reply, run
+from helpers import empty_reply, fresh_graph, run
 
 from selfgraph import ExtractionError, LLMConfig, SelfGraph, ValidationError
 from selfgraph._ops import _require_text
@@ -863,3 +863,42 @@ def test_a_reply_without_the_pass_list_is_retried_and_fails_extraction(monkeypat
         "extraction failed for the whole input (4 of 4 LLM calls failed); first: entities extraction failed on chunk 0:"
     )
     assert sorted(calls) == sorted(["EntitiesOut", "RelationsOut", "PreferencesOut", "DecisionsOut"] * 2)
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_promoted_preference_keeps_endpoint_type_disambiguation(typed):
+    class LLM:
+        async def generate(self, *, system, user, output):
+            kind = next(iter(output.model_fields))
+            if kind == "entities":
+                return {
+                    kind: [
+                        {"type": "Person", "name": "Sam"},
+                        {"type": "Company", "name": "Sam"},
+                        {"type": "Language", "name": "Python"},
+                        {"type": "Animal", "name": "Python"},
+                    ]
+                }
+            if kind == "relations":
+                return {kind: [{"from_name": "Sam", "type": "PREFERS", "to_name": "Python"}]}
+            return {kind: []}
+
+    schema = (
+        {
+            "entities": [{"name": "Person"}, {"name": "Company"}, {"name": "Language"}, {"name": "Animal"}],
+            "relations": [{"type": "PREFERS", "from": {"types": ["Person"]}, "to": {"types": ["Language"]}}],
+        }
+        if typed
+        else None
+    )
+    g = fresh_graph("promoted-pref-types", llm=LLM(), resolver="exact", schema=schema)
+    result = run(g.insert.text("Sam prefers Python."))
+    assert result.relations == []
+    if typed:
+        assert [(p.subject_entity, p.stance, p.key, p.value_entity) for p in result.preferences] == [
+            ("person:sam", "preference", "language", "language:python")
+        ]
+        assert result.warnings == []
+    else:
+        assert result.preferences == []
+        assert [w.code for w in result.warnings] == ["extraction_partial_failure"] * 2

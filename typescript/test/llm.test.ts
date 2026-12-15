@@ -600,6 +600,47 @@ describe("LLM extraction through the AI SDK", () => {
   });
 
   it.each([false, true])(
+    "keeps endpoint-type disambiguation when promoting a preference relation (typed: %s)",
+    async (typed) => {
+      const llm: LLMClient = {
+        async generate({ output }) {
+          const kind = Object.keys((output as z.ZodObject<z.ZodRawShape>).shape)[0]!;
+          if (kind === "entities")
+            return {
+              entities: [
+                { type: "Person", name: "Sam", aliases: [] },
+                { type: "Company", name: "Sam", aliases: [] },
+                { type: "Language", name: "Python", aliases: [] },
+                { type: "Animal", name: "Python", aliases: [] },
+              ],
+            } as never;
+          if (kind === "relations")
+            return { relations: [{ from_name: "Sam", type: "PREFERS", to_name: "Python", event_time: null }] } as never;
+          return { [kind]: [] } as never;
+        },
+      };
+      const schema = typed
+        ? {
+            entities: [{ name: "Person" }, { name: "Company" }, { name: "Language" }, { name: "Animal" }],
+            relations: [{ type: "PREFERS", from: { types: ["Person"] }, to: { types: ["Language"] } }],
+          }
+        : null;
+      const g = open({ llm, resolver: "exact", schema });
+      const result = await g.insert.text("Sam prefers Python.");
+      expect(result.relations).toEqual([]);
+      if (typed) {
+        expect(result.preferences.map((p) => [p.subject_entity, p.stance, p.key, p.value_entity])).toEqual([
+          ["person:sam", "preference", "language", "language:python"],
+        ]);
+        expect(result.warnings).toEqual([]);
+      } else {
+        expect(result.preferences).toEqual([]);
+        expect(result.warnings.map((w) => w.code)).toEqual(Array(2).fill("extraction_partial_failure"));
+      }
+    },
+  );
+
+  it.each([false, true])(
     "issue 360 unions aliases from every mention (multiple chunks: %s)",
     async (multipleChunks) => {
       let calls = 0;
