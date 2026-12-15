@@ -621,6 +621,8 @@ def test_create_edges_scopes_unset_probe_and_handles_over_1024_relations():
     ]
     assert rev1_removes == [1]
     assert rev1_time is None
+
+
 def test_drop_counts_only_the_requested_namespace_in_one_edge_read(monkeypatch):
     target, other = fresh_graph("drop-grouped"), fresh_graph("drop-unrelated")
     for graph in (target, other):
