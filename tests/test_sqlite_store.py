@@ -609,3 +609,30 @@ def test_sqlite_search_and_retrieve_read_each_new_evidence_record_of_a_named_ent
     grown = [b - a for a, b in zip(reads["retrieve", 270], reads["retrieve", 400], strict=True)]
     assert grown[0] == grown[1] > 0
     run(g.close())
+
+
+def test_sqlite_retired_check_reads_each_evidence_record_once_with_retired_and_live_entities(tmp_path):
+    from selfgraph import _ops
+
+    g = SelfGraph(store=SQLiteStore(str(tmp_path / "mixed.sqlite")), namespace="mixed")
+    for i in range(300):
+        run(g.insert.facts({"entities": [{"type": "Thing", "name": "Old"}]}, source_id=f"old{i}"))
+        run(g.sources.retire(f"old{i}"))
+    run(
+        g.insert.facts(
+            {"entities": [{"type": "Thing", "name": "Live"}, {"type": "Thing", "name": "Kept"}]}, source_id="new"
+        )
+    )
+    real, seen = g.store.match_nodes, []
+
+    async def counted(ns, label, *args, **kwargs):
+        found = await real(ns, label, *args, **kwargs)
+        if label == "Evidence":
+            seen.extend(row["id"] for row in found)
+        return found
+
+    g.store.match_nodes = counted
+    ids = ["thing:old", "thing:live", "thing:kept"]
+    assert run(_ops.retired_entities(g.store, g.namespace, ids)) == {"thing:old"}
+    assert len(seen) == len(set(seen)) == 302
+    run(g.close())

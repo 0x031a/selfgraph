@@ -781,7 +781,7 @@ async function writeSourceCounts(runner: Runner, ns: string, counts: ReadonlyMap
   const rids = [...counts.keys()].filter((rid) => !entities.has(rid));
   const current = new Map<string, EdgeRow>();
   for (const batch of batches(rids, RELATION_ID_BATCH)) {
-    let rows = runner.edgeVersions ? await runner.edgeVersions(ns, L_ENTITY, L_ENTITY, batch) : null;
+    const rows = runner.edgeVersions ? await runner.edgeVersions(ns, L_ENTITY, L_ENTITY, batch) : null;
     if (rows === null) {
       for (const rid of batch) {
         const edge = await runner.getCurrentEdge(ns, rid);
@@ -6356,7 +6356,8 @@ const unreplaced = (rows: Props[]): string[] =>
  * List the entities with evidence only from replaced source versions and no current relation, as a removed file's.
  *
  * An entity with no evidence, such as one written by hand, is never retired. Reading an entity's evidence stops at
- * its first record from a version not replaced, so an entity named by many sources costs about one page.
+ * its first record from a version not replaced, so an entity named by many sources costs about one page; the read
+ * resumes after the last record id, so no record is read twice.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -6369,9 +6370,13 @@ export async function retiredEntities(runner: Runner, ns: string, entityIds: rea
   const replaced = new Map<string, boolean>();
   for (const batch of batches(dedupList(entityIds))) {
     let open = batch;
-    let skip = 0;
+    let after: string | null = null;
     while (open.length) {
-      const rows = await runner.matchNodes(ns, L_EVIDENCE, { any_of: { target_id: open }, skip, limit: LIVE_PAGE });
+      const rows = await runner.matchNodes(ns, L_EVIDENCE, {
+        any_of: { target_id: open },
+        limit: LIVE_PAGE,
+        id_gt: after,
+      });
       const unseen = dedupList(
         rows
           .map((row) => (row.source_version as string | null | undefined) ?? "")
@@ -6384,8 +6389,8 @@ export async function retiredEntities(runner: Runner, ns: string, entityIds: rea
         if (!replaced.get((row.source_version as string | null | undefined) ?? "")) live.add(row.target_id as string);
       }
       if (rows.length < LIVE_PAGE) break;
-      const still = open.filter((eid) => !live.has(eid));
-      [open, skip] = still.length < open.length ? [still, 0] : [open, skip + rows.length];
+      open = open.filter((eid) => !live.has(eid));
+      after = rows.at(-1)!.id as string;
     }
   }
   const stale = [...held].filter((eid) => !live.has(eid)).sort(comparePy);

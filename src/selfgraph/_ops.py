@@ -5888,7 +5888,8 @@ async def retired_entities(runner: Any, ns: str, ids: list[str]) -> set[str]:
     """List the entities with evidence only from replaced source versions and no current relation, as a removed file's.
 
     An entity with no evidence, such as one written by hand, is never retired. Reading an entity's evidence stops at
-    its first record from a version not replaced, so an entity named by many sources costs about one page.
+    its first record from a version not replaced, so an entity named by many sources costs about one page; the read
+    resumes after the last record id, so no record is read twice.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -5899,9 +5900,9 @@ async def retired_entities(runner: Any, ns: str, ids: list[str]) -> set[str]:
     live: set[str] = set()
     replaced: dict[str, bool] = {}
     for batch in _batches(_dedup_list(ids)):
-        open_, skip = batch, 0
+        open_, after = batch, None
         while open_:
-            rows = await runner.match_nodes(ns, L_EVIDENCE, any_of={"target_id": open_}, skip=skip, limit=_LIVE_PAGE)
+            rows = await runner.match_nodes(ns, L_EVIDENCE, any_of={"target_id": open_}, limit=_LIVE_PAGE, id_gt=after)
             unseen = _dedup_list(sv for row in rows if (sv := row.get("source_version")) and sv not in replaced)
             found = await _nodes_by_id(runner, ns, L_SOURCE_VERSION, unseen)
             replaced.update((sv, bool(found.get(sv, {}).get("replaced_by"))) for sv in unseen)
@@ -5911,8 +5912,7 @@ async def retired_entities(runner: Any, ns: str, ids: list[str]) -> set[str]:
                     live.add(row["target_id"])
             if len(rows) < _LIVE_PAGE:
                 break
-            still = [eid for eid in open_ if eid not in live]
-            open_, skip = (still, 0) if len(still) < len(open_) else (open_, skip + len(rows))
+            open_, after = [eid for eid in open_ if eid not in live], rows[-1]["id"]
     stale = sorted(held - live)
     fetch = partial(list_relations, runner, ns, from_entity=None, type=None, to_entity=None)
     linked: set[str] = set()

@@ -8,7 +8,7 @@ import { main } from "../src/cli.js";
 import { KuzuStore, type LLMClient, SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
 import { storePackage } from "../src/install.js";
 import { sleep } from "../src/internal/time.js";
-import { writeGeneration } from "../src/ops.js";
+import { retiredEntities, writeGeneration } from "../src/ops.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath } from "../src/runtime.js";
 import { LocalHydraDBStore } from "../src/stores/localHydradb.js";
 import { tempDir } from "./helpers.js";
@@ -200,6 +200,34 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     const [before, after] = [reads.get("retrieve 270")!, reads.get("retrieve 400")!];
     expect(after[0] - before[0]).toBe(after[1] - before[1]);
     expect(after[1]).toBeGreaterThan(before[1]);
+    await g.close();
+  });
+
+  it("reads each evidence record once when judging retired and live entities together", async () => {
+    const g = new SelfGraph(new SQLiteStore(join(dir, "mixed.sqlite")), { namespace: "mixed" });
+    for (let i = 0; i < 300; i++) {
+      await g.insert.facts({ entities: [{ type: "Thing", name: "Old" }] }, { source_id: `old${i}` });
+      await g.sources.retire(`old${i}`);
+    }
+    await g.insert.facts(
+      {
+        entities: [
+          { type: "Thing", name: "Live" },
+          { type: "Thing", name: "Kept" },
+        ],
+      },
+      { source_id: "new" },
+    );
+    const original = g.store.matchNodes.bind(g.store);
+    const seen: string[] = [];
+    vi.spyOn(g.store, "matchNodes").mockImplementation(async (ns, label, options) => {
+      const found = await original(ns, label, options);
+      if (label === "Evidence") seen.push(...found.map((row) => row.id as string));
+      return found;
+    });
+    const retired = await retiredEntities(g.store, g.namespace, ["thing:old", "thing:live", "thing:kept"]);
+    expect([...retired]).toEqual(["thing:old"]);
+    expect([seen.length, new Set(seen).size]).toEqual([302, 302]);
     await g.close();
   });
 
