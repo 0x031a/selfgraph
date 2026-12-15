@@ -5722,7 +5722,7 @@ function replacedBy(version: Props | undefined, known: Date): boolean {
  * @param known (Date | null): knowledge cutoff, or null to keep the stored counts.
  * @return (Promise<T[]>): records with the source counts visible at the cutoff.
  */
-async function withKnownSources<T extends Entity | Relation>(
+export async function withKnownSources<T extends Entity | Relation>(
   runner: Runner,
   ns: string,
   records: T[],
@@ -5749,7 +5749,7 @@ async function withKnownSources<T extends Entity | Relation>(
   return records.map((r) => ({ ...r, source_count: sources.get(r.id)?.size ?? 0 }));
 }
 
-type PropertyVersion = { properties: JsonObject; until: string };
+export type PropertyVersion = { properties: JsonObject; until: string };
 
 /**
  * The history_json field to write with an entity, adding its stored properties when the write replaces them.
@@ -5786,19 +5786,28 @@ export function propertyHistory(
  */
 export async function entitiesAsOf(runner: Runner, ns: string, entities: Entity[], asOf: AsOf): Promise<Entity[]> {
   if (!entities.length) return entities;
-  const cutoff = asOf.known !== null && asOf.known < asOf.valid ? asOf.known : asOf.valid;
   const stored = await nodesById(
     runner,
     ns,
     L_ENTITY,
     entities.map((e) => e.id),
   );
-  const out = entities.map((e) => {
-    const history = loads<PropertyVersion[]>(stored.get(e.id)?.history_json, []);
-    const held = history.find((h) => fromIso(h.until)! > cutoff);
-    return held === undefined ? e : { ...e, properties: held.properties };
-  });
+  const out = entities.map((e) => entityAt(e, loads<PropertyVersion[]>(stored.get(e.id)?.history_json, []), asOf));
   return withKnownSources(runner, ns, out, asOf.known);
+}
+
+/**
+ * Give an entity the properties it held at asOf, from its stored property history.
+ *
+ * @param entity (Entity): the entity as stored now.
+ * @param history (PropertyVersion[]): its decoded history_json.
+ * @param asOf (AsOf): the valid time, and the time the graph knew it by.
+ * @return (Entity): the entity with the properties stored at the earlier of asOf.valid and asOf.known.
+ */
+export function entityAt(entity: Entity, history: PropertyVersion[], asOf: AsOf): Entity {
+  const cutoff = asOf.known !== null && asOf.known < asOf.valid ? asOf.known : asOf.valid;
+  const held = history.find((h) => fromIso(h.until)! > cutoff);
+  return held === undefined ? entity : { ...entity, properties: held.properties };
 }
 
 /**

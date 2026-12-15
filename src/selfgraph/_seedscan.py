@@ -40,7 +40,7 @@ class TypeKeep:
 
 
 class SeedTables:
-    """The lookups for one seed index (a list of (Entity, folded, length, counts, name) entries).
+    """The lookups for one seed index (a list of (Entity, folded, length, counts, name, history) entries).
 
     Substring hits are cached per term up to _GREP_CACHE_MAX indices in total. The tables hold no reference to the
     entries, so storing them on the entries list makes no reference cycle.
@@ -55,7 +55,7 @@ class SeedTables:
         self.type_reps: list[Any] = []
         types: dict[str, int] = {}
         pos = 0
-        for i, (entity, folded, length, counts, name) in enumerate(entries):
+        for i, (entity, folded, length, counts, name, *_) in enumerate(entries):
             ti = types.setdefault(entity.type, len(types))
             if ti == len(self.type_reps):
                 self.type_reps.append(entity)
