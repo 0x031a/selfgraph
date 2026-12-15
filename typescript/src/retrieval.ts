@@ -49,7 +49,7 @@ import type {
   TermCoverage,
 } from "./models.js";
 import * as ops from "./ops.js";
-import type { EdgeRow, Embedder, GraphPrimitives, Props } from "./protocols.js";
+import type { AnswerVocabulary, EdgeRow, Embedder, GraphPrimitives, Props } from "./protocols.js";
 import { canonicalEntityType, type ParsedSchema, relationTypeForms } from "./schema.js";
 import { decodeEntity } from "./serde.js";
 import { definitionIndex, expandTokens, groundedTerms, relationPhrases, schemaForms, spells, stem } from "./terms.js";
@@ -176,6 +176,11 @@ const EMBED_BATCH = 64;
 const PASSAGE_CACHE = 20_000;
 type CountedDoc = [length: number, counts: Map<string, number>];
 export type SeedDoc = [entity: Entity, folded: string, length: number, counts: Map<string, number>, name: string];
+export type AnswerIndex = [owners: Map<string, Map<string, Entity>>, vocabulary: AnswerVocabulary];
+type AnswerReads = [
+  candidates: (keys: string[], every: boolean) => Promise<Entity[]>,
+  vocabulary: () => Promise<AnswerVocabulary>,
+];
 export const passageDocs = new Map<string, CountedDoc>();
 const passageStems = new Map<string, Set<string>>();
 const RRF_K = 60;
@@ -4006,14 +4011,15 @@ export function answerability(
 }
 
 /**
- * Read only what answerability needs from a store with an answerKeys index, for the same report as a full scan.
+ * Read only what answerability needs through an answerKeys index, for the same report as a full scan.
  *
  * @param graph (GraphAccess): the graph, for its schema.
- * @param store (GraphPrimitives): the graph reader, with answerCandidates and answerVocabulary.
+ * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace.
  * @param question (string): the question.
  * @param terms (string[] | null): the terms to check, or null to take them from the question.
  * @param depth (number): the most hops between matched entities.
+ * @param index (AnswerReads): the entities holding any, or every, of some keys, and the namespace's vocabulary.
  * @return ([Entity[], Relation[], [Set<string>, Set<string>], string[]]): the entities a term can match, the current relations within depth - 1 hops of the matched ones, the stored entity and relation types, and the property keys.
  */
 async function answerReads(
@@ -4023,10 +4029,12 @@ async function answerReads(
   question: string,
   terms: string[] | null,
   depth: number,
+  index: AnswerReads,
 ): Promise<[Entity[], Relation[], [Set<string>, Set<string>], string[]]> {
+  const [candidates, readVocabulary] = index;
   const found = new Map<string, Entity>();
   const fetch = async (keys: string[], every: boolean): Promise<void> => {
-    for (const e of (await store.answerCandidates!(ns, keys, every)).map(decodeEntity)) found.set(e.id, e);
+    for (const e of await candidates(keys, every)) found.set(e.id, e);
   };
   const explicit = terms !== null;
   let asked = terms;
@@ -4062,14 +4070,84 @@ async function answerReads(
     level = [...next].sort(comparePy);
     for (const eid of level) seen.add(eid);
   }
-  const vocabulary = await store.answerVocabulary!(ns);
+  const vocabulary = await readVocabulary();
   const types = new Set(vocabulary.types.filter(([, placeholder]) => !placeholder).map(([type]) => type));
   const relations = [...walked.keys()].sort(comparePy).map((rid) => walked.get(rid)!);
   return [entities, relations, [types, new Set(vocabulary.relation_types)], vocabulary.keys];
 }
 
 /**
- * Read the namespace and judge whether it holds what a question asks about; see answerability. A store with a seedCandidates read is judged, when asOf is null, over the entities the question names and those within depth hops of them, and the report has truncated set to true. A store with an answerCandidates read is judged, when asOf is null, from what answerReads reads, for the same report as a full read. A term no graph record covers is then looked for in the quotable source passages, as retrieve quotes them.
+ * The answer-key reads of a namespace: the store's own, or an in-process index kept until its write token changes.
+ *
+ * The in-process index is built from the seed index's entities and one read of the current relations.
+ *
+ * @param graph (GraphAccess): the graph, for its seed and answer index caches.
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace.
+ * @return (AnswerReads | null): the candidate and vocabulary reads, or null when neither the store nor the seed index has them.
+ */
+async function answerIndex(graph: GraphAccess, store: GraphPrimitives, ns: string): Promise<AnswerReads | null> {
+  if (store.answerCandidates != null) {
+    const candidates = store.answerCandidates.bind(store);
+    const vocabulary = store.answerVocabulary!.bind(store);
+    return [async (keys, every) => (await candidates(ns, keys, every)).map(decodeEntity), () => vocabulary(ns)];
+  }
+  const entries = await seedIndex(store, ns, graph.seedIndex);
+  if (entries === null) return null;
+  const token = graph.seedIndex.get(ns)![0];
+  let held = graph.answerIndex.get(ns);
+  if (held === undefined || held[0] !== token) {
+    held = [
+      token,
+      await answerKeysOf(
+        store,
+        ns,
+        entries.map(([entity]) => entity),
+      ),
+    ];
+    graph.answerIndex.set(ns, held);
+  }
+  const [owners, vocabulary] = held[1];
+  const candidates = async (keys: string[], every: boolean): Promise<Entity[]> => {
+    const found = [...new Set(keys)].map((key) => owners.get(key) ?? new Map<string, Entity>());
+    if (!found.length) return [];
+    const merged = new Map<string, Entity>();
+    for (const owned of found) for (const [eid, e] of owned) merged.set(eid, e);
+    const ids = [...merged.keys()].filter((eid) => !every || found.every((owned) => owned.has(eid)));
+    return ids.sort(comparePy).map((eid) => merged.get(eid)!);
+  };
+  return [candidates, async () => vocabulary];
+}
+
+/**
+ * Index some entities by their answer keys, and read the vocabulary answerVocabulary gives, with the relations.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace.
+ * @param entities (Entity[]): every entity in the namespace.
+ * @return (AnswerIndex): the entities holding each key by id, and the entity types with their placeholder flag, the current relation types, and the property keys.
+ */
+async function answerKeysOf(store: GraphPrimitives, ns: string, entities: Entity[]): Promise<AnswerIndex> {
+  const owners = new Map<string, Map<string, Entity>>();
+  for (const e of entities) {
+    for (const key of answerKeys([e.name, ...e.aliases])) {
+      if (!owners.has(key)) owners.set(key, new Map());
+      owners.get(key)!.set(e.id, e);
+    }
+  }
+  const relations = await scanRelations(store, ns);
+  const types = new Map<string, [string, boolean]>();
+  for (const e of entities) types.set(`${e.type}\0${e.placeholder}`, [e.type, e.placeholder]);
+  const vocabulary: AnswerVocabulary = {
+    types: [...types.values()],
+    relation_types: [...new Set(relations.map((r) => r.type))],
+    keys: [...new Set([...entities, ...relations].flatMap((item) => Object.keys(item.properties)))],
+  };
+  return [owners, vocabulary];
+}
+
+/**
+ * Read the namespace and judge whether it holds what a question asks about; see answerability. A store with a seedCandidates read is judged, when asOf is null, over the entities the question names and those within depth hops of them, and the report has truncated set to true. Any other store is judged, when asOf is null, from what answerReads reads through answerIndex, for the same report as a full read. A term no graph record covers is then looked for in the quotable source passages, as retrieve quotes them.
  *
  * @param graph (GraphAccess): the graph, for its schema.
  * @param store (GraphPrimitives): the graph reader.
@@ -4091,7 +4169,8 @@ export async function checkAnswerable(
 ): Promise<AnswerabilityReport> {
   const asked = ops.explicit(asOf);
   const seeded = asked === null && store.seedCandidates !== undefined;
-  const indexed = asOf === null && !seeded && store.answerCandidates != null;
+  const index = asOf === null && !seeded ? await answerIndex(graph, store, ns) : null;
+  const indexed = index !== null;
   let entities: Entity[];
   let relations: Relation[] = [];
   let keys: string[] = [];
@@ -4104,8 +4183,8 @@ export async function checkAnswerable(
     const known = new Map(found.map(([e]) => [e.id, e]));
     await load(store, ns, known, dist.keys());
     entities = [...dist.keys()].flatMap((eid) => known.get(eid) ?? []);
-  } else if (indexed) {
-    [entities, relations, types, keys] = await answerReads(graph, store, ns, question, terms, depth);
+  } else if (index !== null) {
+    [entities, relations, types, keys] = await answerReads(graph, store, ns, question, terms, depth, index);
   } else {
     entities = await scanEntities(store, ns);
   }
