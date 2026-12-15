@@ -414,6 +414,7 @@ class SelfGraph:
         )
         self._embeddings = EmbeddingCache()
         self._seed_index: dict[str, tuple[str | None, list | None]] = {}
+        self._answer_index: dict[str, tuple[str | None, tuple]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
             tiers.require_tier("extraction", extraction)
@@ -786,6 +787,7 @@ class SelfGraph:
             result = await self.store.run_cypher(query, params, timeout=timeout, max_rows=max_rows)
         finally:
             self._seed_index.clear()
+            self._answer_index.clear()
         if len(result.rows) > max_rows:
             raise cypher_rows_error(max_rows)
         return result
@@ -1447,6 +1449,7 @@ class SelfGraph:
                 await asyncio.sleep(random.uniform(0, backoff))
             finally:
                 self._seed_index.clear()
+                self._answer_index.clear()
 
     async def _write(self, op: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
         """Run an _ops write inside a transaction with the namespace injected.
@@ -1678,6 +1681,9 @@ class SelfGraph:
                 await _ops.require_max_count(tx, ns, caps, resolved.relations, default_event_time, created_at)
             await _ops.require_relation_identities(tx, ns, resolved.relations)
             await _ops.require_preference_identities(tx, ns, resolved.preferences)
+            replaced = source_id if replace_source else None
+            prior = await _ops.source_targets(tx, ns, replaced) if replaced else set()
+            returned = await _ops.returned_targets(tx, ns, replaced, prior, resolved)
             judgment = None
             if judged and self._judge_llm is not None:
                 planned = await _ops.upsert_relations(
@@ -1688,6 +1694,7 @@ class SelfGraph:
                     created_at=created_at,
                     contradiction=conflicts,
                     caps=caps,
+                    returned=returned,
                     dry_run=True,
                 )
                 judgment = await judge_contradictions(
@@ -1701,7 +1708,6 @@ class SelfGraph:
                 )
             source_version: str | None = None
             base_evidence = []
-            prior = await _ops.source_targets(tx, ns, source_id) if replace_source and source_id else set()
             had = await _ops.current_versions(tx, ns, source_id) if source_id is not None else []
             restates = False
             if restated and source_id is not None:
@@ -1770,6 +1776,7 @@ class SelfGraph:
                 caps=caps,
                 warnings=found,
                 via=None if resolution is None else [[resolution.statements(rel)] * len(ev) for rel, ev in items],
+                returned=returned,
             )
             if judgment is not None:
                 found.extend(await judgment(created_at))
@@ -1781,6 +1788,7 @@ class SelfGraph:
                 default_event_time=default_event_time,
                 created_at=created_at,
                 warnings=found,
+                returned=returned,
             )
 
             decisions = []
