@@ -79,6 +79,17 @@ function suite(spec: StoreSpec) {
   });
 
   it.skipIf(spec.name === "sqlite")("drops the schedule another graph kept after a raw Cypher write", async () => {
+    for (const query of ["CREATE (n)", "match (n) set n.a = 1", "MATCH (n)DETACH DELETE n", "MERGE (n) RETURN n"]) {
+      expect(cypherWrites(query)).toBe(true);
+    }
+    for (const query of [
+      "MATCH (n:Set) RETURN n.delete, $create",
+      "MATCH (n {set: 1}) RETURN 'DELETE' // DROP",
+      "RETURN 1 AS `merge`",
+      "MATCH (n) RETURN n.created",
+    ]) {
+      expect(cypherWrites(query)).toBe(false);
+    }
     const g1 = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
     await scheduled(g1, ahead());
     const ns = g1.namespace;
@@ -288,17 +299,3 @@ function timed(spec: StoreSpec) {
 }
 
 await forEachStore("scheduled facts over time", timed);
-
-it("reads write clauses in raw Cypher, not names", () => {
-  for (const query of ["CREATE (n)", "match (n) set n.a = 1", "MATCH (n)DETACH DELETE n", "MERGE (n) RETURN n"]) {
-    expect(cypherWrites(query)).toBe(true);
-  }
-  for (const query of [
-    "MATCH (n:Set) RETURN n.delete, $create",
-    "MATCH (n {set: 1}) RETURN 'DELETE' // DROP",
-    "RETURN 1 AS `merge`",
-    "MATCH (n) RETURN n.created",
-  ]) {
-    expect(cypherWrites(query)).toBe(false);
-  }
-});
