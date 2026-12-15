@@ -61,12 +61,13 @@ def user_config() -> Iterator[str]:
         yield path
 
 
-def _no_filters(cwd: str | None, env: dict[str, str]) -> list[str]:
-    """Build git options that turn off every filter driver the repository's own config names.
+def _no_filters(cwd: str | None, env: dict[str, str]) -> dict[str, str]:
+    """Build git config entries that turn off every filter driver the repository's own config names.
 
     @param cwd (str | None): the working directory, or None for the current one.
     @param env (dict[str, str]): the environment the git command runs in.
-    @return (list[str]): -c options that empty each driver's clean, smudge, and process commands and make it optional.
+    @return (dict[str, str]): GIT_CONFIG_COUNT, KEY, and VALUE variables that empty each driver's clean, smudge, and
+        process commands and make it optional; the variables take any driver name as is, where -c splits at "=".
     """
     done = subprocess.run(
         ["git", "config", "--name-only", "-z", "--get-regexp", r"^filter\."],
@@ -79,8 +80,13 @@ def _no_filters(cwd: str | None, env: dict[str, str]) -> list[str]:
     )
     keys = done.stdout.decode("utf-8", "surrogateescape").split("\0")
     drivers = sorted({key[len("filter.") :].rpartition(".")[0] for key in keys if key})
-    options = ("clean=", "smudge=", "process=", "required=false")
-    return [arg for driver in drivers for option in options for arg in ("-c", f"filter.{driver}.{option}")]
+    options = (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false"))
+    entries = [(f"filter.{driver}.{name}", value) for driver in drivers for name, value in options]
+    out = {"GIT_CONFIG_COUNT": str(len(entries))}
+    for i, (key, value) in enumerate(entries):
+        out[f"GIT_CONFIG_KEY_{i}"] = key
+        out[f"GIT_CONFIG_VALUE_{i}"] = value
+    return out
 
 
 def git_bytes(
@@ -101,11 +107,11 @@ def git_bytes(
     env = {**_git_env(), "GIT_CONFIG_GLOBAL": config, "GIT_ALLOW_PROTOCOL": ""}
     try:
         done = subprocess.run(
-            ["git", *_HARDENING, *_no_filters(cwd, env), "-c", "core.quotePath=false", *args],
+            ["git", *_HARDENING, "-c", "core.quotePath=false", *args],
             cwd=cwd,
             input=data or b"",
             capture_output=True,
-            env=env,
+            env={**env, **_no_filters(cwd, env)},
             timeout=GIT_TIMEOUT,
             check=False,
         )

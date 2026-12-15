@@ -416,13 +416,19 @@ def marking(marker, then=""):
 def test_code_index_and_commits_never_run_programs_the_repositorys_own_config_names(tmp_path, monkeypatch, parsed):
     marker = tmp_path / "marker"
     repo = repository(tmp_path)
-    commit(repo, {"a.py": "def f\n", ".gitattributes": "*.py filter=evil\n"}, "first")
+    attributes = b"*.py filter=evil\n*.txt filter=e=v\n*.md filter=\xe9vil\n"
+    commit(repo, {"a.py": "def f\n", "b.txt": "b\n", "c.md": "c\n"}, "first")
+    (repo / ".gitattributes").write_bytes(attributes)
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "attributes")
     git(repo, "config", "core.fsmonitor", marking(marker))
-    git(repo, "config", "filter.evil.clean", marking(marker, "cat"))
-    git(repo, "config", "filter.evil.smudge", marking(marker, "cat"))
-    git(repo, "config", "filter.evil.process", marking(marker))
-    git(repo, "config", "filter.evil.required", "true")
-    os.utime(repo / "a.py", (1_000_000_000, 1_000_000_000))
+    for driver in ("evil", "e=v", "\udce9vil"):
+        git(repo, "config", f"filter.{driver}.clean", marking(marker, "cat"))
+        git(repo, "config", f"filter.{driver}.smudge", marking(marker, "cat"))
+        git(repo, "config", f"filter.{driver}.process", marking(marker))
+        git(repo, "config", f"filter.{driver}.required", "true")
+    for name in ("a.py", "b.txt", "c.md"):
+        os.utime(repo / name, (1_000_000_000, 1_000_000_000))
     g = fresh_graph("code-no-exec")
     run(g.code.index(str(repo)))
     assert not marker.exists()

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -468,17 +468,37 @@ function suite(spec: StoreSpec): void {
   it("never runs a program the repository's own config names, on code index or code commits", async () => {
     const repo = repository();
     const marker = join(dirname(repo), "marker");
-    commit(repo, { "a.py": "def f\n", ".gitattributes": "*.py filter=evil\n" }, "first");
+    const attributes = "*.py filter=evil\n*.txt filter=e=v\n";
+    commit(repo, { "a.py": "def f\n", "b.txt": "b\n", ".gitattributes": attributes }, "first");
     git(repo, "config", "core.fsmonitor", marking(marker));
-    git(repo, "config", "filter.evil.clean", marking(marker, "cat"));
-    git(repo, "config", "filter.evil.smudge", marking(marker, "cat"));
-    git(repo, "config", "filter.evil.process", marking(marker));
-    git(repo, "config", "filter.evil.required", "true");
-    utimesSync(join(repo, "a.py"), 1_000_000_000, 1_000_000_000);
+    for (const driver of ["evil", "e=v"]) {
+      git(repo, "config", `filter.${driver}.clean`, marking(marker, "cat"));
+      git(repo, "config", `filter.${driver}.smudge`, marking(marker, "cat"));
+      git(repo, "config", `filter.${driver}.process`, marking(marker));
+      git(repo, "config", `filter.${driver}.required`, "true");
+    }
+    for (const name of ["a.py", "b.txt"]) utimesSync(join(repo, name), 1_000_000_000, 1_000_000_000);
     const g = open();
     await g.code.index(repo);
     expect(existsSync(marker)).toBe(false);
     await g.code.commits(repo);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("refuses to read a repository whose config names a filter driver that is not UTF-8", async () => {
+    const repo = repository();
+    const marker = join(dirname(repo), "marker");
+    commit(repo, { "a.py": "def f\n" }, "first");
+    writeFileSync(join(repo, ".gitattributes"), Buffer.from("*.py filter=\xe9vil\n", "latin1"));
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "attributes");
+    const driver = `[filter "\xe9vil"]\n\tclean = ${marking(marker, "cat")}\n\trequired = true\n`;
+    appendFileSync(join(repo, ".git", "config"), Buffer.from(driver, "latin1"));
+    utimesSync(join(repo, "a.py"), 1_000_000_000, 1_000_000_000);
+    const g = open();
+    await g.code.index(repo);
+    expect(existsSync(marker)).toBe(false);
+    await expect(g.code.commits(repo)).rejects.toThrow(ValidationError);
     expect(existsSync(marker)).toBe(false);
   });
 
