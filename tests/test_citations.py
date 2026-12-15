@@ -208,3 +208,15 @@ def test_check_citations_keeps_abbreviations_inside_cited_sentences():
     assert (split_q.ok, split_q.uncited, split_q.unsupported) == (False, ["Did it operate in the U.S.?"], [])
     uncited = check_citations("Duke Energy Corp. operates in the U.S.", evidence)
     assert (uncited.ok, uncited.uncited) == (False, ["Duke Energy Corp. operates in the U.S."])
+
+
+@pytest.mark.parametrize("hidden", ["\u00ad", "\u200b"], ids=["soft hyphen", "zero-width space"])
+def test_a_word_split_by_an_invisible_format_character_is_still_found_and_cited(hidden):
+    text = f"The sur{hidden}charge on high in{hidden}comes is due."
+    g = fresh_graph("cite_format")
+    run(g.insert.text(text, source_id="doc", facts={"entities": [], "relations": []}))
+    assert len(run(g.search("surcharge incomes")).hits) == 1
+    passage = [{"n": 1, "kind": "passage", "id": "p", "text": text}]
+    assert check_citations("The surcharge on high incomes is due [1].", passage).ok
+    plain = [{"n": 1, "kind": "passage", "id": "p", "text": text.replace(hidden, "")}]
+    assert check_citations(f"{text[:-1]} [1].", plain).ok
