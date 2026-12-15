@@ -1445,6 +1445,18 @@ function suite(spec: StoreSpec) {
         [["note", likes!], ["note", initech!], ["hand", acme!], "initech", "acme"],
         ["preference acme", "preference initech"],
       ],
+      [
+        [["note", likes!], ["note", initech!], "initech", ["other", likes!]],
+        ["preference globex", "preference initech"],
+      ],
+      [
+        [["note", likes!], ["note", initech!], "initech", ["other", likes!], ["other", acme!]],
+        ["preference acme", "preference initech"],
+      ],
+      [
+        [["note", likes!], ["note", acme!], ["other", initech!], "initech", ["note", likes!]],
+        ["preference globex", "preference initech"],
+      ],
     ];
     const names = [person("Ann"), ...["Globex", "Initech", "Acme"].map((name) => ({ type: "Company", name }))];
     const seen: string[][] = [];
@@ -1453,7 +1465,7 @@ function suite(spec: StoreSpec) {
       const g = open();
       const merges: string[] = [];
       await g.insert.facts({ entities: names });
-      for (const [i, step] of steps.entries()) {
+      for (const step of steps) {
         if (typeof step === "string") {
           merges.push(...(await g.entities.merge("company:globex", `company:${step}`)).merges.map((m) => m.id));
           continue;
@@ -1462,7 +1474,7 @@ function suite(spec: StoreSpec) {
         const stated = { subject_entity: "person:ann", stance, key: "vendor", value_entity: `company:${company}` };
         const facts = { preferences: [{ ...stated, strength }] } as never;
         if (source_id === "hand") await g.insert.facts(facts);
-        else await g.insert.text(`text ${i}`, { source_id, facts, replace_source: true });
+        else await g.insert.text(step.join(" "), { source_id, facts, replace_source: true });
       }
       for (const id of reverse ? merges.reverse() : merges) await g.entities.unmerge(id);
       const current = (await g.preferences.list()).items;
@@ -1470,6 +1482,38 @@ function suite(spec: StoreSpec) {
     }
     expect(seen).toEqual(cases.flatMap(([, expected]) => [expected, expected]));
   });
+
+  it.each([false, true])(
+    "1604 retires a preference revived through its other endpoint, undone in reverse: %s",
+    async (reverse) => {
+      const g = open();
+      const companies = ["Globex", "Initech"].map((name) => ({ type: "Company", name }));
+      await g.insert.facts({ entities: [person("Ann"), person("Bob"), ...companies] });
+      const current = async () =>
+        (await g.preferences.list()).items.map((p) => `${p.subject_entity} ${p.value_entity}`).sort();
+      for (const [source_id, name, company] of [
+        ["note", "ann", "globex"],
+        ["note", "ann", "initech"],
+        ["other", "bob", "globex"],
+      ] as const) {
+        const stated = { subject_entity: `person:${name}`, key: "vendor", value_entity: `company:${company}` };
+        await g.insert.text(`${name} ${company}`, {
+          source_id,
+          facts: { preferences: [stated] },
+          replace_source: true,
+        });
+      }
+      const before = await current();
+      const ids: string[] = [];
+      for (const [survivor, absorbed] of [
+        ["person:ann", "person:bob"],
+        ["company:globex", "company:initech"],
+      ] as const)
+        ids.push((await g.entities.merge(survivor, absorbed)).merges[0]!.id);
+      for (const id of reverse ? ids.reverse() : ids) await g.entities.unmerge(id);
+      expect(await current()).toEqual(before);
+    },
+  );
 
   it("restores a relation that existed unless it was certified", async () => {
     const seen: Record<string, unknown[]> = {};

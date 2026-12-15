@@ -2696,12 +2696,32 @@ async def _undo_revision(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrit
     return edges[-1]
 
 
-async def _undo_preference(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrite) -> None:
-    """Retire again a preference that was retired before entities.merge made it current, when nothing wrote it since.
+async def _stated_since(runner: Any, ns: str, target_id: str, at: datetime) -> bool:
+    """Whether a current source version stated a preference after a time, even when that changed nothing about it.
 
-    Such a merge writes alone, so a version with its created_at is its own. Versions of merges into the same survivor
-    that were already reverted go as well, so the order of the unmerges does not matter. A merge an insert made is
-    left alone, since the same insert may have stated the preference directly and its evidence does not tell.
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param target_id (str): the preference id.
+    @param at (datetime): the time.
+    @return (bool): True when evidence was recorded, or its source version restored, after the time and still counts.
+    """
+    rows = await _evidence_rows(runner, ns, target_id)
+    stored = await _ops._nodes_by_id(runner, ns, L_SOURCE_VERSION, _ops._dedup_list(r["source_version"] for r in rows))
+    for row in rows:
+        version = stored.get(row["source_version"], {})
+        restored = _loads(version.get("replacements_json"), [{}])[-1].get("until")
+        times = [from_iso(t) for t in (row.get("created_at"), restored) if t]
+        if not version.get("replaced_by") and any(t > at for t in times if t is not None):
+            return True
+    return False
+
+
+async def _undo_preference(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrite) -> None:
+    """Retire again a preference that was retired before entities.merge made it current, when nothing stated it since.
+
+    Such a merge writes alone, so a version with its created_at is its own. Versions of such merges that were already
+    reverted go as well, so the order of the unmerges does not matter. A merge an insert made is left alone, since
+    the same insert may have stated the preference directly and its evidence does not tell.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -2709,14 +2729,17 @@ async def _undo_preference(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewr
     @param rw (MergeRewrite): one of its rewrites onto the existing preference.
     @return (None): nothing.
     """
-    rows = await _ops._nodes_where(runner, ns, L_MERGE, "survivor_id", [rec.survivor_id])
-    merges = [m for m in await decode_merges(runner, ns, rows) if m.reason == "manual"]
-    times = {m.created_at for m in merges if m.id == rec.id or m.reverted_at is not None}
     edges = sorted(await _ops._typed_edge_versions(runner, ns, rw.id, _ops._is_preference_type), key=_ops._revision)
     kept = list(edges)
-    while kept and from_iso(kept[-1]["props"]["created_at"]) in times:
+    while kept and not kept[-1]["props"].get("invalidated_at"):
+        wrote = {"created_at": kept[-1]["props"]["created_at"], "reason": "manual"}
+        merges = await _ops._paged(partial(runner.match_nodes, ns, L_MERGE, equals=wrote))
+        if not any(m["id"] == rec.id or m.get("reverted_at") for m in merges):
+            return
         kept.pop()
-    if not kept or kept == edges or not kept[-1]["props"].get("invalidated_at"):
+    if not kept or kept == edges:
+        return
+    if await _stated_since(runner, ns, rw.id, _parse_iso(edges[len(kept)]["props"]["created_at"])):
         return
     await runner.delete_edges(ns, rw.id)
     await runner.create_edges(

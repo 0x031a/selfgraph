@@ -1928,6 +1928,9 @@ def test_1604_unmerge_retires_again_a_survivor_preference_the_merge_made_current
         ((("hand", likes), ("other", initech), "initech"), {likes, initech}),
         ((("note", likes), ("note", initech), "initech", ("hand", changed)), {likes, initech}),
         ((("note", likes), ("note", initech), ("hand", acme), "initech", "acme"), {initech, acme}),
+        ((("note", likes), ("note", initech), "initech", ("other", likes)), {likes, initech}),
+        ((("note", likes), ("note", initech), "initech", ("other", likes), ("other", acme)), {initech, acme}),
+        ((("note", likes), ("note", acme), ("other", initech), "initech", ("note", likes)), {likes, initech}),
     )
     names = [
         {"type": "Person", "name": "Ann"},
@@ -1939,7 +1942,7 @@ def test_1604_unmerge_retires_again_a_survivor_preference_the_merge_made_current
             g = fresh_graph("res")
             merges = []
             run(g.insert.facts({"entities": names}))
-            for i, step in enumerate(steps):
+            for step in steps:
                 if isinstance(step, str):
                     merges += run(g.entities.merge("company:globex", f"company:{step}")).merges
                     continue
@@ -1950,12 +1953,29 @@ def test_1604_unmerge_retires_again_a_survivor_preference_the_merge_made_current
                     run(g.insert.facts({"preferences": [stated]}))
                 else:
                     facts = {"preferences": [stated]}
-                    run(g.insert.text(f"text {i}", source_id=source, facts=facts, replace_source=True))
+                    run(g.insert.text(str(step), source_id=source, facts=facts, replace_source=True))
             for merge in reversed(merges) if reverse else merges:
                 run(g.entities.unmerge(merge.id))
             current = run(g.preferences.list()).items
             seen.append({(p.stance, p.value_entity.removeprefix("company:")) for p in current})
     assert seen == [expected for _, expected in cases for _ in range(2)]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_1604_unmerge_retires_a_preference_revived_through_its_other_endpoint(reverse):
+    g = fresh_graph("res")
+    people = [{"type": "Person", "name": n} for n in ("Ann", "Bob")]
+    run(g.insert.facts({"entities": [*people, *({"type": "Company", "name": n} for n in ("Globex", "Initech"))]}))
+    for i, (person, company) in enumerate((("ann", "globex"), ("ann", "initech"), ("bob", "globex"))):
+        stated = {"subject_entity": f"person:{person}", "key": "vendor", "value_entity": f"company:{company}"}
+        source = "other" if person == "bob" else "note"
+        run(g.insert.text(f"text {i}", source_id=source, facts={"preferences": [stated]}, replace_source=True))
+    before = {(p.subject_entity, p.value_entity) for p in run(g.preferences.list()).items}
+    pairs = (("person:ann", "person:bob"), ("company:globex", "company:initech"))
+    merges = [run(g.entities.merge(*pair)).merges[0].id for pair in pairs]
+    for merge_id in reversed(merges) if reverse else merges:
+        run(g.entities.unmerge(merge_id))
+    assert {(p.subject_entity, p.value_entity) for p in run(g.preferences.list()).items} == before
 
 
 def test_unmerge_restores_a_relation_that_existed_unless_it_was_certified():

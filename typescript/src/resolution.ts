@@ -2924,9 +2924,30 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
 }
 
 /**
- * Retire again a preference that was retired before entities.merge made it current, when nothing wrote it since.
+ * Whether a current source version stated a preference after a time, even when that changed nothing about it.
  *
- * Such a merge writes alone, so a version with its created_at is its own. Versions of merges into the same survivor that were already reverted go as well, so the order of the unmerges does not matter. A merge an insert made is left alone, since the same insert may have stated the preference directly and its evidence does not tell.
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targetId (string): the preference id.
+ * @param at (string): the time.
+ * @return (boolean): true when evidence was recorded, or its source version restored, after the time and still counts.
+ */
+async function statedSince(runner: Runner, ns: string, targetId: string, at: string): Promise<boolean> {
+  const rows = await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [targetId]);
+  const versions = ops.dedupList(rows.map((r) => r.source_version as string));
+  const stored = await ops.nodesById(runner, ns, L_SOURCE_VERSION, versions);
+  return rows.some((row) => {
+    const version = stored.get(row.source_version as string);
+    if (version?.replaced_by) return false;
+    const restored = loads<Array<{ until?: string | null }>>(version?.replacements_json, []).at(-1)?.until;
+    return [row.created_at as string | null | undefined, restored].some((time) => time && time > at);
+  });
+}
+
+/**
+ * Retire again a preference that was retired before entities.merge made it current, when nothing stated it since.
+ *
+ * Such a merge writes alone, so a version with its created_at is its own. Versions of such merges that were already reverted go as well, so the order of the unmerges does not matter. A merge an insert made is left alone, since the same insert may have stated the preference directly and its evidence does not tell.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -2935,12 +2956,16 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
  * @return (Promise<void>): nothing.
  */
 async function undoPreference(runner: Runner, ns: string, rec: MergeRecord, rw: MergeRewrite): Promise<void> {
-  const rows = await ops.nodesWhere(runner, ns, L_MERGE, "survivor_id", [rec.survivor_id]);
-  const merges = (await decodeMerges(runner, ns, rows)).filter((m) => m.reason === "manual");
-  const times = new Set(merges.filter((m) => m.id === rec.id || m.reverted_at != null).map((m) => toIso(m.created_at)));
   const edges = await ops.preferenceEdges(runner, ns, rw.id);
-  const kept = edges.slice(0, edges.findLastIndex((e) => !times.has(e.props.created_at as string)) + 1);
-  if (kept.length === edges.length || !kept.at(-1)?.props.invalidated_at) return;
+  const kept = [...edges];
+  while (kept.length && !kept.at(-1)!.props.invalidated_at) {
+    const equals = { created_at: kept.at(-1)!.props.created_at, reason: "manual" };
+    const merges = await ops.scan(ops.nodeListing(runner, ns, L_MERGE, { equals }));
+    if (!merges.some((m) => m.id === rec.id || m.reverted_at)) return;
+    kept.pop();
+  }
+  if (!kept.length || kept.length === edges.length) return;
+  if (await statedSince(runner, ns, rw.id, edges[kept.length]!.props.created_at as string)) return;
   await runner.deleteEdges(ns, rw.id);
   await runner.createEdges(
     ns,
