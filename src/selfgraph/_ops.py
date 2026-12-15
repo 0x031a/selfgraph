@@ -2583,12 +2583,14 @@ async def get_relation_current(runner: Any, ns: str, rid: str, at: AsOf | None =
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param rid (str): relation id.
-    @param at (AsOf | None): fetch the version valid at this time (see read_at) instead of the current one.
+    @param at (AsOf | None): fetch the version valid at this time (see read_at) instead of the current one, with
+        source_count recounted for at.known.
     @return (Relation | None): the current version, or None.
     """
     _ids._require_str("relation id", rid)
     if at is not None and (at.scheduled is None or rid in at.scheduled):
-        return version_as_of(map(_relation_of, await _typed_edge_versions(runner, ns, rid, _is_relation_type)), at)
+        picked = version_as_of(map(_relation_of, await _typed_edge_versions(runner, ns, rid, _is_relation_type)), at)
+        return None if picked is None else (await with_known_sources(runner, ns, [picked], at.known))[0]
     edge = await runner.get_current_edge(ns, rid)
     if edge is None or not _is_relation_type(edge["type"]):
         return None
