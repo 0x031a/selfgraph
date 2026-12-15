@@ -346,6 +346,10 @@ def test_phrase_bonus_needs_the_words_next_to_each_other_in_one_sentence_as_writ
     assert scores("api key")["phrase"] > scores("api key")["break"]
     camel = scores("apiKey rotation")
     assert camel["ordered"] > camel["reversed"]
+    split = fresh_graph("search")
+    run(split.insert.text("api key rotation.", source_id="b"))
+    run(split.insert.text("rotation api key.", source_id="a"))
+    assert run(split.retrieve("apiKey rotation")).context.splitlines()[0] == "SOURCE | api key rotation."
     vault = scores("key vault")
     assert vault["camel"] == vault["twin"]
 

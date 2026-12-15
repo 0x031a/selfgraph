@@ -327,6 +327,10 @@ function suite(spec: StoreSpec): void {
     expect(plain.phrase).toBeGreaterThan(plain.break);
     const camel = await scoresOf("apiKey rotation");
     expect(camel.ordered).toBeGreaterThan(camel.reversed);
+    const split = open();
+    await split.insert.text("api key rotation.", { source_id: "b" });
+    await split.insert.text("rotation api key.", { source_id: "a" });
+    expect((await split.retrieve("apiKey rotation")).context.split("\n")[0]).toBe("SOURCE | api key rotation.");
     const vault = await scoresOf("key vault");
     expect(vault.camel).toBe(vault.twin);
   });

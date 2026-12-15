@@ -53,6 +53,8 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    short passage that holds the query as a phrase ranks above a long one that
    repeats the words apart. Entity seeding and the `lexical` rerank tier do not
    add this bonus.
+   A query's camelCase words also count as their parts for passage scores, as
+   `search` reads them.
    With a query, every quotable chunk in the namespace is also scored by BM25,
    as `search` scores passages, and its best six are fused with the six behind
    the collected entities by reciprocal rank (`k=60`), ties going to the

@@ -180,7 +180,7 @@ export type SeedDoc = [entity: Entity, folded: string, length: number, counts: M
 export const passageDocs = new Map<string, PassageDoc>();
 const passageStems = new Map<string, Set<string>>();
 const RRF_K = 60;
-const PHRASE_BREAK = /[.!?;]+(?=[ \t\r\n]|$)|[\n\u3002\uff01\uff1f\uff1b]+/;
+const PHRASE_BREAK = /[.!?;](?=[ \t\r\n]|$)|[\n\u3002\uff01\uff1f\uff1b]/;
 const CASE_BREAK = /(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[a-z])/g;
 export const KINDS = ["entity", "passage"] as const;
 export const HUB_DEGREE = 50;
@@ -2613,7 +2613,7 @@ async function run(
     queryTokens = tokens(topic);
     seeded = "entity_ids";
   } else {
-    queryTokens = tokens(query);
+    queryTokens = tokens(codeWords(query));
     [seedsScored, seeded] = await seed(graph, store, ns, query, k, seeds, asked, valid);
   }
   const seedIds = seedsScored.map(([e]) => e.id);

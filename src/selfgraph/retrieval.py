@@ -223,7 +223,7 @@ _PASSAGE_CACHE = 20_000
 _passage_docs: dict[str, tuple[int, dict[str, int], frozenset[str]]] = {}
 _passage_stems: dict[str, set[str]] = {}
 _RRF_K = 60
-_PHRASE_BREAK = re.compile(r"[.!?;]+(?=[ \t\r\n]|$)|[\n\u3002\uff01\uff1f\uff1b]+")
+_PHRASE_BREAK = re.compile(r"[.!?;](?=[ \t\r\n]|$)|[\n\u3002\uff01\uff1f\uff1b]")
 _CASE_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[a-z])")
 KINDS = ("entity", "passage")
 HUB_DEGREE = 50
@@ -2294,7 +2294,7 @@ async def retrieve(
         query_tokens = _tokens(topic)
         seed_tier = "entity_ids"
     else:
-        topic, query_tokens = query, _tokens(query)
+        topic, query_tokens = query, _tokens(_code_words(query))
         seeds_scored, seed_tier, _ = await _seed(graph, ns, query, k, seeds, asked, valid)
     seed_ids = [e.id for e, _ in seeds_scored]
     known = {e.id: e for e, _ in seeds_scored}
