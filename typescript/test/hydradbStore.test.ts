@@ -22,6 +22,55 @@ import {
 const props = (ns: string, id: string) => ({ id, ns, name: id });
 
 function suite(spec: StoreSpec) {
+  it.runIf(spec.name === "hydradb")("pages full drop labels and counts each id once", async () => {
+    const store = spec.make() as HydraDBStore;
+    const ns = uniqueNs("drop_pages");
+    const graph = new SelfGraph(store, { namespace: ns });
+    try {
+      await graph.initialize();
+      const rows = Array.from({ length: 1025 }, (_, i) => [`s:${i}`, props(ns, `s:${i}`)] as const);
+      await store.upsertNodes(ns, "Source", rows);
+      await store.upsertNode(ns, "Chunk", "s:1", props(ns, "s:1"));
+      await store.upsertNode(ns, "Chunk", "c:1", props(ns, "c:1"));
+      expect(await graph.dropNamespace({ confirm: ns })).toMatchObject({ nodes: 1026, sources: 1025, passages: 1 });
+      expect((await graph.dropNamespace({ confirm: ns })).nodes).toBe(0);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it.runIf(spec.name === "hydradb")("batches drop labels and preserves foreign nodes", async () => {
+    const store = spec.make() as HydraDBStore;
+    const ns = uniqueNs("drop_batch");
+    const other = uniqueNs("keep_batch");
+    const graph = new SelfGraph(store, { namespace: ns });
+    try {
+      await graph.entities.create("Ada", "Person");
+      for (const label of ["Chunk", "Source", "Archive"]) await store.upsertNode(ns, label, label, props(ns, label));
+      await store.upsertNode(other, "Source", "Source", props(other, "Source"));
+      const queue = store as unknown as { exec: (query: string, params?: Record<string, unknown>) => Promise<unknown> };
+      const execute = queue.exec.bind(store);
+      const calls: string[] = [];
+      queue.exec = (query, params) => {
+        if (!query.includes("_SgWriteLock") && !query.includes("RELATES")) calls.push(query);
+        return execute(query, params);
+      };
+      expect(await graph.dropNamespace({ confirm: ns })).toMatchObject({
+        nodes: 3,
+        entities: 1,
+        sources: 1,
+        passages: 1,
+      });
+      expect(calls.filter((q) => q.includes("DETACH DELETE"))).toHaveLength(1);
+      expect(calls.length).toBeLessThanOrEqual(5);
+      expect(await store.countNodesInNs(ns, "_SgEntityKey")).toBe(0);
+      expect(await store.countNodesInNs(ns, "Archive")).toBe(1);
+      expect(await store.countNodesInNs(other, "Source")).toBe(1);
+    } finally {
+      await store.close();
+    }
+  });
+
   it.runIf(spec.name === "hydradb")("counts only the requested namespace in one edge read per drop", async () => {
     const store = spec.make() as HydraDBStore;
     const graph = new SelfGraph(store, { namespace: uniqueNs("drop_grouped") });
@@ -637,6 +686,82 @@ await other.close();`;
       await store.close();
     }
   });
+
+  it.runIf(spec.name === "hydradb")("seeks edge type and source label in unanchored matches", async () => {
+    const store = spec.make() as HydraDBStore;
+    const ns = uniqueNs("edge_seek");
+    const queries: string[] = [];
+    const driver = store as unknown as {
+      exec: (query: string, params?: Record<string, unknown>) => Promise<{ rows: unknown[] }>;
+    };
+    const real = driver.exec.bind(store);
+    try {
+      await store.initialize();
+      for (const eid of ["x:a", "x:b", "x:c"]) {
+        await store.upsertNode(ns, "Entity", eid, {
+          ...props(ns, eid),
+          type: "Entity",
+          aliases: [],
+          external_ids_json: "{}",
+          properties_json: "{}",
+          source_count: 1,
+          created_at: "2026-01-01T00:00:00+00:00",
+          updated_at: "2026-01-01T00:00:00+00:00",
+        });
+      }
+      await store.upsertNode(ns, "Profile", "p:1", props(ns, "p:1"));
+      await store.createEdges(ns, "Entity", "Entity", [
+        ["RELATED", "x:a", "x:b", { id: "r:1", ns, revision: 1, is_current: true }],
+        ["RELATED", "x:b", "x:c", { id: "r:2", ns, revision: 1, is_current: true }],
+        ["OWNS", "x:a", "x:c", { id: "r:3", ns, revision: 1, is_current: true }],
+      ]);
+      await store.createEdge(ns, "PREFERS", "Profile", "p:1", "Entity", "x:a", {
+        id: "r:4",
+        ns,
+        revision: 1,
+        is_current: true,
+      });
+      driver.exec = async (query, params) => {
+        queries.push(query);
+        return real(query, params);
+      };
+      const owns = await store.matchEdges(ns, {
+        from_label: "Entity",
+        to_label: "Entity",
+        type: "OWNS",
+        current_only: true,
+      });
+      const ownsQueries = queries.splice(0);
+      const missing = await store.matchEdges(ns, {
+        from_label: "Entity",
+        to_label: "Entity",
+        type: "MISSING",
+        current_only: true,
+      });
+      const missingQueries = queries.splice(0);
+      const pref = await store.matchEdges(ns, { from_label: "Profile", current_only: true });
+      const prefQueries = queries.splice(0);
+      const trace = await store.matchEdges(ns, { from_label: "DecisionTrace", current_only: true });
+      const traceQueries = queries.splice(0);
+      const all = await store.matchEdges(ns, { from_label: "Entity", to_label: "Entity", current_only: true });
+      const allQueries = queries.splice(0);
+      expect(owns.map((r) => r.props.id)).toEqual(["r:3"]);
+      expect(ownsQueries.some((q) => q.includes("{`etype`: $seek}"))).toBe(true);
+      expect(missing).toEqual([]);
+      expect(missingQueries).toHaveLength(1);
+      expect(missingQueries[0]).toContain("{`etype`: $seek}");
+      expect(pref.map((r) => r.props.id)).toEqual(["r:4"]);
+      expect(prefQueries.some((q) => q.includes("{`fl`: $seek}"))).toBe(true);
+      expect(trace).toEqual([]);
+      expect(traceQueries).toHaveLength(1);
+      expect(traceQueries[0]).toContain("{`fl`: $seek}");
+      expect(all.map((r) => r.props.id).sort()).toEqual(["r:1", "r:2", "r:3"]);
+      expect(allQueries).toHaveLength(1);
+      expect(allQueries[0]).not.toContain("seek_limit");
+    } finally {
+      await store.close();
+    }
+  });
   it.runIf(spec.name === "hydradb")("keeps property IN lists exact past the index alternative limit", async () => {
     const store = spec.make() as HydraDBStore;
     const ns1 = uniqueNs("propin_match");
@@ -870,16 +995,142 @@ describe("property IN lists", () => {
   });
 });
 
+describe("matchEdges unanchored seek", () => {
+  const spyExec = (store: HydraDBStore) =>
+    vi.spyOn(
+      store as unknown as { exec: (query: string, params?: Record<string, unknown>) => Promise<{ rows: unknown[] }> },
+      "exec",
+    );
+
+  it("seeks etype before fl and a scalar equals before etype, else scans the namespace", async () => {
+    const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
+    const exec = spyExec(store).mockResolvedValue({ rows: [] });
+    try {
+      expect(
+        await store.matchEdges("versions", {
+          from_label: "Entity",
+          to_label: "Entity",
+          type: "OWNS",
+          current_only: true,
+        }),
+      ).toEqual([]);
+      const [probe] = exec.mock.calls.slice(-1);
+      expect(probe![0]).toContain("{`etype`: $seek}");
+      expect(probe![0]).toContain("LIMIT $seek_limit");
+      expect(probe![1]!.seek).toBe("OWNS");
+      expect(probe![1]!.seek_limit).toBe(257);
+
+      exec.mockClear();
+      exec
+        .mockResolvedValueOnce({ rows: [{ source: 1 }, { source: 1 }, { source: 2 }] })
+        .mockResolvedValueOnce({ rows: [] });
+      expect(
+        await store.matchEdges("versions", {
+          from_label: "Entity",
+          to_label: "Entity",
+          type: "OWNS",
+          current_only: true,
+        }),
+      ).toEqual([]);
+      const seeded = exec.mock.calls[1]!;
+      expect(seeded[0]).toContain("MATCH (a:Entity)");
+      expect(seeded[0]).toContain("a.id IN $sources");
+      expect(seeded[0]).toContain("NOT r.`etype` <> $eq1");
+      expect(seeded[0]).toContain("NOT r.is_current <> true");
+      expect(seeded[1]!.sources).toEqual([1, 2]);
+
+      exec.mockClear();
+      exec
+        .mockResolvedValueOnce({ rows: Array.from({ length: 257 }, (_, i) => ({ source: i })) })
+        .mockResolvedValueOnce({ rows: [] });
+      expect(
+        await store.matchEdges("versions", {
+          from_label: "Entity",
+          to_label: "Entity",
+          type: "OWNS",
+          current_only: true,
+        }),
+      ).toEqual([]);
+      const fallback = exec.mock.calls[1]!;
+      expect(fallback[0]).toContain("(a:Entity {ns: $ns})");
+      expect(fallback[1]).not.toHaveProperty("sources");
+      expect(fallback[0]).toContain("NOT r.`etype` <> $eq1");
+
+      for (const equals of [undefined, { value: ["a"] }]) {
+        exec.mockClear();
+        exec.mockResolvedValueOnce({ rows: [{ source: 7 }] }).mockResolvedValueOnce({ rows: [] });
+        expect(await store.matchEdges("versions", { from_label: "Profile", current_only: true, equals })).toEqual([]);
+        const [seed, main] = exec.mock.calls;
+        expect(seed![0]).toContain("{`fl`: $seek}");
+        expect(seed![1]!.seek).toBe("Profile");
+        expect(seed![1]!.seek_limit).toBe(257);
+        expect(main![0]).toContain("MATCH (a:Profile)");
+        expect(main![0]).toContain("a.id IN $sources");
+        expect(main![1]!.sources).toEqual([7]);
+      }
+
+      exec.mockClear();
+      expect(await store.matchEdges("versions", { from_label: "Profile", current_only: true })).toEqual([]);
+      expect(exec).toHaveBeenCalledTimes(1);
+      const [flSeed] = exec.mock.calls;
+      expect(flSeed![0]).toContain("{`fl`: $seek}");
+      expect(flSeed![1]!.seek).toBe("Profile");
+      expect(flSeed![1]!.seek_limit).toBe(257);
+
+      exec.mockClear();
+      exec
+        .mockResolvedValueOnce({ rows: Array.from({ length: 257 }, (_, i) => ({ source: i })) })
+        .mockResolvedValueOnce({ rows: [] });
+      expect(await store.matchEdges("versions", { from_label: "Profile", current_only: true })).toEqual([]);
+      const flFallback = exec.mock.calls[1]!;
+      expect(flFallback[0]).toContain("(a:Profile {ns: $ns})");
+      expect(flFallback[1]).not.toHaveProperty("sources");
+
+      exec.mockClear();
+      exec.mockResolvedValue({ rows: [] });
+      expect(
+        await store.matchEdges("versions", { from_label: "DecisionTrace", to_label: "Entity", type: "CONSIDERED" }),
+      ).toEqual([]);
+      expect(exec.mock.calls[0]![0]).toContain("{`etype`: $seek}");
+      expect(exec.mock.calls[0]![1]!.seek).toBe("CONSIDERED");
+
+      exec.mockClear();
+      expect(
+        await store.matchEdges("versions", {
+          from_label: "Profile",
+          to_label: "Entity",
+          type: "PREF",
+          equals: { about_entity: "x:a" },
+        }),
+      ).toEqual([]);
+      expect(exec.mock.calls[0]![0]).toContain("{`about_entity`: $seek}");
+      expect(exec.mock.calls[0]![1]!.seek).toBe("x:a");
+
+      exec.mockClear();
+      expect(await store.matchEdges("versions", { from_label: "Entity", to_label: "Entity" })).toEqual([]);
+      expect(exec.mock.calls[0]![0]).toContain("(a:Entity {ns: $ns})");
+      expect(exec.mock.calls[0]![1]).not.toHaveProperty("seek_limit");
+    } finally {
+      await store.close();
+    }
+  });
+});
+
 it("filters version reads after selecting sources", async () => {
   const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
   const queries: string[] = [];
   const driver = store as unknown as { exec: (query: string) => Promise<{ rows: unknown[] }> };
   driver.exec = async (query) => {
     queries.push(query);
-    return { rows: [] };
+    return { rows: queries.length === 1 ? Array.from({ length: 257 }, () => ({ source: 1 })) : [] };
   };
   try {
-    await store.matchEdges("versions", { from_label: "Entity", to_label: "Entity", type: "KNOWS", current_only: true });
+    await store.matchEdges("versions", {
+      from_label: "Entity",
+      to_label: "Entity",
+      type: "KNOWS",
+      current_only: true,
+    });
     await store.matchEdges("versions", { from_label: "Entity", to_label: "Entity", from_in: ["person:a"] });
     await store.getCurrentEdge("versions", "relation:a");
     await store.listEdgeVersions("versions", "relation:a");
@@ -887,8 +1138,9 @@ it("filters version reads after selecting sources", async () => {
   } finally {
     await store.close();
   }
-  expect(queries).toHaveLength(6);
-  const [current, history, byId, versionSeed, versions, batch] = queries;
+  expect(queries).toHaveLength(7);
+  const [currentSeed, current, history, byId, versionSeed, versions, batch] = queries;
+  expect(currentSeed).toContain("{`etype`: $seek}");
   expect(current).toContain("(a:Entity {ns: $ns})");
   expect(current).toContain("NOT r.`ns` <> $eq0");
   expect(current).toContain("NOT r.`etype` <> $eq1");
