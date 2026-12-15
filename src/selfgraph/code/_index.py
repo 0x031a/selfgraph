@@ -305,7 +305,6 @@ class Code:
         files, warnings = await self._write(facts)
         if remove_missing:
             kept = {model.source.source_id for model in models} | {s.path for s in skipped if s.reason in _KEPT_SKIPS}
-            # A failed lstat cannot distinguish a file from a directory.
             unreadable = [n.path for n in notices if n.code == "unreadable_directory"]
             unreadable.extend(s.path for s in skipped if s.reason == "unreadable")
             unreadable_dirs = tuple(path if not path or path.endswith("/") else f"{path}/" for path in unreadable)

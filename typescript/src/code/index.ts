@@ -467,7 +467,6 @@ export class Code {
         ...models.map((model) => model.source.source_id),
         ...skipped.filter((s) => KEPT_SKIPS.has(s.reason)).map((s) => s.path),
       ]);
-      // A failed lstat cannot distinguish a file from a directory.
       const unreadableDirs = [
         ...notices.filter((n) => n.code === "unreadable_directory"),
         ...skipped.filter((s) => s.reason === "unreadable"),
