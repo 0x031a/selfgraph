@@ -47,7 +47,9 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    A passage score also adds a phrase bonus: for each pair of query words next
    to each other in the query that are also next to each other in the passage,
    in the same order and with stopwords skipped, it adds the mean BM25 weight of
-   the two words. A pair counts once, however often the passage repeats it. So a
+   the two words. Pairs stay inside one sentence or line, and the section and
+   the text are read apart. A camelCase word counts as its parts where it
+   stands, so `apiKey rotation` holds `api key` and `key rotation`. A pair counts once, however often the passage repeats it. So a
    short passage that holds the query as a phrase ranks above a long one that
    repeats the words apart. Entity seeding and the `lexical` rerank tier do not
    add this bonus.

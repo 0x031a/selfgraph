@@ -5472,8 +5472,18 @@ async def phrase_ranking(graph):
     await g.insert.text("The Linear API key is in the vault.", source_id="phrase")
     await g.insert.text("The key API of Linear is old.", source_id="reversed")
     await g.insert.text("Linear API keys and the API key list.", source_id="repeated")
+    await g.insert.text("Linear. API key rotation.", source_id="break")
+    await g.insert.text("apiKey unrelated vaultToken.", source_id="camel")
     hits = {}
-    for query in ("linear api key", "the API keys for Linear", "key key api", "linearApiKey"):
+    queries = (
+        "linear api key",
+        "the API keys for Linear",
+        "key key api",
+        "linearApiKey",
+        "apiKey rotation",
+        "key vault",
+    )
+    for query in queries:
         found = (await g.search(query, kinds=["passage"])).hits
         hits[query] = [[h.passage.source_id, h.score] for h in found]
     return {"hits": hits, "context": (await g.retrieve("where is the linear api key")).context}

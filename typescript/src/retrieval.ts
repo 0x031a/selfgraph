@@ -180,6 +180,7 @@ export type SeedDoc = [entity: Entity, folded: string, length: number, counts: M
 export const passageDocs = new Map<string, PassageDoc>();
 const passageStems = new Map<string, Set<string>>();
 const RRF_K = 60;
+const PHRASE_BREAK = /[.!?;]+(?=[ \t\r\n]|$)|[\n\u3002\uff01\uff1f\uff1b]+/;
 const CASE_BREAK = /(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[a-z])/g;
 export const KINDS = ["entity", "passage"] as const;
 export const HUB_DEGREE = 50;
@@ -581,13 +582,30 @@ function stemPairs(stems: string[]): Array<[string, string]> {
 }
 
 /**
+ * List the adjacent stem pairs of a text within each sentence or line, camelCase words split where they stand.
+ *
+ * @param text (string): the text to read.
+ * @return (Array<[string, string]>): each adjacent pair of different stems, in first-occurrence order.
+ */
+function textPairs(text: string): Array<[string, string]> {
+  const pairs = new Map<string, [string, string]>();
+  for (const span of text.split(PHRASE_BREAK)) {
+    for (const pair of stemPairs(tokenList(span.replace(CASE_BREAK, " ")).map(stem))) {
+      if (!pairs.has(`${pair[0]} ${pair[1]}`)) pairs.set(`${pair[0]} ${pair[1]}`, pair);
+    }
+  }
+  return [...pairs.values()];
+}
+
+/**
  * List the adjacent query stem pairs that earn a passage the phrase bonus.
  *
- * @param words (string[]): the query's content tokens in order, from tokenList.
+ * @param query (string): the query.
+ * @param terms (Set<string>): the query stems BM25 weighs; a pair needs both of its stems among them.
  * @return (Array<[string, string]>): each adjacent pair of different stems, in query order.
  */
-function queryPairs(words: string[]): Array<[string, string]> {
-  return stemPairs(words.map(stem));
+function queryPairs(query: string, terms: Set<string>): Array<[string, string]> {
+  return textPairs(query).filter(([a, b]) => terms.has(a) && terms.has(b));
 }
 
 /**
@@ -623,7 +641,7 @@ function passageScore(
  *
  * @param section (string): the chunk's section, or "".
  * @param text (string): the chunk's stripped text.
- * @return (PassageDoc): the chunk's token count, stem counts in first-occurrence order, and adjacent stem pairs joined by a space.
+ * @return (PassageDoc): the chunk's token count, stem counts in first-occurrence order, and adjacent stem pairs from textPairs of its section and of its text, joined by a space.
  */
 function passageDoc(section: string, text: string): PassageDoc {
   const identity = `${section}\n${text}`;
@@ -631,10 +649,13 @@ function passageDoc(section: string, text: string): PassageDoc {
   let doc = passageDocs.get(key);
   if (doc === undefined) {
     const words = tokenList(codeWords(identity));
-    const stems = words.map(stem);
     const counts = new Map<string, number>();
-    for (const token of stems) counts.set(token, (counts.get(token) ?? 0) + 1);
-    doc = [words.length, counts, new Set(stemPairs(stems).map(([a, b]) => `${a} ${b}`))];
+    for (const word of words) {
+      const token = stem(word);
+      counts.set(token, (counts.get(token) ?? 0) + 1);
+    }
+    const pairs = [...textPairs(section), ...textPairs(text)];
+    doc = [words.length, counts, new Set(pairs.map(([a, b]) => `${a} ${b}`))];
     if (passageDocs.size >= PASSAGE_CACHE) passageDocs.clear();
     passageDocs.set(key, doc);
   }
@@ -2635,7 +2656,7 @@ async function run(
   const capped = new Set([...stepped, ...named.map((d) => d.id)]);
   decisions = decisions.filter((d) => capped.has(d.id));
   const shown = new Map(entities.map((e) => [e.id, e]));
-  const pairs = query !== null ? queryPairs(tokenList(query)) : [];
+  const pairs = query !== null ? queryPairs(query, stemSet(queryTokens)) : [];
   let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf, pairs);
   if (query !== null) {
     const namespaceHits = await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf, false, pairs);
@@ -2861,8 +2882,8 @@ export async function search(graph: GraphAccess, query: string, options: SearchO
       }
     }
     if (wanted.includes("passage")) {
-      const words = tokenList(codeWords(query));
-      hits.push(...(await passageHits(store, ns, new Set(words), k, asOf, false, queryPairs(words))));
+      const words = tokens(codeWords(query));
+      hits.push(...(await passageHits(store, ns, words, k, asOf, false, queryPairs(query, stemSet(words)))));
     }
     if (rerank !== "off" && hits.length) {
       const texts = hits.map((h) => (h.entity ? entityText(h.entity) : h.passage!.text));

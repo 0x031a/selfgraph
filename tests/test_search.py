@@ -327,6 +327,29 @@ def test_a_passage_with_the_query_words_together_ranks_above_long_passages_with_
     assert PHRASE_NOTE in run(g.retrieve("where is the linear api key")).context
 
 
+def test_phrase_bonus_needs_the_words_next_to_each_other_in_one_sentence_as_written():
+    g = fresh_graph("search")
+    texts = {
+        "phrase": "Rotate the API key monthly.",
+        "break": "API. Key rotation.",
+        "ordered": "API key rotation.",
+        "reversed": "Rotation API key.",
+        "camel": "apiKey unrelated vaultToken.",
+        "twin": "vaultToken unrelated apiKey.",
+    }
+    for source, text in texts.items():
+        run(g.insert.text(text, source_id=source))
+
+    def scores(query):
+        return {h.passage.source_id: h.score for h in run(g.search(query, kinds=["passage"])).hits}
+
+    assert scores("api key")["phrase"] > scores("api key")["break"]
+    camel = scores("apiKey rotation")
+    assert camel["ordered"] > camel["reversed"]
+    vault = scores("key vault")
+    assert vault["camel"] == vault["twin"]
+
+
 def test_search_and_retrieve_tokenize_each_passage_once(monkeypatch):
     g = fresh_graph("search")
     texts = ["Ann charges every card on Monday.", "Bob paints murals in Zurich on Fridays."]

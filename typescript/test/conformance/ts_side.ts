@@ -5807,8 +5807,18 @@ async function phraseRanking(
   await g.insert.text("The Linear API key is in the vault.", { source_id: "phrase" });
   await g.insert.text("The key API of Linear is old.", { source_id: "reversed" });
   await g.insert.text("Linear API keys and the API key list.", { source_id: "repeated" });
+  await g.insert.text("Linear. API key rotation.", { source_id: "break" });
+  await g.insert.text("apiKey unrelated vaultToken.", { source_id: "camel" });
   const hits: Record<string, Array<[string, number]>> = {};
-  for (const query of ["linear api key", "the API keys for Linear", "key key api", "linearApiKey"]) {
+  const queries = [
+    "linear api key",
+    "the API keys for Linear",
+    "key key api",
+    "linearApiKey",
+    "apiKey rotation",
+    "key vault",
+  ];
+  for (const query of queries) {
     const found = (await g.search(query, { kinds: ["passage"] })).hits;
     hits[query] = found.map((h): [string, number] => [h.passage!.source_id, h.score]);
   }

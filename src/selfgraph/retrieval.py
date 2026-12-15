@@ -223,6 +223,7 @@ _PASSAGE_CACHE = 20_000
 _passage_docs: dict[str, tuple[int, dict[str, int], frozenset[str]]] = {}
 _passage_stems: dict[str, set[str]] = {}
 _RRF_K = 60
+_PHRASE_BREAK = re.compile(r"[.!?;]+(?=[ \t\r\n]|$)|[\n\u3002\uff01\uff1f\uff1b]+")
 _CASE_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[a-z])")
 KINDS = ("entity", "passage")
 HUB_DEGREE = 50
@@ -625,13 +626,26 @@ def _stem_pairs(stems: list[str]) -> list[tuple[str, str]]:
     return list(dict.fromkeys((a, b) for a, b in zip(stems, stems[1:], strict=False) if a != b))
 
 
-def _query_pairs(words: list[str]) -> list[tuple[str, str]]:
+def _text_pairs(text: str) -> list[tuple[str, str]]:
+    """List the adjacent stem pairs of a text within each sentence or line, camelCase words split where they stand.
+
+    @param text (str): the text to read.
+    @return (list[tuple[str, str]]): each adjacent pair of different stems, in first-occurrence order.
+    """
+    pairs: dict[tuple[str, str], None] = {}
+    for span in _PHRASE_BREAK.split(text):
+        pairs.update(dict.fromkeys(_stem_pairs([stem(t) for t in _token_list(_CASE_BREAK.sub(" ", span))])))
+    return list(pairs)
+
+
+def _query_pairs(query: str, terms: set[str]) -> list[tuple[str, str]]:
     """List the adjacent query stem pairs that earn a passage the phrase bonus.
 
-    @param words (list[str]): the query's content tokens in order, from _token_list.
+    @param query (str): the query.
+    @param terms (set[str]): the query stems BM25 weighs; a pair needs both of its stems among them.
     @return (list[tuple[str, str]]): each adjacent pair of different stems, in query order.
     """
-    return _stem_pairs([stem(w) for w in words])
+    return [(a, b) for a, b in _text_pairs(query) if a in terms and b in terms]
 
 
 def _passage_score(
@@ -661,18 +675,18 @@ def _passage_doc(section: str, text: str) -> tuple[int, dict[str, int], frozense
     @param section (str): the chunk's section, or "".
     @param text (str): the chunk's stripped text.
     @return (tuple[int, dict[str, int], frozenset[str]]): the chunk's token count, stem counts in first-occurrence
-        order, and adjacent stem pairs joined by a space.
+        order, and adjacent stem pairs from _text_pairs of its section and of its text, joined by a space.
     """
     identity = f"{section}\n{text}"
     key = content_hash(identity.encode())
     doc = _passage_docs.get(key)
     if doc is None:
         tokens = _token_list(_code_words(identity))
-        stems = [stem(t) for t in tokens]
         counts: dict[str, int] = {}
-        for token in stems:
+        for token in map(stem, tokens):
             counts[token] = counts.get(token, 0) + 1
-        doc = len(tokens), counts, frozenset(f"{a} {b}" for a, b in _stem_pairs(stems))
+        pairs = _text_pairs(section) + _text_pairs(text)
+        doc = len(tokens), counts, frozenset(f"{a} {b}" for a, b in pairs)
         if len(_passage_docs) >= _PASSAGE_CACHE:
             _passage_docs.clear()
         _passage_docs[key] = doc
@@ -2314,7 +2328,7 @@ async def retrieve(
     capped = stepped.union([d.id for d in decisions if d.id not in stepped][:max_nodes])
     decisions = [d for d in decisions if d.id in capped]
     shown = {e.id: e for e in entities}
-    pairs = _query_pairs(_token_list(query)) if query is not None else []
+    pairs = _query_pairs(query, _stems(query_tokens)) if query is not None else []
     passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of, pairs)
     if query is not None:
         namespace_hits = await _passage_hits(graph, ns, query_tokens, _MAX_PASSAGES, as_of, pairs=pairs)
@@ -2493,8 +2507,8 @@ async def search(
                 SearchHit(kind="entity", id=e.id, score=score, matched=_matched(tokens, folded, _stems(doc)), entity=e)
             )
     if "passage" in kinds:
-        words = _token_list(_code_words(query))
-        hits += await _passage_hits(graph, ns, set(words), k, as_of, pairs=_query_pairs(words))
+        words = _tokens(_code_words(query))
+        hits += await _passage_hits(graph, ns, words, k, as_of, pairs=_query_pairs(query, _stems(words)))
     if rerank != "off" and hits:
         texts = [_entity_text(h.entity) if h.entity else h.passage.text for h in hits]
         scores = await _rerank_scores(graph, rerank, query, texts)

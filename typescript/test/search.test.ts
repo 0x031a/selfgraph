@@ -308,6 +308,29 @@ function suite(spec: StoreSpec): void {
     expect((await g.retrieve("where is the linear api key")).context).toContain(phrase);
   });
 
+  it("phrase bonus needs the words next to each other in one sentence as written", async () => {
+    const g = open();
+    const texts: Record<string, string> = {
+      phrase: "Rotate the API key monthly.",
+      break: "API. Key rotation.",
+      ordered: "API key rotation.",
+      reversed: "Rotation API key.",
+      camel: "apiKey unrelated vaultToken.",
+      twin: "vaultToken unrelated apiKey.",
+    };
+    for (const [source, text] of Object.entries(texts)) await g.insert.text(text, { source_id: source });
+    const scoresOf = async (query: string): Promise<Record<string, number>> =>
+      Object.fromEntries(
+        (await g.search(query, { kinds: ["passage"] })).hits.map((h) => [h.passage!.source_id, h.score]),
+      );
+    const plain = await scoresOf("api key");
+    expect(plain.phrase).toBeGreaterThan(plain.break);
+    const camel = await scoresOf("apiKey rotation");
+    expect(camel.ordered).toBeGreaterThan(camel.reversed);
+    const vault = await scoresOf("key vault");
+    expect(vault.camel).toBe(vault.twin);
+  });
+
   it("duplicate passage ties choose the lowest chunk id", async () => {
     const g = open();
     const text = "Ann works at Acme.";
