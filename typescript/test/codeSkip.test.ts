@@ -36,6 +36,7 @@ describe.skipIf(!parse.available("python"))("skipped code files", () => {
       "a.py": "def top():\n    pass\n",
       "locked.py": "def helper():\n    pass\n\n\ndef caller():\n    helper()\n",
       "shut/c.py": "def inside():\n    leaf()\n\n\ndef leaf():\n    pass\n",
+      "listed/b.py": "def outer():\n    inner()\n\n\ndef inner():\n    pass\n",
       "shut/sub/d.py": "def deep():\n    pass\n",
       "shut_other/gone.py": "def gone():\n    pass\n",
     };
@@ -49,9 +50,13 @@ describe.skipIf(!parse.available("python"))("skipped code files", () => {
     expect(before).toBeGreaterThan(0);
     chmodSync(join(root, "locked.py"), 0);
     chmodSync(join(root, "shut"), 0);
+    chmodSync(join(root, "listed"), 0o444);
     try {
       const kept = await g.code.index(root);
-      expect(kept.skipped.map((s) => [s.path, s.reason])).toEqual([["locked.py", "unreadable"]]);
+      expect(kept.skipped.map((s) => [s.path, s.reason])).toEqual([
+        ["listed/b.py", "unreadable"],
+        ["locked.py", "unreadable"],
+      ]);
       expect(kept.notices.map((n) => [n.path, n.code])).toEqual([["shut", "unreadable_directory"]]);
       expect(statuses(kept)).toEqual({});
       expect(kept.totals.files.removed).toBe(0);
@@ -63,6 +68,7 @@ describe.skipIf(!parse.available("python"))("skipped code files", () => {
     } finally {
       chmodSync(join(root, "locked.py"), 0o644);
       chmodSync(join(root, "shut"), 0o755);
+      chmodSync(join(root, "listed"), 0o755);
     }
     const restored = await g.code.index(root);
     expect([statuses(restored), restored.skipped, restored.notices]).toEqual([{}, [], []]);

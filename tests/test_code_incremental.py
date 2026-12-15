@@ -199,6 +199,7 @@ def test_unreadable_files_and_directories_keep_their_index_and_relations(tmp_pat
             "a.py": "def top():\n    pass\n",
             "locked.py": "def helper():\n    pass\n\n\ndef caller():\n    helper()\n",
             "shut/c.py": "def inside():\n    leaf()\n\n\ndef leaf():\n    pass\n",
+            "listed/b.py": "def outer():\n    inner()\n\n\ndef inner():\n    pass\n",
             "shut/sub/d.py": "def deep():\n    pass\n",
             "shut_other/gone.py": "def gone():\n    pass\n",
         },
@@ -209,9 +210,13 @@ def test_unreadable_files_and_directories_keep_their_index_and_relations(tmp_pat
     assert before > 0
     (root / "locked.py").chmod(0)
     (root / "shut").chmod(0)
+    (root / "listed").chmod(0o444)
     try:
         kept = run(g.code.index(str(root)))
-        assert [(s.path, s.reason) for s in kept.skipped] == [("locked.py", "unreadable")]
+        assert [(s.path, s.reason) for s in kept.skipped] == [
+            ("listed/b.py", "unreadable"),
+            ("locked.py", "unreadable"),
+        ]
         assert [(n.path, n.code) for n in kept.notices] == [("shut", "unreadable_directory")]
         assert statuses(kept) == {}
         assert kept.totals.files["removed"] == 0
@@ -223,6 +228,7 @@ def test_unreadable_files_and_directories_keep_their_index_and_relations(tmp_pat
     finally:
         (root / "locked.py").chmod(0o644)
         (root / "shut").chmod(0o755)
+        (root / "listed").chmod(0o755)
     restored = run(g.code.index(str(root)))
     assert (statuses(restored), restored.skipped, restored.notices) == ({}, [], [])
     assert len(run(g.relations.list(limit=100)).items) == before - 1

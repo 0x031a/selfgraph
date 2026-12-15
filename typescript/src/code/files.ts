@@ -335,6 +335,7 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
       try {
         info = await lstat(path);
       } catch {
+        skip(prefix + child, "unreadable", "the file cannot be read");
         continue;
       }
       const isDir = info.isDirectory();
