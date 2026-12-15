@@ -486,8 +486,9 @@ The path comes from the first string literal, a JavaScript template literal
 without `${...}`, or `value =` or `path =` in a Java annotation. A Java mapping
 that lists its paths, such as `@GetMapping({"/", "/home"})`, gives a route for
 each, and so does each path a class `@RequestMapping` lists. Parameters written
-`:name`, `<name>`, or `<int:name>` become `{name}`, so `/users/:id` and
-`/users/<int:id>` both give `/users/{id}`. An Express router the same file
+`:name`, `<name>`, `<int:name>`, or with a pattern as `{name:[0-9]+}` or
+`{name:path}` become `{name}`, so `/users/:id`, `/users/<int:id>`, and
+`/users/{id:[0-9]+}` all give `/users/{id}`. An Express router the same file
 mounts with `app.use("/api", api)` serves its routes under that prefix, so
 `api.get("/items", h)` gives `/api/items`. Middleware before the router, as in
 `app.use("/api", auth, api)`, is skipped, a list of paths mounts it at each, a

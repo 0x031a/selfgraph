@@ -32,7 +32,7 @@ _NAME = re.compile(r"(?a)^[$@]?[A-Za-z_][A-Za-z0-9_$]*$")
 _PATH = re.compile(r"(?a)^[$@]?[A-Za-z_][A-Za-z0-9_$]*(?:(?:\.|->|::|\?\.)[A-Za-z_$#][A-Za-z0-9_$]*)*$")
 _BASES = ("reference.class", "reference.implementation", "reference.interface")
 _HTTP = DATA["http"]
-_PARAM = re.compile(r"(?a):(\w+)|<(?:\w+:)?(\w+)>")
+_PARAM = re.compile(r"(?a):(\w+)|<(?:\w+:)?(\w+)>|\{(\w+):[^/]+\}")
 _VERB_PATH = re.compile(r"([A-Z]+) +(/.*)", re.S)
 _CHAIN_VERBS = ("get", "post", "put", "patch", "delete")
 _ORIGIN = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//[^/?#]*")
@@ -621,13 +621,14 @@ def _methods(raw: str) -> list[str] | None:
 
 
 def _template(path: str) -> str:
-    """Write a route path's parameters as "{name}": ":name" and "<name>" or "<converter:name>" segments.
+    """Write a route path's parameters, ":name", "<name>", "<converter:name>", and "{name:pattern}", as "{name}".
 
     @param path (str): the route path.
     @return (str): the path template.
     """
     return "/".join(
-        "{" + (found[1] or found[2]) + "}" if (found := _PARAM.fullmatch(seg)) else seg for seg in path.split("/")
+        "{" + (found[1] or found[2] or found[3]) + "}" if (found := _PARAM.fullmatch(seg)) else seg
+        for seg in path.split("/")
     )
 
 
