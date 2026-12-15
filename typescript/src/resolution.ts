@@ -2924,16 +2924,16 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
 }
 
 /**
- * The source version and time that withdrew the last of a relation's evidence, when every record was replaced.
+ * The source version that withdrew the last of a relation's evidence, when every record was replaced.
  *
  * Evidence recorded by hand has no stored version and always counts, as in ops.replaceSource.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param rows (Props[]): the stored evidence nodes of a relation.
- * @return ([string, Date] | undefined): the replacing version and when it replaced, or undefined when any record stands.
+ * @return ([string, Date, string] | undefined): the replacing version, when it replaced, and when the last replacement was stored, or undefined when any record stands.
  */
-async function withdrawal(runner: Runner, ns: string, rows: Props[]): Promise<[string, Date] | undefined> {
+async function withdrawal(runner: Runner, ns: string, rows: Props[]): Promise<[string, Date, string] | undefined> {
   const stored = await ops.nodesById(
     runner,
     ns,
@@ -2943,20 +2943,26 @@ async function withdrawal(runner: Runner, ns: string, rows: Props[]): Promise<[s
   const marks = rows.map((r) => stored.get(r.source_version as string));
   if (!marks.length || !marks.every((m) => m?.replaced_by)) return undefined;
   const last = marks.reduce((a, b) => (String(b!.replaced_at) > String(a!.replaced_at) ? b : a))!;
-  return [last.replaced_by as string, fromIso(last.replaced_at as string)!];
+  const storedAt = marks.map((m) => {
+    const history = loads<Array<{ known_at?: string | null }>>(m!.replacements_json, []);
+    return history.at(-1)?.known_at || (m!.replaced_at as string);
+  });
+  return [last.replaced_by as string, fromIso(last.replaced_at as string)!, storedAt.sort().at(-1)!];
 }
 
 /**
- * The given time, when a relation was current just before it.
+ * The last time a relation is known to have been current on its own around a merge.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param rid (string): the relation id.
  * @param at (string): when a merge was stored.
- * @return (string | undefined): at, or undefined when the relation was retired or not stored then.
+ * @return (string | undefined): when its current version was stored if that is after the merge, else at, or undefined when the relation was retired or not stored just before the merge.
  */
-async function stoodBefore(runner: Runner, ns: string, rid: string, at: string): Promise<string | undefined> {
+async function stoodAt(runner: Runner, ns: string, rid: string, at: string): Promise<string | undefined> {
   const versions = await ops.listRelationVersions(runner, ns, rid, true);
+  const newest = versions[0] === undefined ? at : toIso(versions[0].created_at)!;
+  if (versions[0]?.is_current && newest > at) return newest;
   const before = versions.find((v) => toIso(v.created_at)! < at);
   return before === undefined || before.invalidated_at != null ? undefined : at;
 }
@@ -3293,9 +3299,10 @@ export async function unmerge(
     if (edge === null || (edge.props.certified_at ?? null) !== null) continue;
     const cut = await withdrawal(runner, ns, await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [rid]));
     if (cut === undefined) continue;
-    const since = stood.get(rid) ?? (await stoodBefore(runner, ns, rid, mergedAt));
-    if (since !== undefined && toIso(cut[1])! < since) continue;
-    const [ended] = await ops.retireRelations(runner, ns, [[edge, ...cut]], at);
+    const [by, endedAt, storedAt] = cut;
+    const since = stood.get(rid) ?? (await stoodAt(runner, ns, rid, mergedAt));
+    if (since !== undefined && storedAt < since) continue;
+    const [ended] = await ops.retireRelations(runner, ns, [[edge, by, endedAt]], at);
     relations = relations.map((r) => (r.id === rid ? ended! : r));
   }
 

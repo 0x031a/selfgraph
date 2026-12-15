@@ -1890,6 +1890,8 @@ def test_1603_unmerge_keeps_a_relation_stated_by_hand_after_its_source_withdrew_
         ("note:initech merge note:", set()),
         ("other:globex note:initech merge note:", {globex}),
         ("note:globex note: other:initech merge", {initech}),
+        ("note:globex other:initech merge note: other: hand:globex", {globex}),
+        ("note:partner@2020 merge note:@2021", set()),
     )
     ends = {"globex": globex, "initech": initech, "partner": partner}
     names = [{"type": "Person", "name": "Ann"}, *({"type": "Company", "name": n} for n in ("Globex", "Initech"))]
@@ -1898,7 +1900,8 @@ def test_1603_unmerge_keeps_a_relation_stated_by_hand_after_its_source_withdrew_
         g = fresh_graph("res")
         run(g.insert.facts({"entities": names}))
         for step in steps.split():
-            source, _, fact = step.partition(":")
+            source, _, rest = step.partition(":")
+            fact, _, year = rest.partition("@")
             if source == "merge":
                 [merge] = run(g.entities.merge("company:globex", "company:initech")).merges
                 continue
@@ -1909,7 +1912,8 @@ def test_1603_unmerge_keeps_a_relation_stated_by_hand_after_its_source_withdrew_
             if source == "hand":
                 run(g.insert.facts(facts))
             else:
-                run(g.insert.text(f"{step} text", source_id=source, facts=facts, replace_source=True))
+                when = utc(int(year)) if year else None
+                run(g.insert.text(f"{step} text", source_id=source, facts=facts, event_time=when, replace_source=True))
         run(g.entities.unmerge(merge.id))
         seen[steps] = {(r.from_entity, r.to_entity) for r in run(g.relations.list()).items}
     assert seen == dict(cases)
