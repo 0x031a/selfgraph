@@ -343,6 +343,14 @@ def test_insert_text_without_llm_uses_ner_extractor(caplog):
     assert all("pass llm= to SelfGraph" in w.message for w in res.warnings if w.code == "basic_extraction")
 
 
+def test_basic_extraction_is_logged_once_per_graph_but_warned_on_every_insert(caplog):
+    g = new_graph()
+    results = [run(g.insert.text(f"Acme acquired Globex {i}.")) for i in range(3)]
+    assert all(any(w.code == "basic_extraction" for w in r.warnings) for r in results)
+    logged = [r for r in caplog.records if r.getMessage().startswith("basic_extraction:")]
+    assert len(logged) == 1
+
+
 @pytest.mark.parametrize(
     ("text", "names"),
     [

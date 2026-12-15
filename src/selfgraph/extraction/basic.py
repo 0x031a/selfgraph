@@ -148,12 +148,14 @@ def _caseless_warning() -> InsertWarning:
 
 
 class NERExtractor(_WarningSink):
-    def __init__(self, engine: str = "spacy") -> None:
+    def __init__(self, engine: str = "spacy", logged: set[str] | None = None) -> None:
         """An LLM-free extractor: spaCy NER when asked for and installed, else a regex pass.
 
         @param engine (str): "spacy" to use spaCy when it and a model are installed, or "regex" to never load it.
+        @param logged (set[str] | None): codes already logged, shared by a graph's inserts so each logs once.
         """
         self._warnings: list[InsertWarning] = []
+        self._logged = set() if logged is None else logged
         self._engine = engine
         self.tier = "spacy" if engine == "spacy" and _nlp() is not None else "regex"
 
@@ -174,7 +176,9 @@ class NERExtractor(_WarningSink):
             else:
                 engine = "heuristic regex; install the 'ner' extra for spaCy NER"
         message = f"extracted without an LLM using {engine}; for model-based extraction, {LLM_HINT}"
-        _log.warning("%s: %s", code, message)
+        if code not in self._logged:
+            self._logged.add(code)
+            _log.warning("%s: %s", code, message)
         self._warnings = [InsertWarning(code=code, message=message)]
         if nlp is None and not document.text.isascii() and _CASELESS.search(document.text):
             self._warnings.append(_caseless_warning())

@@ -1052,6 +1052,21 @@ describe("LLM extraction through the AI SDK", () => {
     expect(orders[1]).toEqual(orders[0]);
   });
 
+  it("logs the no-LLM warning once per graph but returns it on every insert", async () => {
+    const g = open();
+    const { result, logged } = await captureLog(async () => {
+      const out = [];
+      for (let i = 0; i < 3; i++) out.push(await g.insert.text(`Acme acquired Globex ${i}.`));
+      return out;
+    });
+    expect(result.map((r) => r.warnings.map((w) => w.code))).toEqual([
+      ["basic_extraction"],
+      ["basic_extraction"],
+      ["basic_extraction"],
+    ]);
+    expect(logged.filter((line) => line.startsWith("warning: basic_extraction:"))).toHaveLength(1);
+  });
+
   it("logs the no-LLM warning and chunk progress, and cites the chunk on extracted relations", async () => {
     const basic = await captureLog(() => open().insert.text("Acme acquired Globex."));
     expect(basic.result.warnings.map((w) => w.code)).toEqual(["basic_extraction"]);

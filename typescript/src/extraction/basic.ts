@@ -86,10 +86,22 @@ function caselessWarning(): InsertWarning {
 export class NERExtractor extends WarningSink implements Extractor {
   readonly tier = "regex";
 
+  /**
+   * An LLM-free extractor that uses the heuristic regex pass.
+   *
+   * @param logged (Set<string>): warning codes already logged, shared across a graph's inserts so each is logged once.
+   */
+  constructor(private readonly logged: Set<string> = new Set()) {
+    super();
+  }
+
   async extract(document: ParsedDocument): Promise<ParsedExtraction> {
     const { entities, relations } = regexExtract(document.text);
     const message = `extracted without an LLM using heuristic regex; for model-based extraction, ${LLM_HINT}`;
-    log(`basic_extraction: ${message}`);
+    if (!this.logged.has("basic_extraction")) {
+      this.logged.add("basic_extraction");
+      log(`basic_extraction: ${message}`);
+    }
     this.warnings = [insertWarning("basic_extraction", message)];
     if (NON_ASCII.test(document.text) && CASELESS.test(document.text)) this.warnings.push(caselessWarning());
     const facts = assembleExtraction(entities, relations, [], [], this.warnings);

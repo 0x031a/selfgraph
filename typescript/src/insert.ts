@@ -343,6 +343,7 @@ export interface Provenance {
 export class Insert {
   readonly upsert_text = this.text.bind(this);
   readonly upsert_facts = this.facts.bind(this);
+  private readonly extractionLogged = new Set<string>();
   constructor(
     private readonly graph: GraphAccess,
     private readonly setup: ExtractionSetup,
@@ -382,7 +383,7 @@ export class Insert {
   ): Extractor {
     const { extractor, llm, passes, prompts, instructions, extraction } = this.setup;
     if (extractor !== null) return extractor;
-    if (extraction !== "llm") return new NERExtractor();
+    if (extraction !== "llm") return new NERExtractor(this.extractionLogged);
     return new LLMExtractor(llm, {
       llm_tasks: passes,
       prompts,
