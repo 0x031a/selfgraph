@@ -219,6 +219,7 @@ class PruneBatch(NamedTuple):
     relation_ids: list[str]
     certified: list[str]
     merge_ids: list[str]
+    decision_steps: list[str]
 
 
 async def _current_touching(runner: Any, ns: str, eids: list[str]) -> dict[str, Relation]:
@@ -329,7 +330,7 @@ async def prune_entities(
         if row.get("reverted_at") is None
     }
     counts = await _ops.delete_entities(runner, ns, doomed, caps, "prune")
-    return PruneBatch(counts, doomed, taken, sorted(r.id for r in certified), sorted(merges))
+    return PruneBatch(counts, doomed, taken, sorted(r.id for r in certified), sorted(merges), [])
 
 
 async def _unreferenced(runner: Any, ns: str, eids: list[str]) -> list[str]:
@@ -461,8 +462,8 @@ async def compact_history(
     @param before (datetime): the cutoff.
     @param include_certified (bool): also delete a retired relation that is certified.
     @param caps (Mapping[str, RelationCap]): the schema's max_count limits, to settle endpoints after deletes.
-    @return (tuple[PruneBatch, dict[str, int]]): the delete counts, the relations deleted whole, and the certified
-        ones kept, then each trimmed relation with how many versions it lost.
+    @return (tuple[PruneBatch, dict[str, int]]): the delete counts, the relations deleted whole, the certified ones
+        kept, and the ones kept as decision steps, then each trimmed relation with how many versions it lost.
     """
     found = await _ops._relation_versions(runner, ns, rids)
     await _ops._lock_nodes(runner, ns, L_ENTITY, sorted({e["from_id"] for edges in found.values() for e in edges}))
@@ -477,7 +478,7 @@ async def compact_history(
         doomed = sorted({_ops._revision(e) for e in versions[rid]} - kept)
         trimmed[rid] = await runner.delete_edges(ns, rid, doomed)
         counts["deleted_relation_versions"] += trimmed[rid]
-    return PruneBatch(counts, [], whole, certified, []), trimmed
+    return PruneBatch(counts, [], whole, certified, [], sorted(steps)), trimmed
 
 
 async def prune_relations(
@@ -499,7 +500,8 @@ async def prune_relations(
     @param still_matches (Callable[[Relation], bool]): the prune criteria, applied to the relation as stored now.
     @param include_certified (bool): also delete certified relations.
     @param caps (Mapping[str, RelationCap]): the schema's max_count limits, to settle endpoints after deletes.
-    @return (PruneBatch): the delete counts, the relations deleted, and the certified relations kept.
+    @return (PruneBatch): the delete counts, the relations deleted, the certified relations kept, and the ones kept as
+        decision steps.
     """
     doomed: list[str] = []
     certified: list[str] = []
@@ -518,7 +520,7 @@ async def prune_relations(
     steps = await stepped_relations(runner, ns, doomed)
     doomed = [rid for rid in doomed if rid not in steps]
     counts = await _ops.delete_relations(runner, ns, doomed, caps, "prune")
-    return PruneBatch(counts, [], doomed, certified, [])
+    return PruneBatch(counts, [], doomed, certified, [], sorted(steps))
 
 
 def add_counts(total: dict[str, Any], counts: dict[str, Any]) -> None:

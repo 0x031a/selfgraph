@@ -448,13 +448,14 @@ function suite(spec: StoreSpec) {
     const done = await g.maintenance.prune({ retired_before: cutoff, orphaned: true, max_delete: 0, dry_run: false });
     for (const result of [plan, done]) {
       expect([result.entity_ids, result.relation_ids, result.retired_versions]).toEqual([[], [], {}]);
+      expect(result.decision_steps).toEqual([acme]);
     }
     expect(done.deleted!.deleted_decisions).toBe(0);
     expect((await g.decisions.get(dec.id))!.steps.map((s) => s.relation_id)).toEqual([acme, globex]);
     expect((await g.relations.versions(acme)).map((v) => v.is_current)).toEqual([false]);
     await g.decisions.delete(dec.id);
     const after = await g.maintenance.prune({ retired_before: cutoff, orphaned: true, dry_run: false });
-    expect([after.entity_ids, after.relation_ids]).toEqual([["company:acme"], [acme]]);
+    expect([after.entity_ids, after.relation_ids, after.decision_steps]).toEqual([["company:acme"], [acme], []]);
   });
 
   it("keeps relations a decision uses as steps in a relation prune", async () => {
@@ -468,10 +469,17 @@ function suite(spec: StoreSpec) {
     await new Promise((resolve) => setTimeout(resolve, 10));
     await g.maintenance.decay({ now: later(0), half_life_days: 1e-9, dry_run: false });
     const narrowed = ["WORKS_AT", "KNOWS"];
-    expect((await g.maintenance.prune({ min_relevance: 0.5, relation_types: narrowed })).relation_ids).toEqual([lone]);
+    const scored = await g.maintenance.prune({ min_relevance: 0.5, relation_types: narrowed });
+    expect([scored.relation_ids, scored.decision_steps]).toEqual([[lone], sorted([job, knows])]);
     const plan = await g.maintenance.prune({ older_than: later(0.0005), relation_types: narrowed });
     const done = await g.maintenance.prune({ older_than: later(0.0005), relation_types: narrowed, dry_run: false });
-    for (const result of [plan, done]) expect([result.entity_ids, result.relation_ids]).toEqual([[], [lone]]);
+    for (const result of [plan, done]) {
+      expect([result.entity_ids, result.relation_ids, result.decision_steps]).toEqual([
+        [],
+        [lone],
+        sorted([job, knows]),
+      ]);
+    }
     expect(done.deleted!.deleted_decisions).toBe(0);
     expect(sorted((await g.relations.list()).items.map((r) => r.id))).toEqual(sorted([job, knows]));
   });

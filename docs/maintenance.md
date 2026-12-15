@@ -134,7 +134,8 @@ one minute ahead raises `ValidationError`.
 
 A relation a [decision](resources.md#decisions) uses as a step is never matched
 directly by `min_relevance` or `older_than`, or removed by `retired_before`,
-current or retired, and the plan leaves it out of `relation_ids`. A prune
+current or retired. The plan leaves it out of `relation_ids` and lists it in
+`decision_steps` instead. A prune
 deletes a decision only with an entity it removes, which takes its relations
 and their decisions as `entities.delete` does. An applied prune reads the steps
 again after it takes its locks, so a decision made since the plan keeps its

@@ -365,6 +365,7 @@ export interface PruneBatch {
   relation_ids: string[];
   certified: string[];
   merge_ids: string[];
+  decision_steps: string[];
 }
 
 /**
@@ -495,6 +496,7 @@ export async function pruneEntities(
     relation_ids: taken,
     certified: certified.map((r) => r.id).sort(comparePy),
     merge_ids: [...merges].sort(comparePy),
+    decision_steps: [],
   };
 }
 
@@ -634,7 +636,7 @@ export async function scanHistory(runner: GraphPrimitives, ns: string): Promise<
  * @param before (Date): the cutoff.
  * @param includeCertified (boolean): also delete a retired relation that is certified.
  * @param caps (ReadonlyMap<string, ops.RelationCap>): the schema's max_count limits, to settle endpoints after deletes.
- * @return ([PruneBatch, Map<string, number>]): the delete counts, the relations deleted whole, and the certified ones kept, then each trimmed relation with how many versions it lost.
+ * @return ([PruneBatch, Map<string, number>]): the delete counts, the relations deleted whole, the certified ones kept, and the ones kept as decision steps, then each trimmed relation with how many versions it lost.
  */
 export async function compactHistory(
   runner: GraphPrimitives,
@@ -661,7 +663,17 @@ export async function compactHistory(
     trimmed.set(rid, await runner.deleteEdges(ns, rid, doomed));
     counts.deleted_relation_versions += trimmed.get(rid)!;
   }
-  return [{ counts, entity_ids: [], relation_ids: whole, certified, merge_ids: [] }, trimmed];
+  return [
+    {
+      counts,
+      entity_ids: [],
+      relation_ids: whole,
+      certified,
+      merge_ids: [],
+      decision_steps: [...steps].sort(comparePy),
+    },
+    trimmed,
+  ];
 }
 
 /**
@@ -675,7 +687,7 @@ export async function compactHistory(
  * @param stillMatches ((r: Relation) => boolean): the prune criteria, applied to the relation as stored now.
  * @param includeCertified (boolean): also delete certified relations.
  * @param caps (ReadonlyMap<string, ops.RelationCap>): the schema's max_count limits, to settle endpoints after deletes.
- * @return (PruneBatch): the delete counts, the relations deleted, and the certified relations kept.
+ * @return (PruneBatch): the delete counts, the relations deleted, the certified relations kept, and the ones kept as decision steps.
  */
 export async function pruneRelations(
   runner: GraphPrimitives,
@@ -699,7 +711,14 @@ export async function pruneRelations(
   const steps = await steppedRelations(runner, ns, matched);
   const doomed = matched.filter((rid) => !steps.has(rid));
   const counts = await ops.deleteRelations(runner, ns, doomed, caps, "prune");
-  return { counts, entity_ids: [], relation_ids: doomed, certified, merge_ids: [] };
+  return {
+    counts,
+    entity_ids: [],
+    relation_ids: doomed,
+    certified,
+    merge_ids: [],
+    decision_steps: [...steps].sort(comparePy),
+  };
 }
 
 /**

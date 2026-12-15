@@ -395,12 +395,13 @@ def test_history_prune_keeps_a_retired_relation_a_decision_uses_as_a_step():
     done = run(g.maintenance.prune(retired_before=cutoff, orphaned=True, max_delete=0, dry_run=False))
     for result in (plan, done):
         assert (result.entity_ids, result.relation_ids, result.retired_versions) == ([], [], {})
+        assert result.decision_steps == [acme]
     assert done.deleted.deleted_decisions == 0
     assert [s.relation_id for s in run(g.decisions.get(dec.id)).steps] == [acme, globex]
     assert [v.is_current for v in run(g.relations.versions(acme))] == [False]
     run(g.decisions.delete(dec.id))
     done = run(g.maintenance.prune(retired_before=cutoff, orphaned=True, dry_run=False))
-    assert (done.entity_ids, done.relation_ids) == (["company:acme"], [acme])
+    assert (done.entity_ids, done.relation_ids, done.decision_steps) == (["company:acme"], [acme], [])
 
 
 def test_relation_prune_keeps_relations_a_decision_uses_as_steps():
@@ -413,11 +414,12 @@ def test_relation_prune_keeps_relations_a_decision_uses_as_steps():
     time.sleep(0.01)
     run(g.maintenance.decay(now=_later(0), half_life_days=1e-9, dry_run=False))
     narrowed = ["WORKS_AT", "KNOWS"]
-    assert run(g.maintenance.prune(min_relevance=0.5, relation_types=narrowed)).relation_ids == [lone]
+    scored = run(g.maintenance.prune(min_relevance=0.5, relation_types=narrowed))
+    assert (scored.relation_ids, scored.decision_steps) == ([lone], sorted([job, knows]))
     plan = run(g.maintenance.prune(older_than=_later(0.0005), relation_types=narrowed))
     done = run(g.maintenance.prune(older_than=_later(0.0005), relation_types=narrowed, dry_run=False))
     for result in (plan, done):
-        assert (result.entity_ids, result.relation_ids) == ([], [lone])
+        assert (result.entity_ids, result.relation_ids, result.decision_steps) == ([], [lone], sorted([job, knows]))
     assert done.deleted.deleted_decisions == 0
     assert sorted(r.id for r in run(g.relations.list()).items) == sorted([job, knows])
 
@@ -434,7 +436,7 @@ def test_applied_prune_keeps_a_relation_a_decision_took_as_a_step_since_the_scan
 
     monkeypatch.setattr(_m, "stepped_relations", unseen)
     done = run(g.maintenance.prune(older_than=_later(0.0005), relation_types=["WORKS_AT"], dry_run=False))
-    assert (done.relation_ids, done.deleted.deleted_decisions) == ([], 0)
+    assert (done.relation_ids, done.decision_steps, done.deleted.deleted_decisions) == ([], [job], 0)
     assert run(g.relations.get(job)) is not None
 
 
