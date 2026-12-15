@@ -174,6 +174,11 @@ _UNSPACED = LazyPattern(
     "[\u3005\u3007\u3021-\u3029\u3038-\u303b\u3041-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
     f"\uff66-\uff9f\U00020000-\U000323af{_SEA}]"
 )
+_FIGURE = LazyPattern(
+    rf"(?:(?<![{WORD_CLASS}{MARK_CLASS}])|(?<={_UNSPACED._source}))"
+    rf"[{DECIMAL_CLASS}]+(?:[.,][{DECIMAL_CLASS}]+)+"
+    rf"(?:(?![{WORD_CLASS}{MARK_CLASS}])|(?={_UNSPACED._source}))"
+)
 _HIRAGANA = LazyPattern("[\u3041-\u309f]+")
 _HAN_RUN = LazyPattern("[\u3005\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]+")
 _UNSPACED_FILLER = frozenset(
@@ -303,6 +308,30 @@ def _plain_runs(folded: str) -> list[str]:
     @return (list[str]): the accent-free content runs, repeats kept.
     """
     return [t if t.isascii() else _plain(t) for t in _runs(folded)]
+
+
+def _figure_runs(text: str) -> list[str]:
+    """Split text into its letter and digit runs like _word_runs, but keep a number with . or , between digits whole.
+
+    @param text (str): the text to split.
+    @return (list[str]): the runs, in order.
+    """
+    runs: list[str] = []
+    last = 0
+    for m in _FIGURE.finditer(text):
+        runs += _word_runs(text[last : m.start()])
+        runs.append(m[0])
+        last = m.end()
+    return runs + _word_runs(text[last:])
+
+
+def _figures(text: str) -> frozenset[str]:
+    """The numbers of a text that have . or , between digits, each as written.
+
+    @param text (str): the text to read.
+    @return (frozenset[str]): the distinct numbers.
+    """
+    return frozenset(_FIGURE.findall(text))
 
 
 def _grams(run: str) -> list[str]:
@@ -2917,16 +2946,33 @@ def _holds(need: Iterable[str], said: Collection[str], text: str) -> bool:
     )
 
 
-def _question_words(question: str, names: Iterable[str]) -> list[str]:
+def _figure_words(text: str) -> list[str]:
+    """Split text into content runs like _term_words, but keep a number with . or , between digits whole.
+
+    @param text (str): the question, name, or synonym.
+    @return (list[str]): the content tokens, repeats kept.
+    """
+    words: list[str] = []
+    last = 0
+    for m in _FIGURE.finditer(text):
+        words += _term_words(text[last : m.start()])
+        words.append(_plain(_fold(m[0])))
+        last = m.end()
+    return words + _term_words(text[last:])
+
+
+def _question_words(question: str, names: Iterable[str], figures: bool = False) -> list[str]:
     """Split a question into its content words, each unspaced-script word split at the names it holds, filler left out.
 
     @param question (str): the question.
     @param names (Iterable[str]): the entity names, aliases, and schema term forms to split unspaced words at.
+    @param figures (bool): keep a number with . or , between digits as one word.
     @return (list[str]): the words, in question order.
     """
     inside = {joined for joined in ("".join(_term_words(n)) for n in names) if _UNSPACED.search(joined)}
     reach = max([_FILLER_LONGEST, *map(len, inside)])
-    return [s for w in _term_words(question) for s in _segments(w, inside, reach) if s not in _FILLER]
+    split = _figure_words if figures else _term_words
+    return [s for w in split(question) for s in _segments(w, inside, reach) if s not in _FILLER]
 
 
 def _heads(word: str) -> list[str]:
@@ -2949,9 +2995,9 @@ def _question_terms(question: str, names: Iterable[str]) -> list[str]:
     @return (list[str]): the distinct terms, in question order.
     """
     names = list(names)
-    words = _question_words(question, names)
+    words = _question_words(question, names, figures=True)
     stems = [stem(w) for w in words]
-    spelled = {phrase for phrase in (tuple(map(stem, _term_words(n))) for n in names) if len(phrase) > 1}
+    spelled = {phrase for phrase in (tuple(map(stem, _figure_words(n))) for n in names) if len(phrase) > 1}
     longest = max(map(len, spelled), default=1)
     terms: list[str] = []
     i = 0
@@ -3012,8 +3058,9 @@ def _names_match(entity: Entity, words: list[str], exact: bool, folded: str) -> 
     names = (entity.name, *entity.aliases)
     if exact:
         return any(_plain(n).strip() == folded for n in names)
+    figures = _figures(folded)
     groups = _digit_groups(folded)
-    return bool(words) and any(_covers(words, n, False, groups) for n in names)
+    return bool(words) and any(_covers(words, n, False, figures, groups) for n in names)
 
 
 def _term_keys(words: list[str], exact: bool, folded: str) -> list[str]:
@@ -3114,20 +3161,29 @@ def _holds_groups(text: str, groups: Iterable[str]) -> bool:
     return all(_group_search(g).search(text) for g in groups)
 
 
-def _covers(words: list[str], text: str, substring: bool = True, groups: Sequence[str] = ()) -> bool:
+def _covers(
+    words: list[str],
+    text: str,
+    substring: bool = True,
+    figures: frozenset[str] = frozenset(),
+    groups: Sequence[str] = (),
+) -> bool:
     """Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long
-    enough and substring is set, as a substring.
+    enough and substring is set, as a substring, and every number with . or , between digits appears whole.
 
     @param words (list[str]): the term's content tokens.
     @param text (str): the name, type, or key to match.
     @param substring (bool): also accept a token found inside a longer word.
+    @param figures (frozenset[str]): the term's numbers with . or , between digits.
     @param groups (Sequence[str]): the term's digit groups, each of which the text must also hold as written.
     @return (bool): True when the text covers the term.
     """
     folded = _plain(text)
     stems = {stem(t) for t in _plain_runs(_fold(text))}
-    return _holds_groups(folded, groups) and all(
-        stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words
+    return (
+        figures <= _figures(folded)
+        and _holds_groups(folded, groups)
+        and all(stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words)
     )
 
 
@@ -3271,6 +3327,7 @@ def answerability(
         groups = _digit_groups(_plain(term))
         status, certified = "entity" if found else "missing", False
         if not found and not exact:
+            figures = _figures(_plain(term))
             declared: list[tuple[str, bool]] = []
             stems = _stems(_tokens(question) | _tokens(term))
             need = _stems(g for w in words for g in _grams(w))
@@ -3281,11 +3338,14 @@ def answerability(
                     for form in named
                     if words
                     and (
-                        _holds(need, said[form], form) and _holds_groups(_plain(form), groups)
+                        _holds(need, said[form], form)
+                        and figures <= _figures(_plain(form))
+                        and _holds_groups(_plain(form), groups)
                         if kind == "passage"
-                        else _covers(words, form, True, groups) and (kind != "relation" or _says(form, phrases, heard))
+                        else _covers(words, form, True, figures, groups)
+                        and (kind != "relation" or _says(form, phrases, heard))
                         if kind != "type" or form in type_names
-                        else _covers(words, form, False, groups) and spells(form, stems, _tokens)
+                        else _covers(words, form, False, figures, groups) and spells(form, stems, _tokens)
                     )
                 ]
                 hits = [hit for form in covered for hit in named[form]]

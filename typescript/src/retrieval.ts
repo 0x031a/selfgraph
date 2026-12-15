@@ -123,6 +123,12 @@ const UNSPACED = new RegExp(
     `\\u{ff66}-\\u{ff9f}\\u{20000}-\\u{323af}${SEA}]`,
   "u",
 );
+const FIGURE = new RegExp(
+  `(?:(?<![${WORD_CLASS}${MARK_CLASS}])|(?<=${UNSPACED.source}))` +
+    `[${DECIMAL_CLASS}]+(?:[.,][${DECIMAL_CLASS}]+)+` +
+    `(?:(?![${WORD_CLASS}${MARK_CLASS}])|(?=${UNSPACED.source}))`,
+  "gu",
+);
 const HIRAGANA = /[\u{3041}-\u{309f}]+/u;
 const ALL_HIRAGANA = /^[\u{3041}-\u{309f}]+$/u;
 const HAN = "\\u{3005}\\u{3400}-\\u{4dbf}\\u{4e00}-\\u{9fff}\\u{f900}-\\u{faff}\\u{20000}-\\u{323af}";
@@ -234,6 +240,35 @@ function runs(folded: string): string[] {
 function plainRuns(folded: string): string[] {
   return runs(folded).map((t) => (NON_ASCII.test(t) ? plain(t) : t));
 }
+
+/**
+ * Split text into its runs of letters and digits like wordRuns, but keep a number with . or , between digits whole.
+ *
+ * @param text (string): the text to split.
+ * @return (string[]): the runs, in order.
+ */
+export function figureRuns(text: string): string[] {
+  const runs: string[] = [];
+  let last = 0;
+  for (const m of text.matchAll(FIGURE)) {
+    runs.push(...wordRuns(text.slice(last, m.index)));
+    runs.push(m[0]);
+    last = m.index + m[0].length;
+  }
+  return runs.concat(wordRuns(text.slice(last)));
+}
+
+/**
+ * The numbers of a text that have . or , between digits, each as written.
+ *
+ * @param text (string): the text to read.
+ * @return (Set<string>): the distinct numbers.
+ */
+function figures(text: string): Set<string> {
+  return new Set(text.match(FIGURE) ?? []);
+}
+
+const NO_FIGURES: ReadonlySet<string> = new Set();
 
 /**
  * Split a run so each stretch of CJK, Thai, Lao, Khmer, or Burmese becomes its overlapping character pairs.
@@ -3429,6 +3464,23 @@ export async function findPath(
  * @param text (string): the question, name, or synonym.
  * @return (string[]): the content tokens, repeats kept.
  */
+/**
+ * Split text into content runs like termWords, but keep a number with . or , between digits whole.
+ *
+ * @param text (string): the question, name, or synonym.
+ * @return (string[]): the content tokens, repeats kept.
+ */
+function figureWords(text: string): string[] {
+  const words: string[] = [];
+  let last = 0;
+  for (const m of text.matchAll(FIGURE)) {
+    words.push(...termWords(text.slice(last, m.index)));
+    words.push(plain(fold(m[0])));
+    last = m.index + m[0].length;
+  }
+  return words.concat(termWords(text.slice(last)));
+}
+
 function termWords(text: string): string[] {
   const folded = fold(text);
   const words: string[] = [];
@@ -3548,13 +3600,14 @@ function holds(need: Iterable<string>, said: ReadonlySet<string> | ReadonlyMap<s
  *
  * @param question (string): the question.
  * @param names (Iterable<string>): the entity names, aliases, and schema term forms to split unspaced words at.
+ * @param figures (boolean): keep a number with . or , between digits as one word.
  * @return (string[]): the words, in question order.
  */
-function questionWords(question: string, names: Iterable<string>): string[] {
+function questionWords(question: string, names: Iterable<string>, figures = false): string[] {
   const inside = new Set([...names].map((n) => termWords(n).join("")).filter((joined) => UNSPACED.test(joined)));
   let reach = FILLER_LONGEST;
   for (const n of inside) reach = Math.max(reach, cpLen(n));
-  return termWords(question)
+  return (figures ? figureWords : termWords)(question)
     .flatMap((w) => segments(w, inside, reach))
     .filter((w) => !FILLER.has(w));
 }
@@ -3580,12 +3633,12 @@ function heads(word: string): string[] {
  */
 function questionTerms(question: string, names: Iterable<string>): string[] {
   const listed = [...names];
-  const words = questionWords(question, listed);
+  const words = questionWords(question, listed, true);
   const stems = words.map(stem);
   const spelled = new Set<string>();
   let longest = 1;
   for (const name of listed) {
-    const phrase = termWords(name).map(stem);
+    const phrase = figureWords(name).map(stem);
     if (phrase.length > 1) {
       spelled.add(JSON.stringify(phrase));
       longest = Math.max(longest, phrase.length);
@@ -3656,8 +3709,9 @@ function termParts(term: string, explicit: boolean): [string[], boolean, string]
 function namesMatch(entity: Entity, words: string[], exact: boolean, folded: string): boolean {
   const names = [entity.name, ...entity.aliases];
   if (exact) return names.some((n) => pyStrip(plain(n)) === folded);
+  const figs = figures(folded);
   const groups = digitGroups(folded);
-  return words.length > 0 && names.some((n) => covers(words, n, false, groups));
+  return words.length > 0 && names.some((n) => covers(words, n, false, figs, groups));
 }
 
 /**
@@ -3785,13 +3839,22 @@ function holdsGroups(text: string, groups: string[]): boolean {
  * @param words (string[]): the term's content tokens.
  * @param text (string): the name, type, or key to match.
  * @param substring (boolean): also accept a token found inside a longer word.
+ * @param figs (ReadonlySet<string>): the term's numbers with . or , between digits.
  * @param groups (string[]): the term's digit groups, each of which the text must also hold as written.
  * @return (boolean): true when the text covers the term.
  */
-function covers(words: string[], text: string, substring = true, groups: string[] = []): boolean {
+function covers(
+  words: string[],
+  text: string,
+  substring = true,
+  figs: ReadonlySet<string> = NO_FIGURES,
+  groups: string[] = [],
+): boolean {
   const folded = plain(text);
   const stems = new Set(plainRuns(fold(text)).map(stem));
+  const written = figures(folded);
   return (
+    [...figs].every((f) => written.has(f)) &&
     holdsGroups(folded, groups) &&
     words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0))
   );
@@ -3953,15 +4016,18 @@ export function answerability(
     let certified = false;
     if (!matched.length && !exact) {
       let declared: Array<readonly [string, boolean]> = [];
+      const figs = figures(plain(term));
       const stems = stemSet([...tokens(question), ...tokens(term)]);
       const need = stemSet(words.flatMap(grams));
       const heard = [spoken, phrase(term)];
       const names = (kind: TermCoverage["status"], form: string): boolean =>
         kind === "passage"
-          ? holds(need, said.get(form)!, form) && holdsGroups(plain(form), groups)
+          ? holds(need, said.get(form)!, form) &&
+            [...figs].every((f) => figures(plain(form)).has(f)) &&
+            holdsGroups(plain(form), groups)
           : kind !== "type" || typeNames.has(form)
-            ? covers(words, form, true, groups) && (kind !== "relation" || says(form, phrases, heard))
-            : covers(words, form, false, groups) && spells(form, stems, tokens);
+            ? covers(words, form, true, figs, groups) && (kind !== "relation" || says(form, phrases, heard))
+            : covers(words, form, false, figs, groups) && spells(form, stems, tokens);
       for (const [kind, named] of kinds) {
         const covered = words.length ? [...named.keys()].filter((form) => names(kind, form)) : [];
         const hits = covered.flatMap((form) => named.get(form)!);
