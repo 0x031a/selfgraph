@@ -2553,6 +2553,14 @@ FACTS_TYPE_CASES = [
     {"relations": [{**_JOINED, "evidence": [{"source_id": "s", "confidence": "0.5"}]}]},
     {"preferences": [{**_LIKES, "strength": "0.9"}]},
     {"preferences": [{**_LIKES, "strength": False}]},
+    *[
+        case
+        for value in (float("nan"), float("inf"), float("-inf"))
+        for case in (
+            {"relations": [{**_JOINED, "evidence": [{"source_id": "s", "confidence": value}]}]},
+            {"preferences": [{**_LIKES, "strength": value}]},
+        )
+    ],
     {"preferences": [{**_LIKES, "event_time": "20210304T"}]},
     {"decisions": [{"title": "t", "event_time": 1700000000}]},
     {"decisions": [{"title": "t", "event_time": "soon", "steps": []}]},

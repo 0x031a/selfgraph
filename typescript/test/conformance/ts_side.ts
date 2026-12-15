@@ -2710,6 +2710,10 @@ const FACTS_TYPE_CASES: unknown[] = [
   { relations: [{ ...JOINED, evidence: [{ source_id: "s", confidence: "0.5" }] }] },
   { preferences: [{ ...LIKES, strength: "0.9" }] },
   { preferences: [{ ...LIKES, strength: false }] },
+  ...[Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY].flatMap((value) => [
+    { relations: [{ ...JOINED, evidence: [{ source_id: "s", confidence: value }] }] },
+    { preferences: [{ ...LIKES, strength: value }] },
+  ]),
   { preferences: [{ ...LIKES, event_time: "20210304T" }] },
   { decisions: [{ title: "t", event_time: 1700000000 }] },
   { decisions: [{ title: "t", event_time: "soon", steps: [] }] },
