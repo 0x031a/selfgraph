@@ -6809,7 +6809,7 @@ async function writtenByHand(
  * @param retired (readonly EdgeRow[]): the edge rows of the retiring preferences.
  * @return (Promise<EdgeRow[]>): the newest edge row of each preference one of them retired.
  */
-async function staleStances(runner: Runner, ns: string, retired: readonly EdgeRow[]): Promise<EdgeRow[]> {
+export async function staleStances(runner: Runner, ns: string, retired: readonly EdgeRow[]): Promise<EdgeRow[]> {
   const gone = new Set(retired.map((edge) => idOf(edge.props)));
   const found = new Map<string, EdgeRow>();
   const keys = dedupList(retired.map((e) => JSON.stringify([e.props.subject_entity, e.props.key])));

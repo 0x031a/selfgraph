@@ -3,7 +3,7 @@ from contextlib import suppress
 import pytest
 from helpers import AUTO_COMMIT, cli, cut_store_write, fresh_graph, mcp_session, run
 
-from selfgraph import ConflictError, NotFoundError, ValidationError, relation_id
+from selfgraph import ConflictError, NotFoundError, ValidationError, preference_id, relation_id
 
 ACME, ACME_INC, ADA, GLOBEX = "company:acme", "company:acme-widgets", "person:ada", "company:globex"
 WORKS = {"from_entity": ADA, "type": "WORKS_AT", "to_entity": ACME_INC, "evidence": [{"source_id": "s1", "quote": "q"}]}
@@ -517,3 +517,161 @@ def test_a_merged_retired_relation_comes_back_when_the_relation_that_retired_it_
     run(g.entities.merge(ADA, "person:ada-l"))
     run(g.sources.retire("s2"))
     assert [r.to_entity for r in run(g.relations.list(from_entity=ADA)).items] == [ACME]
+
+
+def test_merge_moves_a_retired_preference_with_its_history_and_unmerge_moves_it_back():
+    g = fresh_graph("merge", resolver="exact")
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    pref = {"subject_entity": ADA, "key": "vendor", "value_entity": ACME_INC, "event_time": "2010-01-01"}
+    [created] = run(g.insert.facts({"preferences": [pref]}, source_id="s1")).preferences
+    run(g.sources.retire("s1"))
+
+    def history(pid):
+        return [(p.value_entity, p.is_current, p.event_time) for p in run(g.preferences.versions(pid))]
+
+    before = history(created.id)
+    res = run(g.entities.merge(ACME, ACME_INC))
+    [moved] = [rw.id for rw in res.merges[0].rewrites if rw.kind == "preference"]
+    assert [(v, current) for v, current, _ in history(moved)] == [(ACME, False)]
+    assert history(moved)[0][2] == before[0][2]
+    run(g.entities.unmerge(res.merges[0].id))
+    assert history(created.id) == before
+
+
+def test_unmerge_gives_each_retired_preference_version_its_own_entities_and_a_merge_keeps_a_current_one():
+    for first, second in ((ACME, ACME_INC), (ACME_INC, ACME), (GLOBEX, ACME_INC)):
+        g = fresh_graph("merge", resolver="exact")
+        run(g.insert.facts({"entities": FACTS["entities"]}))
+        pref = {"subject_entity": ADA, "key": "vendor", "value_entity": ACME_INC}
+        run(g.insert.facts({"preferences": [{**pref, "about_entity": first}]}, source_id="s1"))
+        [p] = run(g.insert.facts({"preferences": [{**pref, "about_entity": second}]}, source_id="s2")).preferences
+        run(g.sources.retire("s1"))
+        run(g.sources.retire("s2"))
+        before = run(g.preferences.versions(p.id))
+        assert [(v.about_entity, v.is_current) for v in before] == [(second, False), (first, False)]
+        res = run(g.entities.merge(ACME, ACME_INC))
+        [moved] = [rw.id for rw in res.merges[0].rewrites if rw.kind == "preference"]
+        assert {v.about_entity for v in run(g.preferences.versions(moved))} <= {ACME, GLOBEX}
+        assert len(run(g.preferences.versions(moved))) == len(before)
+        run(g.entities.unmerge(res.merges[0].id))
+        assert run(g.preferences.versions(p.id)) == before
+    g = fresh_graph("merge", resolver="exact")
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    pref = {"subject_entity": ADA, "key": "vendor", "value_entity": GLOBEX}
+    run(g.insert.facts({"preferences": [{**pref, "about_entity": ACME_INC}]}, source_id="s1"))
+    [now] = run(g.insert.facts({"preferences": [{**pref, "about_entity": ACME}]}, source_id="s2")).preferences
+    res = run(g.entities.merge(ACME, ACME_INC))
+    assert [rw for rw in res.merges[0].rewrites if rw.kind == "preference"] == []
+    kept = run(g.preferences.get(now.id))
+    assert (kept.about_entity, kept.is_current, kept.revision) == (ACME, True, now.revision)
+    assert len(run(g.preferences.versions(now.id))) == 2
+
+
+def test_unmerge_refuses_to_overwrite_a_preference_written_since_under_a_moved_id():
+    g = fresh_graph("merge", resolver="exact")
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    pref = {"subject_entity": ADA, "key": "vendor", "value_entity": ACME_INC}
+    [old] = run(g.insert.facts({"preferences": [pref]}, source_id="s1")).preferences
+    run(g.sources.retire("s1"))
+    res = run(g.entities.merge(ACME, ACME_INC))
+    run(g.preferences.create(ADA, "vendor", GLOBEX, id=old.id))
+    with pytest.raises(ConflictError):
+        run(g.entities.unmerge(res.merges[0].id))
+    kept = run(g.preferences.get(old.id))
+    assert (kept.value_entity, kept.is_current) == (GLOBEX, True)
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+@pytest.mark.parametrize("explicit", [{}, {"id": "preference:vendor"}], ids=["moved", "kept id"])
+def test_a_merge_or_unmerge_cut_off_at_any_write_keeps_a_retired_preference_and_a_retry_moves_it(monkeypatch, explicit):
+    old = explicit.get("id") or preference_id(ADA, "preference", "vendor", ACME_INC)
+    new = explicit.get("id") or preference_id(ADA, "preference", "vendor", ACME)
+
+    def retired():
+        g = fresh_graph("merge", resolver="exact")
+        run(g.insert.facts({"entities": FACTS["entities"]}))
+        pref = {"subject_entity": ADA, "key": "vendor", "value_entity": ACME_INC, "about_entity": ACME_INC, **explicit}
+        run(g.insert.facts({"preferences": [pref]}, source_id="s1"))
+        run(g.sources.retire("s1"))
+        return g
+
+    def history(g, pid):
+        return [(p.value_entity, p.about_entity, p.is_current) for p in run(g.preferences.versions(pid))]
+
+    g = retired()
+    with cut_store_write(g, monkeypatch) as merging:
+        merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    assert history(g, new) == [(ACME, ACME, False)]
+    with cut_store_write(g, monkeypatch) as undoing:
+        run(g.entities.unmerge(merge.id))
+    assert history(g, old) == [(ACME_INC, ACME_INC, False)]
+    for cut in range(len(merging)):
+        g = retired()
+        with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+            run(g.entities.merge(ACME, ACME_INC))
+        with suppress(NotFoundError):
+            run(g.entities.merge(ACME, ACME_INC))
+        assert history(g, new) == [(ACME, ACME, False)], f"cut at write {cut}: {merging[cut]}"
+    for cut in range(len(undoing)):
+        g = retired()
+        merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+        with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+            run(g.entities.unmerge(merge.id))
+        try:
+            run(g.entities.unmerge(merge.id))
+        except ValidationError as exc:
+            assert exc.code == "merge_reverted"
+        assert history(g, old) == [(ACME_INC, ACME_INC, False)], f"cut at write {cut}: {undoing[cut]}"
+
+
+def test_unmerge_moves_nothing_back_when_the_moved_preference_was_deleted_and_stated_again():
+    g = fresh_graph("merge", resolver="exact")
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    vendor = {"subject_entity": ADA, "key": "vendor"}
+    first = {**vendor, "value_entity": ACME_INC, "event_time": "2010-01-01"}
+    run(g.insert.facts({"preferences": [first]}, source_id="s1"))
+    run(g.sources.retire("s1"))
+    merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    run(g.preferences.delete(preference_id(ADA, "preference", "vendor", ACME)))
+    run(g.insert.facts({"preferences": [{**vendor, "value_entity": ACME, "event_time": "2020-01-01"}]}, source_id="s3"))
+    run(g.entities.unmerge(merge.id))
+    ids = [preference_id(ADA, "preference", "vendor", value) for value in (ACME, ACME_INC)]
+    kept = [p for pid in ids if run(g.preferences.get(pid)) for p in run(g.preferences.versions(pid))]
+    assert [(p.value_entity, p.is_current, p.event_time.year) for p in kept] == [(ACME, True, 2020)]
+
+
+@pytest.mark.parametrize("explicit", [{}, {"id": "preference:vendor"}], ids=["moved", "kept id"])
+def test_unmerge_leaves_a_retired_preference_stated_again_since_on_the_survivor(monkeypatch, explicit):
+    vendor = {"subject_entity": ADA, "key": "vendor"}
+    old = explicit.get("id") or preference_id(ADA, "preference", "vendor", ACME_INC)
+    new = preference_id(ADA, "preference", "vendor", ACME)
+
+    def merged():
+        g = fresh_graph("merge", resolver="exact")
+        run(g.insert.facts({"entities": FACTS["entities"]}))
+        first = {**vendor, **explicit, "value_entity": ACME_INC, "event_time": "2010-01-01"}
+        run(g.insert.facts({"preferences": [first]}, source_id="s1"))
+        run(g.sources.retire("s1"))
+        before = history(g, old)
+        merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+        again = {**vendor, **explicit, "value_entity": ACME, "event_time": "2020-01-01"}
+        run(g.insert.facts({"preferences": [again]}, source_id="s3"))
+        return g, merge, before
+
+    def history(g, pid):
+        return [(p.value_entity, p.event_time.year, p.is_current) for p in run(g.preferences.versions(pid))]
+
+    g, merge, before = merged()
+    with cut_store_write(g, monkeypatch) as writes:
+        run(g.entities.unmerge(merge.id))
+    whole = [(ACME, 2020, True)]
+    assert (history(g, old), history(g, new)) == (before, whole)
+    for cut in range(len(writes) if AUTO_COMMIT else 0):
+        g, merge, _ = merged()
+        with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+            run(g.entities.unmerge(merge.id))
+        try:
+            run(g.entities.unmerge(merge.id))
+        except ValidationError as exc:
+            assert exc.code == "merge_reverted"
+        assert (history(g, old), history(g, new)) == (before, whole), f"cut at write {cut}: {writes[cut]}"

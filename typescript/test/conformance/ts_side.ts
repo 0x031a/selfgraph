@@ -4978,12 +4978,18 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     const used = { from_entity: "person:rob", type: "USES", to_entity: `tool:${tool}`, event_time: `${year}-01-01` };
     await keeps.insert.facts({ relations: [used] });
   }
+  const liked = { subject_entity: "person:rob", key: "editor", value_entity: "tool:a" };
+  await keeps.insert.facts({ preferences: [liked] }, { source_id: "p1" });
+  await keeps.sources.retire("p1");
   const keptHistory = async (): Promise<string[]> =>
     (await keeps.relations.list({ include_invalidated: true, limit: 100 })).items
       .map((r) => `${r.from_entity} ${r.to_entity} ${Number(r.is_current)} ${r.event_time!.getUTCFullYear()}`)
       .sort(comparePy);
   const keptMerge = (await keeps.entities.merge("person:robert", "person:rob")).merges[0]!;
   const keptMerged = await keptHistory();
+  const prefRewrites = keptMerge.rewrites.filter((r) => r.kind === "preference");
+  const prefVersions = await Promise.all(prefRewrites.map((rw) => keeps.preferences.versions(rw.id)));
+  const keptPrefs = prefVersions.flat().map((p) => `${p.subject_entity} ${p.value_entity} ${Number(p.is_current)}`);
   await keeps.entities.unmerge(keptMerge.id);
   const keptUnmerged = await keptHistory();
   const again = { from_entity: "person:robert", type: "USES", to_entity: "tool:a", event_time: "2023-01-01" };
@@ -5002,6 +5008,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.merge_retired_history = {
     rewrites: keptMerge.rewrites.map((rw) => `${rw.kind} ${Number(rw.retired)}`).sort(comparePy),
     merged: keptMerged,
+    preferences: keptPrefs,
     unmerged: keptUnmerged,
     carried: second.rewrites.map((rw) => [rw.id, rw.carried.map((v) => v.revision)]).sort(byId),
     stated_since: statedSince.sort(byId),
