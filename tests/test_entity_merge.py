@@ -426,20 +426,7 @@ def test_merge_moves_a_retired_preference_with_its_history_and_unmerge_moves_it_
     assert history(created.id) == before
 
 
-def test_a_merge_keeps_a_current_preference_whose_older_version_was_about_the_absorbed_entity():
-    g = fresh_graph("merge", resolver="exact")
-    run(g.insert.facts({"entities": FACTS["entities"]}))
-    pref = {"subject_entity": ADA, "key": "vendor", "value_entity": GLOBEX}
-    run(g.insert.facts({"preferences": [{**pref, "about_entity": ACME_INC}]}, source_id="s1"))
-    [now] = run(g.insert.facts({"preferences": [{**pref, "about_entity": ACME}]}, source_id="s2")).preferences
-    res = run(g.entities.merge(ACME, ACME_INC))
-    assert [rw for rw in res.merges[0].rewrites if rw.kind == "preference"] == []
-    kept = run(g.preferences.get(now.id))
-    assert (kept.about_entity, kept.is_current, kept.revision) == (ACME, True, now.revision)
-    assert len(run(g.preferences.versions(now.id))) == 2
-
-
-def test_unmerge_gives_each_retired_preference_version_its_own_entities():
+def test_unmerge_gives_each_retired_preference_version_its_own_entities_and_a_merge_keeps_a_current_one():
     for first, second in ((ACME, ACME_INC), (ACME_INC, ACME), (GLOBEX, ACME_INC)):
         g = fresh_graph("merge", resolver="exact")
         run(g.insert.facts({"entities": FACTS["entities"]}))
@@ -456,6 +443,16 @@ def test_unmerge_gives_each_retired_preference_version_its_own_entities():
         assert len(run(g.preferences.versions(moved))) == len(before)
         run(g.entities.unmerge(res.merges[0].id))
         assert run(g.preferences.versions(p.id)) == before
+    g = fresh_graph("merge", resolver="exact")
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    pref = {"subject_entity": ADA, "key": "vendor", "value_entity": GLOBEX}
+    run(g.insert.facts({"preferences": [{**pref, "about_entity": ACME_INC}]}, source_id="s1"))
+    [now] = run(g.insert.facts({"preferences": [{**pref, "about_entity": ACME}]}, source_id="s2")).preferences
+    res = run(g.entities.merge(ACME, ACME_INC))
+    assert [rw for rw in res.merges[0].rewrites if rw.kind == "preference"] == []
+    kept = run(g.preferences.get(now.id))
+    assert (kept.about_entity, kept.is_current, kept.revision) == (ACME, True, now.revision)
+    assert len(run(g.preferences.versions(now.id))) == 2
 
 
 def test_unmerge_refuses_to_overwrite_a_preference_written_since_under_a_moved_id():

@@ -456,21 +456,7 @@ function suite(spec: StoreSpec) {
     expect(await history(created!.id)).toEqual(before);
   });
 
-  it("keeps a current preference whose older version was about the absorbed entity", async () => {
-    const g = open({ resolver: "exact" });
-    await g.insert.facts({ entities: ENTITIES });
-    const pref = { subject_entity: ADA, key: "vendor", value_entity: GLOBEX };
-    await g.insert.facts({ preferences: [{ ...pref, about_entity: ACME_W }] }, { source_id: "s1" });
-    const later = await g.insert.facts({ preferences: [{ ...pref, about_entity: ACME }] }, { source_id: "s2" });
-    const now = later.preferences[0]!;
-    const res = await g.entities.merge(ACME, ACME_W);
-    expect(res.merges[0]!.rewrites.filter((rw) => rw.kind === "preference")).toEqual([]);
-    const kept = (await g.preferences.get(now.id))!;
-    expect([kept.about_entity, kept.is_current, kept.revision]).toEqual([ACME, true, now.revision]);
-    expect(await g.preferences.versions(now.id)).toHaveLength(2);
-  });
-
-  it("gives each retired preference version its own entities on unmerge", async () => {
+  it("gives each retired preference version its own entities on unmerge and keeps a current one", async () => {
     for (const [first, second] of [
       [ACME, ACME_W],
       [ACME_W, ACME],
@@ -496,6 +482,17 @@ function suite(spec: StoreSpec) {
       await g.entities.unmerge(res.merges[0]!.id);
       expect(await g.preferences.versions(pid)).toEqual(before);
     }
+    const g = open({ resolver: "exact" });
+    await g.insert.facts({ entities: ENTITIES });
+    const pref = { subject_entity: ADA, key: "vendor", value_entity: GLOBEX };
+    await g.insert.facts({ preferences: [{ ...pref, about_entity: ACME_W }] }, { source_id: "s1" });
+    const later = await g.insert.facts({ preferences: [{ ...pref, about_entity: ACME }] }, { source_id: "s2" });
+    const now = later.preferences[0]!;
+    const res = await g.entities.merge(ACME, ACME_W);
+    expect(res.merges[0]!.rewrites.filter((rw) => rw.kind === "preference")).toEqual([]);
+    const kept = (await g.preferences.get(now.id))!;
+    expect([kept.about_entity, kept.is_current, kept.revision]).toEqual([ACME, true, now.revision]);
+    expect(await g.preferences.versions(now.id)).toHaveLength(2);
   });
 
   it("refuses to overwrite a preference written since under a moved id", async () => {
