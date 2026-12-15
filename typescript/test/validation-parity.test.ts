@@ -57,6 +57,37 @@ describe("validation parity", () => {
   });
 
   it.each([
+    [Number.NaN, "nan"],
+    [Number.POSITIVE_INFINITY, "inf"],
+    [Number.NEGATIVE_INFINITY, "-inf"],
+  ] as const)(
+    "#1353 rejects non-finite strength and confidence in facts as Python does for %s",
+    async (value, rendered) => {
+      const graph = new SelfGraph(new KuzuStore(":memory:", { buffer_pool_size: 128 << 20 }));
+      try {
+        await graph.initialize();
+        await expect(
+          graph.insert.facts({
+            preferences: [{ subject_entity: "t:a", key: "k", value_entity: "t:b", strength: value }],
+          }),
+        ).rejects.toMatchObject({
+          code: "invalid_argument",
+          message: `preference strength must be between 0 and 1, got ${rendered}`,
+        });
+        await expect(
+          graph.insert.facts({
+            relations: [
+              { from_entity: "t:a", type: "R", to_entity: "t:b", evidence: [{ source_id: "s", confidence: value }] },
+            ],
+          }),
+        ).rejects.toMatchObject({ code: "invalid_argument", message: "evidence confidence must be a finite number" });
+      } finally {
+        await graph.close();
+      }
+    },
+  );
+
+  it.each([
     [1e16, "1e+16"],
     [-1e-7, "-1e-07"],
     [-1e20, "-1e+20"],

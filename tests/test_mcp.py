@@ -511,6 +511,7 @@ MCP_ERROR_CASES = [
         "as_of",
     ),
     ("check_answerable", {"question": "x", "depth": 0}, "invalid arguments: depth: must be >= 1", "depth"),
+    ("check_answerable", {"question": "x", "depth": 5}, "invalid arguments: depth: must be <= 4", "depth"),
     ("maintenance_decay", {"half_life_days": 0}, "invalid arguments: half_life_days: must be > 0", "half_life_days"),
     ("maintenance_decay", {"half_life_days": -2.0}, "invalid arguments: half_life_days: must be > 0", "half_life_days"),
     (
@@ -586,6 +587,11 @@ SCHEMA_BOUND_CASES = [
     ("neighbors", {"entity_id": "person:x", "limit": 1e300}, "limit: must be <= 9007199254740991"),
     ("maintenance_rename_type", {"old": "A", "new": "B", "kind": "edge"}, "kind: expected 'entity' or 'relation'"),
     ("maintenance_duplicate_entities", {"threshold": 0}, "threshold: must be > 0"),
+    (
+        "check_answerable",
+        {"question": "x", "terms": ["🚀" * 501]},
+        "terms[0]: string should have at most 500 characters",
+    ),
 ]
 
 
