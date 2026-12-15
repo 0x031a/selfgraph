@@ -557,3 +557,31 @@ def test_unanchored_match_edges_seeks_etype_and_label_against_hydradb():
     assert trace == [] and len(trace_queries) == 1 and "{`fl`: $seek}" in trace_queries[0]
     assert sorted(r["props"]["id"] for r in all_e) == ["r:1", "r:2", "r:3"]
     assert len(all_queries) == 1 and "seek_limit" not in all_queries[0]
+def test_drop_counts_only_the_requested_namespace_in_one_edge_read(monkeypatch):
+    target, other = fresh_graph("drop-grouped"), fresh_graph("drop-unrelated")
+    for graph in (target, other):
+        [rel] = run(graph.insert.facts({"entities": ANN_ACME_GLOBEX, "relations": [works_at("acme")]})).relations
+        run(graph.relations.update(rel.id, set_properties={"role": "editor"}))
+        pref = run(graph.preferences.create("person:ann", "employer", "company:acme"))
+        run(graph.preferences.update(pref.id, strength=0.5))
+
+    statements = []
+    execute = target.store._exec
+
+    async def record(query, params=None):
+        if "count(*)" in query and "MATCH" in query:
+            statements.append((query, params))
+        return await execute(query, params)
+
+    monkeypatch.setattr(target.store, "_exec", record)
+
+    preview = run(target.drop_namespace(dry_run=True, confirm=target.namespace))
+    assert preview.entities == 3
+    assert (preview.relations, preview.relation_history) == (1, 1)
+    assert (preview.preferences, preview.preference_history) == (1, 1)
+    assert run(target.drop_namespace()) == preview.model_copy(update={"dry_run": False})
+    empty = run(target.drop_namespace(dry_run=True, confirm=target.namespace))
+    assert (empty.nodes, empty.entities, empty.relations, empty.preferences) == (0, 0, 0, 0)
+    assert run(other.drop_namespace()) == preview.model_copy(update={"dry_run": False, "namespace": other.namespace})
+    assert sum("RELATES" in q for q, _ in statements) == 3
+    assert all(".ns = $ns" in query and params["ns"] == target.namespace for query, params in statements)
