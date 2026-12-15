@@ -235,6 +235,44 @@ function suite(spec: StoreSpec) {
     expect(await g.store.matchNodes(g.namespace, "SourceCountWitness")).toEqual([]);
   });
 
+  it("counts only the live sources of a widely stated relation retired then stated again", async () => {
+    const schema = {
+      entities: [{ name: "Person" }, { name: "Company" }],
+      relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 } }],
+    };
+    const g = open({ schema, contradiction: "supersede" });
+    await g.insert.facts({
+      entities: [
+        { type: "Person", name: "Ann" },
+        { type: "Company", name: "Acme" },
+        { type: "Company", name: "Globex" },
+      ],
+    });
+    const rid = ids.relationId("person:ann", "WORKS_AT", "company:acme");
+    const works = (company: string, event_time: string) => ({
+      relations: [{ from_entity: "person:ann", type: "WORKS_AT", to_entity: `company:${company}`, event_time }],
+    });
+    for (let i = 0; i < 17; i++) await g.insert.facts(works("acme", "2020-01-01"), { source_id: `s${i}` });
+    await g.insert.facts(works("globex", "2021-01-01"), { source_id: "g" });
+    expect(await g.relations.get(rid)).toBeNull();
+    await g.sources.retire("s0");
+    await g.insert.facts(works("acme", "2022-01-01"), { source_id: "back" });
+    const current = (await g.relations.get(rid))!;
+    expect([current.is_current, current.source_count]).toEqual([true, 17]);
+  });
+
+  it("stores no witness for a write that adds many evidence records and counts the next write exactly", async () => {
+    const g = open();
+    await g.entities.create("Ada", "Person");
+    await g.entities.create("Acme", "Company");
+    const evidence = Array.from({ length: 300 }, (_, i) => ({ source_id: `s${i % 20}`, quote: `line ${i}` }));
+    const rel = await g.relations.create("person:ada", "WORKS_AT", "company:acme", { evidence });
+    expect(rel.source_count).toBe(20);
+    expect(await g.store.matchNodes(g.namespace, "SourceCountWitness")).toEqual([]);
+    await g.insert.facts(FACTS, { source_id: "later" });
+    expect((await g.relations.get(REL))!.source_count).toBe(21);
+  });
+
   describe.skipIf(spec.transactional)("a write retried after its evidence write failed", () => {
     it.each([0, 1, 2, 17])("counts an insert once, with %i earlier sources", async (earlier) => {
       const g = open();

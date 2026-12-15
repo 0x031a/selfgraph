@@ -768,6 +768,7 @@ export async function liveSources(
  * @return (Promise<void>): nothing.
  */
 async function writeSourceCounts(runner: Runner, ns: string, counts: ReadonlyMap<string, number>): Promise<void> {
+  await dropWitnesses(runner, ns, [...counts.keys()]);
   const entities = await nodesById(runner, ns, L_ENTITY, [...counts.keys()]);
   const byType = new Map<string, NodeRow[]>();
   for (const [eid, props] of entities) {
@@ -781,7 +782,7 @@ async function writeSourceCounts(runner: Runner, ns: string, counts: ReadonlyMap
   const rids = [...counts.keys()].filter((rid) => !entities.has(rid));
   const current = new Map<string, EdgeRow>();
   for (const batch of batches(rids, RELATION_ID_BATCH)) {
-    let rows = runner.edgeVersions ? await runner.edgeVersions(ns, L_ENTITY, L_ENTITY, batch) : null;
+    const rows = runner.edgeVersions ? await runner.edgeVersions(ns, L_ENTITY, L_ENTITY, batch) : null;
     if (rows === null) {
       for (const rid of batch) {
         const edge = await runner.getCurrentEdge(ns, rid);
@@ -843,6 +844,7 @@ export function movedVia(row: Props, statements: readonly string[]): string[] {
 }
 
 const WITNESS_FROM = 16;
+const WITNESS_EVIDENCE = 256;
 
 /**
  * The id of a target's source count witness (see witnessed).
@@ -855,9 +857,23 @@ function witnessId(target: string): string {
 }
 
 /**
+ * Delete the source count witnesses of targets whose live sources change outside an insert, so the next insert
+ * recounts them; a retired relation keeps its count and would otherwise pass the witness check.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targets (readonly string[]): the entity and relation ids.
+ * @return (Promise<void>): nothing.
+ */
+async function dropWitnesses(runner: Runner, ns: string, targets: readonly string[]): Promise<void> {
+  for (const batch of batches(targets.map(witnessId))) await runner.deleteNodes(ns, L_SOURCE_COUNT, batch);
+}
+
+/**
  * List the targets whose stored source count the write that last raised it finished, so it can be added to.
  *
- * A write that raises a target's count first stores a witness with the new count and the evidence it adds. The
+ * A write that raises a target's count first stores a witness with the new count and the evidence it adds; one that
+ * adds more than WITNESS_EVIDENCE records stores none, so the old witness no longer matches the count. The
  * count can be added to when it still equals the witness's and that evidence is all stored; a write stopped before
  * its evidence, or a count changed since by another path, sends the target back to a full recount.
  *
@@ -998,7 +1014,7 @@ async function planEvidence(
     }
   }
   const marks: NodeRow[] = [...counts]
-    .filter(([, n]) => n >= WITNESS_FROM)
+    .filter(([t, n]) => n >= WITNESS_FROM && added.get(t)!.length <= WITNESS_EVIDENCE)
     .map(([t, n]) => [witnessId(t), { id: witnessId(t), ns, target_id: t, count: n, evidence: added.get(t)! }]);
   for (const batch of batches(marks)) await runner.upsertNodes(ns, L_SOURCE_COUNT, batch);
   return [records, counts];
@@ -7149,6 +7165,7 @@ async function supersedeSource(
   const knownAt = toIso(known);
   const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known);
   const candidates = [...new Set(stale)].sort(comparePy);
+  await dropWitnesses(runner, ns, candidates);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
     keep === null

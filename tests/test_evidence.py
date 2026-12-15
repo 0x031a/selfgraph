@@ -1,5 +1,5 @@
 import pytest
-from helpers import AUTO_COMMIT, HYDRADB, create_entities, fresh_graph, make_store, run, unique_ns
+from helpers import AUTO_COMMIT, HYDRADB, create_entities, employment_graph, fresh_graph, make_store, run, unique_ns
 
 from selfgraph import EvidenceInput, Extraction, NotFoundError, SyncSelfGraph, ValidationError, relation_id
 
@@ -333,3 +333,31 @@ def test_an_insert_naming_a_known_entity_or_relation_reads_evidence_that_does_no
     assert run(g.store.match_nodes(g.namespace, "SourceCountWitness")) != []
     run(g.drop_namespace())
     assert run(g.store.match_nodes(g.namespace, "SourceCountWitness")) == []
+
+
+def test_a_widely_stated_relation_retired_then_stated_again_counts_only_its_live_sources():
+    g = employment_graph("ev", contradiction="supersede")
+    rid = relation_id("person:ann", "WORKS_AT", "company:acme")
+
+    def works(company):
+        return {"relations": [{"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": f"company:{company}"}]}
+
+    for i in range(17):
+        run(g.insert.facts(works("acme"), source_id=f"s{i}", event_time="2020-01-01"))
+    run(g.insert.facts(works("globex"), source_id="g", event_time="2021-01-01"))
+    assert run(g.relations.get(rid)) is None
+    run(g.sources.retire("s0"))
+    run(g.insert.facts(works("acme"), source_id="back", event_time="2022-01-01"))
+    current = run(g.relations.get(rid))
+    assert (current.is_current, current.source_count) == (True, 17)
+
+
+def test_a_write_that_adds_many_evidence_records_stores_no_witness_and_the_next_count_is_exact():
+    g = fresh_graph("ev")
+    create_entities(g, "Person:Ada", "Company:Acme")
+    evidence = [EvidenceInput(source_id=f"s{i % 20}", quote=f"line {i}") for i in range(300)]
+    rel = run(g.relations.create("person:ada", "WORKS_AT", "company:acme", evidence=evidence))
+    assert rel.source_count == 20
+    assert run(g.store.match_nodes(g.namespace, "SourceCountWitness")) == []
+    run(g.insert.facts(FACTS, source_id="later"))
+    assert run(g.relations.get(REL)).source_count == 21

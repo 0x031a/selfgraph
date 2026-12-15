@@ -866,6 +866,7 @@ async def _write_source_counts(runner: Any, ns: str, counts: Mapping[str, int]) 
     @param counts (Mapping[str, int]): the source count of each entity or relation id.
     @return (None): nothing.
     """
+    await _drop_witnesses(runner, ns, list(counts))
     entities = await _nodes_by_id(runner, ns, L_ENTITY, list(counts))
     by_type: dict[str, list[tuple[str, dict]]] = {}
     for eid, props in entities.items():
@@ -982,6 +983,7 @@ def moved_via(row: dict[str, Any], statements: Iterable[str]) -> list[str]:
 
 
 _WITNESS_FROM = 16
+_WITNESS_EVIDENCE = 256
 
 
 def _witness_id(target: str) -> str:
@@ -993,10 +995,24 @@ def _witness_id(target: str) -> str:
     return f"{L_SOURCE_COUNT}:{target}"
 
 
+async def _drop_witnesses(runner: Any, ns: str, targets: list[str]) -> None:
+    """Delete the source count witnesses of targets whose live sources change outside an insert, so the next insert
+    recounts them; a retired relation keeps its count and would otherwise pass the witness check.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param targets (list[str]): the entity and relation ids.
+    @return (None): nothing.
+    """
+    for batch in _batches([_witness_id(t) for t in targets]):
+        await runner.delete_nodes(ns, L_SOURCE_COUNT, batch)
+
+
 async def _witnessed(runner: Any, ns: str, held: Mapping[str, int]) -> set[str]:
     """List the targets whose stored source count the write that last raised it finished, so it can be added to.
 
-    A write that raises a target's count first stores a witness with the new count and the evidence it adds. The
+    A write that raises a target's count first stores a witness with the new count and the evidence it adds; one that
+    adds more than _WITNESS_EVIDENCE records stores none, so the old witness no longer matches the count. The
     count can be added to when it still equals the witness's and that evidence is all stored; a write stopped before
     its evidence, or a count changed since by another path, sends the target back to a full recount.
 
@@ -1114,7 +1130,7 @@ async def _plan_evidence(
     marks = [
         (_witness_id(t), {"id": _witness_id(t), "ns": ns, "target_id": t, "count": n, "evidence": added[t]})
         for t, n in counts.items()
-        if n >= _WITNESS_FROM
+        if n >= _WITNESS_FROM and len(added[t]) <= _WITNESS_EVIDENCE
     ]
     for batch in _batches(marks):
         await runner.upsert_nodes(ns, L_SOURCE_COUNT, batch)
@@ -6553,6 +6569,7 @@ async def _supersede_source(
     historical_marks = None if keep is None or was_current else _source_backfill_marks(rows, keep, at, known)
 
     candidates = sorted(set(stale))
+    await _drop_witnesses(runner, ns, candidates)
     support, active = await _source_support(runner, ns, source_id, keep, candidates, restated)
     if keep is None:
         reason = f"source {source_id} was removed"
