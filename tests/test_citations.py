@@ -222,6 +222,21 @@ def test_check_citations_keeps_abbreviations_inside_cited_sentences():
     assert (uncited.ok, uncited.uncited) == (False, ["Duke Energy Corp. operates in the U.S."])
 
 
+@pytest.mark.parametrize("hidden", ["\u00ad", "\u2060"], ids=["soft hyphen", "word joiner"])
+def test_a_word_split_by_an_invisible_format_character_is_still_found_and_cited(hidden):
+    text = f"The sur{hidden}charge on high in{hidden}comes is due."
+    g = fresh_graph("cite_format")
+    run(g.insert.text(text, source_id="doc", facts={"entities": [], "relations": []}))
+    assert len(run(g.search("surcharge incomes")).hits) == 1
+    passage = [{"n": 1, "kind": "passage", "id": "p", "text": text}]
+    assert check_citations("The surcharge on high incomes is due [1].", passage).ok
+    plain = [{"n": 1, "kind": "passage", "id": "p", "text": text.replace(hidden, "")}]
+    assert check_citations(f"{text[:-1]} [1].", plain).ok
+    bought = "บริษัทแอคมี\u200bซื้อ\u200bบริษัทโกลเบ็กซ์"
+    thai = [{"n": 1, "kind": "passage", "id": "p", "text": f"{bought}\u200bในปี 2021"}]
+    assert check_citations(f"{bought} [1].", thai).ok
+
+
 def test_check_citations_keeps_a_number_with_a_decimal_or_group_separator_whole():
     text = "Acme's revenue rose 3.5% to $1.2 billion in 2021, with 1,250 employees. Profit fell -0.4% to 12,000,000."
     evidence = [{"n": 1, "kind": "passage", "id": "p1", "text": text}]
