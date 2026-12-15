@@ -7,6 +7,7 @@ import math
 import re
 import sys
 import unicodedata
+from array import array
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
@@ -226,7 +227,8 @@ _PPR_MAX_ITERATIONS = 50
 _PPR_TOLERANCE = 1e-6
 _EMBED_BATCH = 64
 _PASSAGE_CACHE = 20_000
-_passage_docs: dict[str, tuple[int, dict[str, int], frozenset[str]]] = {}
+_passage_docs: dict[str, tuple[int, dict[str, int], bytes]] = {}
+_SPAN_END = 0xFFFFFFFF
 _passage_stems: dict[str, set[str]] = {}
 _RRF_K = 60
 _PHRASE_BREAK = re.compile(r"[.!?;](?=[ \t\r\n]|$)|[\n\u3002\uff01\uff1f\uff1b]")
@@ -564,7 +566,7 @@ def _corpus_stats(
 
 def _count_stats(
     terms: set[str],
-    docs: Iterable[tuple[int, dict[str, int]] | tuple[int, dict[str, int], frozenset[str]]],
+    docs: Iterable[tuple[int, dict[str, int]] | tuple[int, dict[str, int], bytes]],
     stats: tuple[int, int, dict[str, int]] | None = None,
 ) -> tuple[int, int, dict[str, int]]:
     """Accumulate corpus statistics like _corpus_stats from documents already counted by stem.
@@ -678,11 +680,26 @@ def _query_pairs(query: str, terms: set[str]) -> list[tuple[str, str]]:
     return [(a, b) for a, b in _text_pairs(query) if a in terms and b in terms]
 
 
+def _follows(seq: bytes, first: int, second: int) -> bool:
+    """Tell whether two stem ids stand next to each other, in that order, in a passage's stem id sequence.
+
+    @param seq (bytes): the passage's stem ids as unsigned 32-bit integers, from _passage_doc.
+    @param first (int): the id of the first stem.
+    @param second (int): the id of the second stem.
+    @return (bool): whether the second id directly follows the first one.
+    """
+    pattern = array("I", (first, second)).tobytes()
+    at = seq.find(pattern)
+    while at != -1 and at % 4:
+        at = seq.find(pattern, at + 1)
+    return at != -1
+
+
 def _passage_score(
     terms: set[str],
     pairs: Sequence[tuple[str, str]],
     idf: dict[str, float],
-    doc: tuple[int, dict[str, int], frozenset[str]],
+    doc: tuple[int, dict[str, int], bytes],
     avgdl: float,
 ) -> float:
     """Score a passage by BM25 plus, for each query stem pair it holds next to each other, the mean weight of the two.
@@ -690,33 +707,50 @@ def _passage_score(
     @param terms (set[str]): the query stems.
     @param pairs (Sequence[tuple[str, str]]): the query's adjacent stem pairs, from _query_pairs.
     @param idf (dict[str, float]): each query stem's weight, from _weights.
-    @param doc (tuple[int, dict[str, int], frozenset[str]]): the passage's _passage_doc.
+    @param doc (tuple[int, dict[str, int], bytes]): the passage's _passage_doc.
     @param avgdl (float): the corpus's average document length.
     @return (float): the score.
     """
-    score = _bm25_counts(terms, idf, doc[:2], avgdl)
-    held = [(idf[a] + idf[b]) / 2 for a, b in pairs if f"{a} {b}" in doc[2]]
+    counts = doc[1]
+    score = _bm25_counts(terms, idf, (doc[0], counts), avgdl)
+    held: list[float] = []
+    ids: dict[str, int] | None = None
+    for a, b in pairs:
+        if a in counts and b in counts:
+            ids = ids or {s: i for i, s in enumerate(counts)}
+            if _follows(doc[2], ids[a], ids[b]):
+                held.append((idf[a] + idf[b]) / 2)
     return round(score + _sum(held), _SCORE_DIGITS) if held else score
 
 
-def _passage_doc(section: str, text: str) -> tuple[int, dict[str, int], frozenset[str]]:
-    """Tokenize a chunk for BM25 once per process, kept by its section and text, so a later query reuses the counts.
+def _passage_doc(section: str, text: str) -> tuple[int, dict[str, int], bytes]:
+    """Tokenize each sentence or line of a chunk once per process, camelCase split in place, for BM25 and phrase pairs.
 
     @param section (str): the chunk's section, or "".
     @param text (str): the chunk's stripped text.
-    @return (tuple[int, dict[str, int], frozenset[str]]): the chunk's token count, stem counts in first-occurrence
-        order, and adjacent stem pairs from _text_pairs of its section and of its text, joined by a space.
+    @return (tuple[int, dict[str, int], bytes]): the chunk's token count and stem counts in first-occurrence order,
+        each camelCase word also counted whole as _code_words gives it, and the stem ids (positions in the counts) in
+        text order as unsigned 32-bit integers, _SPAN_END between sentences, lines, and the section and the text.
     """
     identity = f"{section}\n{text}"
     key = content_hash(identity.encode())
     doc = _passage_docs.get(key)
     if doc is None:
-        tokens = _token_list(_code_words(identity))
         counts: dict[str, int] = {}
-        for token in map(stem, tokens):
-            counts[token] = counts.get(token, 0) + 1
-        pairs = _text_pairs(section) + _text_pairs(text)
-        doc = len(tokens), counts, frozenset(f"{a} {b}" for a, b in pairs)
+        ids: dict[str, int] = {}
+        seq = array("I")
+        length = 0
+        for span in _PHRASE_BREAK.split(identity):
+            for token in map(stem, _token_list(_CASE_BREAK.sub(" ", span))):
+                counts[token] = counts.get(token, 0) + 1
+                seq.append(ids.setdefault(token, len(ids)))
+                length += 1
+            seq.append(_SPAN_END)
+        for word in (w for w in _word_runs(identity) if _CASE_BREAK.search(w)):
+            for token in map(stem, _token_list(word)):
+                counts[token] = counts.get(token, 0) + 1
+                length += 1
+        doc = length, counts, seq.tobytes()
         if len(_passage_docs) >= _PASSAGE_CACHE:
             _passage_docs.clear()
         _passage_docs[key] = doc
@@ -2515,7 +2549,7 @@ async def _passage_hits(
     @return (list[SearchHit]): the best k passage hits, ties by chunk id.
     """
     terms, stats = _stems(query_tokens), None
-    found: dict[str, tuple[str, SearchPassage, tuple[int, dict[str, int], frozenset[str]]]] = {}
+    found: dict[str, tuple[str, SearchPassage, tuple[int, dict[str, int], bytes]]] = {}
     seen_texts: set[str] = set()
     async for page in _ops.scan_nodes(graph.store, ns, L_SOURCE_VERSION):
         versions = {v["id"]: v for v in page if _quotable(v, as_of)}

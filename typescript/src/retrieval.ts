@@ -182,7 +182,8 @@ const PPR_TOLERANCE = 1e-6;
 const EMBED_BATCH = 64;
 const PASSAGE_CACHE = 20_000;
 type CountedDoc = [length: number, counts: Map<string, number>];
-type PassageDoc = [length: number, counts: Map<string, number>, pairs: Set<string>];
+type PassageDoc = [length: number, counts: Map<string, number>, seq: Uint32Array];
+const SPAN_END = 0xffffffff;
 export type SeedDoc = [entity: Entity, folded: string, length: number, counts: Map<string, number>, name: string];
 export type AnswerIndex = [owners: Map<string, Map<string, Entity>>, vocabulary: AnswerVocabulary];
 type AnswerReads = [
@@ -666,11 +667,15 @@ function passageScore(
   doc: PassageDoc,
   avgdl: number,
 ): number {
-  const score = bm25Counts(terms, idf, [doc[0], doc[1]], avgdl);
+  const counts = doc[1];
+  const score = bm25Counts(terms, idf, [doc[0], counts], avgdl);
   let bonus = 0;
   let held = false;
+  let ids: Map<string, number> | null = null;
   for (const [a, b] of pairs) {
-    if (!doc[2].has(`${a} ${b}`)) continue;
+    if (!counts.has(a) || !counts.has(b)) continue;
+    ids ??= new Map([...counts.keys()].map((s, i) => [s, i]));
+    if (!follows(doc[2], ids.get(a)!, ids.get(b)!)) continue;
     bonus += ((idf.get(a) ?? 0) + (idf.get(b) ?? 0)) / 2;
     held = true;
   }
@@ -678,25 +683,52 @@ function passageScore(
 }
 
 /**
- * Tokenize a chunk for BM25 once per process, kept by its section and text, so a later query reuses the counts.
+ * Tell whether two stem ids stand next to each other, in that order, in a passage's stem id sequence.
+ *
+ * @param seq (Uint32Array): the passage's stem ids, from passageDoc.
+ * @param first (number): the id of the first stem.
+ * @param second (number): the id of the second stem.
+ * @return (boolean): whether the second id directly follows the first one.
+ */
+function follows(seq: Uint32Array, first: number, second: number): boolean {
+  for (let i = 1; i < seq.length; i++) if (seq[i - 1] === first && seq[i] === second) return true;
+  return false;
+}
+
+/**
+ * Tokenize each sentence or line of a chunk once per process, camelCase split in place, for BM25 and phrase pairs.
  *
  * @param section (string): the chunk's section, or "".
  * @param text (string): the chunk's stripped text.
- * @return (PassageDoc): the chunk's token count, stem counts in first-occurrence order, and adjacent stem pairs from textPairs of its section and of its text, joined by a space.
+ * @return (PassageDoc): the chunk's token count and stem counts in first-occurrence order, each camelCase word also counted whole as codeWords gives it, and the stem ids (positions in the counts) in text order, SPAN_END between sentences, lines, and the section and the text.
  */
 function passageDoc(section: string, text: string): PassageDoc {
   const identity = `${section}\n${text}`;
   const key = contentHash(new TextEncoder().encode(identity));
   let doc = passageDocs.get(key);
   if (doc === undefined) {
-    const words = tokenList(codeWords(identity));
     const counts = new Map<string, number>();
-    for (const word of words) {
-      const token = stem(word);
-      counts.set(token, (counts.get(token) ?? 0) + 1);
+    const ids = new Map<string, number>();
+    const seq: number[] = [];
+    let length = 0;
+    for (const span of identity.split(PHRASE_BREAK)) {
+      for (const word of tokenList(span.replace(CASE_BREAK, " "))) {
+        const token = stem(word);
+        counts.set(token, (counts.get(token) ?? 0) + 1);
+        if (!ids.has(token)) ids.set(token, ids.size);
+        seq.push(ids.get(token)!);
+        length += 1;
+      }
+      seq.push(SPAN_END);
     }
-    const pairs = [...textPairs(section), ...textPairs(text)];
-    doc = [words.length, counts, new Set(pairs.map(([a, b]) => `${a} ${b}`))];
+    for (const whole of wordRuns(identity).filter((w) => w.search(CASE_BREAK) >= 0)) {
+      for (const word of tokenList(whole)) {
+        const token = stem(word);
+        counts.set(token, (counts.get(token) ?? 0) + 1);
+        length += 1;
+      }
+    }
+    doc = [length, counts, Uint32Array.from(seq)];
     if (passageDocs.size >= PASSAGE_CACHE) passageDocs.clear();
     passageDocs.set(key, doc);
   }
