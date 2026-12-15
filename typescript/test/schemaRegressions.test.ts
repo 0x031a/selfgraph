@@ -91,6 +91,18 @@ it("1606 reads type names as whole words", () => {
     ["DateTime64(3)", "datetime"],
     ["jsonb", "json"],
     ["bool", "boolean"],
+    ["DECFLOAT(16)", "float"],
+    ["SMALLFLOAT", "float"],
+    ["half_float", "float"],
+    ["BFLOAT16", "float"],
+    ["DOUBLE_PRECISION", "float"],
+    ["DECIMALV3(9,2)", "float"],
+    ["SMALLDECIMAL", "float"],
+    ["SIMPLE_INTEGER", "integer"],
+    ["TIMESTAMP_MICROS", "datetime"],
+    ["DATETIMEV2(3)", "datetime"],
+    ["SECONDDATE", "datetime"],
+    ["bool8", "boolean"],
   ];
   const columns = types.map(([type], i) => ({ name: `c${i}`, type }));
   const schema = fromTables([{ name: "orders", columns }]);

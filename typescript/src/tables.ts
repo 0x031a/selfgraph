@@ -8,14 +8,20 @@ import { checkOptions, typeName } from "./validate.js";
 
 const QUOTED = /'[^']*'?/g;
 const TYPE_NAMES = [
-  [String.raw`bool(?:ean)?`, "boolean"],
+  [String.raw`bool(?:ean|8)?`, "boolean"],
   [String.raw`jsonb?`, "json"],
-  [String.raw`(?:small)?date(?:time)?(?:offset|\d+)?|time(?:stamp)?(?:_?(?:[ln]?tz|[mnu]?s)|\d+)?`, "datetime"],
   [
-    String.raw`(?:binary_|pls_)?u?(?:tiny|small|medium|big|huge|byte|var)?int(?:eger|\d*)|(?:big|small)?serial\d*`,
+    String.raw`(?:small|second)?date(?:time)?(?:offset|v?\d+)?|time(?:stamp)?(?:_?(?:[ln]?tz|[mnu]?s|sec|millis|micros|nanos)|\d+)?`,
+    "datetime",
+  ],
+  [
+    String.raw`(?:binary_|pls_|simple_)?u?(?:tiny|small|medium|big|huge|byte|var)?int(?:eger|\d*)|(?:big|small)?serial\d*`,
     "integer",
   ],
-  [String.raw`(?:binary_)?(?:float\d*|double)|real|(?:big)?(?:numeric|decimal)\d*|(?:small)?money|number`, "float"],
+  [
+    String.raw`(?:binary_|simple_|half_|scaled_|small|dec|b)?float\d*|(?:binary_|simple_)?double(?:_precision|\d*)|real|(?:big|small)?(?:numeric|decimal)(?:v?\d+)?|(?:small)?money|number`,
+    "float",
+  ],
 ] as const;
 const TYPES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^_|\[|array|range/, "string"],

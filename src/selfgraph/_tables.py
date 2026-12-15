@@ -18,15 +18,20 @@ _TYPES = (
     *(
         (re.compile(rf"(?<![a-z0-9_])(?:{names})(?![a-z0-9_])"), mapped)
         for names, mapped in (
-            (r"bool(?:ean)?", "boolean"),
+            (r"bool(?:ean|8)?", "boolean"),
             (r"jsonb?", "json"),
-            (r"(?:small)?date(?:time)?(?:offset|\d+)?|time(?:stamp)?(?:_?(?:[ln]?tz|[mnu]?s)|\d+)?", "datetime"),
             (
-                r"(?:binary_|pls_)?u?(?:tiny|small|medium|big|huge|byte|var)?int(?:eger|\d*)|(?:big|small)?serial\d*",
+                r"(?:small|second)?date(?:time)?(?:offset|v?\d+)?"
+                r"|time(?:stamp)?(?:_?(?:[ln]?tz|[mnu]?s|sec|millis|micros|nanos)|\d+)?",
+                "datetime",
+            ),
+            (
+                r"(?:binary_|pls_|simple_)?u?(?:tiny|small|medium|big|huge|byte|var)?int(?:eger|\d*)|(?:big|small)?serial\d*",
                 "integer",
             ),
             (
-                r"(?:binary_)?(?:float\d*|double)|real|(?:big)?(?:numeric|decimal)\d*|(?:small)?money|number",
+                r"(?:binary_|simple_|half_|scaled_|small|dec|b)?float\d*|(?:binary_|simple_)?double(?:_precision|\d*)"
+                r"|real|(?:big|small)?(?:numeric|decimal)(?:v?\d+)?|(?:small)?money|number",
                 "float",
             ),
         )

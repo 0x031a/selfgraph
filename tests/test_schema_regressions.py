@@ -75,6 +75,18 @@ def test_1606_from_tables_reads_type_names_as_whole_words():
         "DateTime64(3)": "datetime",
         "jsonb": "json",
         "bool": "boolean",
+        "DECFLOAT(16)": "float",
+        "SMALLFLOAT": "float",
+        "half_float": "float",
+        "BFLOAT16": "float",
+        "DOUBLE_PRECISION": "float",
+        "DECIMALV3(9,2)": "float",
+        "SMALLDECIMAL": "float",
+        "SIMPLE_INTEGER": "integer",
+        "TIMESTAMP_MICROS": "datetime",
+        "DATETIMEV2(3)": "datetime",
+        "SECONDDATE": "datetime",
+        "bool8": "boolean",
     }
     columns = [{"name": f"c{i}", "type": sql_type} for i, sql_type in enumerate(types)]
     schema = Schema.from_tables([{"name": "orders", "columns": columns}])
