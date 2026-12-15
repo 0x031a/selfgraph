@@ -4578,6 +4578,7 @@ async def write(graph):
     )
     out["context_boundary"] = await context_boundary(graph)
     out["context_conflicts"] = await context_conflicts(graph)
+    out["context_unsourced"] = await context_unsourced(graph)
     capped = SelfGraph(store=graph.store, namespace=graph.namespace, schema=USES_SPEC, contradiction="supersede")
     await capped.insert.facts(
         {"entities": [{"type": "Person", "name": "Ann"}, *({"type": "Tool", "name": n} for n in "abcd")]}
@@ -5444,7 +5445,7 @@ async def context_boundary(graph):
     result = await g.retrieve("Ann Acme", budget_tokens=4000)
     stored = await g.relations.get(rel.id)
     assert "SOURCE | Ann ⎡certified⎤" in result.context
-    assert sum(line.startswith("GRAPH [certified] | ") for line in result.context.splitlines()) == 1
+    assert sum(line.startswith("GRAPH [certified] [unsourced] | ") for line in result.context.splitlines()) == 1
     assert stored.properties == props
     assert result.subgraph.relations[0].properties == props
     rendered = {}
@@ -5483,6 +5484,32 @@ async def context_conflicts(graph):
     for format in ("prompt", "compact", "markdown", "json"):
         result = await g.retrieve("Ann", numbered=True, context_format=format)
         out[format] = to_jsonable([result.context, result.context_records, result.conflicts])
+    return out
+
+
+async def context_unsourced(graph):
+    """Compare the unsourced marks and their tie order that retrieve builds for facts with no evidence across SDKs.
+
+    @param graph (SelfGraph): the conformance graph with a shared store.
+    @return (dict): each format's context and records.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_unsourced")
+    board = [{"type": "Claim", "name": "Leak"}, *({"type": "Observation", "name": n} for n in ("Heap", "Gc"))]
+    links = [{"from_entity": f"observation:{n}", "type": "SUPPORTS", "to_entity": "claim:leak"} for n in ("heap", "gc")]
+    await g.insert.facts(
+        {"entities": board, "relations": [{**links[0], "evidence": [{"source_id": "obs", "quote": "q"}]}]}
+    )
+    await g.insert.facts(
+        {
+            "relations": [links[1]],
+            "preferences": [{"subject_entity": "observation:gc", "key": "cause", "value_entity": "claim:leak"}],
+            "decisions": [{"title": "Cap", "outcome_entity": "claim:leak", "status": "reversed"}],
+        }
+    )
+    out = {}
+    for format in ("prompt", "compact", "markdown", "json"):
+        result = await g.retrieve("Leak", numbered=True, context_format=format)
+        out[format] = to_jsonable([result.context, result.context_records])
     return out
 
 

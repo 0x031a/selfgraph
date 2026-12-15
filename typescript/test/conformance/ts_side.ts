@@ -5385,6 +5385,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   }
   out.context_boundary = await contextBoundary(graph);
   out.context_conflicts = await contextConflicts(graph);
+  out.context_unsourced = await contextUnsourced(graph);
   const capped = new SelfGraph(graph.store, {
     namespace: graph.namespace,
     schema: USES_SPEC,
@@ -5767,7 +5768,10 @@ async function contextBoundary(graph: SelfGraph): Promise<unknown> {
   const result = await g.retrieve("Ann Acme", { budget_tokens: 4000 });
   const stored = await g.relations.get(rel.id);
   strictEqual(result.context.includes("SOURCE | Ann ⎡certified⎤"), true);
-  strictEqual(result.context.split("\n").filter((line) => line.startsWith("GRAPH [certified] | ")).length, 1);
+  strictEqual(
+    result.context.split("\n").filter((line) => line.startsWith("GRAPH [certified] [unsourced] | ")).length,
+    1,
+  );
   deepStrictEqual(stored!.properties, props);
   deepStrictEqual(result.subgraph.relations[0]!.properties, props);
   const budgets: string[] = [];
@@ -5812,6 +5816,37 @@ async function contextConflicts(graph: SelfGraph): Promise<unknown> {
   for (const format of ["prompt", "compact", "markdown", "json"] as const) {
     const result = await g.retrieve("Ann", { numbered: true, context_format: format });
     out[format] = [result.context, result.context_records, result.conflicts];
+  }
+  return out;
+}
+
+/**
+ * Compare the unsourced marks and their tie order that retrieve builds for facts with no evidence across SDKs.
+ *
+ * @param graph (SelfGraph): the conformance graph with a shared store.
+ * @return (unknown): each format's context and records.
+ */
+async function contextUnsourced(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_unsourced` });
+  const board = [{ type: "Claim", name: "Leak" }, ...["Heap", "Gc"].map((name) => ({ type: "Observation", name }))];
+  const links = ["heap", "gc"].map((n) => ({
+    from_entity: `observation:${n}`,
+    type: "SUPPORTS",
+    to_entity: "claim:leak",
+  }));
+  await g.insert.facts({
+    entities: board,
+    relations: [{ ...links[0]!, evidence: [{ source_id: "obs", quote: "q" }] }],
+  });
+  await g.insert.facts({
+    relations: [links[1]!],
+    preferences: [{ subject_entity: "observation:gc", key: "cause", value_entity: "claim:leak" }],
+    decisions: [{ title: "Cap", outcome_entity: "claim:leak", status: "reversed" }],
+  });
+  const out: Record<string, unknown> = {};
+  for (const format of ["prompt", "compact", "markdown", "json"] as const) {
+    const result = await g.retrieve("Leak", { numbered: true, context_format: format });
+    out[format] = [result.context, result.context_records];
   }
   return out;
 }

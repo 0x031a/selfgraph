@@ -2016,6 +2016,16 @@ const decisionRefs = (d: DecisionTrace): string[] =>
     ...d.steps.flatMap((step) => [step.from_entity, step.to_entity]),
   ].filter((r): r is string => Boolean(r));
 
+/**
+ * Rank a decision by its nearest named entity.
+ *
+ * @param d (DecisionTrace): the decision trace.
+ * @param dist (Map<string, number>): entity id to closeness rank to the query, lower first.
+ * @return (number): the lowest rank among the entities it names, or one past the last rank when none was reached.
+ */
+const nearest = (d: DecisionTrace, dist: Map<string, number>): number =>
+  Math.min(dist.size + 1, ...decisionRefs(d).map(distanceIn(dist)));
+
 async function collectDecisions(
   store: GraphPrimitives,
   ns: string,
@@ -2028,10 +2038,8 @@ async function collectDecisions(
     ops.tracesTouchingRelations(store, ns, [...relationIds].sort(comparePy)),
     ops.tracesNamingEntities(store, ns, [...dist.keys()].sort(comparePy)),
   ]);
-  const distOf = distanceIn(dist);
-  const nearest = (t: DecisionTrace): number => Math.min(dist.size + 1, ...decisionRefs(t).map(distOf));
   const traces = (await ops.getTraces(store, ns, [...new Set([...stepped.keys(), ...named])].sort(comparePy)))
-    .sort((a, b) => nearest(a) - nearest(b) || comparePy(a.id, b.id))
+    .sort((a, b) => nearest(a, dist) - nearest(b, dist) || comparePy(a.id, b.id))
     .filter(
       (t) =>
         asOf === null ||
@@ -2423,6 +2431,7 @@ async function rerankRecords(
  * @param rerank (((records: ContextRecord[]) => Promise<ContextRecord[]>) | null): reorders the records before the budget and numbering.
  * @param seedIds (readonly string[]): the seed entity ids, best first; they break ties between equally close relations.
  * @param conflicted (ReadonlySet<string>): the relation ids at an endpoint over a schema max_count, to mark.
+ * @param unsourced (ReadonlySet<string>): the relation, preference, and decision ids with no evidence, to mark and to put after the records they tie with.
  * @return ([string, ContextRecord[]]): the budgeted prompt and its complete records.
  */
 async function assemble(
@@ -2437,6 +2446,7 @@ async function assemble(
   rerank: ((records: ContextRecord[]) => Promise<ContextRecord[]>) | null,
   seedIds: readonly string[],
   conflicted: ReadonlySet<string>,
+  unsourced: ReadonlySet<string>,
 ): Promise<[string, ContextRecord[]]> {
   const { entities, relations, preferences, decisions } = subgraph;
   const nameOf = (id: string): string => names.get(id) ?? id;
@@ -2482,16 +2492,18 @@ async function assemble(
   const distOf = distanceIn(dist);
   const seedRank = new Map(seedIds.map((id, i) => [id, i]));
   const rankOf = (id: string): number => seedRank.get(id) ?? seedRank.size;
-  const relRank = (r: Relation): [number, number, number, number, number] => {
+  const lacking = (id: string): number => (unsourced.has(id) ? 1 : 0);
+  const relRank = (r: Relation): [number, number, number, number, number, number] => {
     const a = distOf(r.from_entity);
     const b = distOf(r.to_entity);
     const seed = Math.min(rankOf(r.from_entity), rankOf(r.to_entity));
-    return [Math.min(a, b), Math.max(a, b), seed, r.certified_at === null ? 1 : 0, -epochMicros(r.created_at)];
+    const uncertified = r.certified_at === null ? 1 : 0;
+    return [Math.min(a, b), Math.max(a, b), seed, uncertified, lacking(r.id), -epochMicros(r.created_at)];
   };
   const ordered = [...relations].sort((x, y) => {
-    const [a0, a1, a2, a3, a4] = relRank(x);
-    const [b0, b1, b2, b3, b4] = relRank(y);
-    return a0 - b0 || a1 - b1 || a2 - b2 || a3 - b3 || a4 - b4;
+    const [a0, a1, a2, a3, a4, a5] = relRank(x);
+    const [b0, b1, b2, b3, b4, b5] = relRank(y);
+    return a0 - b0 || a1 - b1 || a2 - b2 || a3 - b3 || a4 - b4 || a5 - b5;
   });
   for (const r of ordered) {
     let line = `${nameOf(r.from_entity)} -[${r.type}]-> ${nameOf(r.to_entity)}`;
@@ -2500,23 +2512,30 @@ async function assemble(
     const labels: ContextLabel[] = [];
     if (r.certified_at !== null) labels.push("certified");
     if (conflicted.has(r.id)) labels.push("conflict");
+    if (unsourced.has(r.id)) labels.push("unsourced");
     if (hubs.has(r.from_entity) || hubs.has(r.to_entity)) labels.push("via_hub");
     records.push(record("relation", r.id, line, labels));
   }
 
-  for (const p of [...preferences].sort((a, b) => distOf(a.subject_entity) - distOf(b.subject_entity))) {
+  const byPreference = (a: Preference, b: Preference): number =>
+    distOf(a.subject_entity) - distOf(b.subject_entity) || lacking(a.id) - lacking(b.id);
+  for (const p of [...preferences].sort(byPreference)) {
     const verb = preferenceEdgeType(p.stance).toLowerCase();
     let line = `${nameOf(p.subject_entity)} ${verb} ${nameOf(p.value_entity)} (${p.key})`;
     if (p.strength !== null) line += ` [strength ${pyFloatRepr(p.strength)}]`;
-    records.push(record("preference", p.id, line));
+    records.push(record("preference", p.id, line, unsourced.has(p.id) ? ["unsourced"] : []));
   }
 
-  for (const d of decisions) {
+  const byDecision = (a: DecisionTrace, b: DecisionTrace): number =>
+    nearest(a, dist) - nearest(b, dist) || lacking(a.id) - lacking(b.id);
+  for (const d of [...decisions].sort(byDecision)) {
     const parts = [`Decision: ${d.title}`];
     if (d.outcome_entity) parts.push(`outcome ${nameOf(d.outcome_entity)}`);
     if (d.alternative_entities.length) parts.push(`alternatives ${d.alternative_entities.map(nameOf).join(", ")}`);
     if (d.rationale) parts.push(`rationale ${d.rationale}`);
-    records.push(record("decision", d.id, parts.join("; "), d.status === "reversed" ? ["reversed"] : []));
+    const labels: ContextLabel[] = d.status === "reversed" ? ["reversed"] : [];
+    if (unsourced.has(d.id)) labels.push("unsourced");
+    records.push(record("decision", d.id, parts.join("; "), labels));
   }
 
   const shown = entities.filter((e) => !e.placeholder).sort((a, b) => distOf(a.id) - distOf(b.id));
@@ -2540,25 +2559,22 @@ async function assemble(
 }
 
 /**
- * Set each record's sources: a passage's source and version, else the sources of its evidence quotable at asOf.
+ * Map each id to the sources of its evidence quotable at asOf and recorded by its known time.
  *
  * @param store (GraphPrimitives): the graph to read.
  * @param ns (string): the namespace to read.
- * @param records (ContextRecord[]): the admitted records, updated in place.
+ * @param ids (string[]): the entity, relation, preference, and decision ids.
  * @param asOf (AsOf | null): the point in time read, or null for now.
- * @return (Promise<void>): the records carry source_id, source_version, and source_ids.
+ * @return (Promise<Map<string, Set<string>>>): the source ids of each id that has such evidence.
  */
-async function attachSources(
+async function evidenceSources(
   store: GraphPrimitives,
   ns: string,
-  records: ContextRecord[],
+  ids: string[],
   asOf: ops.AsOf | null,
-): Promise<void> {
-  const facts = records.filter((r) => r.kind !== "passage").map((r) => r.id);
-  const rows = facts.length ? await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", facts) : [];
-  const versionOf = (id: string): string => id.slice(0, id.lastIndexOf(":chunk:"));
-  const chunked = records.filter((r) => r.kind === "passage").map((r) => versionOf(r.id));
-  const wanted = [...new Set([...chunked, ...rows.map((row) => row.source_version as string)])];
+): Promise<Map<string, Set<string>>> {
+  const rows = ids.length ? await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", ids) : [];
+  const wanted = [...new Set(rows.map((row) => row.source_version as string))];
   const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, wanted);
   const sources = new Map<string, Set<string>>();
   for (const row of rows) {
@@ -2571,6 +2587,27 @@ async function attachSources(
       sources.set(row.target_id as string, found.add(row.source_id as string));
     }
   }
+  return sources;
+}
+
+/**
+ * Set each record's sources: a passage's source and version, else the sources of its evidence.
+ *
+ * @param store (GraphPrimitives): the graph to read.
+ * @param ns (string): the namespace to read.
+ * @param records (ContextRecord[]): the admitted records, updated in place.
+ * @param sources (ReadonlyMap<string, ReadonlySet<string>>): the source ids of each fact with evidence, from evidenceSources.
+ * @return (Promise<void>): the records carry source_id, source_version, and source_ids.
+ */
+async function attachSources(
+  store: GraphPrimitives,
+  ns: string,
+  records: ContextRecord[],
+  sources: ReadonlyMap<string, ReadonlySet<string>>,
+): Promise<void> {
+  const versionOf = (id: string): string => id.slice(0, id.lastIndexOf(":chunk:"));
+  const chunked = [...new Set(records.filter((r) => r.kind === "passage").map((r) => versionOf(r.id)))];
+  const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, chunked);
   for (const record of records) {
     if (record.kind === "passage") {
       record.source_version = versionOf(record.id);
@@ -2888,7 +2925,11 @@ async function run(
   const seedSet = new Set(seedIds);
   const marked = new Set([...hubs].filter((h) => !seedSet.has(h)));
   const order = rerank === "off" ? null : (records: ContextRecord[]) => rerankRecords(graph, rerank, topic, records);
-  const conflicts = await conflictsAt(store, ns, graph.caps(), relations, asOf);
+  const facts = [...entities, ...relations, ...preferences, ...decisions].map((x) => x.id);
+  const [conflicts, sources] = await Promise.all([
+    conflictsAt(store, ns, graph.caps(), relations, asOf),
+    evidenceSources(store, ns, facts, asOf),
+  ]);
   const [prompt, admitted] = await assemble(
     passages,
     subgraph,
@@ -2901,8 +2942,9 @@ async function run(
     order,
     seedIds,
     new Set(conflicts.flatMap((c) => c.relations)),
+    new Set([...relations, ...preferences, ...decisions].map((x) => x.id).filter((id) => !sources.has(id))),
   );
-  await attachSources(store, ns, admitted, asOf);
+  await attachSources(store, ns, admitted, sources);
   const [context, records] = fitContext(format, { subgraph, records: admitted }, prompt, budgetTokens, countTokens);
   const evidence = records.flatMap(({ labels: _, n, ...rest }) => (n === null ? [] : [{ n, ...rest }]));
 
