@@ -69,7 +69,7 @@ class SeedTables:
         self.blob = "\x00".join(e[1] for e in entries)
         self.type_n = [0] * len(self.type_reps)
         self.type_total = [0] * len(self.type_reps)
-        for ti, ln in zip(self.type_idx, self.lengths):
+        for ti, ln in zip(self.type_idx, self.lengths, strict=True):
             self.type_n[ti] += 1
             self.type_total[ti] += ln
         self.divisors: list[float | None] = [None] * len(entries)
@@ -91,11 +91,11 @@ class SeedTables:
         if isinstance(keep, TypeKeep):
             ok = [keep(r) for r in self.type_reps]
             flags = [ok[ti] for ti in self.type_idx]
-            n = sum(c for c, y in zip(self.type_n, ok) if y)
-            total = sum(c for c, y in zip(self.type_total, ok) if y)
+            n = sum(c for c, y in zip(self.type_n, ok, strict=True) if y)
+            total = sum(c for c, y in zip(self.type_total, ok, strict=True) if y)
             return flags, n, total
         flags = [bool(keep(e[0])) for e in self.entries]
-        return flags, sum(flags), sum(ln for ln, f in zip(self.lengths, flags) if f)
+        return flags, sum(flags), sum(ln for ln, f in zip(self.lengths, flags, strict=True) if f)
 
     def grep_hits(self, term: str) -> array:
         """The sorted indices of the entries whose folded text contains term."""

@@ -4,8 +4,24 @@ from helpers import fresh_graph, run
 
 from selfgraph import _seedscan, retrieval
 
-WORDS = ["card", "cards", "charge", "charging", "ann", "acme", "billing", "x", "q", "río", "東京", "payments", "pay",
-         "cardholder", "re", "ab"]
+WORDS = [
+    "card",
+    "cards",
+    "charge",
+    "charging",
+    "ann",
+    "acme",
+    "billing",
+    "x",
+    "q",
+    "río",
+    "東京",
+    "payments",
+    "pay",
+    "cardholder",
+    "re",
+    "ab",
+]
 TYPES = ["Person", "Company", "Function"]
 
 
@@ -33,8 +49,10 @@ def test_seed_tables_score_exactly_like_the_entry_loop(monkeypatch):
         await g.insert.facts({"entities": entities})
         entries = await retrieval._seed_index(g, g.namespace)
         assert entries
-        key = retrieval.partial(retrieval._ops.entity_type_key,
-                                canonical=retrieval.partial(retrieval.canonical_entity_type, schema=g.schema))
+        key = retrieval.partial(
+            retrieval._ops.entity_type_key,
+            canonical=retrieval.partial(retrieval.canonical_entity_type, schema=g.schema),
+        )
         for _ in range(200):
             tokens = set(retrieval._tokens(_name(rng) + " " + rng.choice(WORDS)))
             exact = {t for t in tokens if len(t) < 3} if rng.random() < 0.5 else set()
