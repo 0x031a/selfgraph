@@ -28,7 +28,7 @@ from ._serde import (
     PREFERENCE_EDGE_TYPES,
     R_CONSIDERED,
     _dumps,
-    _loads,
+    _stored_json,
     decode_entity,
     decode_evidence,
     from_iso,
@@ -1637,19 +1637,19 @@ def _decode_merge(props: dict[str, Any], entries: Sequence[dict[str, Any]] = ())
     """
     listed: dict[str, list[Any]] = {"source": [], "rewrite": []}
     for row in sorted(entries, key=lambda r: int(r["seq"])):
-        listed[row["kind"]].append(_loads(row["value_json"], None))
+        listed[row["kind"]].append(_stored_json(row, "value_json", None))
     return MergeRecord(
         id=props["id"],
         survivor_id=props["survivor_id"],
         absorbed_id=props["absorbed_id"],
-        absorbed=_loads(props.get("absorbed_json"), {}),
+        absorbed=_stored_json(props, "absorbed_json", {}, dict),
         reason=props.get("reason") or "",
         confidence=float(props.get("confidence") or 0.0),
         source_id=props.get("source_id"),
         source_ids=listed["source"],
-        added_aliases=_loads(props.get("added_aliases_json"), []),
-        added_external_ids=_loads(props.get("added_external_ids_json"), []),
-        added_properties=_loads(props.get("added_properties_json"), []),
+        added_aliases=_stored_json(props, "added_aliases_json", [], list),
+        added_external_ids=_stored_json(props, "added_external_ids_json", [], list),
+        added_properties=_stored_json(props, "added_properties_json", [], list),
         rewrites=listed["rewrite"],
         created_at=from_iso(props["created_at"]),
         reverted_at=from_iso(props.get("reverted_at")),
