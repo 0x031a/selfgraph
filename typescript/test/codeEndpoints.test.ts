@@ -121,6 +121,8 @@ const REQUESTED = [
   "function:py/client.py:search endpoint:post-/api/accounts/search [10]",
   "method:java/accountclient.java:accountclient.load endpoint:get-/api/accounts/{id} [8]",
   "method:java/accountclient.java:accountclient.create endpoint:post-/api/accounts [12]",
+  "function:ts/quoted.ts:quoted endpoint:patch-/users/{id} [2]",
+  "function:ts/quoted.ts:quoted endpoint:delete-/items/{item_id} [3]",
 ];
 
 describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l)))("code endpoints", () => {
@@ -211,6 +213,43 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
       ["POST", "/items/{id}", "save"],
       ["GET", "/plain", "show"],
     ]);
+  });
+
+  it("reads a quoted fetch method key and leaves computed or shorthand keys unknown", async () => {
+    for (const language of ["typescript", "javascript"]) {
+      const options: [string, string | null, string | null][] = [
+        ["unquoted", '{ method: "POST" }', "endpoint:post-/orders"],
+        ["double", '{ "method": "POST" }', "endpoint:post-/orders"],
+        ["single", "{ 'method': 'POST' }", "endpoint:post-/orders"],
+        ["later", '{ headers: {}, "method": "POST" }', "endpoint:post-/orders"],
+        ["template", "{ method: `POST` }", "endpoint:post-/orders"],
+        ["computed", '{ ["method"]: "POST" }', null],
+        ["computedtemplate", '{ [`method`]: "POST" }', null],
+        ["computedname", '{ [key]: "POST" }', null],
+        ["escaped", '{ "m\\u0065thod": "POST" }', null],
+        ["shorthand", "{ method }", null],
+        ["none", null, "endpoint:get-/orders"],
+      ];
+      const calls = options
+        .map(
+          ([name, opts]) => `function ${name}(key, method) { fetch("/orders"${opts === null ? "" : `, ${opts}`}); }\n`,
+        )
+        .join("");
+      const text =
+        `app.get("/orders", list);\napp.post("/orders", create);\n${calls}` +
+        'function remove() { fetch("/orders/7", { "method": "DELETE" }); }\napp.delete("/orders/:id", drop);\n';
+      const path = language === "typescript" ? "a.ts" : "a.js";
+      const model = await parseFile({ root: 0, path, source_id: path, language, text });
+      const project: ProjectModel = { roots: ["/r"], names: ["r"], files: [model] };
+      assignIds(project);
+      const requested = Object.fromEntries(
+        fileFacts(model, resolve(project))
+          .relations.filter((r) => r.type === "REQUESTS")
+          .map((r) => [r.from_entity.split(":").at(-1), r.to_entity]),
+      );
+      const expected = Object.fromEntries(options.filter(([, , to]) => to !== null).map(([name, , to]) => [name, to]));
+      expect(requested).toEqual({ ...expected, remove: "endpoint:delete-/orders/{id}" });
+    }
   });
 
   it("quotes the registration line as route evidence that slices back out of the text", async () => {

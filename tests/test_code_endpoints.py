@@ -40,6 +40,8 @@ REQUESTED = {
     "function:py/client.py:search endpoint:post-/api/accounts/search [10]",
     "method:java/accountclient.java:accountclient.load endpoint:get-/api/accounts/{id} [8]",
     "method:java/accountclient.java:accountclient.create endpoint:post-/api/accounts [12]",
+    "function:ts/quoted.ts:quoted endpoint:patch-/users/{id} [2]",
+    "function:ts/quoted.ts:quoted endpoint:delete-/items/{item_id} [3]",
 }
 
 
@@ -59,6 +61,43 @@ def test_client_calls_with_a_literal_path_request_the_one_endpoint_they_match():
         'await fetch("/orders", options);',
         'await fetch("https://api.example.com/orders", { method: "POST" });',
     ]
+
+
+FETCH_OPTIONS = {
+    "unquoted": ('{ method: "POST" }', "endpoint:post-/orders"),
+    "double": ('{ "method": "POST" }', "endpoint:post-/orders"),
+    "single": ("{ 'method': 'POST' }", "endpoint:post-/orders"),
+    "later": ('{ headers: {}, "method": "POST" }', "endpoint:post-/orders"),
+    "template": ("{ method: `POST` }", "endpoint:post-/orders"),
+    "computed": ('{ ["method"]: "POST" }', None),
+    "computedtemplate": ('{ [`method`]: "POST" }', None),
+    "computedname": ('{ [key]: "POST" }', None),
+    "escaped": ('{ "m\\u0065thod": "POST" }', None),
+    "shorthand": ("{ method }", None),
+    "none": (None, "endpoint:get-/orders"),
+}
+
+
+@pytest.mark.parametrize("language", ["typescript", "javascript"])
+def test_fetch_reads_a_quoted_method_key_and_leaves_computed_or_shorthand_keys_unknown(language):
+    pytest.importorskip(f"tree_sitter_{language}")
+    calls = "".join(
+        f'function {name}(key, method) {{ fetch("/orders"{"" if options is None else ", " + options}); }}\n'
+        for name, (options, _) in FETCH_OPTIONS.items()
+    )
+    text = f'app.get("/orders", list);\napp.post("/orders", create);\n{calls}'
+    text += 'function remove() { fetch("/orders/7", { "method": "DELETE" }); }\napp.delete("/orders/:id", drop);\n'
+    path = "a.ts" if language == "typescript" else "a.js"
+    model = parse_file(SourceFile(0, path, path, language, text))
+    project = ProjectModel(["/r"], ["r"], [model])
+    assign_ids(project)
+    requested = {
+        r["from_entity"].rpartition(":")[2]: r["to_entity"]
+        for r in file_facts(model, resolve(project))["relations"]
+        if r["type"] == "REQUESTS"
+    }
+    expected = {name: to for name, (_, to) in FETCH_OPTIONS.items() if to is not None}
+    assert requested == {**expected, "remove": "endpoint:delete-/orders/{id}"}
 
 
 def test_routes_expose_their_handlers_through_endpoints_with_templated_paths():
