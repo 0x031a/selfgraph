@@ -87,13 +87,16 @@ def test_1569_pending_delete_keeps_entity_updates_and_relation_certifications():
 @pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
 def test_1569_cut_delete_then_merge_hides_pending_tombstones(monkeypatch):
     g = _graph()
-    with cut_store_write(g, monkeypatch) as writes:
-        run(g.entities.delete("person:ann"))
-    tombstone_write = writes.index("upsert_nodes")
-
-    g = _graph()
     since = instant()
-    with cut_store_write(g, monkeypatch, tombstone_write + 1), pytest.raises(ConnectionError):
+    original = g.store.upsert_nodes
+
+    async def cut_after_tombstones(ns, label, rows, **kwargs):
+        await original(ns, label, rows, **kwargs)
+        if label == "Tombstone":
+            raise ConnectionError("connection lost")
+
+    with monkeypatch.context() as patch, pytest.raises(ConnectionError):
+        patch.setattr(g.store, "upsert_nodes", cut_after_tombstones)
         run(g.entities.delete("person:ann"))
     tombstones = run(g.store.match_nodes(g.namespace, "Tombstone"))
     assert {row["target_id"] for row in tombstones} >= {"person:ann", "relation:works"}

@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { NotFoundError, type SelfGraph } from "../src/index.js";
 import { L_ENTITY } from "../src/labels.js";
 import { bury, nodesById, relationVersions } from "../src/ops.js";
@@ -100,15 +100,18 @@ await forEachStore("interrupted delete (#1569)", (spec) => {
   });
 
   it.runIf(!spec.transactional)("cut delete then merge clears pending tombstones", async () => {
-    const probe = await seed();
-    const writes = await countStoreWrites(probe, null, async () => void (await probe.entities.delete("person:ann")));
-    const tombstoneWrite = writes.indexOf("upsertNodes");
-
     const g = await seed();
     const since = await instant();
-    await countStoreWrites(g, tombstoneWrite + 1, async () => {
-      await expect(g.entities.delete("person:ann")).rejects.toThrow("connection lost");
+    const original = g.store.upsertNodes.bind(g.store);
+    const spy = vi.spyOn(g.store, "upsertNodes").mockImplementation(async (ns, label, rows, options) => {
+      await original(ns, label, rows, options);
+      if (label === "Tombstone") throw new Error("connection lost");
     });
+    try {
+      await expect(g.entities.delete("person:ann")).rejects.toThrow("connection lost");
+    } finally {
+      spy.mockRestore();
+    }
     const tombstones = await g.store.matchNodes(g.namespace, "Tombstone");
     expect(tombstones.map((row) => row.target_id)).toEqual(expect.arrayContaining(["person:ann", "relation:works"]));
     await g.entities.merge("person:bob", "person:ann");
