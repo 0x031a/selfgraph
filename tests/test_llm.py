@@ -865,8 +865,7 @@ def test_a_reply_without_the_pass_list_is_retried_and_fails_extraction(monkeypat
     assert sorted(calls) == sorted(["EntitiesOut", "RelationsOut", "PreferencesOut", "DecisionsOut"] * 2)
 
 
-@pytest.mark.parametrize("typed", [False, True])
-def test_promoted_preference_keeps_endpoint_type_disambiguation(typed):
+def test_promoted_preference_keeps_endpoint_type_disambiguation():
     class LLM:
         async def generate(self, *, system, user, output):
             kind = next(iter(output.model_fields))
@@ -877,28 +876,43 @@ def test_promoted_preference_keeps_endpoint_type_disambiguation(typed):
                         {"type": "Company", "name": "Sam"},
                         {"type": "Language", "name": "Python"},
                         {"type": "Animal", "name": "Python"},
+                        {"type": "Language", "name": "Java"},
+                        {"type": "Coffee", "name": "Java"},
                     ]
                 }
             if kind == "relations":
-                return {kind: [{"from_name": "Sam", "type": "PREFERS", "to_name": "Python"}]}
+                return {
+                    kind: [
+                        {"from_name": "Sam", "type": "PREFERS", "to_name": "Python"},
+                        {"from_name": "Sam", "type": "AVOIDS", "to_name": "Java"},
+                    ]
+                }
             return {kind: []}
 
-    schema = (
-        {
-            "entities": [{"name": "Person"}, {"name": "Company"}, {"name": "Language"}, {"name": "Animal"}],
-            "relations": [{"type": "PREFERS", "from": {"types": ["Person"]}, "to": {"types": ["Language"]}}],
-        }
-        if typed
-        else None
-    )
-    g = fresh_graph("promoted-pref-types", llm=LLM(), resolver="exact", schema=schema)
-    result = run(g.insert.text("Sam prefers Python."))
-    assert result.relations == []
-    if typed:
-        assert [(p.subject_entity, p.stance, p.key, p.value_entity) for p in result.preferences] == [
-            ("person:sam", "preference", "language", "language:python")
-        ]
-        assert result.warnings == []
-    else:
-        assert result.preferences == []
-        assert [w.code for w in result.warnings] == ["extraction_partial_failure"] * 2
+    schema = {
+        "entities": [
+            {"name": "Person"},
+            {"name": "Company"},
+            {"name": "Language"},
+            {"name": "Animal"},
+            {"name": "Coffee"},
+        ],
+        "relations": [
+            {"type": "PREFERS", "from": {"types": ["Person"]}, "to": {"types": ["Language"]}},
+            {"type": "AVOIDS", "from": {"types": ["Person"]}, "to": {"types": ["Language"]}},
+        ],
+    }
+    typed = fresh_graph("promoted-pref-types", llm=LLM(), resolver="exact", schema=schema)
+    typed_result = run(typed.insert.text("Sam prefers Python and avoids Java."))
+    assert typed_result.relations == []
+    assert [(p.subject_entity, p.stance, p.key, p.value_entity) for p in typed_result.preferences] == [
+        ("person:sam", "preference", "language", "language:python"),
+        ("person:sam", "disinterest", "language", "language:java"),
+    ]
+    assert typed_result.warnings == []
+
+    untyped = fresh_graph("promoted-pref-untyped", llm=LLM(), resolver="exact")
+    untyped_result = run(untyped.insert.text("Sam prefers Python and avoids Java."))
+    assert untyped_result.relations == []
+    assert untyped_result.preferences == []
+    assert [w.code for w in untyped_result.warnings] == ["extraction_partial_failure"] * 4
