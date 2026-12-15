@@ -28,12 +28,14 @@ _NOT_WRITABLE_MARKERS = (
     "no write service available",
     "databaseunavailable",
 )
+_LEFTOVER_LEASE = "internal query execution error"
 _HANDSHAKE = bytes.fromhex("6060b01700000405000000040000000000000000")
 _NODE_ENV = {
     "CLOUD_PROVIDER": "local",
     "GRAPH_ALLOW_PLAINTEXT": "true",
     "GRAPH_NODE_LOG": "warn",
     "RUST_MIN_STACK": "33554432",
+    "GRAPH_GRACEFUL_SHUTDOWN_MS": "5000",
 }
 _LEASES = ("store", "graph", "data", "namespaces", "*", "graphs", "*", "_writer_leases", "*", "*")
 
@@ -296,6 +298,16 @@ class LocalHydraDBStore(HydraDBStore):
                         f"another Bolt service holds port {self.port}; stop it (a node SelfGraph started with "
                         f"docker is the container selfgraph-hydradb-{self.port}), then start this project's node "
                         f"with: {start_line(self.folder, self.port)}",
+                        code="store_not_started",
+                        field="store",
+                    ) from exc
+                if wait_for_writes and _LEFTOVER_LEASE in str(exc).lower():
+                    raise StoreError(
+                        f"the HydraDB node for this project at {uri} answers but fails every write with an internal "
+                        f"error, which happens when a node stopped without a clean shutdown left its write lease in "
+                        f"{os.path.join(self.folder, 'store')!r}; stop the node (a node SelfGraph started with docker "
+                        f"stops with: docker stop selfgraph-hydradb-{self.port}), and SelfGraph deletes the lease "
+                        f"and starts it again on the next call; see {log!r}",
                         code="store_not_started",
                         field="store",
                     ) from exc

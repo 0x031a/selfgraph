@@ -17,7 +17,7 @@ from helpers import run
 from selfgraph import runtime
 from selfgraph.errors import StoreError, pip_command
 from selfgraph.runtime import GraphSettings, build_graph, check_settings, store_kind
-from selfgraph.stores._local import LocalHydraDBStore, ensure_node, node_port, node_token
+from selfgraph.stores._local import LocalHydraDBStore, ensure_node, node_port, node_token, start_line
 from selfgraph.stores.hydradb import HydraDBStore
 
 FAKE_NODE = """#!{python}
@@ -77,6 +77,10 @@ def test_no_store_opens_this_projects_local_hydradb_node(project):
     run(store.close())
 
 
+def test_the_node_stops_cleanly_before_dockers_stop_timeout_even_with_a_client_connected():
+    assert " -e GRAPH_GRACEFUL_SHUTDOWN_MS=5000 " in start_line("/p.hydradb", 21000)
+
+
 def _start_command(folder, port):
     """The Docker command a store_not_started message names for a project's node.
 
@@ -89,7 +93,7 @@ def _start_command(folder, port):
         f"docker run -d --rm --name selfgraph-hydradb-{port} {user}-p 127.0.0.1:{port}:7687 "
         f"--mount 'type=bind,\"src={folder}\",dst=/data' "
         "-e CLOUD_PROVIDER=local -e GRAPH_ALLOW_PLAINTEXT=true -e GRAPH_NODE_LOG=warn -e RUST_MIN_STACK=33554432 "
-        "-e LOCAL_PATH=/data/store -e GRAPH_DATA_CACHE_DIR=/data/cache -e GRAPH_AUTH_TOKEN_FILE=/data/auth-token "
+        "-e GRAPH_GRACEFUL_SHUTDOWN_MS=5000 -e LOCAL_PATH=/data/store -e GRAPH_DATA_CACHE_DIR=/data/cache -e GRAPH_AUTH_TOKEN_FILE=/data/auth-token "
         "ghcr.io/hydra-db/hydradb:0.5.0"
     )
 
@@ -153,6 +157,7 @@ def test_a_missing_local_node_starts_with_graph_node_from_path_only_when_asked(p
         "GRAPH_ALLOW_PLAINTEXT": "true",
         "GRAPH_NODE_LOG": "warn",
         "RUST_MIN_STACK": "33554432",
+        "GRAPH_GRACEFUL_SHUTDOWN_MS": "5000",
         "LOCAL_PATH": os.path.join(folder, "store"),
         "GRAPH_DATA_CACHE_DIR": os.path.join(folder, "cache"),
         "GRAPH_AUTH_TOKEN_FILE": os.path.join(folder, "auth-token"),
@@ -411,6 +416,39 @@ def test_a_started_node_fails_at_once_on_a_real_error_or_a_rejected_token(projec
     server.close()
     assert (raised.value.code, raised.value.field, len(calls)) == ("store_not_started", "store", 0)
     assert "rejected this project's token" in str(raised.value)
+    run(store.close())
+
+
+def test_a_node_that_fails_every_write_with_an_internal_error_names_the_leftover_lease(project, monkeypatch):
+    async def healthy(self):
+        return None
+
+    calls = []
+
+    async def leftover_lease(self, query, params=None):
+        calls.append(query)
+        raise StoreError(
+            "HydraDB query failed: {neo4j_code: Neo.DatabaseError.General.UnknownError} "
+            "{message: internal query execution error}",
+            code="query_failed",
+        )
+
+    monkeypatch.setattr(HydraDBStore, "initialize", healthy)
+    monkeypatch.setattr(HydraDBStore, "_exec", leftover_lease)
+    server = _handshake_server()
+    store = _probe_store(project, server.getsockname()[1])
+    with pytest.raises(StoreError) as raised:
+        run(store.initialize())
+    server.close()
+    port, folder = store.port, store.folder
+    assert (raised.value.code, raised.value.field, len(calls)) == ("store_not_started", "store", 1)
+    assert str(raised.value) == (
+        f"the HydraDB node for this project at bolt://127.0.0.1:{port} answers but fails every write with an "
+        "internal error, which happens when a node stopped without a clean shutdown left its write lease in "
+        f"{os.path.join(folder, 'store')!r}; stop the node (a node SelfGraph started with docker stops with: docker "
+        f"stop selfgraph-hydradb-{port}), and SelfGraph deletes the lease and starts it again on the next call; "
+        f"see {os.path.join(folder, 'node.log')!r}"
+    )
     run(store.close())
 
 

@@ -32,12 +32,14 @@ const NOT_WRITABLE_MARKERS = [
   "no write service available",
   "databaseunavailable",
 ];
+const LEFTOVER_LEASE = "internal query execution error";
 const HANDSHAKE = Buffer.from("6060b01700000405000000040000000000000000", "hex");
 const NODE_ENV = {
   CLOUD_PROVIDER: "local",
   GRAPH_ALLOW_PLAINTEXT: "true",
   GRAPH_NODE_LOG: "warn",
   RUST_MIN_STACK: "33554432",
+  GRAPH_GRACEFUL_SHUTDOWN_MS: "5000",
 };
 
 /**
@@ -386,6 +388,16 @@ export class LocalHydraDBStore extends HydraDBStore {
               `Bolt service holds port ${this.port}; stop it (a node SelfGraph started with docker is the ` +
               `container selfgraph-hydradb-${this.port}), then start this project's node ` +
               `with: ${startLine(this.folder, this.port)}`,
+            { cause: exc, code: "store_not_started", field: "store" },
+          );
+        }
+        if (waitForWrites && exc.message.toLowerCase().includes(LEFTOVER_LEASE)) {
+          throw new StoreError(
+            `the HydraDB node for this project at ${uri} answers but fails every write with an internal error, ` +
+              "which happens when a node stopped without a clean shutdown left its write lease in " +
+              `${pyRepr(join(this.folder, "store"))}; stop the node (a node SelfGraph started with docker stops ` +
+              `with: docker stop selfgraph-hydradb-${this.port}), and SelfGraph deletes the lease and starts it ` +
+              `again on the next call; see ${pyRepr(log)}`,
             { cause: exc, code: "store_not_started", field: "store" },
           );
         }

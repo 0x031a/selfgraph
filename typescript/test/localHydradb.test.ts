@@ -21,6 +21,7 @@ import {
   LocalHydraDBStore,
   nodePort,
   nodeToken,
+  startLine,
 } from "../src/stores/localHydradb.js";
 import { SQLiteStore } from "../src/stores/sqlite.js";
 import { tempDir } from "./helpers.js";
@@ -79,6 +80,10 @@ it("opens this project's local HydraDB node when no store is set", async () => {
   await store.close();
 });
 
+it("stops the node cleanly before Docker's stop timeout even with a client connected", () => {
+  expect(startLine("/p.hydradb", 21000)).toContain(" -e GRAPH_GRACEFUL_SHUTDOWN_MS=5000 ");
+});
+
 /**
  * The Docker command a store_not_started message names for a project's node.
  *
@@ -92,7 +97,7 @@ function startCommand(folder: string, port: number): string {
     `docker run -d --rm --name selfgraph-hydradb-${port} ${user}-p 127.0.0.1:${port}:7687 ` +
     `--mount 'type=bind,"src=${folder}",dst=/data' ` +
     "-e CLOUD_PROVIDER=local -e GRAPH_ALLOW_PLAINTEXT=true -e GRAPH_NODE_LOG=warn -e RUST_MIN_STACK=33554432 " +
-    "-e LOCAL_PATH=/data/store -e GRAPH_DATA_CACHE_DIR=/data/cache -e GRAPH_AUTH_TOKEN_FILE=/data/auth-token " +
+    "-e GRAPH_GRACEFUL_SHUTDOWN_MS=5000 -e LOCAL_PATH=/data/store -e GRAPH_DATA_CACHE_DIR=/data/cache -e GRAPH_AUTH_TOKEN_FILE=/data/auth-token " +
     "ghcr.io/hydra-db/hydradb:0.5.0"
   );
 }
@@ -153,6 +158,7 @@ it.skipIf(process.platform === "win32")(
       GRAPH_ALLOW_PLAINTEXT: "true",
       GRAPH_NODE_LOG: "warn",
       RUST_MIN_STACK: "33554432",
+      GRAPH_GRACEFUL_SHUTDOWN_MS: "5000",
       LOCAL_PATH: join(folder, "store"),
       GRAPH_DATA_CACHE_DIR: join(folder, "cache"),
       GRAPH_AUTH_TOKEN_FILE: join(folder, "auth-token"),
@@ -386,6 +392,37 @@ describe("a started node accepting writes", () => {
       0,
     ]);
     expect((raised as StoreError).message).toContain("rejected this project's token");
+    await store.close();
+  });
+
+  it("names the leftover write lease when a node fails every write with an internal error", async () => {
+    const calls: string[] = [];
+    vi.spyOn(HydraDBStore.prototype, "initialize").mockResolvedValue(undefined);
+    spyExec().mockImplementation(async (query: string) => {
+      calls.push(query);
+      throw new StoreError(
+        "HydraDB query failed: {neo4j_code: Neo.DatabaseError.General.UnknownError} " +
+          "{message: internal query execution error}",
+        { code: "query_failed" },
+      );
+    });
+    const server = await handshakeServer();
+    const store = probeStore(server.port);
+    const raised = await store.initialize().catch((exc: unknown) => exc);
+    server.close();
+    const port = server.port;
+    expect([(raised as StoreError).code, (raised as StoreError).field, calls.length]).toEqual([
+      "store_not_started",
+      "store",
+      1,
+    ]);
+    expect((raised as StoreError).message).toBe(
+      `the HydraDB node for this project at bolt://127.0.0.1:${port} answers but fails every write with an ` +
+        "internal error, which happens when a node stopped without a clean shutdown left its write lease in " +
+        `${pyRepr(join(store.folder, "store"))}; stop the node (a node SelfGraph started with docker stops with: ` +
+        `docker stop selfgraph-hydradb-${port}), and SelfGraph deletes the lease and starts it again on the next ` +
+        `call; see ${pyRepr(join(store.folder, "node.log"))}`,
+    );
     await store.close();
   });
 

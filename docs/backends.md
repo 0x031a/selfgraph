@@ -233,6 +233,13 @@ node:
   so it would fail every write. Whenever no node answers, SelfGraph first
   deletes those leftover leases, so the next node, started by SelfGraph or by
   hand, writes again with the graph intact.
+- SelfGraph starts the node with `GRAPH_GRACEFUL_SHUTDOWN_MS=5000`. A stop or
+  restart (`docker stop`, `docker restart`, Docker Desktop) then ends cleanly
+  within Docker's 10-second stop timeout, also while an MCP server or another
+  client stays connected, so the node keeps writing after a restart. If a node
+  that answers still fails every write with an internal error, the first call
+  raises [`store_not_started`](errors.md#store_not_started) with the
+  `docker stop` command that clears it.
 
 To use your own HydraDB server, pass its URI and token as below.
 
