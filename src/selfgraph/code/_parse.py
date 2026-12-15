@@ -599,9 +599,10 @@ def _literal(raw: str) -> str | None:
 
 
 def _methods(raw: str) -> list[str] | None:
-    """Read the HTTP methods a route lists, as string literals or RequestMethod names, in a bracketed list or alone.
+    """Read the HTTP methods a route lists, as string literals or method constants, in a bracketed list or alone.
 
-    @param raw (str): the methods argument as written, such as '["GET", "POST"]' or "RequestMethod.PUT".
+    @param raw (str): the methods argument as written, such as '["GET", "POST"]', "RequestMethod.PUT", or
+        "http.MethodPut".
     @return (list[str] | None): the methods in upper case, or None when one of them is not a literal method.
     """
     inner = raw.strip()
@@ -610,8 +611,8 @@ def _methods(raw: str) -> list[str] | None:
     out: list[str] = []
     for item in (part.strip() for part in inner.split(",")):
         value = _literal(item) if item else ""
-        if value is None and item.startswith("RequestMethod."):
-            value = item[len("RequestMethod.") :]
+        if value is None:
+            value = next((item[len(name) :] for name in _HTTP["constants"] if item.startswith(name)), None)
         if value is None or (value and value.upper() not in _HTTP["methods"]):
             return None
         if value and value.upper() not in out:

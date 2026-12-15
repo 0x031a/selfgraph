@@ -278,6 +278,24 @@ def test_express_routes_register_on_any_receiver_the_file_binds_to_an_app_or_rou
     ]
 
 
+def test_go_routes_read_net_http_method_constants_chained_in_methods():
+    text = (
+        'package main\n\nimport (\n\t"net/http"\n\n\t"github.com/gorilla/mux"\n)\n\n'
+        "func h(w http.ResponseWriter, r *http.Request) {}\n\nfunc main() {\n\tr := mux.NewRouter()\n"
+        '\tr.HandleFunc("/a", h).Methods(http.MethodGet)\n'
+        '\tr.HandleFunc("/b", h).Methods(http.MethodPost, http.MethodPut)\n'
+        '\tr.HandleFunc("/c", h).Methods("DELETE")\n'
+        '\tr.HandleFunc("/d", h).Methods(http.MethodFetch)\n}\n'
+    )
+    model = parse_file(SourceFile(0, "main.go", "main.go", "go", text))
+    assert [(r.method, r.path) for r in model.routes] == [
+        ("GET", "/a"),
+        ("POST", "/b"),
+        ("PUT", "/b"),
+        ("DELETE", "/c"),
+    ]
+
+
 def test_spring_comments_before_a_path_array_keep_their_routes():
     java = """package demo;
 import org.springframework.web.bind.annotation.*;
