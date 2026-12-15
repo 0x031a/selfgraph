@@ -638,6 +638,20 @@ async def merge_relations(
     return counts, False, group
 
 
+def evidence_at(row: dict[str, Any], target: str) -> tuple[str, dict[str, Any]]:
+    """A stored evidence row as it reads on another target, under the id derived there.
+
+    @param row (dict[str, Any]): the stored row.
+    @param target (str): the target it moves to.
+    @return (tuple[str, dict[str, Any]]): the new id and the row to write.
+    """
+    ev = decode_evidence(row)
+    evid = _ids.evidence_id(
+        target, ev.source_id, ev.source_version, ev.chunk_id, ev.quote, ev.start_offset, ev.end_offset
+    )
+    return evid, {**row, "id": evid, "target_id": target}
+
+
 async def _move_evidence(runner: Any, ns: str, moved: Mapping[str, str]) -> None:
     """Move the evidence of any targets that changed id onto their new ids, rederiving each evidence id.
 
@@ -649,11 +663,7 @@ async def _move_evidence(runner: Any, ns: str, moved: Mapping[str, str]) -> None
     rows = await _ops._nodes_where(runner, ns, L_EVIDENCE, "target_id", [k for k, v in moved.items() if k != v])
     fresh = []
     for row in rows:
-        ev, target = decode_evidence(row), moved[row["target_id"]]
-        evid = _ids.evidence_id(
-            target, ev.source_id, ev.source_version, ev.chunk_id, ev.quote, ev.start_offset, ev.end_offset
-        )
-        fresh.append((evid, {**row, "id": evid, "target_id": target}))
+        fresh.append(evidence_at(row, moved[row["target_id"]]))
     await runner.upsert_nodes(ns, L_EVIDENCE, fresh)
     await runner.delete_nodes(ns, L_EVIDENCE, [row["id"] for row in rows])
 
@@ -694,7 +704,12 @@ def _moved_rows(
 
 
 async def move_relations(
-    runner: Any, ns: str, edges: list[dict], ends: Mapping[str, str], rtype: str | None = None
+    runner: Any,
+    ns: str,
+    edges: list[dict],
+    ends: Mapping[str, str],
+    rtype: str | None = None,
+    ids: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Write every version of some relations onto new endpoints or a new type, keeping their history and evidence.
 
@@ -706,9 +721,10 @@ async def move_relations(
     @param edges (list[dict]): every version of the relations that move.
     @param ends (Mapping[str, str]): each entity id that changes to its new id.
     @param rtype (str | None): the new relation type, or None to keep each one's type.
+    @param ids (Mapping[str, str] | None): each relation id to the id it takes, or None to derive them as _relation_ids.
     @return (dict[str, str]): each moved relation id to its new id.
     """
-    moved = _relation_ids(edges, ends, rtype)
+    moved = dict(ids) if ids is not None else _relation_ids(edges, ends, rtype)
     rows = _moved_rows(edges, ends, rtype, moved)
     await _ops._precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
     await _ops.schedule(runner, ns, [props for *_, props in rows])

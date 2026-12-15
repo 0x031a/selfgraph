@@ -743,7 +743,11 @@ async function evidenceVersions(runner: Runner, ns: string, rows: readonly Props
  * @param rows (readonly Props[]): evidence records.
  * @return (Promise<Map<string, Set<string>>>): each target's sources.
  */
-async function liveSources(runner: Runner, ns: string, rows: readonly Props[]): Promise<Map<string, Set<string>>> {
+export async function liveSources(
+  runner: Runner,
+  ns: string,
+  rows: readonly Props[],
+): Promise<Map<string, Set<string>>> {
   const versions = await evidenceVersions(runner, ns, rows);
   const out = new Map<string, Set<string>>();
   for (const row of rows) {

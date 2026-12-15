@@ -363,6 +363,10 @@ export interface MergeRewrite {
   evidence: Evidence[];
   /** For each evidence row, the merges that carried it; empty when all were direct. */
   evidence_via: string[][];
+  /** True when the relation had no current version and moved with every version and its evidence. */
+  retired: boolean;
+  /** For a retired record, each version the merge moved, by its revision and creation time. */
+  carried: JsonObject[];
 }
 
 export interface MergeRecord {
