@@ -6175,6 +6175,7 @@ async def citations(graph):
                 await error_of(g.check_citations(None, [])),
                 await error_of(g.check_citations("x", await g.retrieve("Zoë"))),
                 await error_of(g.check_citations("x", {"evidence": []})),
+                await error_of(g.check_citations("x", [{"n": 2, "text": "a"}, {"n": 2, "text": "b"}])),
             ],
         }
     )
