@@ -225,6 +225,12 @@ _FOREIGN = frozenset(
     )
 )
 _NAMES = frozenset({"al", "dal", "ed", "nas", "y"})
+_LINKING = (
+    frozenset({"accordingly", "additionally", "because", "consequently", "furthermore", "hence", "however"})
+    | frozenset({"indeed", "meanwhile", "moreover", "nevertheless", "nonetheless", "therefore", "thus"})
+    | frozenset({"across", "among", "during", "into", "onto", "through", "throughout", "toward", "towards"})
+    | frozenset({"under", "upon", "via", "within"})
+)
 _BAD_EVIDENCE = "evidence must be a retrieve result or a list of {n, kind, id, text} records"
 _NO_EVIDENCE = "evidence holds no numbered records; check against the result of a numbered retrieve"
 
@@ -295,8 +301,9 @@ def _sentences(answer: str) -> Iterator[str]:
 def _is_common(word: str, first: bool) -> bool:
     """Tell whether a word carries no content a record must hold.
 
-    A French, Spanish, Italian, Portuguese, or German function word counts in lowercase, or as a capitalized first
-    word that is not also a name, so the acronym UN and the name Ed stay content while un and ed do not.
+    A French, Spanish, Italian, Portuguese, or German function word, or an English discourse marker or plain
+    preposition, counts in lowercase, or as a capitalized first word that is not also a name, so the acronym UN, the
+    name Ed, and the name Indeed in mid-sentence stay content while un, ed, and indeed do not.
 
     @param word (str): the word as written.
     @param first (bool): True when the word opens its sentence.
@@ -305,7 +312,7 @@ def _is_common(word: str, first: bool) -> bool:
     folded = _fold(word)
     if folded in _COMMON:
         return True
-    if folded not in _FOREIGN:
+    if folded not in _FOREIGN and folded not in _LINKING:
         return False
     return word == word.lower() or (first and word[1:] == word[1:].lower() and folded not in _NAMES)
 
