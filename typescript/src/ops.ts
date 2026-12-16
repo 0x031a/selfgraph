@@ -50,6 +50,7 @@ import {
   type DeleteResult,
   type Entity,
   type Evidence,
+  entityError,
   type InsertResult,
   type InsertWarning,
   insertWarning,
@@ -1375,14 +1376,27 @@ export async function validateFacts(
   placeholders?: string[],
 ): Promise<ParsedExtraction> {
   let facts = canonicalRefs(given);
-  const idsOf = (o: ParsedExtraction) => o.entities.map((e) => e.id || ids.entityId(e.type, e.name));
-  let entityIds = idsOf(facts);
-  for (const [i, ent] of facts.entities.entries()) validateEntityIdentity(entityIds[i], ent.type, ent.name);
+  let entityIds: string[] = [];
+  for (const [i, ent] of facts.entities.entries()) {
+    try {
+      const eid = ent.id || ids.entityId(ent.type, ent.name);
+      validateEntityIdentity(eid, ent.type, ent.name);
+      entityIds.push(eid);
+    } catch (error) {
+      throw entityError(error, i, ent);
+    }
+  }
   if (rewrite) {
     facts = await rewrite(facts);
-    entityIds = idsOf(facts);
+    entityIds = facts.entities.map((e) => e.id || ids.entityId(e.type, e.name));
   }
-  for (const [i, ent] of facts.entities.entries()) requireIdMatchesType(entityIds[i]!, ent.type);
+  for (const [i, ent] of facts.entities.entries()) {
+    try {
+      requireIdMatchesType(entityIds[i]!, ent.type);
+    } catch (error) {
+      throw entityError(error, i, ent);
+    }
+  }
   const entities = new Set(entityIds);
   const relations = new Set(facts.relations.map((r) => r.id || ids.relationId(r.from_entity, r.type, r.to_entity)));
 

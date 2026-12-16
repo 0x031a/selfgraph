@@ -4352,6 +4352,12 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     entity_inf_property: await errorOf(() =>
       graph.entities.create("Inf", "Person", { properties: { d: Number.POSITIVE_INFINITY } }),
     ),
+    facts_entity_content: await Promise.all(
+      [
+        { type: "Person", name: "B\x07" },
+        { type: "Person", name: "Bob", aliases: ["B\x07"] },
+      ].map((bad) => errorOf(() => graph.insert.facts({ entities: [{ type: "Person", name: "Ann" }, bad] }))),
+    ),
     facts_unknown_key: await errorOf(() => graph.insert.facts({ entities: [{ nmae: "A", type: "Person" }] } as never)),
     entity_retype: await errorOf(() => graph.entities.update("person:jane-doe", { type: "Company" } as never)),
     entity_retype_missing: await errorOf(() => graph.entities.retype("person:jane-do", "Company")),

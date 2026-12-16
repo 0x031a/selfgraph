@@ -3540,6 +3540,10 @@ async def choice_errors(graph):
         ),
         "dec_create_steps_text": await error_of(graph.decisions.create("Bad steps", steps="step")),
         "entity_inf_property": await error_of(graph.entities.create("Inf", "Person", properties={"d": float("inf")})),
+        "facts_entity_content": [
+            await error_of(graph.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, bad]}))
+            for bad in ({"type": "Person", "name": "B\x07"}, {"type": "Person", "name": "Bob", "aliases": ["B\x07"]})
+        ],
         "facts_unknown_key": await error_of(graph.insert.facts({"entities": [{"nmae": "A", "type": "Person"}]})),
         "entity_retype": await error_of(graph.entities.update("person:jane-doe", type="Company")),
         "entity_retype_missing": await error_of(graph.entities.retype("person:jane-do", "Company")),

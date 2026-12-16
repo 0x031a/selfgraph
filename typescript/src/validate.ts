@@ -65,6 +65,8 @@ export function isBlank(value: string): boolean {
   return !pyStrip(value.replace(FORMAT, ""));
 }
 
+export const PROTO_KEY_ERROR = "property and external id keys cannot be '__proto__'";
+
 /**
  * Reject __proto__ keys before property or external-id values are parsed.
  *
@@ -80,7 +82,7 @@ export function rejectProtoKeys(value: unknown): void {
     if (seen.has(item)) continue;
     seen.add(item);
     if (!Array.isArray(item) && Object.hasOwn(item, "__proto__")) {
-      throw new ValidationError("property and external id keys cannot be '__proto__'");
+      throw new ValidationError(PROTO_KEY_ERROR);
     }
     for (const child of Object.values(item)) pending.push(child);
   }

@@ -87,6 +87,7 @@ from .models import (
     SourceInfo,
     Stance,
     Status,
+    _entity_error,
     as_input,
     check_options,
     suggest_key,
@@ -1472,14 +1473,22 @@ async def validate_facts(
         if not isinstance(collection, list | tuple):
             raise ValidationError(f"facts {name} must be a list, got {type_name(collection)}")
     facts = _canonical_refs(facts)
-    entity_ids = [ent.id or _ids.entity_id(ent.type, ent.name) for ent in facts.entities]
-    for eid, ent in zip(entity_ids, facts.entities, strict=True):
-        _validate_entity_identity(eid, ent.type, ent.name)
+    entity_ids: list[str] = []
+    for i, ent in enumerate(facts.entities):
+        try:
+            eid = ent.id or _ids.entity_id(ent.type, ent.name)
+            _validate_entity_identity(eid, ent.type, ent.name)
+            entity_ids.append(eid)
+        except ValidationError as exc:
+            raise _entity_error(exc, i, ent.type, ent.name) from None
     if rewrite is not None:
         facts = await rewrite(facts)
         entity_ids = [ent.id or _ids.entity_id(ent.type, ent.name) for ent in facts.entities]
-    for eid, ent in zip(entity_ids, facts.entities, strict=True):
-        _require_id_matches_type(eid, ent.type)
+    for i, (eid, ent) in enumerate(zip(entity_ids, facts.entities, strict=True)):
+        try:
+            _require_id_matches_type(eid, ent.type)
+        except ValidationError as exc:
+            raise _entity_error(exc, i, ent.type, ent.name) from None
     entities = set(entity_ids)
     relations = {rel.id or _ids.relation_id(rel.from_entity, rel.type, rel.to_entity) for rel in facts.relations}
 

@@ -1,15 +1,16 @@
 import { z } from "zod";
-
 import { ValidationError } from "./errors.js";
 import { canonicalEntityId, entityId, normalizeRelType } from "./ids.js";
 import { comparePy, cpLen, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { parseIso, toIso } from "./internal/time.js";
 import { STANCES } from "./labels.js";
+import { Redactor } from "./redact.js";
 import {
   didYouMean,
   isBlank,
   isUnstorable,
   keyHint,
+  PROTO_KEY_ERROR,
   rejectProtoKeys,
   requireCleanJson,
   requireJsonDepth,
@@ -1330,6 +1331,32 @@ function unknownKey(schema: z.core.$ZodType, value: unknown, label: string, path
 }
 
 /**
+ * Locate a facts error without printing the full entity.
+ *
+ * @param error (unknown): the original failure.
+ * @param index (number): zero-based position in the batch.
+ * @param entity (object): supplied entity identity.
+ * @return (ValidationError): the failure with a bounded identity preview.
+ */
+export function entityError(
+  error: unknown,
+  index: number,
+  entity: { type?: unknown; name?: unknown },
+): ValidationError {
+  if (!(error instanceof ValidationError)) throw error;
+  const redactor = new Redactor();
+  const [type, name] = [entity.type, entity.name].map((value) => {
+    const text = typeof value === "string" ? redactor.mask(value)[0] : "?";
+    const chars = Array.from(text);
+    return pyRepr(chars.length > 40 ? `${chars.slice(0, 40).join("")}...` : text);
+  });
+  return new ValidationError(`${error.message} (type=${type}, name=${name})`, {
+    code: error.code,
+    field: `entities[${index}]`,
+  });
+}
+
+/**
  * Parse a value with a zod schema, raising SelfGraph's ValidationError on failure.
  *
  * @param schema (z.ZodType<T>): the schema.
@@ -1340,7 +1367,31 @@ function unknownKey(schema: z.core.$ZodType, value: unknown, label: string, path
 export function parseOrThrow<T>(schema: z.ZodType<T>, value: unknown, what: string): T {
   const unknown = unknownKey(schema, value, what);
   if (unknown !== null) throw unknown;
-  const result = schema.safeParse(value);
+  let result: z.ZodSafeParseResult<T>;
+  try {
+    result = schema.safeParse(value);
+  } catch (error) {
+    if (
+      Object.is(schema, Extraction) &&
+      what === "facts" &&
+      error instanceof ValidationError &&
+      error.field == null &&
+      error.message !== PROTO_KEY_ERROR &&
+      isPlainObject(value) &&
+      Array.isArray(value.entities)
+    ) {
+      for (const [i, raw] of value.entities.entries()) {
+        if (!isPlainObject(raw)) continue;
+        try {
+          EntityInput.safeParse(raw);
+        } catch (item) {
+          if (item instanceof ValidationError && item.message === error.message) throw entityError(error, i, raw);
+          break;
+        }
+      }
+    }
+    throw error;
+  }
   if (result.success) return result.data;
   throw validationError(`invalid ${what}`, result.error, value);
 }

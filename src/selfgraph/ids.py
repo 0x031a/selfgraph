@@ -75,6 +75,7 @@ def _is_blank(value: str) -> bool:
     return not _FORMAT.sub("", value).strip()
 
 
+_PROTO_KEY_ERROR = "property and external id keys cannot be '__proto__'"
 _MAX_JSON_DEPTH = 64
 MAX_SAFE_INTEGER = 2**53 - 1
 
@@ -94,7 +95,7 @@ def _reject_proto_keys(value: Any) -> Any:
         seen.add(id(item))
         if isinstance(item, Mapping):
             if "__proto__" in item:
-                raise ValidationError("property and external id keys cannot be '__proto__'")
+                raise ValidationError(_PROTO_KEY_ERROR)
             pending.extend(item.values())
         else:
             pending.extend(item)
