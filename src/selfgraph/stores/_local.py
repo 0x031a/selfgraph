@@ -160,6 +160,7 @@ def _make_cert(folder: str, openssl: str) -> None:
                 code="store_not_started",
                 field="store",
             )
+        os.chmod(os.path.join(draft, "node.key"), 0o600)
         os.remove(config)
         with contextlib.suppress(OSError):
             os.rename(draft, os.path.join(folder, _TLS))

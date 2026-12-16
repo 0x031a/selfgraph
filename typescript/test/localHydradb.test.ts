@@ -144,6 +144,23 @@ function startCommand(folder: string, port: number): string {
   );
 }
 
+it.skipIf(process.platform === "win32" || !openssl)(
+  "keeps the TLS key private when openssl writes it world-readable",
+  async () => {
+    writeFileSync(
+      join(bin, "openssl"),
+      `#!/bin/sh\n"${openssl}" "$@" || exit $?\nwhile [ $# -gt 0 ]; do [ "$1" = -keyout ] && /bin/chmod 644 "$2"; shift; done\n`,
+    );
+    chmodSync(join(bin, "openssl"), 0o755);
+    writeFileSync(join(bin, "graph-node"), FAKE_NODE);
+    chmodSync(join(bin, "graph-node"), 0o755);
+    const folder = defaultStorePath("hydradb");
+    nodeToken(folder);
+    await ensureNode(folder, nodePort(folder), true);
+    expect(statSync(join(folder, "tls", "node.key")).mode & 0o777).toBe(0o600);
+  },
+);
+
 it("opens this project's local HydraDB node when no store is set", async () => {
   const folder = defaultStorePath("hydradb");
   expect([storeKind(DEFAULT_SETTINGS), folder.endsWith(".hydradb")]).toEqual(["hydradb", true]);

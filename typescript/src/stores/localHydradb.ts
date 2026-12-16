@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
+  chmodSync,
   closeSync,
   constants,
   existsSync,
@@ -171,6 +172,7 @@ function makeCert(folder: string, openssl: string): void {
         field: "store",
       });
     }
+    chmodSync(join(draft, "node.key"), 0o600);
     unlinkSync(config);
     try {
       renameSync(draft, join(folder, TLS));
