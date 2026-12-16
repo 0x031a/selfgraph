@@ -32,8 +32,28 @@ const CAP = new RegExp(`(${NAME}(?:[${PY_WS_CLASS}]+${NAME})*)(?:[${PY_WS_CLASS}
 const CASELESS = new RegExp(CASELESS_LETTER, "u");
 const NON_ASCII = /\P{ASCII}/u;
 const SENT = new RegExp(`(?<=[.!?])[${PY_WS_CLASS}]+`, "u");
-const STOPNAMES = new Set(
-  "the a an he she it they we you i this that these those there here his her their our your its".split(" "),
+const OPENERS = new Set(
+  [
+    "about across after afterwards again already also although always and anyway apparently as at",
+    "basically because before besides but by consequently currently despite during each earlier",
+    "eventually every finally for fortunately from furthermore hello hence hi honestly how however if in",
+    "initially instead into later luckily maybe meanwhile moreover never nevertheless next nonetheless",
+    "now often on once or otherwise overall perhaps please previously recently since so sometimes soon",
+    "still then therefore though through throughout thus today tomorrow tonight unfortunately unless",
+    "until upon usually via what when whenever where whereas which while why with within without yes",
+    "yesterday yet",
+  ]
+    .join(" ")
+    .split(" "),
+);
+const ALONE = new Set(
+  [
+    "the a an he she it they we you i this that these those there here his her their our your its monday",
+    "tuesday wednesday thursday friday saturday sunday january february march april may june july august",
+    "september october november december",
+  ]
+    .join(" ")
+    .split(" "),
 );
 
 /**
@@ -50,14 +70,28 @@ function clean(name: string): string {
 }
 
 /**
- * Return the capitalised run of a match without the possessive 's that ends it.
+ * Return the cleaned name in a capitalised run without leading sentence openers or a possessive 's that ends it.
  *
- * @param match (RegExpMatchArray): a CAP match.
- * @return (string): the run, or the name that owns when the run ends in 's.
+ * @param match (RegExpMatchArray): a match of the capitalised-run pattern.
+ * @return (string): the name, or "" when the run is only openers, a pronoun, a weekday, or a month.
  */
-function owner(match: RegExpMatchArray): string {
-  const run = clean(match[1]!);
-  return (run.endsWith("'s") && run.slice(0, -2)) || run;
+function nameOf(match: RegExpMatchArray): string {
+  const lead = pySplit(match[1]!).map(clean);
+  const words = pySplit(match[0]);
+  const last = lead.length - 1;
+  if (lead[last]!.endsWith("'s")) {
+    lead[last] = lead[last]!.slice(0, -2);
+    words[last] = lead[last]!;
+  }
+  const opener = (word: string) => {
+    const tail = Array.from(word).slice(1).join("");
+    return OPENERS.has(lower(word)) && tail === lower(tail);
+  };
+  let skip = 0;
+  while (skip < lead.length && opener(lead[skip]!)) skip++;
+  const rest = lead.slice(skip);
+  if (rest.length === 0 || (rest.length === 1 && ALONE.has(lower(rest[0]!)))) return "";
+  return clean(words.slice(skip).join(" "));
 }
 
 /**
@@ -71,9 +105,7 @@ function regexExtract(text: string): { entities: RawEntity[]; relations: RawRela
   const relations: RawRelation[] = [];
   for (const sentence of text.split(SENT)) {
     const found = pySplitLines(sentence).flatMap((line) => Array.from(line.matchAll(CAP)));
-    const runs = found.map((m) => [owner(m), m[0].slice(m[1]!.length)] as const);
-    const kept = runs.filter(([run]) => !STOPNAMES.has(lower(run))).map(([run, numbers]) => clean(run + numbers));
-    const names = [...new Set(kept.filter((n) => n))];
+    const names = [...new Set(found.map(nameOf).filter((n) => n))];
     entities.push(...names.map((name) => ({ type: FALLBACK_TYPE, name })));
     for (let i = 0; i + 1 < names.length; i++) {
       relations.push({ from_name: names[i]!, type: "RELATED_TO", to_name: names[i + 1]! });

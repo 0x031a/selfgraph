@@ -42,6 +42,14 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
         for (const ops of [pyOps, tsOps]) {
           const possessive = (ops as { possessive_text: { entities: { id: string }[] } }).possessive_text;
           expect(possessive.entities.map((entity) => entity.id)).toEqual(["thing:ada-wong", "thing:initrode-2023"]);
+          const openers = (ops as { opener_text: { entities: { id: string }[] } }).opener_text;
+          expect(openers.entities.map((entity) => entity.id)).toEqual([
+            "thing:evan-hall",
+            "thing:berlin",
+            "thing:bob-stone",
+            "thing:ann",
+            "thing:june-carter",
+          ]);
         }
 
         const pyReadsPy = py("dump", store, nsPy);

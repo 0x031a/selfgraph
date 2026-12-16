@@ -126,6 +126,7 @@ import {
   scanFolder,
   scheduledPrune,
   settingsFromEnv,
+  startLocalSetting,
   storeKind,
   surfaced,
   switchSetting,
@@ -134,7 +135,7 @@ import {
 } from "./runtime.js";
 import { CONTRADICTION_MODES, type ContradictionMode, SCHEMA_MODES, type Schema } from "./schema.js";
 import { generateSchemaTypes } from "./schemaCodegen.js";
-import { holdsRows } from "./snapshot.js";
+import { holdsRows, ImportReceipt, migrationReceipt } from "./snapshot.js";
 import { parseAuth } from "./stores/bolt.js";
 import { databasePath, KuzuStore } from "./stores/kuzu.js";
 import { LadybugStore } from "./stores/ladybug.js";
@@ -178,6 +179,7 @@ const USAGE_CODES: ReadonlySet<string> = new Set([
 ]);
 const NEO4J_KEYS = ["node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes"];
 const LOGGED_WARNINGS = ["basic_extraction", "ner_extraction", "caseless_script", "extraction_partial_failure"];
+let holdLogged = false;
 const QUERY_EXAMPLES = `
 examples, scoped to one namespace (stored property names differ per backend):
   Neo4j, Memgraph, FalkorDB:
@@ -248,6 +250,7 @@ type GlobalOptions = {
   color?: string;
   quiet?: true;
   verbose?: number | true;
+  sqliteBusyTimeout?: string;
 };
 
 const collect = (value: string, prev: string[] = []): string[] => [...prev, value];
@@ -503,7 +506,7 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
   const ignored = ignoredSettings(settings);
   const flags = cmd.optsWithGlobals();
   for (const key of ignored) {
-    if (flags[key] !== undefined)
+    if (flags[flag(key) as keyof GlobalOptions] !== undefined)
       process.stderr.write(`warning: --${key} is ignored by store ${resolvedKind(settings)}\n`);
   }
   return { ...settings, ...Object.fromEntries(ignored.map((key) => [key, null])) };
@@ -521,7 +524,10 @@ function givenSettings(
   settings = connectSettings(cmd),
 ): Record<string, string> {
   const given: Record<string, unknown> = cmd.optsWithGlobals();
-  const value = (key: string) => (given[flag(key)] === true ? "1" : given[flag(key)]);
+  const value = (key: string) => {
+    const raw = given[flag(key)];
+    return typeof raw === "boolean" ? (raw ? "1" : "0") : raw;
+  };
   const keys = SETTING_KEYS.filter(
     (key) => typeof value(key) === "string" && settings[key as keyof GraphSettings] !== null,
   );
@@ -745,18 +751,20 @@ function removeFiles(path: string, suffixes = ["", "-wal", "-shm"]): void {
   }
 }
 
+const NOT_READABLE = new Set(["EISDIR", "EACCES", "EPERM", "EBUSY"]);
+
 /**
  * Whether a path is a SQLite database file, by its header.
  *
  * @param path (string): the file or folder.
  * @return (boolean): true for a SQLite file.
  */
-function isSqlite(path: string): boolean {
+export function isSqlite(path: string): boolean {
   let fd: number;
   try {
     fd = openSync(path, "r");
   } catch (exc) {
-    if ((exc as NodeJS.ErrnoException).code === "EISDIR") return false;
+    if (NOT_READABLE.has((exc as NodeJS.ErrnoException).code ?? "")) return false;
     throw exc;
   }
   try {
@@ -764,6 +772,9 @@ function isSqlite(path: string): boolean {
     return (
       fstatSync(fd).isFile() && readSync(fd, head, 0, 16, 0) === 16 && head.toString("latin1") === "SQLite format 3\0"
     );
+  } catch (exc) {
+    if (NOT_READABLE.has((exc as NodeJS.ErrnoException).code ?? "")) return false;
+    throw exc;
   } finally {
     closeSync(fd);
   }
@@ -783,14 +794,14 @@ async function inNamespace<T>(store: GraphStore, namespace: string, call: (g: Se
  * Copy every namespace of one store, history included, into another that holds none, through snapshots.
  *
  * @param source (GraphStore): the store to read.
- * @param target (GraphStore): the store to write; the namespaces this call wrote are dropped when it fails or SIGINT stops it.
+ * @param target (GraphStore): the store to write; only unchanged imported rows are removed on failure or SIGINT.
  * @param to (string): the target's path or URI, for the error when it already holds data.
  * @param hint (string): how to proceed when the target already holds data.
  * @param only (string | undefined): the one namespace to copy, else every one.
  * @param shared (boolean): refuse only the copied namespaces the target holds, not every one it holds.
  * @return (Promise<Record<string, unknown>[]>): the nodes and edges written per namespace.
  */
-async function copyGraph(
+export async function copyGraph(
   source: GraphStore,
   target: GraphStore,
   to: string,
@@ -805,7 +816,7 @@ async function copyGraph(
     signal = got;
     process.off("SIGINT", stop);
   };
-  const written: string[] = [];
+  const written = new Map<string, ImportReceipt>();
   try {
     await reader.initialize();
     let names = (await reader.namespaces()).map((info) => info.namespace);
@@ -837,7 +848,9 @@ async function copyGraph(
       });
     }
     const undo = async () => {
-      for (const ns of written) await inNamespace(target, ns, (g) => g.dropNamespace()).catch(() => {});
+      for (const [ns, receipt] of written) {
+        if (receipt.nodes.size) await target.transaction((tx) => receipt.undo(tx, ns)).catch(() => {});
+      }
     };
     const copied: Record<string, unknown>[] = [];
     process.on("SIGINT", stop);
@@ -845,8 +858,12 @@ async function copyGraph(
       for (const ns of names) {
         if (signal) break;
         const rows = await inNamespace(source, ns, (g) => g.exportSnapshot());
-        written.push(ns);
-        copied.push({ namespace: ns, ...(await inNamespace(target, ns, (g) => g.importSnapshot(rows))) });
+        const receipt = new ImportReceipt();
+        written.set(ns, receipt);
+        const counts = await migrationReceipt.run(receipt, () =>
+          inNamespace(target, ns, (g) => g.importSnapshot(rows)),
+        );
+        copied.push({ namespace: ns, ...counts });
       }
     } catch (exc) {
       process.off("SIGINT", stop);
@@ -1029,7 +1046,8 @@ function checkWatch(o: { watch?: true; watchInterval?: number }): void {
 }
 
 /**
- * Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
+ * Sync the changed files of a folder, leaving the others as they are, and print each distinct warning on stderr
+ * once, with the number of files that gave it when more than one did.
  *
  * @param graph (SelfGraph): the open graph.
  * @param folder (string): the synced folder.
@@ -1045,14 +1063,31 @@ async function syncCliFiles(
   scan: FolderScan,
   changed: ReadonlySet<string>,
 ): Promise<SyncResult> {
-  const result = await syncFiles(graph, folder, scan, changed, {
-    remove_missing: o.removeMissing === true,
-    resolver: (o.resolver as ResolverMode | undefined) ?? null,
-    contradiction: o.contradiction as ContradictionMode | undefined,
-    chunking: o.chunking,
-    force: o.force === true,
-  });
-  return inserted(result);
+  holdLogged = true;
+  let result: SyncResult;
+  try {
+    result = await syncFiles(graph, folder, scan, changed, {
+      remove_missing: o.removeMissing === true,
+      resolver: (o.resolver as ResolverMode | undefined) ?? null,
+      contradiction: o.contradiction as ContradictionMode | undefined,
+      chunking: o.chunking,
+      force: o.force === true,
+    });
+  } finally {
+    holdLogged = false;
+  }
+  const seen = new Map<string, { code: string; message: string; sources: Set<string | null> }>();
+  for (const w of surfaced(result).warnings) {
+    const key = `${w.code}\0${w.message}`;
+    const entry = seen.get(key) ?? { code: w.code, message: w.message, sources: new Set<string | null>() };
+    entry.sources.add(w.source_id ?? null);
+    seen.set(key, entry);
+  }
+  for (const { code, message, sources } of seen.values()) {
+    const files = [...sources].filter((source) => source !== null).length;
+    log(`${code}: ${files > 1 ? `${files} files: ${message}` : message}`);
+  }
+  return result;
 }
 
 /**
@@ -1428,6 +1463,8 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
       .option("--type <type>")
       .option("--to <id>")
       .option("--include-invalidated", "also list relations a contradiction retired")
+      .option("--as-of <iso>", `list the relations valid at this time (${ISO})`, timeArg("as_of"))
+      .option("--known-at <iso>", `list only what the graph held at this time (${ISO})`, timeArg("known_at"))
       .option("--valid-from <iso>", `inclusive start of an event-time range (${ISO})`, timeArg("valid_from"))
       .option("--valid-to <iso>", `exclusive end of the event-time range (${ISO})`, timeArg("valid_to"))
       .addOption(validModeOption()),
@@ -1440,6 +1477,8 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
         cursor: o.cursor,
         limit: o.limit,
         include_invalidated: o.includeInvalidated === true,
+        as_of: o.asOf,
+        known_at: o.knownAt,
         valid_from: o.validFrom,
         valid_to: o.validTo,
         valid_mode: o.validMode,
@@ -1891,7 +1930,11 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--redact <value>",
       "mask private blocks and secrets in inserted text before it is stored or sent to the LLM: true (default), false, or a JSON list of extra regular expressions",
     )
-    .option("--start-local", "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL)")
+    .option(
+      "--start-local",
+      "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL, else on)",
+    )
+    .option("--no-start-local", "never start this project's local HydraDB node")
     .addOption(
       new Option("--output <mode>", "auto: text on a terminal, else JSON (default $SELFGRAPH_OUTPUT, else auto)")
         .choices(OUTPUTS)
@@ -1908,6 +1951,10 @@ export function buildParser(): Command<[], GlobalOptions> {
       "add warnings, tiers, and timings to text; -vv adds debug logs",
       (_v: string, n: number) => n + 1,
       0,
+    )
+    .option(
+      "--sqlite-busy-timeout <seconds>",
+      "seconds a SQLite statement waits for another writer's lock before write_conflict (default 5; 0 waits not at all)",
     )
     .hook("preAction", (_program, action) => {
       const misspelt = misspeltEnv(settingsOf(action).llm_api_key_env);
@@ -2228,7 +2275,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action(async (o, cmd) => {
       const started = performance.now();
       const settings = settingsOf(cmd);
-      const start = switchSetting(settings.start_local, "start_local");
+      const start = startLocalSetting(settings.start_local);
       const only = cmd.optsWithGlobals().namespace || process.env.SELFGRAPH_NAMESPACE;
       const into = settings.store ? settings : undefined;
       await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only), started);
@@ -2791,7 +2838,8 @@ function errorText(exc: SelfGraphError, command: string, color = false): string 
 }
 
 /**
- * Print a library diagnostic on stderr, with a warning code's hint the first time the code appears.
+ * Print a library diagnostic on stderr, with a warning code's hint the first time the code appears, holding back the
+ * warnings the library logs per file while a sync runs, since the sync prints them once.
  *
  * @return ((message: string) => void): the logger.
  */
@@ -2799,6 +2847,7 @@ function stderrLogger(): (message: string) => void {
   const hinted = new Set<string>();
   return (message) => {
     const code = message.split(": ")[0]!;
+    if (holdLogged && LOGGED_WARNINGS.includes(code)) return;
     const hint = hinted.has(code) || WARNING_HINTS[code] === undefined ? "" : `\nhint: ${WARNING_HINTS[code]}`;
     hinted.add(code);
     process.stderr.write(`selfgraph: ${surfaceHint(message)}${hint}\n`);

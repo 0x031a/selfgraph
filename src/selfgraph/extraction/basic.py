@@ -38,7 +38,109 @@ _NUMBER = rf"[{DECIMAL_CLASS}]{_WORD}*"
 _CAP = LazyPattern(rf"({_NAME}(?:\s+{_NAME})*)(?:\s+{_NUMBER})*")
 _CASELESS = LazyPattern(CASELESS_LETTER)
 _SENT = re.compile(r"(?<=[.!?])\s+")
-_STOPNAMES = frozenset(
+_OPENERS = frozenset(
+    {
+        "about",
+        "across",
+        "after",
+        "afterwards",
+        "again",
+        "already",
+        "also",
+        "although",
+        "always",
+        "and",
+        "anyway",
+        "apparently",
+        "as",
+        "at",
+        "basically",
+        "because",
+        "before",
+        "besides",
+        "but",
+        "by",
+        "consequently",
+        "currently",
+        "despite",
+        "during",
+        "each",
+        "earlier",
+        "eventually",
+        "every",
+        "finally",
+        "for",
+        "fortunately",
+        "from",
+        "furthermore",
+        "hello",
+        "hence",
+        "hi",
+        "honestly",
+        "how",
+        "however",
+        "if",
+        "in",
+        "initially",
+        "instead",
+        "into",
+        "later",
+        "luckily",
+        "maybe",
+        "meanwhile",
+        "moreover",
+        "never",
+        "nevertheless",
+        "next",
+        "nonetheless",
+        "now",
+        "often",
+        "on",
+        "once",
+        "or",
+        "otherwise",
+        "overall",
+        "perhaps",
+        "please",
+        "previously",
+        "recently",
+        "since",
+        "so",
+        "sometimes",
+        "soon",
+        "still",
+        "then",
+        "therefore",
+        "though",
+        "through",
+        "throughout",
+        "thus",
+        "today",
+        "tomorrow",
+        "tonight",
+        "unfortunately",
+        "unless",
+        "until",
+        "upon",
+        "usually",
+        "via",
+        "what",
+        "when",
+        "whenever",
+        "where",
+        "whereas",
+        "which",
+        "while",
+        "why",
+        "with",
+        "within",
+        "without",
+        "yes",
+        "yesterday",
+        "yet",
+    }
+)
+_ALONE = frozenset(
     {
         "the",
         "a",
@@ -62,6 +164,25 @@ _STOPNAMES = frozenset(
         "our",
         "your",
         "its",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
     }
 )
 
@@ -121,23 +242,30 @@ def _clean(name: str) -> str:
     return " ".join(name.split()).rstrip(".,;:!?")
 
 
-def _owner(match: re.Match[str]) -> str:
-    """Return the capitalised run of a match without the possessive 's that ends it.
+def _name(match: re.Match[str]) -> str:
+    """Return the cleaned name in a capitalised run without leading sentence openers or a possessive 's that ends it.
 
-    @param match (re.Match[str]): a _CAP match.
-    @return (str): the run, or the name that owns when the run ends in 's.
+    @param match (re.Match[str]): a match of the capitalised-run pattern.
+    @return (str): the name, or "" when the run is only openers, a pronoun, a weekday, or a month.
     """
-    run = _clean(match.group(1))
-    return run.removesuffix("'s") or run
+    lead = [_clean(word) for word in match.group(1).split()]
+    words = match.group(0).split()
+    if lead[-1].endswith("'s"):
+        lead[-1] = words[len(lead) - 1] = lead[-1][:-2]
+    skip = 0
+    while skip < len(lead) and lower(lead[skip]) in _OPENERS and lead[skip][1:] == lower(lead[skip][1:]):
+        skip += 1
+    rest = lead[skip:]
+    if not rest or (len(rest) == 1 and lower(rest[0]) in _ALONE):
+        return ""
+    return _clean(" ".join(words[skip:]))
 
 
 def _regex_extract(text: str):
     entities, relations = [], []
     for sentence in _SENT.split(text):
         found = [m for line in sentence.splitlines() for m in _CAP.finditer(line)]
-        runs = ((_owner(m), m.group(0)[m.end(1) - m.start() :]) for m in found)
-        kept = (_clean(run + numbers) for run, numbers in runs if lower(run) not in _STOPNAMES)
-        names = list(dict.fromkeys(n for n in kept if n))
+        names = list(dict.fromkeys(n for n in map(_name, found) if n))
         entities.extend(EntityInput(type=_FALLBACK_TYPE, name=name) for name in names)
         relations.extend(
             _RelOut(from_name=a, type="RELATED_TO", to_name=b) for a, b in zip(names, names[1:], strict=False)
