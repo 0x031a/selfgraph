@@ -1893,7 +1893,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ci.set_defaults(func=_code_index)
     cm = code.add_parser(
-        "impact", help="follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first"
+        "impact",
+        help="follow CALLS, CONSTRUCTS, and REFERENCES, into constructors, from a code entity transitively, "
+        "nearest first",
     )
     cm.add_argument("id", nargs="?")
     cm.add_argument(

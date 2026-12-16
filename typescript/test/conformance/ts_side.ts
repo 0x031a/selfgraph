@@ -2260,7 +2260,7 @@ const CODE_PARSE_FILES: [string, string][] = [
 /**
  * Parse inline sources in seventeen languages and report what each file holds, and which grammars load.
  *
- * @return (Promise<Record<string, unknown>>): the availability of six languages and each source's lines, declarations, modules, calls, bindings, scopes, routes, requests, and notices.
+ * @return (Promise<Record<string, unknown>>): the availability of six languages and each source's lines, declarations, modules, calls, bindings, scopes, routes, requests, references, and notices.
  */
 export async function codeParse(): Promise<Record<string, unknown>> {
   const files = [];

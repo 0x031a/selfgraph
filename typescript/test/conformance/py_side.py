@@ -1991,7 +1991,7 @@ def code_parse():
     """Parse inline sources in seventeen languages and report what each file holds, and which grammars load.
 
     @return (dict): the availability of six languages and each source's lines, declarations, modules, calls,
-        bindings, scopes, routes, requests, and notices.
+        bindings, scopes, routes, requests, references, and notices.
     """
     from dataclasses import asdict
 
@@ -2010,6 +2010,7 @@ def code_parse():
                 "comprehensions": f.comprehensions,
                 "routes": [asdict(r) for r in f.routes],
                 "requests": [asdict(r) for r in f.requests],
+                "references": [asdict(r) for r in f.references],
                 "notices": [n.model_dump() for n in f.notices],
                 "id": f.id,
             }

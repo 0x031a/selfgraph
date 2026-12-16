@@ -21,6 +21,7 @@ under Unreleased here.
 - `run_cypher` takes a query timeout and a row cap (#878).
 - MCP tool profiles: `--tools core|write|admin|all` (#882).
 - Code index: impact from a git diff or commit range (#1195), the code graph as of a commit (#1196), commits and pull requests as sources (#1200), and imports for Java, Kotlin, PHP, and Rust (#1030).
+- Code index: a function passed or assigned by name in Python, JavaScript, or TypeScript, as in `map(helper, xs)` or `p.then(helper)`, links the code around it to the function with `REFERENCES`, which `code.impact` follows by default (#1686).
 - Retrieve: passages seeded lexically alongside entities (#889), entity aliases and properties in context (#890), conflicting current facts marked (#1192), and reversed decisions marked (#1080, #1171).
 - Embedding seed vectors are stored in the graph and reused (#894).
 - `diff` reports deletes, prunes, dedupes, and retired preferences (#879, #1177).
