@@ -130,7 +130,7 @@ needs, such as `kuzu`, it fails with code `missing_package` before writing any
 file, and names the command that installs them. It then opens the embedded
 SQLite or Kuzu store that each planned entry resolves to, from the settings in
 its `env` and its `cwd`. A store setting the entry leaves
-unset comes from `SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_DATABASE`, or
+unset comes from `SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_DATABASE`, `SELFGRAPH_TENANT`, `SELFGRAPH_SUB_TENANT`, or
 `SELFGRAPH_READ_ONLY` in your shell, as the server inherits them from the agent.
 It reads the store once, as the [readiness](trust.md#readiness)
 check does. An existing file opens read-only, so the check never changes it; a
@@ -823,6 +823,16 @@ do not share it; `configure` changes the backend and keeps the session.
 A result with warnings, such as an insert, carries `warning_hints`, the hint
 of each [warning code](errors.md#warning-codes) the session has not seen yet.
 Each warning in `warnings` keeps its code every time; only the hint is sent once.
+The wording follows the served profile. Under `core`, `contradiction`,
+`preference_value_changed`, `entity_merged`, `duplicate_name`, and
+`merge_self_loop` name `--tools write` instead of an argument or tool only a
+larger profile serves. Other hints avoid CLI and SDK names: `basic_extraction`,
+`ner_extraction`, `caseless_script`, and `prompts_ignored` point at the `facts`
+argument of `insert_text` rather than an LLM, because an agent cannot configure
+the server's LLM, and `redacted` points at `--redact false` for the user, since
+the tools take no `redact` argument. `duplicate_name` and `merge_self_loop`
+name `merge_entities` and `unmerge_entity` for larger profiles, and the sync
+hints name `globs` and `remove_missing` rather than CLI flags.
 
 An error that is not a SelfGraph error has `error_type` `InternalError` and no
 code.

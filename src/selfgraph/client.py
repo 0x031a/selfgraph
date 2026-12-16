@@ -230,6 +230,8 @@ class _ConnectionOptions(TypedDict, total=False):
     uri: str | None
     auth: str | tuple[str, str] | None
     database: str | None
+    tenant: str | None
+    sub_tenant: str | None
     namespace: str
     llm_provider: str | None
     llm_model: str | None
@@ -434,6 +436,7 @@ class SelfGraph:
             opted_in = default_llm is not None or any(tasks.get(name, {}).get("enabled") is True for name in PASSES)
             extraction = "llm" if opted_in else preset["extraction"]
         self._extraction = None if extraction is None else tiers.clamp("extraction", extraction, max_tier)
+        self._extraction_logged: set[str] = set()
         self._llm = default_llm
         extracts = self._extraction == "llm" and extractor is None
         self._passes = resolved_passes(tasks, default_llm, llm) if extracts else {}
@@ -1348,7 +1351,7 @@ class SelfGraph:
         reader = await self._reader()
         ns = self.namespace
         evidence: dict[str, list] = {}
-        for row in await _ops._paged(partial(reader.match_nodes, ns, L_EVIDENCE, order_by="id")):
+        for row in [r async for chunk in _ops.scan_nodes(reader, ns, L_EVIDENCE) for r in chunk]:
             evidence.setdefault(row["target_id"], []).append(decode_evidence(row))
         return facts_document(
             await scan_entities(reader, ns),
@@ -1594,7 +1597,7 @@ class SelfGraph:
         if self._extraction != "llm":
             from .extraction.basic import NERExtractor
 
-            return NERExtractor(engine=self._extraction or "spacy")
+            return NERExtractor(engine=self._extraction or "spacy", logged=self._extraction_logged)
         return LLMExtractor(
             self._llm,
             llm_tasks=self._passes,

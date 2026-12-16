@@ -45,6 +45,9 @@ under Unreleased here.
 - The schema is stored per namespace and loaded by default (#884).
 - Provider reranking stays off at the default level (#943).
 - Node support matches the dependencies' engines (#822). **TypeScript**
+- On the Cypher stores, Kuzu, and SQLite, an empty `checked_cypher` reads its note types from a store catalog, so a malformed stored document reachable only through those notes no longer raises `invalid_stored_data`; direct entity and relation reads still do (#1518).
+- `SourceCountWitness` is a reserved label, so it cannot be used as an entity type (#1707).
+- A stored field holding JSON (a name ending in `_json`) that is present but malformed raises `invalid_stored_data` naming that field, where it was decoded as empty or reported as another error (#1677).
 
 ### Deprecated
 
@@ -69,6 +72,7 @@ None.
 - API keys and store passwords are masked in reprs, logs, errors, and printed settings (#949, #1051, #1155).
 - Extraction input stays inside its prompt fence (#870).
 - Obsidian export and code index file sources stay inside their root, and git hooks never write through symlinks (#1017, #1070).
+- `selfgraph llm enable` installs from an empty folder, with uv configuration files off and uv taken only from absolute `PATH` entries, so a cloned repo's `pip/`, `uv` or `uv.toml` cannot steer the install (#1568). **Python**
 
 ## 0.3.0
 

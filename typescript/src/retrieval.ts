@@ -8,7 +8,7 @@ import { type ContextFormat, type ContextRenderer, fitContext, promptLine, valid
 import { ValidationError } from "./errors.js";
 import { canonicalEntityId, contentHash, embeddingKey, FORMAT, normalizeText, profileId, wordRuns } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
-import { loads } from "./internal/json.js";
+import { loads, loadsStored } from "./internal/json.js";
 import { MARK_CLASS } from "./internal/marks.js";
 import { comparePy, cpLen, NON_ASCII, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, fromIso } from "./internal/time.js";
@@ -118,8 +118,8 @@ const SEA =
   "\\u{17dc}-\\u{17dd}\\u{a9e0}-\\u{a9ef}\\u{a9fa}-\\u{a9fe}\\u{aa60}-\\u{aa7f}";
 const PAIRED_PART = new RegExp(`([${CJK}${SEA}]+)|[^${CJK}${SEA}]+`, "gu");
 const SEA_CHAR = new RegExp(`^[${SEA}]$`, "u");
-const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
-const UNSPACED = new RegExp(
+export const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
+export const UNSPACED = new RegExp(
   "[\\u{3005}\\u{3007}\\u{3021}-\\u{3029}\\u{3038}-\\u{303b}\\u{3041}-\\u{30ff}\\u{31f0}-\\u{31ff}\\u{3400}-\\u{4dbf}\\u{4e00}-\\u{9fff}\\u{f900}-\\u{faff}" +
     `\\u{ff66}-\\u{ff9f}\\u{20000}-\\u{323af}${SEA}]`,
   "u",
@@ -2145,7 +2145,7 @@ function quotable(version: Props | undefined, asOf: ops.AsOf | null): boolean {
   }
   if (asOf === null) return version.replaced_at == null;
   const valid = epochMicros(asOf.valid);
-  return !loads<Array<Record<string, string | null>>>(version.replacements_json, []).some(
+  return !loadsStored<Array<Record<string, string | null>>>(version, "replacements_json", [], "array").some(
     (r) =>
       epochMicros(fromIso(r.at)!) <= valid &&
       ops.knownBy(fromIso(r.known_at), asOf.known) &&
@@ -2191,6 +2191,37 @@ async function chunkTexts(
   return new Map([...ordered].map(([sv, found]) => [sv, triples(found)]));
 }
 
+/** The evidence records by target and the source versions by id (null for one not stored) that one retrieve read. */
+interface EvidenceRead {
+  rows: Map<string, Props[]>;
+  versions: Map<string, Props | null>;
+}
+
+/**
+ * An empty record of what one retrieve read.
+ *
+ * @return (EvidenceRead): no rows and no versions.
+ */
+function newEvidenceRead(): EvidenceRead {
+  return { rows: new Map(), versions: new Map() };
+}
+
+/**
+ * Take the stored source versions a retrieve already read from the wanted ids.
+ *
+ * @param read (EvidenceRead): what the retrieve read.
+ * @param wanted (string[]): the source version ids.
+ * @return (Map<string, Props>): each wanted version that is held and stored.
+ */
+function heldVersions(read: EvidenceRead, wanted: string[]): Map<string, Props> {
+  const versions = new Map<string, Props>();
+  for (const sv of wanted) {
+    const held = read.versions.get(sv);
+    if (held) versions.set(sv, held);
+  }
+  return versions;
+}
+
 /**
  * Gather the most query-relevant source passages behind the retrieved entities.
  *
@@ -2201,6 +2232,7 @@ async function chunkTexts(
  * @param queryTokens (Set<string>): the content tokens from the query.
  * @param asOf (ops.AsOf | null): skip source versions that took effect after its valid time or were written after its known time.
  * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs, for the phrase bonus.
+ * @param read (EvidenceRead): filled with the evidence records read by target and the source versions read by id (null for one not stored), so evidenceSources and attachSources read them once.
  * @return (Map<string, string>): passage texts and their chunk ids, most query-relevant first; a version replaced by a newer one of its source (insert.text with replace_source) by then is skipped.
  */
 async function collectPassages(
@@ -2211,6 +2243,7 @@ async function collectPassages(
   queryTokens: Set<string>,
   asOf: ops.AsOf | null = null,
   pairs: Array<[string, string]> = [],
+  read: EvidenceRead = newEvidenceRead(),
 ): Promise<Map<string, string>> {
   const distOf = distanceIn(dist);
   const terms = stemSet(queryTokens);
@@ -2222,13 +2255,18 @@ async function collectPassages(
   const seen = new Map<string, number>();
   for (const batch of ops.batches(ordered.map((e) => e.id))) {
     const fetch = ops.nodeListing(store, ns, L_EVIDENCE, { any_of: { target_id: batch } });
+    for (const eid of batch) read.rows.set(eid, []);
     for (let skip = 0; ; ) {
       const rows = await fetch(skip, PAGE);
       const unseen = [...new Set(rows.map((r) => r.source_version as string).filter((sv) => !usable.has(sv)))];
       const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, unseen);
-      for (const sv of unseen) usable.set(sv, quotable(versions.get(sv), asOf));
+      for (const sv of unseen) {
+        read.versions.set(sv, versions.get(sv) ?? null);
+        usable.set(sv, quotable(versions.get(sv), asOf));
+      }
       for (const row of rows) {
         const target = row.target_id as string;
+        read.rows.get(target)!.push(row);
         const pos = seen.get(target) ?? 0;
         seen.set(target, pos + 1);
         const sv = row.source_version as string;
@@ -2579,6 +2617,7 @@ async function assemble(
  * @param ns (string): the namespace to read.
  * @param ids (string[]): the entity, relation, preference, and decision ids.
  * @param asOf (AsOf | null): the point in time read, or null for now.
+ * @param read (EvidenceRead): the evidence records and source versions this read already holds (see collectPassages); only the rest are read.
  * @return (Promise<Map<string, Set<string>>>): the source ids of each id that has such evidence.
  */
 async function evidenceSources(
@@ -2586,10 +2625,15 @@ async function evidenceSources(
   ns: string,
   ids: string[],
   asOf: ops.AsOf | null,
+  read: EvidenceRead = newEvidenceRead(),
 ): Promise<Map<string, Set<string>>> {
-  const rows = ids.length ? await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", ids) : [];
+  const unread = ids.filter((id) => !read.rows.has(id));
+  const rows = ids.flatMap((id) => read.rows.get(id) ?? []);
+  if (unread.length) rows.push(...(await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", unread)));
   const wanted = [...new Set(rows.map((row) => row.source_version as string))];
-  const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, wanted);
+  const versions = heldVersions(read, wanted);
+  const missing = wanted.filter((sv) => !read.versions.has(sv));
+  for (const [sv, version] of await ops.nodesById(store, ns, L_SOURCE_VERSION, missing)) versions.set(sv, version);
   const sources = new Map<string, Set<string>>();
   for (const row of rows) {
     const version = versions.get(row.source_version as string);
@@ -2611,6 +2655,7 @@ async function evidenceSources(
  * @param ns (string): the namespace to read.
  * @param records (ContextRecord[]): the admitted records, updated in place.
  * @param sources (ReadonlyMap<string, ReadonlySet<string>>): the source ids of each fact with evidence, from evidenceSources.
+ * @param read (EvidenceRead): the source versions this read already holds (see collectPassages); only the rest are read.
  * @return (Promise<void>): the records carry source_id, source_version, and source_ids.
  */
 async function attachSources(
@@ -2618,10 +2663,13 @@ async function attachSources(
   ns: string,
   records: ContextRecord[],
   sources: ReadonlyMap<string, ReadonlySet<string>>,
+  read: EvidenceRead = newEvidenceRead(),
 ): Promise<void> {
   const versionOf = (id: string): string => id.slice(0, id.lastIndexOf(":chunk:"));
   const chunked = [...new Set(records.filter((r) => r.kind === "passage").map((r) => versionOf(r.id)))];
-  const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, chunked);
+  const versions = heldVersions(read, chunked);
+  const missing = chunked.filter((sv) => !read.versions.has(sv));
+  for (const [sv, version] of await ops.nodesById(store, ns, L_SOURCE_VERSION, missing)) versions.set(sv, version);
   for (const record of records) {
     if (record.kind === "passage") {
       record.source_version = versionOf(record.id);
@@ -2914,7 +2962,8 @@ async function run(
   decisions = decisions.filter((d) => capped.has(d.id));
   const shown = new Map(entities.map((e) => [e.id, e]));
   const pairs = query !== null ? queryPairs(query, stemSet(queryTokens)) : [];
-  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf, pairs);
+  const read = newEvidenceRead();
+  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf, pairs, read);
   if (query !== null) {
     const namespaceHits = await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf, false, pairs);
     passages = fusePassages(passages, namespaceHits);
@@ -2942,7 +2991,7 @@ async function run(
   const facts = [...entities, ...relations, ...preferences, ...decisions].map((x) => x.id);
   const [conflicts, sources] = await Promise.all([
     conflictsAt(store, ns, graph.caps(), relations, asOf),
-    evidenceSources(store, ns, facts, asOf),
+    evidenceSources(store, ns, facts, asOf, read),
   ]);
   const [prompt, admitted] = await assemble(
     passages,
@@ -2958,7 +3007,7 @@ async function run(
     new Set(conflicts.flatMap((c) => c.relations)),
     new Set([...relations, ...preferences, ...decisions].map((x) => x.id).filter((id) => !sources.has(id))),
   );
-  await attachSources(store, ns, admitted, sources);
+  await attachSources(store, ns, admitted, sources, read);
   const [context, records] = fitContext(format, { subgraph, records: admitted }, prompt, budgetTokens, countTokens);
   const evidence = records.flatMap(({ labels: _, n, ...rest }) => (n === null ? [] : [{ n, ...rest }]));
 
@@ -3285,11 +3334,26 @@ function* steps(
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
  * @param eid (string): the canonical entity id.
- * @return (Entity): the entity; throws NotFoundError when it does not exist.
+ * @param asOf (AsOf | null): when explicit, require the entity to be visible at that point in time.
+ * @return (Entity): the entity; throws NotFoundError when it does not exist or is not visible at asOf.
  */
-async function endpoint(store: GraphPrimitives, ns: string, eid: string): Promise<Entity> {
+async function endpoint(
+  store: GraphPrimitives,
+  ns: string,
+  eid: string,
+  asOf: ops.AsOf | null = null,
+): Promise<Entity> {
   const entity = await ops.getEntity(store, ns, eid);
   if (entity === null) throw await ops.missingEntity(store, ns, eid);
+  const asked = ops.explicit(asOf);
+  const hidden =
+    asked !== null &&
+    (asked.window
+      ? !ops.knownBy(entity.created_at, asked.known)
+      : !(await visibleIds(store, ns, [entity], asked)).has(eid));
+  if (hidden) {
+    throw await ops.missingEntity(store, ns, eid);
+  }
   return entity;
 }
 
@@ -3442,7 +3506,7 @@ export async function listNeighbors(
   return flagsPartial(() =>
     graph.read(async (store, ns) => {
       const asOf = await readAtCommit(store, ns, given, options, graph.heldSchedule());
-      const start = await endpoint(store, ns, eid);
+      const start = await endpoint(store, ns, eid, asOf);
       const { entities, dist, walked, truncated } = await walk(
         store,
         ns,
@@ -3745,8 +3809,8 @@ export async function findPath(
   return flagsPartial<PathResult>(() =>
     graph.read(async (store, ns) => {
       const asOf = await ops.readAtHeld(store, ns, given, graph.heldSchedule());
-      const start = await endpoint(store, ns, source);
-      const end = await endpoint(store, ns, target);
+      const start = await endpoint(store, ns, source, asOf);
+      const end = await endpoint(store, ns, target, asOf);
       const path = await shortest(store, ns, start.id, end.id, maxDepth, direction, types, asOf);
       const known = new Map([
         [start.id, start],

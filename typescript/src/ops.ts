@@ -5,7 +5,7 @@ import { ConflictError, NotFoundError, RETYPE_HINT, StoreError, TransientError, 
 import * as ids from "./ids.js";
 import { casefold, unfold } from "./internal/casefold.js";
 import { warnSchema } from "./internal/execution.js";
-import { dumps, loads } from "./internal/json.js";
+import { dumps, loads, loadsStored } from "./internal/json.js";
 import { comparePy, deepEqual, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
 import { endOfMilli, epochMicros, fromIso, jsonIso, now, toIso } from "./internal/time.js";
 import { ALNUM_CLASS, lower } from "./internal/unicode.js";
@@ -21,6 +21,7 @@ import {
   L_SCHEDULE,
   L_SCHEMA,
   L_SOURCE,
+  L_SOURCE_COUNT,
   L_SOURCE_VERSION,
   L_STEP,
   L_TOMBSTONE,
@@ -521,6 +522,7 @@ export const PAGE = 500;
 const BATCH = 1000;
 const TYPE_PREFIXES = 64;
 const LIVE_SLACK = 16;
+const LIVE_PAGE = 256;
 const RELATION_ID_BATCH = 256;
 const EXISTS_BATCH = 256;
 const WRITE_GENERATION_SLOTS = 16;
@@ -773,6 +775,7 @@ export async function liveSources(
  * @return (Promise<void>): nothing.
  */
 async function writeSourceCounts(runner: Runner, ns: string, counts: ReadonlyMap<string, number>): Promise<void> {
+  await dropWitnesses(runner, ns, [...counts.keys()]);
   const entities = await nodesById(runner, ns, L_ENTITY, [...counts.keys()]);
   const byType = new Map<string, NodeRow[]>();
   for (const [eid, props] of entities) {
@@ -847,13 +850,116 @@ export function movedVia(row: Props, statements: readonly string[]): string[] {
   return dedupList(evidenceVia(row).flatMap((held) => statements.map((s) => viaOf([...words(held), ...words(s)]))));
 }
 
+const WITNESS_FROM = 16;
+const WITNESS_EVIDENCE = 256;
+
+/**
+ * The id of a target's source count witness (see witnessed).
+ *
+ * @param target (string): the entity or relation id.
+ * @return (string): the witness id.
+ */
+function witnessId(target: string): string {
+  return `${L_SOURCE_COUNT}:${target}`;
+}
+
+/**
+ * Delete the source count witnesses of targets whose live sources change outside an insert, so the next insert
+ * recounts them; a retired relation keeps its count and would otherwise pass the witness check.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targets (readonly string[]): the entity and relation ids.
+ * @return (Promise<void>): nothing.
+ */
+export async function dropWitnesses(runner: Runner, ns: string, targets: readonly string[]): Promise<void> {
+  for (const batch of batches(targets.map(witnessId))) await runner.deleteNodes(ns, L_SOURCE_COUNT, batch);
+}
+
+/**
+ * List the targets whose stored source count the write that last raised it finished, so it can be added to.
+ *
+ * A write that raises a target's count first stores a witness with the new count and the evidence it adds; one that
+ * adds more than WITNESS_EVIDENCE records stores none, so the old witness no longer matches the count. The
+ * count can be added to when it still equals the witness's and that evidence is all stored; a write stopped before
+ * its evidence, or a count changed since by another path, sends the target back to a full recount.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param held (ReadonlyMap<string, number>): each target's stored source count.
+ * @return (Promise<Set<string>>): the targets whose stored count is whole.
+ */
+async function witnessed(runner: Runner, ns: string, held: ReadonlyMap<string, number>): Promise<Set<string>> {
+  const stored = await nodesById(runner, ns, L_SOURCE_COUNT, [...held.keys()].map(witnessId));
+  const marks = new Map<string, string[]>();
+  for (const [target, count] of held) {
+    const mark = stored.get(witnessId(target));
+    if (mark !== undefined && mark.count === count) marks.set(target, mark.evidence as string[]);
+  }
+  const found = await nodesById(runner, ns, L_EVIDENCE, dedupList([...marks.values()].flat()));
+  return new Set([...marks].filter(([, evids]) => evids.every((e) => found.has(e))).map(([target]) => target));
+}
+
+/**
+ * Read what the targets' counts start from: the live sources of a target with a whole stored count among the
+ * given sources only, and every live source of any other target.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targets (readonly string[]): the targets that gain an evidence record.
+ * @param sources (readonly string[]): the sources of the records they gain.
+ * @param held (ReadonlyMap<string, number>): the stored source count of each target the caller read.
+ * @return (Promise<[Map<string, Set<string>>, Map<string, number>]>): each target's live sources read, and the
+ *   count of its live sources left unread.
+ */
+async function heldSources(
+  runner: Runner,
+  ns: string,
+  targets: readonly string[],
+  sources: readonly string[],
+  held: ReadonlyMap<string, number>,
+): Promise<[Map<string, Set<string>>, Map<string, number>]> {
+  const big = new Map(targets.filter((t) => (held.get(t) ?? 0) >= WITNESS_FROM).map((t) => [t, held.get(t)!]));
+  const whole = await witnessed(runner, ns, big);
+  const rest = targets.filter((t) => !whole.has(t));
+  const sourcesOf = await liveSources(runner, ns, await nodesWhere(runner, ns, L_EVIDENCE, "target_id", rest));
+  const rows: Props[] = [];
+  for (const batch of batches([...whole])) {
+    for (const of of batches(sources)) {
+      const listing = nodeListing(runner, ns, L_EVIDENCE, { any_of: { target_id: batch, source_id: of } });
+      rows.push(...(await scan(listing, Infinity, BATCH)));
+    }
+  }
+  const live = await liveSources(runner, ns, rows);
+  const unread = new Map<string, number>();
+  for (const target of whole) {
+    const found = live.get(target) ?? new Set<string>();
+    sourcesOf.set(target, found);
+    unread.set(target, held.get(target)! - found.size);
+  }
+  return [sourcesOf, unread];
+}
+
+/** How planEvidence counts sources. */
+interface PlanOptions {
+  /** Each item's statements, as viaOf gives them; omitted for all direct. */
+  via?: ReadonlyArray<readonly string[]> | null;
+  /** The stored source count of targets the caller read under its lock. */
+  held?: ReadonlyMap<string, number>;
+  /** Count sources; false skips the reads for a caller that stores no count. */
+  count?: boolean;
+}
+
 /**
  * Find which evidence records are not stored yet and how many distinct sources each target then holds.
  *
  * Records are looked up by id first; only a target missing a record is then read for the sources it already has.
- * The count is the distinct sources the target's evidence will hold, not an increment on the stored count, so a
- * write retried after one that stopped between the count and the evidence ends on the same number. A target with
- * no stored version has no stored evidence, so targets in newTargets skip both lookups.
+ * Evidence from a replaced source version does not count, so a removed source stops counting.
+ * The count is the distinct sources the target's evidence will hold, not an increment on a count read before a
+ * write that may have stopped, so a write retried after one that stopped between the count and the evidence ends
+ * on the same number. A target with a whole stored count in held (see witnessed) reads only its evidence from the
+ * records' sources and adds the new ones to that count; any other target reads all its evidence. A target with no
+ * stored version has no stored evidence, so targets in newTargets skip both lookups.
  * Each record also lists the statements that wrote it (see evidenceVia), so an unmerge moves exactly the rows a
  * merge carried; a stored record that gains a statement is rewritten with its original created_at.
  *
@@ -861,7 +967,7 @@ export function movedVia(row: Props, statements: readonly string[]): string[] {
  * @param ns (string): the namespace.
  * @param items (ReadonlyArray<readonly [string, Evidence]>): (target id, evidence) pairs to record.
  * @param newTargets (ReadonlySet<string>): targets known to have no stored evidence.
- * @param via (ReadonlyArray<readonly string[]> | null): each item's statements, as viaOf gives them; null for all direct.
+ * @param options (PlanOptions): the statements of each item, the stored counts, and whether to count.
  * @return ([NodeRow[], Map<string, number>]): the records to write, and the source count of each target that gains a
  *   source.
  */
@@ -870,7 +976,7 @@ async function planEvidence(
   ns: string,
   items: ReadonlyArray<readonly [string, Evidence]>,
   newTargets: ReadonlySet<string>,
-  via: ReadonlyArray<readonly string[]> | null = null,
+  { via = null, held = new Map(), count = true }: PlanOptions = {},
 ): Promise<[NodeRow[], Map<string, number>]> {
   const pending = new Map<string, readonly [string, Evidence, Set<string>]>();
   items.forEach(([target, ev], i) => {
@@ -881,28 +987,43 @@ async function planEvidence(
   });
   const known = [...pending].filter(([, [target]]) => !newTargets.has(target)).map(([evid]) => evid);
   const stored = await nodesById(runner, ns, L_EVIDENCE, known);
-  const unstored = dedupList(known.filter((evid) => !stored.has(evid)).map((evid) => pending.get(evid)![0]));
-  const sourcesOf = await liveSources(runner, ns, await nodesWhere(runner, ns, L_EVIDENCE, "target_id", unstored));
+  const unstored = known.filter((evid) => !stored.has(evid)).map((evid) => pending.get(evid)!);
+  const [sourcesOf, unread] =
+    count && unstored.length
+      ? await heldSources(
+          runner,
+          ns,
+          dedupList(unstored.map(([target]) => target)),
+          dedupList(unstored.map(([, ev]) => ev.source_id)),
+          held,
+        )
+      : [new Map<string, Set<string>>(), new Map<string, number>()];
   const records: NodeRow[] = [];
   const counts = new Map<string, number>();
+  const added = new Map<string, string[]>();
   for (const [evid, [target, ev, statements]] of pending) {
     const prior = stored.get(evid);
     if (prior !== undefined) {
-      const held = evidenceVia(prior);
-      const added = [...statements].filter((s) => !held.includes(s));
-      if (added.length) records.push([evid, { ...prior, via: [...held, ...added] }]);
+      const heldVia = evidenceVia(prior);
+      const newVia = [...statements].filter((s) => !heldVia.includes(s));
+      if (newVia.length) records.push([evid, { ...prior, via: [...heldVia, ...newVia] }]);
       continue;
     }
     const props = encodeEvidenceProps({ ns, id: evid, target_id: target, evidence: ev });
     if (statements.size !== 1 || !statements.has(DIRECT)) props.via = [...statements];
     records.push([evid, props]);
+    added.set(target, [...(added.get(target) ?? []), evid]);
     const sources = sourcesOf.get(target) ?? new Set<string>();
     sourcesOf.set(target, sources);
-    if (!sources.has(ev.source_id)) {
+    if (count && !sources.has(ev.source_id)) {
       sources.add(ev.source_id);
-      counts.set(target, sources.size);
+      counts.set(target, (unread.get(target) ?? 0) + sources.size);
     }
   }
+  const marks: NodeRow[] = [...counts]
+    .filter(([t, n]) => n >= WITNESS_FROM && added.get(t)!.length <= WITNESS_EVIDENCE && !newTargets.has(t))
+    .map(([t, n]) => [witnessId(t), { id: witnessId(t), ns, target_id: t, count: n, evidence: added.get(t)! }]);
+  for (const batch of batches(marks)) await runner.upsertNodes(ns, L_SOURCE_COUNT, batch);
   return [records, counts];
 }
 
@@ -925,7 +1046,7 @@ export async function recordEvidence(
   known: Date,
 ): Promise<void> {
   const items = [...targets].flatMap((t) => evidence.map((ev) => [t, ev] as const));
-  const [records] = await planEvidence(runner, ns, items, new Set());
+  const [records] = await planEvidence(runner, ns, items, new Set(), { count: false });
   await writeEvidence(runner, ns, records, known);
 }
 
@@ -1370,7 +1491,7 @@ export async function preserveEntityWrites(
         ["external_ids", Object.keys(fields.external_ids ?? {})],
       ] as const) {
         const column = `added_${key}_json`;
-        props[column] = dumps(loads<string[]>(props[column], []).filter((v) => !values.includes(v)));
+        props[column] = dumps(loadsStored<string[]>(props, column, [], "array").filter((v) => !values.includes(v)));
       }
     }
     if (!deepEqual(props, row)) {
@@ -1450,7 +1571,10 @@ export async function upsertEntities(
     ns,
     eids.flatMap((eid) => evidence.map((ev) => [eid, ev] as const)),
     new Set(eids.filter((eid) => !stored.has(eid))),
-    via === null ? null : eids.flatMap((eid) => evidence.map((_, i) => [...(via.get(eid)?.[i] ?? [DIRECT])])),
+    {
+      via: via === null ? null : eids.flatMap((eid) => evidence.map((_, i) => [...(via.get(eid)?.[i] ?? [DIRECT])])),
+      held: new Map([...stored].map(([eid, e]) => [eid, e.source_count])),
+    },
   );
 
   const current = new Map(stored);
@@ -1549,6 +1673,23 @@ export function placeholderWarning(entity: Entity): InsertWarning {
   );
 }
 
+const FOLD_ADVICE = { entity: "later properties win", relation: "give each row its own id to keep them apart" };
+
+/**
+ * The insert warning that reports rows of one call that share an id and were stored as one.
+ *
+ * @param kind ("entity" | "relation"): the kind of row.
+ * @param key (string): the shared id.
+ * @param count (number): how many rows share it.
+ * @return (InsertWarning): a "rows_folded" warning naming the row count, the id, and how such rows are kept apart.
+ */
+export function foldWarning(kind: keyof typeof FOLD_ADVICE, key: string, count: number): InsertWarning {
+  return insertWarning(
+    "rows_folded",
+    `${count} ${kind} rows share id ${pyRepr(key)} and were stored as one; ${FOLD_ADVICE[kind]}`,
+  );
+}
+
 /**
  * The insert warnings that report differing entity or relation rows of one call that share an id.
  *
@@ -1556,26 +1697,17 @@ export function placeholderWarning(entity: Entity): InsertWarning {
  * @return (InsertWarning[]): a "rows_folded" warning per shared id whose rows differ in more than their evidence, which is joined, with booleans distinct from numbers, entities first, in first-appearance order.
  */
 export function foldedWarnings(facts: ParsedExtraction): InsertWarning[] {
-  const kinds: [string, [string, object][], string][] = [
-    ["entity", facts.entities.map((e) => [e.id || ids.entityId(e.type, e.name), e]), "later properties win"],
-    [
-      "relation",
-      facts.relations.map((r) => [r.id || ids.relationId(r.from_entity, r.type, r.to_entity), r]),
-      "give each row its own id to keep them apart",
-    ],
+  const kinds: [keyof typeof FOLD_ADVICE, [string, object][]][] = [
+    ["entity", facts.entities.map((e) => [e.id || ids.entityId(e.type, e.name), e])],
+    ["relation", facts.relations.map((r) => [r.id || ids.relationId(r.from_entity, r.type, r.to_entity), r])],
   ];
-  return kinds.flatMap(([kind, keyed, advice]) => {
+  return kinds.flatMap(([kind, keyed]) => {
     const groups = new Map<string, unknown[]>();
     for (const [key, row] of keyed)
       groups.set(key, [...(groups.get(key) ?? []), { ...row, id: key, evidence: undefined }]);
     return [...groups]
       .filter(([, rows]) => rows.some((row) => !deepEqual(row, rows[0])))
-      .map(([key, rows]) =>
-        insertWarning(
-          "rows_folded",
-          `${rows.length} ${kind} rows share id ${pyRepr(key)} and were stored as one; ${advice}`,
-        ),
-      );
+      .map(([key, rows]) => foldWarning(kind, key, rows.length));
   });
 }
 
@@ -4442,7 +4574,10 @@ export async function upsertRelations(
     ns,
     keyed.flatMap((k) => k.evidence.map((ev) => [k.rid, ev] as const)),
     new Set(rids.filter((rid) => !stored.has(rid))),
-    options.via === undefined ? null : keyed.flatMap((k) => k.via!),
+    {
+      via: options.via === undefined ? null : keyed.flatMap((k) => k.via!),
+      held: new Map([...stored].map(([rid, edge]) => [rid, relationOf(edge).source_count])),
+    },
   );
   const [tracker, existing] = await contradictionCheck(
     runner,
@@ -4664,6 +4799,7 @@ export async function createRelation(
     ns,
     args.evidence.map((ev) => [rid, ev] as const),
     prior === null ? new Set([rid]) : new Set(),
+    { held: prior === null ? new Map() : new Map([[rid, prior.source_count]]) },
   );
   const createdAt = now();
   const props = encodeRelationProps({
@@ -5860,7 +5996,7 @@ export async function relationsAsOf(
  */
 function replacedBy(version: Props | undefined, known: Date): boolean {
   if (version === undefined) return false;
-  return loads<Array<Record<string, string | null>>>(version.replacements_json, []).some(
+  return loadsStored<Array<Record<string, string | null>>>(version, "replacements_json", [], "array").some(
     (r) => knownBy(fromIso(r.known_at!), known) && !(r.until && knownBy(fromIso(r.until), known)),
   );
 }
@@ -5917,8 +6053,8 @@ export function propertyHistory(
   at: Date | null = null,
 ): Props {
   if (stored === undefined) return {};
-  const history = loads<PropertyVersion[]>(stored.history_json, []);
-  const old = loads<JsonObject>(stored.properties_json, {});
+  const history = loadsStored<PropertyVersion[]>(stored, "history_json", [], "array");
+  const old = loadsStored<JsonObject>(stored, "properties_json", {}, "object");
   if (properties !== null && at !== null && !deepEqual(old, properties))
     history.push({ properties: old, until: toIso(at)! });
   return history.length ? { history_json: dumps(history) } : {};
@@ -5944,7 +6080,9 @@ export async function entitiesAsOf(runner: Runner, ns: string, entities: Entity[
     L_ENTITY,
     entities.map((e) => e.id),
   );
-  const out = entities.map((e) => entityAt(e, loads<PropertyVersion[]>(stored.get(e.id)?.history_json, []), asOf));
+  const out = entities.map((e) =>
+    entityAt(e, loadsStored<PropertyVersion[]>(stored.get(e.id) ?? {}, "history_json", [], "array"), asOf),
+  );
   return withKnownSources(runner, ns, out, asOf.known);
 }
 
@@ -6466,7 +6604,9 @@ const unreplaced = (rows: Props[]): string[] =>
 /**
  * List the entities with evidence only from replaced source versions and no current relation, as a removed file's.
  *
- * An entity with no evidence, such as one written by hand, is never retired.
+ * An entity with no evidence, such as one written by hand, is never retired. Reading an entity's evidence stops at
+ * its first record from a version not replaced, so an entity named by many sources costs about one page; the read
+ * resumes after the last record id, so no record is read twice.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -6474,22 +6614,35 @@ const unreplaced = (rows: Props[]): string[] =>
  * @return (Set<string>): the retired entity ids.
  */
 export async function retiredEntities(runner: Runner, ns: string, entityIds: readonly string[]): Promise<Set<string>> {
-  const support = new Map<string, Array<string | null>>();
-  for (const row of await nodesWhere(runner, ns, L_EVIDENCE, "target_id", entityIds)) {
-    const held = support.get(row.target_id as string) ?? [];
-    held.push((row.source_version as string | undefined) ?? null);
-    support.set(row.target_id as string, held);
+  const held = new Set<string>();
+  const live = new Set<string>();
+  const replaced = new Map<string, boolean>();
+  for (const batch of batches(dedupList(entityIds))) {
+    let open = batch;
+    let after: string | null = null;
+    while (open.length) {
+      const rows = await runner.matchNodes(ns, L_EVIDENCE, {
+        any_of: { target_id: open },
+        limit: LIVE_PAGE,
+        id_gt: after,
+      });
+      const unseen = dedupList(
+        rows
+          .map((row) => (row.source_version as string | null | undefined) ?? "")
+          .filter((sv) => sv && !replaced.has(sv)),
+      );
+      const found = await nodesById(runner, ns, L_SOURCE_VERSION, unseen);
+      for (const sv of unseen) replaced.set(sv, (found.get(sv)?.replaced_by ?? null) !== null);
+      for (const row of rows) {
+        held.add(row.target_id as string);
+        if (!replaced.get((row.source_version as string | null | undefined) ?? "")) live.add(row.target_id as string);
+      }
+      if (rows.length < LIVE_PAGE) break;
+      open = open.filter((eid) => !live.has(eid));
+      after = rows.at(-1)!.id as string;
+    }
   }
-  const versions = [...new Set([...support.values()].flat().filter((v): v is string => !!v))];
-  const replaced = new Set(
-    [...(await nodesById(runner, ns, L_SOURCE_VERSION, versions))]
-      .filter(([, row]) => (row.replaced_by ?? null) !== null)
-      .map(([sv]) => sv),
-  );
-  const stale = [...support]
-    .filter(([, held]) => held.every((v) => v !== null && replaced.has(v)))
-    .map(([eid]) => eid)
-    .sort(comparePy);
+  const stale = [...held].filter((eid) => !live.has(eid)).sort(comparePy);
   const linked = new Set<string>();
   const page = (filter: { from_in?: string[]; to_in?: string[] }) => (skip: number, limit: number) =>
     listRelations(runner, ns, { skip, limit, ...filter });
@@ -6577,7 +6730,7 @@ export async function markSynced(
  */
 export async function storedSchema(runner: Runner, ns: string): Promise<JsonObject | null> {
   const props = await runner.getNode(ns, L_SCHEMA, L_SCHEMA);
-  return props === null ? null : loads<JsonObject | null>(props.schema_json, null);
+  return props === null ? null : loadsStored<JsonObject | null>(props, "schema_json", null, "object");
 }
 
 /**
@@ -6656,7 +6809,10 @@ export async function replaceSource(
 ): Promise<[string[], InsertWarning[], NodeRow[]]> {
   const stored = restated ? null : await runner.getNode(ns, L_SOURCE_VERSION, version);
   if (stored !== null && (stored.replaced_by ?? null) === null) {
-    at = sourceVersionStart(stored);
+    at = sourceVersionStart(
+      stored,
+      loadsStored<Array<Record<string, string | null>>>(stored, "replacements_json", [], "array"),
+    );
   }
   return supersedeSource(runner, ns, sourceId, version, version, stale, at, known, restated, wasCurrent);
 }
@@ -7049,12 +7205,12 @@ async function restoreStances(
 /**
  * Read the effective start of a source version's most recent activation.
  * @param row (Props): the stored source version.
+ * @param history (Array<Record<string, string | null>>): its decoded replacements_json.
  * @return (Date): its most recent restore time or its first effective time.
  */
-function sourceVersionStart(row: Props): Date {
-  const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+function sourceVersionStart(row: Props, history: Array<Record<string, string | null>>): Date {
   let following: Record<string, string | null> | undefined;
-  for (const replacement of history.reverse()) {
+  for (const replacement of [...history].reverse()) {
     const restored = fromIso(replacement.valid_until);
     const shortened =
       restored !== null &&
@@ -7074,11 +7230,22 @@ function sourceVersionStart(row: Props): Date {
  * @param keep (string): the version being added or restored.
  * @param at (Date): when the version takes effect.
  * @param known (Date): when the graph learned about the write.
+ * @param histories (Map<string, Array<Record<string, string | null>>>): each version's decoded replacements_json, by id.
  * @return (NodeRow[] | null): the changed rows, or null for a write at the end of the timeline.
  */
-function sourceBackfillMarks(rows: Props[], keep: string, at: Date, known: Date): NodeRow[] | null {
+function sourceBackfillMarks(
+  rows: Props[],
+  keep: string,
+  at: Date,
+  known: Date,
+  histories: Map<string, Array<Record<string, string | null>>>,
+): NodeRow[] | null {
   const atMicros = epochMicros(at);
-  const starts = rows.map((row) => ({ row, id: idOf(row), start: sourceVersionStart(row) }));
+  const starts = rows.map((row) => ({
+    row,
+    id: idOf(row),
+    start: sourceVersionStart(row, histories.get(idOf(row))!),
+  }));
   const later = starts
     .filter(({ id, start }) => id !== keep && epochMicros(start) > atMicros)
     .sort((a, b) => epochMicros(a.start) - epochMicros(b.start) || comparePy(a.id, b.id))[0];
@@ -7092,7 +7259,7 @@ function sourceBackfillMarks(rows: Props[], keep: string, at: Date, known: Date)
     const successor = id === keep ? later.id : keep;
     if (end !== null && epochMicros(end) === epochMicros(boundary) && row.replaced_by === successor) continue;
     const newEnd = toIso(boundary);
-    const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+    const history = histories.get(id)!;
     if (end !== null) {
       history.at(-1)!.until = knownAt;
       history.at(-1)!.valid_until = id === keep ? toIso(at) : (row.replaced_at as string);
@@ -7137,9 +7304,16 @@ async function supersedeSource(
   wasCurrent = false,
 ): Promise<[string[], InsertWarning[], NodeRow[]]> {
   const rows = await versionNodes(runner, ns, sourceId);
+  const histories = new Map(
+    rows.map(
+      (row) =>
+        [idOf(row), loadsStored<Array<Record<string, string | null>>>(row, "replacements_json", [], "array")] as const,
+    ),
+  );
   const knownAt = toIso(known);
-  const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known);
+  const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known, histories);
   const candidates = [...new Set(stale)].sort(comparePy);
+  await dropWitnesses(runner, ns, candidates);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
     keep === null
@@ -7219,7 +7393,7 @@ async function supersedeSource(
   const marks = historicalMarks ?? [];
   for (const row of historicalMarks === null ? rows : []) {
     const replacedBy = row.replaced_by ?? null;
-    const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+    const history = histories.get(row.id as string)!;
     if (row.id === keep && replacedBy !== null) {
       history.at(-1)!.until = knownAt;
       history.at(-1)!.valid_until = toIso(at);
@@ -7240,9 +7414,9 @@ async function supersedeSource(
   if (rows.some((row) => row.id === keep && (row.replaced_by ?? null) !== null)) {
     const equals = { source_id: sourceId, source_version: keep };
     const kept = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), Infinity, BATCH);
-    const restored = [...new Set(kept.map((row) => row.target_id as string))]
-      .filter((t) => !counts.has(t))
-      .sort(comparePy);
+    const revived = [...new Set(kept.map((row) => row.target_id as string))].sort(comparePy);
+    await dropWitnesses(runner, ns, revived);
+    const restored = revived.filter((t) => !counts.has(t));
     const live = await liveSources(
       runner,
       ns,

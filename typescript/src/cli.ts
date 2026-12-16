@@ -25,7 +25,7 @@ import { CHUNKINGS, type Chunking } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
 import { gitDiff } from "./code/changes.js";
-import { ignoreRules, SKIPPED_RULES } from "./code/files.js";
+import { checkRoots, ignoreRules, SKIPPED_RULES } from "./code/files.js";
 import { ignored, parseRules, type Rule } from "./code/ignore.js";
 import { inside, remoteName } from "./code/remote.js";
 import { CONTEXT_FORMATS, type ContextFormat } from "./context.js";
@@ -227,6 +227,8 @@ type GlobalOptions = {
   uri?: string;
   auth?: string;
   database?: string;
+  tenant?: string;
+  subTenant?: string;
   namespace?: string;
   llmProvider?: string;
   llmModel?: string;
@@ -507,7 +509,7 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
   const flags = cmd.optsWithGlobals();
   for (const key of ignored) {
     if (flags[flag(key) as keyof GlobalOptions] !== undefined)
-      process.stderr.write(`warning: --${key} is ignored by store ${resolvedKind(settings)}\n`);
+      process.stderr.write(`warning: --${key.replaceAll("_", "-")} is ignored by store ${resolvedKind(settings)}\n`);
   }
   return { ...settings, ...Object.fromEntries(ignored.map((key) => [key, null])) };
 }
@@ -892,6 +894,7 @@ export async function copyGraph(
  * @param toStore (string | undefined): ladybug to copy into a LadybugDB file, else undefined.
  * @param into (GraphSettings | undefined): the store settings to copy into instead, its namespaces kept apart from the target's others; no migrated marker is written.
  * @param only (string | undefined): with into, the one namespace to copy, else every one.
+ * @param scope (GraphSettings | undefined): the settings whose database, tenant, and sub_tenant scope this project's HydraDB node, so the copy lands where later commands read; undefined for the node's default database.
  * @return (Promise<Record<string, unknown>>): the source path, the target path or URI, and the nodes and edges written per namespace.
  */
 async function migrateGraph(
@@ -901,6 +904,7 @@ async function migrateGraph(
   toStore?: string,
   into?: GraphSettings,
   only?: string,
+  scope?: GraphSettings,
 ): Promise<Record<string, unknown>> {
   if (into && (to !== undefined || toStore !== undefined)) {
     const flag = to !== undefined ? "--to" : "--to-store";
@@ -942,7 +946,13 @@ async function migrateGraph(
   const sidecars = ladybug ? ["", ".wal"] : ["", "-wal", "-shm"];
   if (ladybug) to ||= defaultStorePath("ladybug");
   if (!to) {
-    const local = new LocalHydraDBStore(defaultStorePath("hydradb"), null, start);
+    const local = new LocalHydraDBStore(
+      defaultStorePath("hydradb"),
+      scope?.database ?? null,
+      start,
+      scope?.tenant ?? null,
+      scope?.sub_tenant ?? null,
+    );
     const uri = `bolt://127.0.0.1:${local.port}`;
     const copied = await copyGraph(
       reader,
@@ -1249,7 +1259,8 @@ export async function* watchCode(graph: SelfGraph, directories: string[], o: Cod
   const seconds = o.watchInterval ?? 2;
   let seen: Map<string, string> | null = null;
   for (;;) {
-    const found = codeStamps(directories, o.ignore);
+    const [real] = await checkRoots(directories);
+    const found = codeStamps(real, o.ignore);
     if (seen === null || seen.size !== found.size || [...found].some(([path, stamp]) => seen!.get(path) !== stamp)) {
       for (const entry of inserted(await graph.code.index(directories, codeOptions(o))).files) {
         if (entry.status !== "unchanged") yield changedLine(entry.status, entry.path, entry.source_diff);
@@ -1889,6 +1900,8 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--database <db>",
       "Bolt: database name (default: server default); FalkorDB: graph name (default selfgraph); ignored by kuzu, ladybug, and sqlite",
     )
+    .option("--tenant <tenant>", "HydraDB tenant that scopes the database; ignored by every other store")
+    .option("--sub-tenant <subTenant>", "HydraDB sub-tenant within --tenant; ignored by every other store")
     .option("--namespace <ns>", `graph namespace (default '${DEFAULT_SETTINGS.namespace}')`)
     .option("--llm-provider <provider>", "an AI SDK provider, e.g. anthropic, openai, google, ollama")
     .option("--llm-model <model>", "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider")
@@ -2278,7 +2291,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       const start = startLocalSetting(settings.start_local);
       const only = cmd.optsWithGlobals().namespace || process.env.SELFGRAPH_NAMESPACE;
       const into = settings.store ? settings : undefined;
-      await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only), started);
+      await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only, settings), started);
     });
   program
     .command("check-answerable <question...>")

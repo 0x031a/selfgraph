@@ -565,6 +565,22 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
     return res.rows.map((row) => [String(row.fl), String(row.tl), row.active === true, Number(row.n)]);
   }
 
+  /**
+   * Read the distinct entity types and current relation types of a namespace, in the database.
+   *
+   * @param ns (string): namespace.
+   * @return ([string[], string[]]): the entity types, and the current relation types between entities.
+   */
+  async catalog(ns: string): Promise<[string[], string[]]> {
+    const entities = await this._run(`MATCH (n:${L_ENTITY} {ns: $ns}) RETURN DISTINCT n.type AS t`, { ns });
+    const relations = await this._run(
+      `MATCH (a:${L_ENTITY} {ns: $ns})-[r]->(b:${L_ENTITY} {ns: $ns}) WHERE r.is_current = true RETURN DISTINCT type(r) AS t`,
+      { ns },
+    );
+    const values = (rows: Array<{ t?: unknown }>) => rows.flatMap((r) => (typeof r.t === "string" ? [r.t] : []));
+    return [values(entities.rows), values(relations.rows)];
+  }
+
   async countNodesByNs(label: string): Promise<Map<string, number>> {
     const res = await this._run(`MATCH (n:${label}) WHERE n.ns IS NOT NULL RETURN n.ns AS ns, count(n) AS n`);
     return countsByNs(res.rows);
