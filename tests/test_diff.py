@@ -403,7 +403,7 @@ def test_document_edge_pages_order_by_id_and_revision(backend, monkeypatch):
         store = HydraDBStore("bolt://localhost:17687", auth=("neo4j", "test"))
     queries = []
 
-    async def capture(query, params):
+    async def capture(query, params, **_):
         queries.append(query)
         return CypherResult(columns=[], rows=[])
 

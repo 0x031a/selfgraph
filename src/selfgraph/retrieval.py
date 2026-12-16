@@ -1438,11 +1438,12 @@ async def _probe_hubs_current(graph: SelfGraph, ns: str, nodes: list[str]) -> se
                 graph.store, ns, from_entity=chunk[0], type=None, to_entity=None, skip=0, limit=HUB_DEGREE
             )
             continue
+        page = HUB_DEGREE * len(chunk)
         rows = await _ops.list_relations(
-            graph.store, ns, from_entity=None, type=None, to_entity=None, skip=0, limit=HUB_DEGREE, from_in=chunk
+            graph.store, ns, from_entity=None, type=None, to_entity=None, skip=0, limit=page, from_in=chunk
         )
         grouped = {n: [rel for rel in rows if rel.from_entity == n] for n in chunk}
-        if len(rows) < HUB_DEGREE:
+        if len(rows) < page:
             out.update(grouped)
             continue
         uncertain = []
@@ -1509,15 +1510,16 @@ async def _probe_incoming_current(
             if len(out[n]) + extra(n, inc) >= HUB_DEGREE:
                 found.add(n)
             continue
+        page = HUB_DEGREE * len(chunk)
         rows = await _ops.list_relations(
-            graph.store, ns, from_entity=None, type=None, to_entity=None, skip=0, limit=HUB_DEGREE, to_in=chunk
+            graph.store, ns, from_entity=None, type=None, to_entity=None, skip=0, limit=page, to_in=chunk
         )
         grouped = {n: [rel for rel in rows if rel.to_entity == n] for n in chunk}
         uncertain = []
         for n in chunk:
             if len(out[n]) + extra(n, grouped[n]) >= HUB_DEGREE:
                 found.add(n)
-            elif len(rows) == HUB_DEGREE:
+            elif len(rows) == page:
                 uncertain.append(n)
         for wave in _waves(uncertain):
             probed = await asyncio.gather(
