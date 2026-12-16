@@ -110,7 +110,8 @@ company:acme
 ## Retrieve context
 
 `retrieve` finds the entities a question names and walks the graph around them.
-`context` is plain text, ready to pass to a model.
+`context` is plain text, ready to pass to a model. A fact stored with no evidence,
+like this relation, is marked `[unsourced]`.
 
 ```python
 result = await graph.retrieve("Where does Ann Lee work?")
@@ -124,7 +125,7 @@ console.log(result.context);
 
 ```text
 GRAPH | Ann Lee [Person] (aka Annie)
-GRAPH | Ann Lee -[WORKS_AT]-> Acme {role=Developer}
+GRAPH [unsourced] | Ann Lee -[WORKS_AT]-> Acme {role=Developer}
 GRAPH | Acme [Company]
 ```
 

@@ -326,7 +326,7 @@ def test_retrieve_marks_the_current_values_of_a_changed_preference_as_a_conflict
         (new.id, "Soham prefers HydraDB (database, since 2026-12-01)"),
         (old.id, "Soham prefers Neo4j (database, since 2026-11-01)"),
     ]
-    assert "GRAPH [conflict] | Soham prefers HydraDB (database, since 2026-12-01)" in result.context
+    assert "GRAPH [conflict] [unsourced] | Soham prefers HydraDB (database, since 2026-12-01)" in result.context
     assert [c.model_dump() for c in result.conflicts] == [
         {"endpoint": "person:soham", "side": "from", "type": "PREFERS:database", "relations": sorted([new.id, old.id])}
     ]

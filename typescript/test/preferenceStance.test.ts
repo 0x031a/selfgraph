@@ -96,7 +96,7 @@ function suite(spec: StoreSpec) {
       [newer.id, "Soham prefers HydraDB (database, since 2026-12-01)"],
       [older.id, "Soham prefers Neo4j (database, since 2026-11-01)"],
     ]);
-    expect(result.context).toContain("GRAPH [conflict] | Soham prefers HydraDB (database, since 2026-12-01)");
+    expect(result.context).toContain("GRAPH [conflict] [unsourced] | Soham prefers HydraDB (database, since 2026-12-01)");
     expect(result.conflicts).toEqual([
       { endpoint: "person:soham", side: "from", type: "PREFERS:database", relations: [newer.id, older.id].sort() },
     ]);

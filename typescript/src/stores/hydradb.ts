@@ -56,7 +56,7 @@ const PARALLEL = 32;
 const queuing = new AsyncLocalStorage<object>();
 const HANDSHAKE_RETRIES = 50;
 const HANDSHAKE_JITTER_MS = 25;
-const MIN_VERSION = [0, 5, 0] as const;
+const MIN_VERSION = [0, 6, 0] as const;
 const WRITE_LEASE_MS = 10_000;
 const WRITE_WAIT_MS = 5_000;
 const LEASE_READ = "MATCH (n:_SgWriteLock {id: $id}) RETURN n.fence AS fence, n.holder AS holder";
@@ -513,7 +513,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   readonly relationEdge = EDGE;
   readonly typeMatch = "match (n:Entity) and filter on n.type = '{}'";
   readonly typeLabel = LABEL_KEY;
-  private readonly driver: Driver;
+  protected driver: Driver;
   private readonly uri: SecretStr;
   private readonly database: string;
   private readonly hasAuth: boolean;
