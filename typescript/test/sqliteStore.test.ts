@@ -707,6 +707,74 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await g.close();
   });
 
+  it("rewrites changed source counts in batches on replace", async () => {
+    const path = join(dir, `srccount-${process.pid}-${Math.random()}.sqlite`);
+    const calls: string[] = [];
+    const original = SQLiteStore.prototype.upsertNodes;
+    const spy = vi.spyOn(SQLiteStore.prototype, "upsertNodes").mockImplementation(async function (
+      this: SQLiteStore,
+      ...args: Parameters<typeof original>
+    ) {
+      calls.push("upsertNodes");
+      return original.apply(this, args);
+    });
+    const edgeReads: string[] = [];
+    const updates: string[] = [];
+    const originalEdge = SQLiteStore.prototype.getCurrentEdge;
+    const edgeSpy = vi.spyOn(SQLiteStore.prototype, "getCurrentEdge").mockImplementation(async function (
+      this: SQLiteStore,
+      ...args: Parameters<typeof originalEdge>
+    ) {
+      if (new Error().stack?.includes("writeSourceCounts")) edgeReads.push("getCurrentEdge");
+      return originalEdge.apply(this, args);
+    });
+    const originalUpdate = SQLiteStore.prototype.updateCurrentEdge;
+    const updateSpy = vi.spyOn(SQLiteStore.prototype, "updateCurrentEdge").mockImplementation(async function (
+      this: SQLiteStore,
+      ...args: Parameters<typeof originalUpdate>
+    ) {
+      updates.push("updateCurrentEdge");
+      return originalUpdate.apply(this, args);
+    });
+    const store = new SQLiteStore(path);
+    const g = new SelfGraph(store, { namespace: "sq" });
+    const n = 200;
+    const entities = [
+      ...Array.from({ length: n }, (_, i) => ({ type: "Person", name: `Person ${i}` })),
+      ...Array.from({ length: n }, (_, i) => ({ type: "Company", name: `Company ${i}` })),
+    ];
+    const relations = Array.from({ length: n }, (_, i) => ({
+      from_entity: `person:person-${i}`,
+      type: "WORKS_AT",
+      to_entity: `company:company-${i}`,
+    }));
+    await g.insert.text("seed", { source_id: "doc", facts: { entities, relations } });
+    await g.insert.text("seed again", { source_id: "doc2", facts: { entities, relations } });
+    calls.length = 0;
+    const half = n / 2;
+    await g.insert.text("seed v2", {
+      source_id: "doc",
+      facts: {
+        entities: [...entities.slice(0, half), ...entities.slice(n, n + half)],
+        relations: relations.slice(0, half),
+      },
+      replace_source: true,
+    });
+    spy.mockRestore();
+    edgeSpy.mockRestore();
+    updateSpy.mockRestore();
+    expect(calls.length).toBeLessThanOrEqual(25);
+    expect(edgeReads).toEqual([]);
+    expect(updates).toEqual([]);
+    expect((await g.entities.get("person:person-150"))?.source_count).toBe(1);
+    expect((await g.entities.get("person:person-50"))?.source_count).toBe(2);
+    const dropped = (await g.relations.list({ from_entity: "person:person-150", type: "WORKS_AT" })).items[0]!;
+    const kept = (await g.relations.list({ from_entity: "person:person-50", type: "WORKS_AT" })).items[0]!;
+    expect(dropped.source_count).toBe(1);
+    expect(kept.source_count).toBe(2);
+    await g.close();
+  });
+
   it("pages a filtered entity list by keyset, not offset", async () => {
     const path = join(dir, `list-paging-${process.pid}-${Math.random()}.sqlite`);
     const skips: string[] = [];

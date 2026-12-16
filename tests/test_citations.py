@@ -361,3 +361,21 @@ def test_check_citations_ignores_discourse_markers_and_plain_prepositions():
     ):
         report = check_citations(answer, [{"n": 1, "kind": "passage", "id": "p1", "text": text}])
         assert [w for u in report.unsupported for w in u.missing] == missing
+
+
+def test_check_citations_splits_after_closing_punctuation():
+    evidence = [{"n": 1, "kind": "passage", "id": "p1", "text": "Ann acquired Globex Corp. next."}]
+    for first in (
+        'Bob said "No."',
+        "Bob asked “Why?”",
+        "Bob refused (for now!)",
+        "Bob said 'No.'",
+        "Bob said ‘No.’",
+        "Bob said «No.»",
+        "He runs (Acme Corp.)",
+    ):
+        report = check_citations(f"{first} Ann acquired Globex [1].", evidence)
+        assert (report.uncited, report.unsupported) == ([first], [])
+
+    report = check_citations("Ann (“Globex Corp.” next) acquired Globex [1].", evidence)
+    assert report.ok

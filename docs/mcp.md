@@ -349,8 +349,9 @@ The server sends clients one instructions block: call `check_readiness` once,
 call `check_answerable` with the question and its key terms, say the graph does
 not hold the answer on `not_answerable` (or which terms are missing on
 `partial`), then call `retrieve` and answer only from what it returns, treating
-relations whose SDK-built `GRAPH` header contains `(via hub)` as weak links and
-preferring those whose header contains `[certified]`. It also points to
+relations whose SDK-built `GRAPH` header contains `(via hub)` as weak links,
+preferring those whose header contains `[certified]`, and saying a fact whose
+header contains `[unsourced]` has no evidence and is not yet supported. It also points to
 `neighbors` and `find_path` for walking from an entity id the agent already has,
 to `find_entities` for getting that id from a name or alias, to `retrieve` with
 `entity_ids` for the context around those ids, and to `graph_diff` with
