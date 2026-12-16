@@ -50,6 +50,8 @@ function withEvidence(...evidence: Array<Record<string, unknown>>): FactsInput {
   return { ...FACTS, relations: [{ ...FACTS.relations![0]!, evidence }] } as FactsInput;
 }
 
+const repeated = "Bob Diaz joined Payments. Later, Bob Diaz joined Payments.";
+
 type Located = [string, string | null, string | null, number | null, number | null];
 
 async function located(g: SelfGraph, id: string): Promise<Located[]> {
@@ -381,20 +383,6 @@ await forEachStore("insert.text with facts", (spec) => {
     },
   );
 
-  it("refuses a NUL quote on a relation created by hand but keeps a control character", async () => {
-    const g = open();
-    await g.insert.facts({ entities: FACTS.entities });
-    const error = await g.relations
-      .create("person:ann-lee", "LEADS", "team:payments", { evidence: [{ source_id: "s", quote: "a\x00b" }] })
-      .catch((exc: unknown) => exc);
-    expect(error).toBeInstanceOf(ValidationError);
-    expect((error as ValidationError).message).toBe(NUL_QUOTE_MESSAGE);
-    const kept = await g.relations.create("person:ann-lee", "LEADS", "team:payments", {
-      evidence: [{ source_id: "s", quote: "a\x07b" }],
-    });
-    expect((await g.relations.evidence(kept.id)).items.map((ev) => ev.quote)).toEqual(["a\x07b"]);
-  });
-
   it("drops a quote the text does not hold with a warning and keeps the relation", async () => {
     const g = open();
     const madeUp = { quote: INVENTED, start_offset: 5000, end_offset: 5063 };
@@ -416,7 +404,6 @@ await forEachStore("insert.text with facts", (spec) => {
     expect(await located(g, given.relations[0]!.id)).toContainEqual(["doc2", INVENTED, null, null, null]);
   });
 
-  const repeated = "Bob Diaz joined Payments. Later, Bob Diaz joined Payments.";
   it.each([
     [TEXT, "ann lee  LEADS\nthe payments TEAM", null, QUOTE, 0],
     [TEXT, QUOTE, 40, QUOTE, 0],
@@ -459,6 +446,35 @@ await forEachStore("insert.text with facts", (spec) => {
     const synced = await g.insert.sync({ "notes.md": TEXT });
     expect(synced.warnings.map((w) => [w.code, w.source_id])).toEqual([["quote_not_in_source", "notes.md"]]);
   });
+
+  it("refuses a NUL quote on a relation created by hand but keeps a control character", async () => {
+    const g = open();
+    await g.insert.facts({ entities: FACTS.entities });
+    const error = await g.relations
+      .create("person:ann-lee", "LEADS", "team:payments", { evidence: [{ source_id: "s", quote: "a\x00b" }] })
+      .catch((exc: unknown) => exc);
+    expect(error).toBeInstanceOf(ValidationError);
+    expect((error as ValidationError).message).toBe(NUL_QUOTE_MESSAGE);
+    const kept = await g.relations.create("person:ann-lee", "LEADS", "team:payments", {
+      evidence: [{ source_id: "s", quote: "a\x07b" }],
+    });
+    expect((await g.relations.evidence(kept.id)).items.map((ev) => ev.quote)).toEqual(["a\x07b"]);
+  });
+});
+
+it("reports a quote the text does not hold from the MCP insert_text tool", async () => {
+  const uri = tempKuzu("sg-withfacts-quote-");
+  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace: "withfacts-quote" });
+  try {
+    const facts = withEvidence({ quote: INVENTED });
+    const { result, isError } = await callTool("insert_text", { text: TEXT, source_id: "doc1", facts });
+    expect(isError).toBe(false);
+    expect((result as { warnings: Array<{ code: string }> }).warnings.map((w) => w.code)).toEqual([
+      "quote_not_in_source",
+    ]);
+  } finally {
+    await close();
+  }
 });
 
 it("takes facts with the text through the CLI and MCP", async () => {
@@ -485,21 +501,6 @@ it("takes facts with the text through the CLI and MCP", async () => {
     expect(isError).toBe(false);
     const [relationId] = (result as { relations: string[] }).relations;
     expect(((await callTool("get_relation", { id: relationId })).result as { type: string }).type).toBe("LEADS");
-  } finally {
-    await close();
-  }
-});
-
-it("reports a quote the text does not hold from the MCP insert_text tool", async () => {
-  const uri = tempKuzu("sg-withfacts-quote-");
-  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace: "withfacts-quote" });
-  try {
-    const facts = withEvidence({ quote: INVENTED });
-    const { result, isError } = await callTool("insert_text", { text: TEXT, source_id: "doc1", facts });
-    expect(isError).toBe(false);
-    expect((result as { warnings: Array<{ code: string }> }).warnings.map((w) => w.code)).toEqual([
-      "quote_not_in_source",
-    ]);
   } finally {
     await close();
   }
