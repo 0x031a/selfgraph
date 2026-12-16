@@ -371,6 +371,15 @@ def test_server_metadata_tools_and_annotations(server):
 
 
 @needs_mcp
+def test_search_skips_a_decision_and_its_description_points_to_retrieve(server):
+    run(srv.insert_facts({"decisions": [{"title": "Use Postgres for billing"}]}))
+    assert run(srv.search("billing"))["hits"] == []
+    doc = " ".join(srv.search.__doc__.split())
+    assert "Decisions, preferences, and relations are not hits" in doc
+    assert "no hits does not mean the graph holds nothing on the topic: call retrieve for them" in doc
+
+
+@needs_mcp
 def test_call_tool_arguments_results_and_errors(server):
     run(srv.insert_facts(AB_FACTS))
     dec = run(srv.create_decision("Pick", ["relation:ab"], summary="s", rationale="r"))

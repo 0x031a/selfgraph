@@ -987,8 +987,8 @@ class SelfGraph:
         **options: Unpack[_NoOptions],
     ) -> SearchResult:
         """Rank the entities and source passages that match a query, without walking the graph or building context.
-        See also entities.find for identity lookup, retrieve for context, and check_answerable for coverage rather than
-        ranked relevance.
+        Decisions, preferences, and relations are not hits; retrieve returns them. See also entities.find for identity
+        lookup, retrieve for context, and check_answerable for coverage rather than ranked relevance.
 
         Args:
             query: the query.
