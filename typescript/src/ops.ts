@@ -7065,8 +7065,7 @@ async function supersedeSource(
     ),
   );
   const knownAt = toIso(known);
-  const historicalMarks =
-    keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known, histories);
+  const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known, histories);
   const candidates = [...new Set(stale)].sort(comparePy);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
