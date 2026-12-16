@@ -2303,12 +2303,18 @@ async def merge_entities(
         list(rewritten.preferences),
         default_event_time=None,
         created_at=at,
-        settle=contradiction == "supersede",
+        settle=False,
         warnings=settlement_warnings,
     )
     renamed = {**{rid: _rid_of(rel) for rid, (rel, _) in zip(evidence, items, strict=True)}, **moved}
     ended = [*(r for r in current if not r.is_current), *(p for p in prefs.values() if not p.is_current)]
     await _ops.retire_moved(runner, ns, ended, renamed, at)
+    if contradiction == "supersede":
+        for pref in preferences:
+            current_pref = await _ops.get_preference(runner, ns, pref.id)
+            if current_pref is not None:
+                _, warnings = await _ops._settle_preference(runner, ns, current_pref)
+                settlement_warnings.extend(warnings)
     decisions = [
         await _ops.upsert_trace(
             runner,

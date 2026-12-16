@@ -42,6 +42,8 @@ def test_merge_settles_and_unmerge_restores_relations_and_preferences(survivor):
         ("person:ann", "preference"),
         ("person:annie", "disinterest"),
     ]
+    for mode in ("off", "warn"):
+        check_merge_without_supersede_keeps_conflicting_facts(mode)
 
 
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
@@ -71,7 +73,9 @@ def test_nested_manual_merges_can_be_unmerged_in_either_order(order):
                 event_time=f"{year}-01-01",
             )
         )
-    records = [run(g.entities.merge("person:ann", f"person:{name}")).merges[0].id for name in ("annie", "anna")]
+    first = run(g.entities.merge("person:ann", "person:annie"))
+    assert [p.stance for p in run(g.preferences.list("person:ann")).items] == ["disinterest"]
+    records = [first.merges[0].id, run(g.entities.merge("person:ann", "person:anna")).merges[0].id]
     for index in order:
         run(g.entities.unmerge(records[index]))
     assert sorted((r.from_entity, r.to_entity) for r in run(g.relations.list()).items) == [
@@ -101,6 +105,7 @@ def test_unmerge_does_not_revive_preference_against_a_later_opposite_stance():
             )
         )
     first = run(g.entities.merge("person:ann", "person:annie")).merges[0].id
+    assert [p.stance for p in run(g.preferences.list("person:ann")).items] == ["disinterest"]
     second = run(g.entities.merge("person:ann", "person:anna")).merges[0].id
     run(g.entities.unmerge(first))
     run(
@@ -114,8 +119,7 @@ def test_unmerge_does_not_revive_preference_against_a_later_opposite_stance():
     assert ("person:ann", "preference") not in current
 
 
-@pytest.mark.parametrize("mode", ["off", "warn"])
-def test_merge_without_supersede_keeps_conflicting_facts(mode):
+def check_merge_without_supersede_keeps_conflicting_facts(mode):
     schema = {
         "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Company"]}}]
     }

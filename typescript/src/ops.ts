@@ -7560,7 +7560,7 @@ export async function preferenceExists(runner: Runner, ns: string, pid: string):
  * @param pref (Preference): the version just written.
  * @return ([Preference, InsertWarning[]]): the written version, retired when an opposite stance that took effect later stays current, with a "preference_superseded" warning per retired preference, and one "preference_value_changed" warning when the subject and key hold other values with the same stance.
  */
-async function settlePreference(runner: Runner, ns: string, pref: Preference): Promise<[Preference, InsertWarning[]]> {
+export async function settlePreference(runner: Runner, ns: string, pref: Preference): Promise<[Preference, InsertWarning[]]> {
   const rows = await allEdges(runner, ns, {
     from_label: L_PROFILE,
     to_label: null,

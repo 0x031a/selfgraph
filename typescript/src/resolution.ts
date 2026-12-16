@@ -2871,11 +2871,20 @@ export async function mergeEntities(
     null,
     at,
     settlementWarnings,
-    contradiction === "supersede",
+    false,
   );
   const renamed = new Map([...[...evidence.keys()].map((rid, i) => [rid, ridOf(items[i]![0])] as const), ...moved]);
   const ended = [...current, ...prefs.values()].filter((v) => !v.is_current);
   await ops.retireMoved(runner, ns, ended, renamed, at);
+  if (contradiction === "supersede") {
+    for (const pref of preferences) {
+      const current = await ops.getPreference(runner, ns, pref.id);
+      if (current) {
+        const [, warnings] = await ops.settlePreference(runner, ns, current);
+        settlementWarnings.push(...warnings);
+      }
+    }
+  }
   const decisions: DecisionTrace[] = [];
   for (const [i, d] of rewritten.decisions.entries()) {
     decisions.push(
