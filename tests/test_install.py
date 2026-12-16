@@ -1712,3 +1712,13 @@ def test_skill_files_skip_the_bytecode_pip_compiles(monkeypatch, tmp_path):
     (skill / "examples/__pycache__/code.cpython-312.pyc").write_bytes(b"\xe3\xff\x00")
     monkeypatch.setattr(_install.resources, "files", lambda package: tmp_path)
     assert _install._skill_files() == {"SKILL.md": "# skill\n", "examples/code.py": "print(1)\n"}
+
+
+def test_install_writes_nothing_when_the_hydradb_tenant_settings_are_bad(capsys, dirs, monkeypatch):
+    project, home = dirs
+    monkeypatch.setattr("selfgraph.cli.check_server_store", check_server_store)
+    before = snapshot(project, home)
+    code, out, err = install(capsys, "claude", "--sub-tenant", "team-1")
+    assert (code, out) == (2, [])
+    assert err[0].endswith("HydraDB sub_tenant needs a tenant")
+    assert snapshot(project, home) == before

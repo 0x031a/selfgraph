@@ -369,11 +369,21 @@ def ensure_node(folder: str, port: int, start: bool = False) -> bool:
 
 
 class LocalHydraDBStore(HydraDBStore):
-    def __init__(self, folder: str, *, database: str | None = None, start: bool = False) -> None:
+    def __init__(
+        self,
+        folder: str,
+        *,
+        database: str | None = None,
+        tenant: str | None = None,
+        sub_tenant: str | None = None,
+        start: bool = False,
+    ) -> None:
         """A HydraDB store on this project's local node, which initialize finds, or starts when allowed.
 
         @param folder (str): the project's HydraDB folder, holding the token and the node's data.
         @param database (str | None): the database, default "default".
+        @param tenant (str | None): the HydraDB tenant that scopes the database, or None for none.
+        @param sub_tenant (str | None): the sub-tenant within the tenant, or None for none.
         @param start (bool): start a missing node with graph-node or Docker.
         """
         from neo4j import TrustCustomCAs
@@ -383,6 +393,8 @@ class LocalHydraDBStore(HydraDBStore):
             f"bolt://127.0.0.1:{self.port}",
             auth=node_token(folder),
             database=database,
+            tenant=tenant,
+            sub_tenant=sub_tenant,
             encrypted=True,
             trusted_certificates=TrustCustomCAs(node_cert(folder)),
         )

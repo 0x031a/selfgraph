@@ -161,6 +161,7 @@ import { asSchema, type ParsedSchema, requireSchemaNotOlder, Schema, validateAga
 import { decodeEntity } from "../../src/serde.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
+import { scopedDatabase } from "../../src/stores/hydradb.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
 import { nodeCert, nodePort, startCommand } from "../../src/stores/localHydradb.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
@@ -526,6 +527,35 @@ const UNKNOWN_KEY_CASES: Array<["facts" | "schema", unknown]> = [
   ["schema", { relations: [{ type: "X", from_: { max_count: -(2 ** 53) } }] }],
   ["schema", { relations: [{ type: "X", from: { types: ["A"] }, from_: { types: ["B"] } }] }],
 ];
+
+const HYDRADB_SCOPE_CASES: Array<[string, string | null, string | null]> = [
+  ["tenant-a", null, null],
+  ["acme", "team-1", "hydradb"],
+  ["acme", "", null],
+  ["café/ü?", "日本", "default"],
+  ["", null, null],
+  ["a\u007fb", null, null],
+  ["a", "b\u0000", null],
+  ["a\ud800", null, null],
+  ["a", "\udfff", null],
+  ["é".repeat(90), null, null],
+];
+
+/**
+ * Build HydraDB tenant scope database names from valid and refused tenant ids.
+ *
+ * @return (unknown[]): each case's database name, or the error code, field, and message.
+ */
+function hydradbScopeCases(): unknown[] {
+  return HYDRADB_SCOPE_CASES.map(([tenant, subTenant, base]) => {
+    try {
+      return scopedDatabase(tenant, subTenant, base);
+    } catch (exc) {
+      if (!(exc instanceof ValidationError)) throw exc;
+      return [exc.code, exc.field, exc.message];
+    }
+  });
+}
 
 const FALKOR_CREDENTIAL_CASES: Array<[string, string | null]> = [
   ["redis://default:100%@127.0.0.1:1", null],
@@ -1207,6 +1237,7 @@ export function schemaWarnings(): {
   extraction_renders: string[][];
   datetime_errors: string[];
   falkor_credentials: unknown[];
+  hydradb_scopes: unknown[];
   llm_prefix_errors: unknown[];
   llm_config_errors: unknown[];
   llm_endpoint_aliases: unknown[];
@@ -1490,6 +1521,7 @@ export function schemaWarnings(): {
     ),
     terms: TERM_QUESTIONS.map((q) => [...expandTokens(tokens(q), terms, tokens)].sort(comparePy)),
     falkor_credentials: falkorCredentialCases(),
+    hydradb_scopes: hydradbScopeCases(),
     llm_prefix_errors: llmPrefixErrors(),
     llm_config_errors: llmConfigErrors(),
     llm_endpoint_aliases: llmEndpointAliases(),

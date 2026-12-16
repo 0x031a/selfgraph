@@ -136,11 +136,16 @@ _log = logging.getLogger("selfgraph")
 
 STORES = ("neo4j", "cypher", "memgraph", "hydradb", "falkordb", "postgres", "kuzu", "ladybug", "sqlite")
 _FILE_STORES = ("kuzu", "ladybug", "sqlite")
+_TENANT_SETTINGS = ("tenant", "sub_tenant")
 _IGNORED_BY_STORE = {
-    "kuzu": ("auth", "database", "sqlite_busy_timeout"),
-    "ladybug": ("auth", "database", "sqlite_busy_timeout"),
-    "sqlite": ("auth", "database"),
-    "postgres": ("auth", "sqlite_busy_timeout"),
+    "neo4j": _TENANT_SETTINGS,
+    "cypher": _TENANT_SETTINGS,
+    "memgraph": _TENANT_SETTINGS,
+    "falkordb": _TENANT_SETTINGS,
+    "kuzu": ("auth", "database", "sqlite_busy_timeout", *_TENANT_SETTINGS),
+    "ladybug": ("auth", "database", "sqlite_busy_timeout", *_TENANT_SETTINGS),
+    "sqlite": ("auth", "database", *_TENANT_SETTINGS),
+    "postgres": ("auth", "sqlite_busy_timeout", *_TENANT_SETTINGS),
 }
 _POSTGRES_SCHEMES = ("postgres", "postgresql")
 _FALKOR_SCHEMES = ("redis", "rediss", "falkor", "falkors")
@@ -162,6 +167,8 @@ class GraphSettings:
     uri: str | None = None
     auth: str | tuple[str, str] | None = None
     database: str | None = None
+    tenant: str | None = None
+    sub_tenant: str | None = None
     namespace: str = "default"
     llm_provider: str | None = None
     llm_model: str | None = None
@@ -848,7 +855,13 @@ def _build_store(settings: GraphSettings) -> GraphStore:
         return PgHydraDBStore(settings.uri, graph=settings.database, namespace=settings.namespace or "default")
     from .stores.hydradb import HydraDBStore
 
-    return HydraDBStore(settings.uri, auth=settings.auth, database=settings.database)
+    return HydraDBStore(
+        settings.uri,
+        auth=settings.auth,
+        database=settings.database,
+        tenant=settings.tenant,
+        sub_tenant=settings.sub_tenant,
+    )
 
 
 def _local_store(settings: GraphSettings, read_only: bool) -> GraphStore:
@@ -892,7 +905,13 @@ def _local_store(settings: GraphSettings, read_only: bool) -> GraphStore:
         )
     folder = _default_store_path("hydradb")
     _require_store_file(folder, read_only)
-    local = LocalHydraDBStore(folder, database=settings.database, start=_start_local(settings.start_local))
+    local = LocalHydraDBStore(
+        folder,
+        database=settings.database,
+        tenant=settings.tenant,
+        sub_tenant=settings.sub_tenant,
+        start=_start_local(settings.start_local),
+    )
     if not settings.store and not read_only:
         opened = local.initialize
 
@@ -1092,6 +1111,7 @@ async def migrate_graph(
     to_store: str | None = None,
     into: GraphSettings | None = None,
     only: str | None = None,
+    scope: GraphSettings | None = None,
 ) -> dict[str, Any]:
     """Copy every namespace of a Kuzu or SQLite file, history included, into this project's HydraDB node or a new file.
 
@@ -1104,6 +1124,8 @@ async def migrate_graph(
     @param into (GraphSettings | None): the store settings to copy into instead, its namespaces kept apart from the
         target's others; no migrated marker is written.
     @param only (str | None): with into, the one namespace to copy, else every one.
+    @param scope (GraphSettings | None): the settings whose database, tenant, and sub_tenant scope this project's
+        HydraDB node, so the copy lands where later commands read; None for the node's default database.
     @return (dict[str, Any]): the source path, the target path or URI, and the nodes and edges written per namespace.
     """
     from .stores._local import LocalHydraDBStore
@@ -1154,7 +1176,13 @@ async def migrate_graph(
         reader = SQLiteStore(source) if sqlite else KuzuStore(source)
         open_target, sidecars = SQLiteStore, ("", "-wal", "-shm")
     if target is None:
-        local = LocalHydraDBStore(_default_store_path("hydradb"), start=_start_local(start))
+        local = LocalHydraDBStore(
+            _default_store_path("hydradb"),
+            database=scope.database if scope else None,
+            tenant=scope.tenant if scope else None,
+            sub_tenant=scope.sub_tenant if scope else None,
+            start=_start_local(start),
+        )
         to = f"bolt://127.0.0.1:{local.port}"
         copied = await _copy_graph(
             reader,
@@ -1454,6 +1482,10 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
             _falkor_address(settings.uri)
         if kind == "postgres":
             _require_postgres(settings)
+    if kind == "hydradb":
+        from .stores.hydradb import tenant_database
+
+        tenant_database(settings.database, settings.tenant, settings.sub_tenant)
     require_schema_mode(settings.schema_mode or "warn")
     require_level("level", settings.level or "balanced")
     require_level("max_tier", settings.max_tier or "max")

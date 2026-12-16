@@ -394,7 +394,7 @@ def _sqlite_node(monkeypatch, tmp_path):
     from selfgraph.stores import _local
 
     class Node(SQLiteStore):
-        def __init__(self, folder, start=False):
+        def __init__(self, folder, start=False, **scope):
             os.makedirs(folder, exist_ok=True)
             super().__init__(os.path.join(folder, "node.sqlite"))
             self.folder, self.port = folder, 7687

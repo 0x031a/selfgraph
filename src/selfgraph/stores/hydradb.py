@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import re
@@ -12,7 +13,7 @@ from typing import Any
 
 from .._ops import _batches
 from .._serde import L_ENTITY, L_EVIDENCE, L_MERGE, LABELS, decode_entity
-from ..errors import OTHER_ENGINE_HINT, TOKEN_HINT, SelfGraphError, StoreError, TransientError
+from ..errors import OTHER_ENGINE_HINT, TOKEN_HINT, SelfGraphError, StoreError, TransientError, ValidationError
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult
 from ..resolution import lookup_keys
@@ -441,6 +442,59 @@ def _engine_label(label: str | None) -> str | None:
     return label if label is not None and _LABEL_KEY.fullmatch(label) else None
 
 
+_MAX_DATABASE_BYTES = 255
+
+
+def _scope_segment(value: str, field: str) -> str:
+    """Encode one tenant id as HydraDB spells it in a scoped database name.
+
+    @param value (str): the tenant or sub-tenant id.
+    @param field (str): the option that holds it, named in the error.
+    @return (str): the id as URL-safe base64 without padding.
+    """
+    if not value or any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or 0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        raise ValidationError(
+            f"HydraDB {field} must be a nonempty string with no control characters or lone surrogates",
+            code="invalid_setting",
+            field=field,
+        )
+    return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
+
+
+def tenant_database(database: str | None, tenant: str | None, sub_tenant: str | None) -> str | None:
+    """Check the tenant settings and name the database a HydraDB store connects to, without opening a driver.
+
+    @param database (str | None): the base database; None for "default".
+    @param tenant (str | None): the tenant that scopes it, or None for no scope.
+    @param sub_tenant (str | None): the sub-tenant within the tenant, or None.
+    @return (str | None): the scoped database name with a tenant, else the database as given.
+    """
+    if sub_tenant and not tenant:
+        raise ValidationError("HydraDB sub_tenant needs a tenant", code="invalid_setting", field="sub_tenant")
+    return database if tenant is None else _scoped_database(tenant, sub_tenant, database)
+
+
+def _scoped_database(tenant: str, sub_tenant: str | None = None, base: str | None = None) -> str:
+    """Build the Bolt database name of a HydraDB tenant scope, `{base}.scope1.{tenant}.{sub_tenant}`.
+
+    @param tenant (str): the tenant id.
+    @param sub_tenant (str | None): the sub-tenant id; None or empty for none.
+    @param base (str | None): the base database; None for "default".
+    @return (str): the scoped database name.
+    """
+    sub = _scope_segment(sub_tenant, "sub_tenant") if sub_tenant else "_"
+    name = f"{base or 'default'}.scope1.{_scope_segment(tenant, 'tenant')}.{sub}"
+    size = len(name.encode())
+    if size > _MAX_DATABASE_BYTES:
+        raise ValidationError(
+            f"HydraDB scoped database name is {size} bytes, over the {_MAX_DATABASE_BYTES}-byte limit; "
+            "use a shorter tenant or sub_tenant",
+            code="invalid_setting",
+            field="tenant",
+        )
+    return name
+
+
 _LEASE_ID = _sk("", "selfgraph:write-lock")
 _INIT_ID = _sk("", "selfgraph:init")
 
@@ -459,8 +513,11 @@ class HydraDBStore(AutoCommitStore):
         *,
         auth: str | tuple[str, str] | None = None,
         database: str | None = None,
+        tenant: str | None = None,
+        sub_tenant: str | None = None,
         **driver_kwargs: Any,
     ) -> None:
+        database = tenant_database(database, tenant, sub_tenant)
         auth = bolt_auth(auth)
         self._driver = bolt_driver(uri, auth, store=type(self).__name__, **driver_kwargs)
         self._uri = uri

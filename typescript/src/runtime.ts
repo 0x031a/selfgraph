@@ -77,7 +77,7 @@ import { asSchema, type ParsedSchema, requireContradictionMode, requireSchemaMod
 import { parseAuth } from "./stores/bolt.js";
 import { CypherStore, Neo4jStore } from "./stores/cypher.js";
 import { FalkorDBStore } from "./stores/falkordb.js";
-import { HydraDBStore } from "./stores/hydradb.js";
+import { HydraDBStore, tenantDatabase } from "./stores/hydradb.js";
 import { databasePath, KuzuStore, openHere } from "./stores/kuzu.js";
 import { LadybugStore } from "./stores/ladybug.js";
 import { LocalHydraDBStore } from "./stores/localHydradb.js";
@@ -104,6 +104,8 @@ export interface GraphSettings {
   uri: string | null;
   auth: string | readonly [string, string] | null;
   database: string | null;
+  tenant?: string | null;
+  sub_tenant?: string | null;
   namespace: string;
   llm_provider: string | null;
   llm_model: string | null;
@@ -136,6 +138,8 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   uri: null,
   auth: null,
   database: null,
+  tenant: null,
+  sub_tenant: null,
   namespace: "default",
   llm_provider: null,
   llm_model: null,
@@ -163,11 +167,17 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   sqlite_busy_timeout: null,
 });
 
-const IGNORED_BY_STORE: Record<string, ReadonlyArray<"auth" | "database" | "sqlite_busy_timeout">> = {
-  kuzu: ["auth", "database", "sqlite_busy_timeout"],
-  ladybug: ["auth", "database", "sqlite_busy_timeout"],
-  sqlite: ["auth", "database"],
-  postgres: ["auth", "sqlite_busy_timeout"],
+type IgnorableSetting = "auth" | "database" | "sqlite_busy_timeout" | "tenant" | "sub_tenant";
+const TENANT_SETTINGS = ["tenant", "sub_tenant"] as const;
+const IGNORED_BY_STORE: Record<string, ReadonlyArray<IgnorableSetting>> = {
+  neo4j: TENANT_SETTINGS,
+  cypher: TENANT_SETTINGS,
+  memgraph: TENANT_SETTINGS,
+  falkordb: TENANT_SETTINGS,
+  kuzu: ["auth", "database", "sqlite_busy_timeout", ...TENANT_SETTINGS],
+  ladybug: ["auth", "database", "sqlite_busy_timeout", ...TENANT_SETTINGS],
+  sqlite: ["auth", "database", ...TENANT_SETTINGS],
+  postgres: ["auth", "sqlite_busy_timeout", ...TENANT_SETTINGS],
 };
 const FALKOR_SCHEMES = ["redis", "rediss", "falkor", "falkors"];
 const FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkors:// URL";
@@ -1061,7 +1071,10 @@ const SERVER_STORES: Record<string, { address: string; build: (uri: string, sett
     neo4j: { address: "a Bolt URI", build: (uri, s) => new Neo4jStore(uri, cypherOptions(s)) },
     cypher: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, cypherOptions(s)) },
     memgraph: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, cypherOptions(s)) },
-    hydradb: { address: "a Bolt URI", build: (uri, s) => new HydraDBStore(uri, boltOptions(s)) },
+    hydradb: {
+      address: "a Bolt URI",
+      build: (uri, s) => new HydraDBStore(uri, { ...boltOptions(s), tenant: s.tenant, sub_tenant: s.sub_tenant }),
+    },
     falkordb: { address: FALKOR_ADDRESS, build: falkorStore },
     postgres: {
       address: "a postgresql:// URI",
@@ -1134,7 +1147,7 @@ export function resolvedKind(settings: GraphSettings): string {
  * @param settings (GraphSettings): the resolved store configuration.
  * @return (string[]): the ignored setting names, such as "database" for kuzu.
  */
-export function ignoredSettings(settings: GraphSettings): Array<"auth" | "database" | "sqlite_busy_timeout"> {
+export function ignoredSettings(settings: GraphSettings): IgnorableSetting[] {
   return (IGNORED_BY_STORE[resolvedKind(settings)] ?? []).filter((key) => settings[key]);
 }
 
@@ -1315,7 +1328,13 @@ function localStore(settings: GraphSettings, readOnly: boolean): GraphStore {
   }
   const folder = defaultStorePath("hydradb");
   requireStoreFile(folder, readOnly);
-  const local = new LocalHydraDBStore(folder, settings.database, startLocalSetting(settings.start_local));
+  const local = new LocalHydraDBStore(
+    folder,
+    settings.database,
+    startLocalSetting(settings.start_local),
+    settings.tenant,
+    settings.sub_tenant,
+  );
   if (!settings.store && !readOnly) {
     const opened = local.initialize.bind(local);
     /** Open the node, then mark the project migrated so the default stays on it. @return (Promise<void>): nothing. */
@@ -1595,6 +1614,7 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   if (!STORES.includes(kind)) throw unknownStore(settings);
   if (!FILE_STORES.includes(kind) && (settings.uri || kind !== "hydradb")) requireStoreUri(kind, settings.uri);
   if (kind === "postgres") requirePostgres(settings.uri!, settings.database);
+  if (kind === "hydradb") tenantDatabase(settings.database, settings.tenant, settings.sub_tenant);
   requireSchemaMode(settings.schema_mode || "warn");
   requireLevel("level", settings.level || "balanced");
   requireLevel("max_tier", settings.max_tier || "max");
