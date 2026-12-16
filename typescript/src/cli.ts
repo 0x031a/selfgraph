@@ -2762,7 +2762,9 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
   codeGroup
     .command("impact [id]")
-    .description("follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first")
+    .description(
+      "follow CALLS, CONSTRUCTS, and REFERENCES, into constructors, from a code entity transitively, nearest first",
+    )
     .option("--diff <RANGE>", "start from the declarations that git diff RANGE changes")
     .option("--since <REF>", "start from the declarations changed since REF: --diff REF...HEAD")
     .option("--out", "follow what it reaches instead of what reaches it")

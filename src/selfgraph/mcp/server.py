@@ -908,10 +908,10 @@ async def code_impact(
     changes: str | dict[str, list[list[int]]] | None = None,
     at_commit: str | None = None,
 ) -> dict[str, Any]:
-    """Follow CALLS and CONSTRUCTS from a code entity, such as a function id from index_code, transitively and
-    beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact of a change, and out
-    what it reaches. A constructed class reaches its constructor, and a constructor is reached from its class.
-    types follows these relation types instead. max_depth bounds the hops (default: until nothing
+    """Follow CALLS, CONSTRUCTS, and REFERENCES from a code entity, such as a function id from index_code,
+    transitively and beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact of
+    a change, and out what it reaches. A constructed class reaches its constructor, and a constructor is reached from
+    its class. types follows these relation types instead. max_depth bounds the hops (default: until nothing
     new is reached). reached lists {entity, distance, via}, nearest first, then by id, where via is the relation
     that first reached it; truncated is true when limit cut the list. as_of and known_at read the graph at a time,
     as in retrieve. Instead of entity_id, changes takes unified diff text, such as git diff prints, or each path's
