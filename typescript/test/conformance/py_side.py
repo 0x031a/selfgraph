@@ -4885,6 +4885,7 @@ async def write(graph):
     out["repeated_id_replays"] = await repeated_id_replays(graph)
     out["rows_folded"] = await rows_folded(graph)
     out["placeholders"] = await placeholders(graph)
+    out["stored_schema_lint"] = await stored_schema_lint(graph)
     out["markdown_chunking"] = await markdown_chunking(graph)
     out["tied_move"] = await tied_move(graph)
     out["passage_seeds"] = await passage_seeds(graph)
@@ -5029,6 +5030,54 @@ async def passage_seeds(graph):
             "entity_ids": (await g.retrieve(entity_ids=[ann])).context,
         }
     )
+
+
+async def stored_schema_lint(graph):
+    """Insert facts with no schema, then lint them against a schema that they break.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (dict): the readiness lint without the schema and with it.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_stored_schema")
+    facts = {
+        "entities": [
+            {"type": "Person", "name": "Ann", "properties": {"age": "unknown"}},
+            {"type": "Person", "name": "Bob"},
+            {"type": "Contractor", "name": "Dee", "properties": {"age": 40.0}},
+            {"type": "Company", "name": "Acme"},
+            {"type": "Company", "name": "Globex"},
+        ],
+        "relations": [
+            {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"},
+            {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex"},
+            {"from_entity": "company:acme", "type": "WORKS_AT", "to_entity": "person:bob"},
+            {
+                "from_entity": "contractor:dee",
+                "type": "works at",
+                "to_entity": "company:globex",
+                "properties": {"since": "2020"},
+            },
+            {"from_entity": "person:cy", "type": "WORKS_AT", "to_entity": "company:acme"},
+        ],
+    }
+    await g.insert.facts(facts, source_id="crm", placeholders=True)
+    schema = {
+        "entities": [
+            {"name": "Person", "properties": [{"name": "age", "type": "integer", "required": True}]},
+            {"name": "Contractor", "parent": "Person"},
+            {"name": "Company"},
+        ],
+        "relations": [
+            {
+                "type": "WORKS_AT",
+                "from": {"types": ["Person"], "max_count": 1},
+                "to": {"types": ["Company"]},
+                "properties": [{"name": "since", "type": "integer"}],
+            }
+        ],
+    }
+    strict = SelfGraph(store=graph.store, namespace=g.namespace, schema=schema, schema_mode="strict")
+    return to_jsonable({"plain": (await g.readiness()).lint, "strict": (await strict.readiness()).lint})
 
 
 async def placeholders(graph):
