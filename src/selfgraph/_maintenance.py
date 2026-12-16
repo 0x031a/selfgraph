@@ -1145,6 +1145,12 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
     relations = await scan_relations(runner, ns, at)
     preferences = await _ops.preferences_as_of(runner, ns, at)
     decisions = await _ops._paged(partial(_ops.list_traces, runner, ns, actor_entity=None, status=None))
+    cutoff = at.valid if at is not None else _ops.now()
+    in_effect = [
+        d
+        for d in decisions
+        if _ops.effective_time(d) <= cutoff and (at is None or _ops._known_by(d.created_at, at.known))
+    ]
     sources = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE, order_by="id"))
     versions = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE_VERSION, order_by="id"))
     live = {row["source_id"] for row in versions if row.get("replaced_by") is None}
@@ -1153,7 +1159,7 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
         "entities": len(entities),
         "relations": len(relations),
         "preferences": len(preferences),
-        "decisions": len(decisions),
+        "decisions": len(in_effect),
         "sources": sum(row["source_id"] in live for row in sources),
         "entity_types": _by_type(entities),
         "relation_types": _by_type(relations),
