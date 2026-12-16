@@ -295,9 +295,13 @@ export async function rowsCypher(
   if (spec.name !== "hydradb") return [`UNWIND range(1, ${count}) AS ${column} RETURN ${column}`, {}];
   const ns = uniqueNs("rows");
   const rows = new SelfGraph(graph.store, { namespace: ns });
-  await rows.insert.facts({
-    entities: Array.from({ length: count }, (_, i) => ({ name: `Row ${i + 1}`, type: "Row" })),
-  });
+  try {
+    await rows.insert.facts({
+      entities: Array.from({ length: count }, (_, i) => ({ name: `Row ${i + 1}`, type: "Row" })),
+    });
+  } finally {
+    await rows.close();
+  }
   return [`MATCH (n:Entity) WHERE n.ns = $ns RETURN n.name AS ${column}`, { ns }];
 }
 

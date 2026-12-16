@@ -204,7 +204,10 @@ def rows_cypher(graph: SelfGraph, count: int, column: str = "i") -> tuple[str, d
     if not HYDRADB:
         return f"UNWIND range(1, {count}) AS {column} RETURN {column}", {}
     rows = SelfGraph(store=graph.store, namespace=unique_ns("rows"))
-    run(rows.insert.facts({"entities": [{"name": f"Row {i}", "type": "Row"} for i in range(1, count + 1)]}))
+    try:
+        run(rows.insert.facts({"entities": [{"name": f"Row {i}", "type": "Row"} for i in range(1, count + 1)]}))
+    finally:
+        run(rows.close())
     return f"MATCH (n:Entity) WHERE n.ns = $ns RETURN n.name AS {column}", {"ns": rows.namespace}
 
 
