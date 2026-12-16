@@ -5868,7 +5868,6 @@ async def navigation(graph):
                 path(await g.find_path("thing:e", "thing:a", direction="out")),
                 path(await g.find_path("thing:e", "thing:a", direction="in")),
                 path(await g.find_path("thing:a", "thing:g")),
-                path(await g.find_path("thing:a", "thing:g", as_of="2025-01-01")),
                 path(await g.find_path("thing:a", "thing:e", max_depth=2)),
                 path(await g.find_path("thing:f", "thing:b", types=["OWNS"])),
                 path(await g.find_path("thing:a", "thing:a")),
@@ -5883,6 +5882,7 @@ async def navigation(graph):
                 await error_of(g.neighbors("thing:a", types=[])),
                 await error_of(g.neighbors("thing:a", limit=0)),
                 await error_of(g.neighbors("nocolon")),
+                await error_of(g.find_path("thing:a", "thing:g", as_of="2025-01-01")),
             ],
         }
     )
