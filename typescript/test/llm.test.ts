@@ -1056,15 +1056,16 @@ describe("LLM extraction through the AI SDK", () => {
     const g = open();
     const { result, logged } = await captureLog(async () => {
       const out = [];
-      for (let i = 0; i < 3; i++) out.push(await g.insert.text(`Acme acquired Globex ${i}.`));
+      for (let i = 0; i < 3; i++) out.push(await g.insert.text(`Acme acquired Globex in 北京 ${i}.`));
       return out;
     });
     expect(result.map((r) => r.warnings.map((w) => w.code))).toEqual([
-      ["basic_extraction"],
-      ["basic_extraction"],
-      ["basic_extraction"],
+      ["basic_extraction", "caseless_script"],
+      ["basic_extraction", "caseless_script"],
+      ["basic_extraction", "caseless_script"],
     ]);
     expect(logged.filter((line) => line.startsWith("warning: basic_extraction:"))).toHaveLength(1);
+    expect(logged.filter((line) => line.startsWith("warning: caseless_script:"))).toHaveLength(1);
   });
 
   it("logs the no-LLM warning and chunk progress, and cites the chunk on extracted relations", async () => {

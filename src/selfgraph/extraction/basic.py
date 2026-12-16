@@ -135,7 +135,7 @@ def _regex_extract(text: str):
 
 
 def _caseless_warning() -> InsertWarning:
-    """Log and return the warning that the regex pass skipped text in a script without capital letters.
+    """Build the warning that the regex pass skipped text in a script without capital letters.
 
     @return (InsertWarning): the caseless_script warning.
     """
@@ -143,7 +143,6 @@ def _caseless_warning() -> InsertWarning:
         "the heuristic regex finds names by their capital letters, so it skipped text in a script without them, "
         f"such as Chinese, Japanese, Arabic, or Hindi; for model-based extraction, {LLM_HINT}"
     )
-    _log.warning("caseless_script: %s", message)
     return InsertWarning(code="caseless_script", message=message)
 
 
@@ -176,12 +175,13 @@ class NERExtractor(_WarningSink):
             else:
                 engine = "heuristic regex; install the 'ner' extra for spaCy NER"
         message = f"extracted without an LLM using {engine}; for model-based extraction, {LLM_HINT}"
-        if code not in self._logged:
-            self._logged.add(code)
-            _log.warning("%s: %s", code, message)
         self._warnings = [InsertWarning(code=code, message=message)]
         if nlp is None and not document.text.isascii() and _CASELESS.search(document.text):
             self._warnings.append(_caseless_warning())
+        for warning in self._warnings:
+            if warning.code not in self._logged:
+                self._logged.add(warning.code)
+                _log.warning("%s: %s", warning.code, warning.message)
         facts = LLMExtractor._assemble(entities, relations, [], [], self._warnings)
         log_partial_failures(self._warnings)
         return facts

@@ -344,11 +344,11 @@ def test_insert_text_without_llm_uses_ner_extractor(caplog):
 
 
 def test_basic_extraction_is_logged_once_per_graph_but_warned_on_every_insert(caplog):
-    g = new_graph()
-    results = [run(g.insert.text(f"Acme acquired Globex {i}.")) for i in range(3)]
-    assert all(any(w.code == "basic_extraction" for w in r.warnings) for r in results)
-    logged = [r for r in caplog.records if r.getMessage().startswith("basic_extraction:")]
-    assert len(logged) == 1
+    g = fresh_graph("logged-once", extraction="regex")
+    results = [run(g.insert.text(f"Acme acquired Globex in 北京 {i}.")) for i in range(3)]
+    for code in ("basic_extraction", "caseless_script"):
+        assert all(any(w.code == code for w in r.warnings) for r in results)
+        assert len([r for r in caplog.records if r.getMessage().startswith(f"{code}:")]) == 1
 
 
 @pytest.mark.parametrize(
