@@ -28,6 +28,7 @@ from ._serde import (
     L_SOURCE_VERSION,
     L_TRACE,
     R_HAS_CHUNK,
+    _loads,
     _stored_json,
     decode_entity,
     from_iso,
