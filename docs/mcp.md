@@ -214,6 +214,13 @@ The `env` block also keeps secrets out of `args`.
 **Flags work too.** The [CLI connection flags](cli.md#connection-flags) work in
 `args` before `mcp`, as in `["--store", "kuzu", "--uri", "graph.kuzu", "mcp"]`.
 
+### Graph diagrams
+
+`neighbors`, `find_path`, and `retrieve` accept `format: "json" | "mermaid"`.
+Mermaid returns a `diagram` string alongside the normal result for walks; for
+`retrieve`, pass `include_subgraph: true` to receive the bounded subgraph and
+its diagram. Results remain bounded by `limit` or `max_nodes`.
+
 **Default store.** With no store and no URI from either, the server uses a
 [local HydraDB node](backends.md#the-local-hydradb-node), not the backend your
 shell points at. Each project gets its own node, folder, and token, named from

@@ -20,7 +20,7 @@ from typing import Any, NoReturn, get_args
 
 from . import _ops
 from ._context import CONTEXT_FORMATS
-from ._diagram import DIAGRAM_FORMATS, neighbors_dot, neighbors_mermaid
+from ._diagram import DIAGRAM_FORMATS, graph_html, neighbors_dot, neighbors_mermaid, subgraph_dot, subgraph_mermaid
 from ._diff import timeline_view
 from ._human import COLORS, OUTPUTS, color_on, output_mode, paint, summary
 from ._install import (
@@ -687,6 +687,70 @@ async def _export_facts(graph, args):
         kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
         raise ValidationError(f"cannot write the facts to {args.file!r}: {kind}", field="file") from exc
     return {"file": args.file, **{key: len(items) for key, items in facts}}
+
+
+async def _diagram_export(graph, args):
+    """Export a namespace, type neighborhood, or retrieval subgraph as Mermaid or DOT.
+
+    @param graph (SelfGraph): the graph.
+    @param args (argparse.Namespace): diagram export arguments.
+    @return (Any): diagram text or output metadata.
+    """
+    if args.query:
+        subgraph = (await graph.retrieve(args.query, depth=args.depth, max_nodes=args.max_nodes)).subgraph
+    else:
+        page = await graph.entities.list(type=args.type, limit=args.max_nodes)
+        entities = page.items
+        if args.depth:
+            found = {e.id: e for e in entities}
+            for entity in entities:
+                walk = await graph.neighbors(entity.id, depth=args.depth, limit=args.max_nodes)
+                found.update({n.entity.id: n.entity for n in walk.neighbors})
+            entities = sorted(found.values(), key=lambda e: e.id)[: args.max_nodes]
+        ids = {e.id for e in entities}
+        relations = []
+        cursor = None
+        while len(relations) < args.max_nodes * 4:
+            page = await graph.relations.list(limit=min(200, args.max_nodes * 4 - len(relations)), cursor=cursor)
+            relations.extend(r for r in page.items if r.from_entity in ids and r.to_entity in ids)
+            cursor = page.next_cursor
+            if cursor is None:
+                break
+        from .models import Subgraph
+
+        subgraph = Subgraph(entities=entities, relations=relations)
+    text = subgraph_mermaid(subgraph) if args.format == "mermaid" else subgraph_dot(subgraph)
+    if args.file in (None, "-"):
+        return _Text(text)
+    Path(args.file).write_text(text + "\n", encoding="utf-8")
+    return {"file": args.file, "entities": len(subgraph.entities), "relations": len(subgraph.relations)}
+
+
+async def _view_graph(graph, args):
+    """Write a self-contained interactive HTML view of a graph slice.
+
+    @param graph (SelfGraph): the graph.
+    @param args (argparse.Namespace): view arguments.
+    @return (dict): the output file and record counts.
+    """
+    entity_ids = [args.entity] if args.entity else None
+    if args.query is None and entity_ids is None:
+        page = await graph.entities.list(limit=args.max_nodes)
+        entity_ids = [entity.id for entity in page.items]
+    result = await graph.retrieve(
+        args.query,
+        entity_ids=entity_ids,
+        depth=args.depth,
+        max_nodes=args.max_nodes,
+        as_of=args.as_of,
+        known_at=args.known_at,
+    )
+    subgraph = result.subgraph.model_dump(mode="json")
+    subgraph["context_records"] = [record.model_dump(mode="json") for record in result.context_records]
+    subgraph["hubs"] = result.hubs
+    subgraph["conflicts"] = [conflict.model_dump(mode="json") for conflict in result.conflicts]
+    Path(args.out).write_text(graph_html(subgraph), encoding="utf-8")
+    return {"file": args.out, "entities": len(subgraph["entities"]), "relations": len(subgraph["relations"])}
 
 
 async def _export_snapshot(graph, args):
@@ -1502,6 +1566,14 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
     ex = sub.add_parser("export", help="export the graph").add_subparsers(dest="target", required=True)
+    for diagram_format in ("mermaid", "dot"):
+        diagram = ex.add_parser(diagram_format, help=f"export a namespace or subgraph as {diagram_format}")
+        diagram.add_argument("file", nargs="?")
+        diagram.add_argument("--type", help="include entities of this type and their depth-hop neighbors")
+        diagram.add_argument("--query", help="retrieve a subgraph for this question")
+        diagram.add_argument("--depth", type=int, default=1)
+        diagram.add_argument("--max-nodes", type=int, default=200)
+        diagram.set_defaults(func=_diagram_export, format=diagram_format)
     eo = ex.add_parser("obsidian", help="write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
     eo.add_argument("directory")
     eo.add_argument(
@@ -1511,6 +1583,15 @@ def build_parser() -> argparse.ArgumentParser:
         "an earlier export wrote that this one does not",
     )
     eo.set_defaults(func=_export_obsidian)
+    view = sub.add_parser("view", help="write a self-contained interactive HTML graph view")
+    view.add_argument("--out", default="graph.html")
+    view.add_argument("--query")
+    view.add_argument("--entity")
+    view.add_argument("--depth", type=int, default=2)
+    view.add_argument("--max-nodes", type=int, default=200)
+    view.add_argument("--as-of")
+    view.add_argument("--known-at")
+    view.set_defaults(func=_view_graph)
     ef = ex.add_parser(
         "facts", help="write the namespace's current state as insert facts JSON to FILE, or '-' or none for stdout"
     )

@@ -1,5 +1,5 @@
 import { comparePy } from "./internal/py.js";
-import type { Entity, NeighborsResult, PathResult, Relation } from "./models.js";
+import type { Entity, NeighborsResult, PathResult, Relation, Subgraph } from "./models.js";
 
 export const DIAGRAM_FORMATS = ["json", "mermaid", "dot"] as const;
 export type DiagramFormat = (typeof DIAGRAM_FORMATS)[number];
@@ -97,5 +97,24 @@ export function neighborsDot(result: NeighborsResult | PathResult): string {
     ...entities.map(node),
     ...edges.map((r) => `    "${names.get(r.from_entity)}" -> "${names.get(r.to_entity)}" [label="${dot(r.type)}"];`),
     "}",
+  ].join("\n");
+}
+
+/**
+ * Render a collected subgraph as Mermaid, ordered by record id.
+ *
+ * @param graph (Subgraph): the collected graph.
+ * @return (string): Mermaid flowchart text.
+ */
+export function subgraphMermaid(graph: Subgraph): string {
+  const entities = [...graph.entities].sort((a, b) => comparePy(a.id, b.id));
+  const names = new Map(entities.map((e, i) => [e.id, `n${i}`]));
+  const edges = [...graph.relations]
+    .filter((r) => names.has(r.from_entity) && names.has(r.to_entity))
+    .sort((a, b) => comparePy(a.id, b.id));
+  return [
+    "flowchart LR",
+    ...entities.map((e) => `    ${names.get(e.id)}["${mermaid(e.name)} (${mermaid(e.type)})"]`),
+    ...edges.map((r) => `    ${names.get(r.from_entity)} -->|"${mermaid(r.type)}"| ${names.get(r.to_entity)}`),
   ].join("\n");
 }

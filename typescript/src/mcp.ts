@@ -10,6 +10,7 @@ import { checkCitations } from "./citations.js";
 import { buildGraph, SelfGraph } from "./client.js";
 import { CONTEXT_FORMATS } from "./context.js";
 import { diffTimelineView } from "./diff.js";
+import { neighborsMermaid, subgraphMermaid } from "./diagram.js";
 import { internalError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
 import { toOssie } from "./export.js";
 import { BLANK, blankLexicalTokens, checkCypherLimits } from "./internal/cypherGuard.js";
@@ -1332,6 +1333,7 @@ export const TOOLS: Tool[] = [
       rerank,
       context_format: z.enum(CONTEXT_FORMATS).default("prompt"),
       include_subgraph: z.boolean().default(false),
+      format: z.enum(["json", "mermaid"]).default("json"),
       at_commit: optStr,
     },
     run: async (g, a) => {
@@ -1360,6 +1362,7 @@ export const TOOLS: Tool[] = [
         return result;
       };
       const result = await (a.numbered ? inEvidenceTurn(held, fetch) : fetch());
+      if (a.format === "mermaid") return { ...result, diagram: subgraphMermaid(result.subgraph) };
       if (a.include_subgraph) return result;
       const { subgraph: _subgraph, context_records: _records, ...rest } = result;
       return { ...rest, seeds: result.seeds.map(({ id, score }) => ({ id, score })) };
@@ -1433,9 +1436,10 @@ export const TOOLS: Tool[] = [
       valid_to: optStr,
       valid_mode: z.enum(VALID_MODES).default("overlaps"),
       at_commit: optStr,
+      format: z.enum(["json", "mermaid"]).default("json"),
     },
-    run: (g, a) =>
-      g.neighbors(a.entity_id, {
+    run: async (g, a) => {
+      const result = await g.neighbors(a.entity_id, {
         depth: a.depth,
         direction: a.direction,
         types: a.types,
@@ -1446,7 +1450,9 @@ export const TOOLS: Tool[] = [
         valid_to: a.valid_to,
         valid_mode: a.valid_mode,
         at_commit: a.at_commit,
-      }),
+      });
+      return a.format === "mermaid" ? { diagram: neighborsMermaid(result), truncated: result.truncated } : result;
+    },
   }),
   tool({
     name: "find_path",
@@ -1463,15 +1469,18 @@ export const TOOLS: Tool[] = [
       types: optList,
       as_of: optStr,
       known_at: optStr,
+      format: z.enum(["json", "mermaid"]).default("json"),
     },
-    run: (g, a) =>
-      g.findPath(a.from_id, a.to_id, {
+    run: async (g, a) => {
+      const result = await g.findPath(a.from_id, a.to_id, {
         max_depth: a.max_depth,
         direction: a.direction,
         types: a.types,
         as_of: a.as_of,
         known_at: a.known_at,
-      }),
+      });
+      return a.format === "mermaid" ? { diagram: neighborsMermaid(result), truncated: result.truncated } : result;
+    },
   }),
   tool({
     name: "maintenance_decay",
