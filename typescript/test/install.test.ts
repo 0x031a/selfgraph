@@ -1107,6 +1107,11 @@ describe("selfgraph install", () => {
       expect(env()).toEqual(want);
     }
     unlinkSync(join(where.project, ".mcp.json"));
+    writeFileSync(join(node, "volume"), "");
+    expect(bare(["claude"])).toEqual({ code: 0, err: [] });
+    expect(env()).toEqual(startLocal);
+    unlinkSync(join(node, "volume"));
+    unlinkSync(join(where.project, ".mcp.json"));
     writeFileSync(join(node, "migrated"), "");
     expect(bare(["claude"])).toEqual({ code: 0, err: [] });
     expect(env()).toEqual(startLocal);

@@ -1468,13 +1468,22 @@ export function switchSetting(value: boolean | string | null, field = "read_only
 }
 
 /**
- * Parse start_local, which is on unless set off.
+ * Parse start_local, which is on unless set off, or "volume" to keep a new local store in a Docker volume.
  *
  * @param value (boolean | string | null): the setting, or null for the default.
- * @return (boolean): whether SelfGraph may start this project's local node.
+ * @return (boolean | "volume"): whether SelfGraph may start this project's local node, or "volume".
  */
-export function startLocalSetting(value: boolean | string | null): boolean {
-  return value == null ? true : switchSetting(value, "start_local");
+export function startLocalSetting(value: boolean | string | null): boolean | "volume" {
+  if (value == null) return true;
+  if (typeof value === "string" && pyStrip(value).toLowerCase() === "volume") return "volume";
+  try {
+    return switchSetting(value, "start_local");
+  } catch {
+    throw new ValidationError(
+      `start_local must be true, false, or volume (1, true, yes, on, 0, false, no, off, volume), got ${pyRepr(value)}`,
+      { code: "invalid_setting", field: "start_local" },
+    );
+  }
 }
 
 /**

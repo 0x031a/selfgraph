@@ -332,12 +332,12 @@ def _sqlite_instead_of_node(text: str, key: str | None) -> bool:
 
 
 def _node_holds_data() -> bool:
-    """Whether the project's local node folder holds a graph: the migrated marker, or anything in its store folder.
+    """Whether the project's local node holds a graph: the migrated or volume marker, or anything in its store folder.
 
     @return (bool): True when the project already uses the node.
     """
     node = _default_store_path("hydradb")
-    if os.path.exists(os.path.join(node, "migrated")):
+    if any(os.path.exists(os.path.join(node, marker)) for marker in ("migrated", "volume")):
         return True
     try:
         return bool(os.listdir(os.path.join(node, "store")))

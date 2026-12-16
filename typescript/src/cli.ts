@@ -891,7 +891,7 @@ export async function copyGraph(
  *
  * @param from (string | undefined): the Kuzu or SQLite file, default this project's SQLite file, else its Kuzu file, else ~/.selfgraph/default.kuzu.
  * @param to (string | undefined): a new or empty SQLite file to copy into instead of this project's HydraDB node, or the LadybugDB file with toStore ladybug (default this project's).
- * @param start (boolean): start the project's node with graph-node or Docker when none runs.
+ * @param start (boolean | "volume"): start the project's node with graph-node or Docker when none runs.
  * @param toStore (string | undefined): ladybug to copy into a LadybugDB file, else undefined.
  * @param into (GraphSettings | undefined): the store settings to copy into instead, its namespaces kept apart from the target's others; no migrated marker is written.
  * @param only (string | undefined): with into, the one namespace to copy, else every one.
@@ -901,7 +901,7 @@ export async function copyGraph(
 async function migrateGraph(
   from: string | undefined,
   to: string | undefined,
-  start: boolean,
+  start: boolean | "volume",
   toStore?: string,
   into?: GraphSettings,
   only?: string,
