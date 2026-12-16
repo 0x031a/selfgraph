@@ -42,6 +42,7 @@ import { blankLexicalTokens } from "./internal/cypherGuard.js";
 import { descriptorPath, realPath } from "./internal/filePath.js";
 import { ANY, DIRS, Glob, literal, NAME_STAR, PATH_STAR, type Token } from "./internal/glob.js";
 import { log } from "./internal/log.js";
+import { isMissing, packageRequire } from "./internal/optional.js";
 import { comparePy, PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pySplit, pyStrip } from "./internal/py.js";
 import { EDGE_TYPES, LABELS, PREFERENCE_EDGE_TYPES } from "./labels.js";
 import { checkLlmTasks, type LLMTasks } from "./llm/tasks.js";
@@ -126,6 +127,7 @@ export interface GraphSettings {
   tools: string | null;
   start_local: boolean | string | null;
   redact?: boolean | string | readonly string[] | null;
+  sqlite_busy_timeout: number | string | null;
 }
 
 export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
@@ -157,13 +159,14 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   tools: null,
   start_local: null,
   redact: null,
+  sqlite_busy_timeout: null,
 });
 
-const IGNORED_BY_STORE: Record<string, ReadonlyArray<"auth" | "database">> = {
-  kuzu: ["auth", "database"],
-  ladybug: ["auth", "database"],
+const IGNORED_BY_STORE: Record<string, ReadonlyArray<"auth" | "database" | "sqlite_busy_timeout">> = {
+  kuzu: ["auth", "database", "sqlite_busy_timeout"],
+  ladybug: ["auth", "database", "sqlite_busy_timeout"],
   sqlite: ["auth", "database"],
-  postgres: ["auth"],
+  postgres: ["auth", "sqlite_busy_timeout"],
 };
 const FALKOR_SCHEMES = ["redis", "rediss", "falkor", "falkors"];
 const FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkors:// URL";
@@ -306,12 +309,13 @@ const SYNC_TOKENS = new Map<string, readonly Token[]>([
  * @return (Glob): the glob, for test.
  */
 export function globPattern(pattern: string): Glob {
+  let rest = pattern.replaceAll("\\", "/");
+  while (rest.startsWith("./")) rest = rest.slice(2);
   const tokens: Token[] = [];
   let i = 0;
-  while (i < pattern.length) {
+  while (i < rest.length) {
     const part =
-      [...SYNC_TOKENS.keys()].find((key) => pattern.startsWith(key, i)) ??
-      String.fromCodePoint(pattern.codePointAt(i)!);
+      [...SYNC_TOKENS.keys()].find((key) => rest.startsWith(key, i)) ?? String.fromCodePoint(rest.codePointAt(i)!);
     tokens.push(...(SYNC_TOKENS.get(part) ?? [literal(part)]));
     i += part.length;
   }
@@ -919,6 +923,11 @@ export function bindParams<T>(query: string, params: Record<string, T> | null | 
 
 const boltOptions = (settings: GraphSettings) => ({ auth: settings.auth, database: settings.database });
 
+const cypherOptions = (settings: GraphSettings) => ({
+  ...boltOptions(settings),
+  read_only: switchSetting(settings.read_only),
+});
+
 /**
  * Parse a FalkorDB address: host:port, or a redis://, rediss://, falkor://, or falkors:// URL.
  *
@@ -1001,9 +1010,9 @@ function falkorStore(uri: string, settings: GraphSettings): GraphStore {
 
 const SERVER_STORES: Record<string, { address: string; build: (uri: string, settings: GraphSettings) => GraphStore }> =
   {
-    neo4j: { address: "a Bolt URI", build: (uri, s) => new Neo4jStore(uri, boltOptions(s)) },
-    cypher: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, boltOptions(s)) },
-    memgraph: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, boltOptions(s)) },
+    neo4j: { address: "a Bolt URI", build: (uri, s) => new Neo4jStore(uri, cypherOptions(s)) },
+    cypher: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, cypherOptions(s)) },
+    memgraph: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, cypherOptions(s)) },
     hydradb: { address: "a Bolt URI", build: (uri, s) => new HydraDBStore(uri, boltOptions(s)) },
     falkordb: { address: FALKOR_ADDRESS, build: falkorStore },
     postgres: {
@@ -1053,7 +1062,7 @@ export function storeKind(settings: GraphSettings): string {
  * @param settings (GraphSettings): the resolved store configuration.
  * @return (string | null): "sqlite" or "kuzu" for the project's older file, or null when the settings open the node.
  */
-function legacyFile(settings: GraphSettings): string | null {
+export function legacyFile(settings: GraphSettings): string | null {
   if (settings.store || settings.uri || existsSync(join(defaultStorePath("hydradb"), "migrated"))) return null;
   if (existsSync(defaultStorePath("sqlite"))) return "sqlite";
   const kuzu = kuzuFile();
@@ -1077,7 +1086,7 @@ export function resolvedKind(settings: GraphSettings): string {
  * @param settings (GraphSettings): the resolved store configuration.
  * @return (string[]): the ignored setting names, such as "database" for kuzu.
  */
-export function ignoredSettings(settings: GraphSettings): Array<"auth" | "database"> {
+export function ignoredSettings(settings: GraphSettings): Array<"auth" | "database" | "sqlite_busy_timeout"> {
   return (IGNORED_BY_STORE[resolvedKind(settings)] ?? []).filter((key) => settings[key]);
 }
 
@@ -1192,7 +1201,7 @@ export function buildStore(settings: GraphSettings): GraphStore {
   if (kind === "sqlite") {
     const path = settings.uri || defaultStorePath(kind);
     requireStoreFile(path, readOnly);
-    return new SQLiteStore(path, { read_only: readOnly });
+    return new SQLiteStore(path, { read_only: readOnly, busyTimeout: sqliteBusyTimeout(settings.sqlite_busy_timeout) });
   }
   if (kind === "hydradb" && !settings.uri) return localStore(settings, readOnly);
   const server = SERVER_STORES[kind];
@@ -1200,6 +1209,22 @@ export function buildStore(settings: GraphSettings): GraphStore {
   requireStoreUri(kind, settings.uri);
   if (kind === "postgres") requirePostgres(settings.uri!, settings.database);
   return server.build(settings.uri!, settings);
+}
+
+/**
+ * Whether a package resolves from the running selfgraph module.
+ *
+ * @param name (string): the package name, such as kuzu.
+ * @return (boolean): true when require.resolve finds it.
+ */
+function resolves(name: string): boolean {
+  try {
+    packageRequire().resolve(name);
+    return true;
+  } catch (exc) {
+    if (isMissing(exc, name)) return false;
+    throw exc;
+  }
 }
 
 /**
@@ -1217,23 +1242,32 @@ function localStore(settings: GraphSettings, readOnly: boolean): GraphStore {
       `this project's graph is in the SQLite file ${pyRepr(sqlite)}, so SelfGraph keeps using it; run selfgraph ` +
         "migrate to copy it into HydraDB, the default store",
     );
-    return new SQLiteStore(sqlite, { read_only: readOnly });
+    return new SQLiteStore(sqlite, {
+      read_only: readOnly,
+      busyTimeout: sqliteBusyTimeout(settings.sqlite_busy_timeout),
+    });
   }
   if (legacy === "kuzu") {
     const kuzu = kuzuFile();
     const shared =
       kuzu === defaultStorePath()
         ? ""
-        : `; it is the file every project shared in earlier releases, so ${STORE_HYDRADB_HINT} to start this project empty`;
+        : "; it is the file every project shared in earlier releases, so migrate copies all of it into this project, " +
+          `or ${STORE_HYDRADB_HINT} to start this project empty`;
+    const steps = [
+      ...(resolves("kuzu") ? [] : ["npm install kuzu"]),
+      "selfgraph migrate",
+      "selfgraph install again for the agents you set up, such as selfgraph install claude",
+    ];
     throw new StoreError(
       `no store is set, so SelfGraph now uses HydraDB, but this project's graph is in the Kuzu file ` +
-        `${pyRepr(kuzu)}; run selfgraph migrate to copy it into HydraDB, or ${STORE_KUZU_HINT}${shared}`,
+        `${pyRepr(kuzu)}; to copy it into HydraDB run ${steps.join(", then ")}; or ${STORE_KUZU_HINT}${shared}`,
       { code: "store_migration_required", field: "store" },
     );
   }
   const folder = defaultStorePath("hydradb");
   requireStoreFile(folder, readOnly);
-  const local = new LocalHydraDBStore(folder, settings.database, switchSetting(settings.start_local, "start_local"));
+  const local = new LocalHydraDBStore(folder, settings.database, startLocalSetting(settings.start_local));
   if (!settings.store && !readOnly) {
     const opened = local.initialize.bind(local);
     /** Open the node, then mark the project migrated so the default stays on it. @return (Promise<void>): nothing. */
@@ -1246,6 +1280,7 @@ function localStore(settings: GraphSettings, readOnly: boolean): GraphStore {
 }
 
 const LLM_TIMEOUT_NUMBER = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+const SQLITE_BUSY_TIMEOUT_NUMBER = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
 
 /**
  * Parse the LLM timeout setting: seconds as a positive number, default 120.
@@ -1261,6 +1296,25 @@ export function llmTimeout(value: number | string | null): number {
     throw new ValidationError(`llm_timeout must be a positive number of seconds, got ${pyRepr(value)}`, {
       code: "invalid_setting",
       field: "llm_timeout",
+    });
+  }
+  return seconds;
+}
+
+/**
+ * Parse the SQLite busy timeout setting: seconds as a non-negative number, default 5; 0 waits not at all.
+ *
+ * @param value (number | string | null): the setting, or null for the default.
+ * @return (number): the timeout in seconds.
+ */
+export function sqliteBusyTimeout(value: number | string | null): number {
+  if (value === null || value === "") return 5;
+  const text = typeof value === "string" ? pyStrip(value) : value;
+  const seconds = typeof text === "string" ? (SQLITE_BUSY_TIMEOUT_NUMBER.test(text) ? Number(text) : Number.NaN) : text;
+  if (!(seconds >= 0) || !Number.isFinite(seconds)) {
+    throw new ValidationError(`sqlite_busy_timeout must be a non-negative number of seconds, got ${pyRepr(value)}`, {
+      code: "invalid_setting",
+      field: "sqlite_busy_timeout",
     });
   }
   return seconds;
@@ -1313,6 +1367,16 @@ export function switchSetting(value: boolean | string | null, field = "read_only
     );
   }
   return parsed;
+}
+
+/**
+ * Parse start_local, which is on unless set off.
+ *
+ * @param value (boolean | string | null): the setting, or null for the default.
+ * @return (boolean): whether SelfGraph may start this project's local node.
+ */
+export function startLocalSetting(value: boolean | string | null): boolean {
+  return value == null ? true : switchSetting(value, "start_local");
 }
 
 /**
@@ -1491,10 +1555,11 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   llmTimeout(settings.llm_timeout);
   llmConcurrency(settings.llm_concurrency);
   llmMaxTokens(settings.llm_max_tokens);
+  sqliteBusyTimeout(settings.sqlite_busy_timeout);
   const read_only = switchSetting(settings.read_only);
   const pin_namespace = pinnedNamespace(settings);
   const allow_remote_code = switchSetting(settings.allow_remote_code, "allow_remote_code");
-  const start_local = switchSetting(settings.start_local, "start_local");
+  const start_local = startLocalSetting(settings.start_local);
   const tools = toolsSetting(settings.tools);
   const redact = redactSetting(settings.redact ?? null);
   const tasks = checkLlmTasks(jsonSetting(settings.llm_tasks ?? null, "llm_tasks"));

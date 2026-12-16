@@ -53,7 +53,7 @@ function suite(spec: StoreSpec) {
     const g = open();
     await g.insert.facts(FACTS, { placeholders: true });
     const context = (await g.retrieve("acme")).context;
-    expect(context).toContain("GRAPH | person:jane-doe -[WORKS_AT]-> Acme");
+    expect(context).toContain("GRAPH [unsourced] | person:jane-doe -[WORKS_AT]-> Acme");
     expect(context).not.toContain("jane doe");
     expect(context).not.toContain("[person]");
     const report = await g.checkAnswerable("jane doe");

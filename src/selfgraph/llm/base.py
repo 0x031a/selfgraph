@@ -22,8 +22,10 @@ from ..errors import (
     ValidationError,
     _connect_failure,
     error_reason,
+    install_command,
     mask_uri,
     redact_uri,
+    redact_urls,
     setting_hint,
 )
 from ..ids import type_name
@@ -48,7 +50,7 @@ _SUMMARY_LIMIT = 300
 _RETRY_DELAY = 2.0
 _RETRY_AFTER_LIMIT = 60.0
 _ROUTED_PROVIDERS = _KNOWN_PROVIDERS - {"fireworks", "gateway", "google", "togetherai", "vertex"}
-_MISSING_LLM_PACKAGE = "an LLM needs the 'instructor' and 'litellm' packages; pip install \"selfgraph[llm]\""
+_MISSING_LLM_PACKAGE = "an LLM needs the 'instructor' and 'litellm' packages; {}"
 
 
 def _drop_reraised(record: logging.LogRecord) -> bool:
@@ -198,7 +200,7 @@ def summarize_error(exc: BaseException, base_url: str | None = None) -> str:
     line = next((line.strip() for line in _ANSI.sub("", str(err)).splitlines() if line.strip()), "")
     if not line or _DANGLING.search(line):
         line = _ANSI.sub("", error_reason(err))
-    text = redact_uri(f"{type(err).__name__}: {line}", base_url)
+    text = redact_urls(redact_uri(f"{type(err).__name__}: {line}", base_url))
     return text if len(text) <= _SUMMARY_LIMIT else text[: _SUMMARY_LIMIT - 3] + "..."
 
 
@@ -330,7 +332,7 @@ def check_llm_config(config: LLMConfig) -> None:
 class _UnifiedLLMClient:
     def __init__(self, config: LLMConfig) -> None:
         if any(importlib.util.find_spec(name) is None for name in ("instructor", "litellm")):
-            raise SetupError(_MISSING_LLM_PACKAGE, code="missing_package")
+            raise SetupError(_MISSING_LLM_PACKAGE.format(install_command("llm")), code="missing_package")
         check_llm_config(config)
         self._config = config
         self.concurrency = config.concurrency
@@ -353,7 +355,7 @@ class _UnifiedLLMClient:
             import litellm
             from litellm import acompletion
         except ImportError as exc:  # pragma: no cover
-            raise SetupError(_MISSING_LLM_PACKAGE, code="missing_package") from exc
+            raise SetupError(_MISSING_LLM_PACKAGE.format(install_command("llm")), code="missing_package") from exc
         litellm.suppress_debug_info = True
         litellm.set_verbose = False
         retry_logger = logging.getLogger("instructor.v2.retry")
@@ -435,7 +437,7 @@ class _LibraryEmbedder:
             from litellm import aembedding
         except ImportError as exc:
             raise ExtractionError(
-                'embeddings need the optional LLM dependencies; pip install "selfgraph[llm]"',
+                f"embeddings need the optional LLM dependencies; {install_command('llm')}",
                 code="missing_package",
             ) from exc
         config = self._config

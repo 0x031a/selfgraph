@@ -8,11 +8,11 @@ from selfgraph import ValidationError
 LINKS = [("WORKS_AT", "company:acme"), ("LIVES_IN", "city:paris"), ("LIKES", "fruit:mango")]
 PLACES = [("Person", "Ann"), ("Company", "Acme"), ("City", "Paris"), ("Fruit", "Mango")]
 LEXICAL = [
-    "GRAPH | Ann -[LIVES_IN]-> Paris",
+    "GRAPH [unsourced] | Ann -[LIVES_IN]-> Paris",
     "GRAPH | Paris [City]",
     "GRAPH | Ann [Person]",
-    "GRAPH | Ann -[WORKS_AT]-> Acme",
-    "GRAPH | Ann -[LIKES]-> Mango",
+    "GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme",
+    "GRAPH [unsourced] | Ann -[LIKES]-> Mango",
     "GRAPH | Acme [Company]",
     "GRAPH | Mango [Fruit]",
 ]
@@ -68,7 +68,10 @@ def test_numbers_and_evidence_follow_the_reranked_order():
     cited = run(places().retrieve("Ann Paris", rerank="lexical", numbered=True))
     assert [e.n for e in cited.evidence] == list(range(1, len(LEXICAL) + 1))
     assert [e.text for e in cited.evidence] == [line.partition(" | ")[2] for line in LEXICAL]
-    assert cited.context.splitlines()[:2] == ["GRAPH #1 | Ann -[LIVES_IN]-> Paris", "GRAPH #2 | Paris [City]"]
+    assert cited.context.splitlines()[:2] == [
+        "GRAPH [unsourced] #1 | Ann -[LIVES_IN]-> Paris",
+        "GRAPH #2 | Paris [City]",
+    ]
     assert (cited.evidence[1].kind, cited.evidence[1].id) == ("entity", "city:paris")
 
 
@@ -91,7 +94,7 @@ def test_embeddings_and_a_custom_reranker_order_the_records():
     g = places(embedder=embedder)
     order = [line.partition(" | ")[2] for line in run(g.retrieve("mango")).context.splitlines()]
     lines = run(g.retrieve("mango", rerank="embeddings")).context.splitlines()
-    assert lines[:2] == ["GRAPH | Ann -[LIKES]-> Mango", "GRAPH | Mango [Fruit]"]
+    assert lines[:2] == ["GRAPH [unsourced] | Ann -[LIKES]-> Mango", "GRAPH | Mango [Fruit]"]
     assert embedder.calls == [["mango"], order]
     custom = run(places(reranker=Reranker()).retrieve("Ann")).context.splitlines()
     assert custom == sorted(custom, key=lambda line: -len(line.partition(" | ")[2]))

@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 
 import { type NeighborsResult, NotFoundError, type PathResult, type SelfGraph, ValidationError } from "../src/index.js";
 import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
@@ -59,6 +59,27 @@ function suite(spec: StoreSpec): void {
       ["thing:f", 3],
     ]);
     expect(reached(await g.neighbors("thing:e", { depth: 4, direction: "out" }))).toEqual([]);
+  });
+
+  it("reads only the requested direction and preserves self-loops", async () => {
+    const g = await graph();
+    await g.insert.facts({
+      relations: [{ id: "relation:aa", from_entity: "thing:a", type: "LINKS", to_entity: "thing:a" }],
+    });
+    const reads = vi.spyOn(g.store, "matchEdges");
+    for (const direction of ["out", "in", "both"] as const) {
+      reads.mockClear();
+      const result = await g.neighbors("thing:a", { direction });
+      const anchors = reads.mock.calls.flatMap(([, opts]) =>
+        (["from_in", "to_in"] as const).filter((key) => opts?.[key]?.length),
+      );
+      expect(anchors.sort()).toEqual(
+        direction === "both" ? ["from_in", "to_in"] : [direction === "out" ? "from_in" : "to_in"],
+      );
+      expect(result.relations.filter((r) => r.id === "relation:aa")).toHaveLength(1);
+      const past = await g.neighbors("thing:a", { direction, as_of: await instant() });
+      expect(past.relations.map((r) => r.id)).toEqual(result.relations.map((r) => r.id));
+    }
   });
 
   it("follows only the given relation types", async () => {
@@ -211,10 +232,24 @@ function suite(spec: StoreSpec): void {
       [() => g.neighbors("a"), "entity id must be 'type:name'"],
       [() => g.findPath("thing:a", "thing:b", { max_depth: 5 }), "max_depth must be between 1 and 4, got 5"],
       [() => g.findPath("thing:a", "thing:b", { as_of: "soon" }), "invalid as_of"],
+      [() => g.checkAnswerable("q", { depth: 5 }), "depth must be between 1 and 4, got 5"],
+      [() => g.checkAnswerable("q", { depth: 0 }), "depth must be between 1 and 4, got 0"],
+      [
+        () => g.checkAnswerable("q", { terms: Array.from({ length: 1001 }, (_, i) => `t${i}`) }),
+        "terms must name at most 1000 phrases, got 1001",
+      ],
+      [
+        () => g.checkAnswerable("q", { terms: ["x".repeat(501)] }),
+        "a term is too long (501 characters); keep terms at most 500 characters",
+      ],
     ] as const) {
       await expect(call()).rejects.toThrow(ValidationError);
       await expect(call()).rejects.toThrow(message);
     }
+    expect((await g.checkAnswerable("q", { terms: ["🚀".repeat(500)] })).missing).toEqual(["🚀".repeat(500)]);
+    await expect(g.checkAnswerable("q", { terms: ["🚀".repeat(501)] })).rejects.toThrow(
+      "a term is too long (501 characters); keep terms at most 500 characters",
+    );
   });
 }
 
