@@ -73,6 +73,8 @@ export type DateTimeInput = z.input<typeof DateTimeInput>;
 const nullable = <T extends z.ZodType>(schema: T) => schema.nullish().transform((v) => v ?? null);
 export const optString = nullable(z.string());
 const optNumber = nullable(z.number());
+/** Any number, NaN and infinity included, so the unit check reports them with the Python wording. */
+const optUnit = nullable(z.custom<number>((value) => typeof value === "number", { error: "Expected number" }));
 export const optInt = nullable(z.number().int());
 const optDate = nullable(DateTimeInput);
 const props = <V extends z.ZodType<JsonValue>>(label: string, values?: V) =>
@@ -760,7 +762,7 @@ export const EvidenceInput = z.strictObject({
   }),
   start_offset: nullable(z.number().int()),
   end_offset: nullable(z.number().int()),
-  confidence: nullable(z.number()).transform((value) => {
+  confidence: optUnit.transform((value) => {
     if (value !== null) requireUnit("evidence confidence", value, true);
     return value;
   }),
@@ -817,7 +819,7 @@ export const PreferenceInput = z.strictObject({
   key: noControl("preference key"),
   value_entity: entityRef,
   about_entity: nullable(entityRef),
-  strength: optNumber,
+  strength: optUnit,
   properties: props("preference property"),
   event_time: optDate,
 });
@@ -1048,7 +1050,7 @@ export type CitationEvidence =
 
 type CitationRecord = Pick<ContextEvidence, "n" | "text"> & Partial<Pick<ContextEvidence, "kind" | "id">>;
 
-export type ContextLabel = "certified" | "conflict" | "via_hub" | "reversed";
+export type ContextLabel = "certified" | "conflict" | "unsourced" | "via_hub" | "reversed";
 
 export interface ContextRecord {
   kind: ContextEvidence["kind"];

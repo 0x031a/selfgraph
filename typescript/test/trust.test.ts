@@ -118,7 +118,7 @@ function suite(spec: StoreSpec): void {
     for (const [options, message] of [
       [{ terms: [] }, "terms must be a non-empty list"],
       [{ terms: ["ok", " "] }, "terms must be a non-empty list"],
-      [{ depth: 0 }, "depth must be >= 1"],
+      [{ depth: 0 }, "depth must be between 1 and 4, got 0"],
     ] as const) {
       await expect(g.checkAnswerable("Ann", options)).rejects.toThrow(message);
     }
@@ -364,7 +364,7 @@ function suite(spec: StoreSpec): void {
     });
     const result = await g.retrieve("Ada", { k: 1, depth: 2 });
     expect(result.hubs).toEqual(["thing:hub"]);
-    expect(result.context.split("\n")).toContain("GRAPH (via hub) | Hub -[HAS]-> Ada");
+    expect(result.context.split("\n")).toContain("GRAPH [unsourced] (via hub) | Hub -[HAS]-> Ada");
     expect(result.subgraph.entities.map((e) => e.id)).toContain("thing:bo");
     const skipped = await g.retrieve("Ada", { k: 1, depth: 2, skip_hubs: true });
     expect(skipped.subgraph.entities.map((e) => e.id).sort()).toEqual(["thing:ada", "thing:hub"]);
@@ -388,8 +388,8 @@ function suite(spec: StoreSpec): void {
       expect(result.warnings.map((w) => w.code)).toEqual(["certified_kept"]);
       expect((await g.relations.get(old.id))!.is_current).toBe(true);
       const context = (await g.retrieve("Ann")).context;
-      expect(context).toContain("GRAPH [certified] [conflict] | Ann -[WORKS_AT]-> Acme");
-      expect(context).toContain("GRAPH [conflict] | Ann -[WORKS_AT]-> Globex");
+      expect(context).toContain("GRAPH [certified] [conflict] [unsourced] | Ann -[WORKS_AT]-> Acme");
+      expect(context).toContain("GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Globex");
       const bumped =
         action === "uncertify"
           ? await g.relations.uncertify(old.id)
@@ -1311,7 +1311,8 @@ describe("agent trust over the CLI and MCP", () => {
     expect(raw.code).toBe(0);
     expect((raw.out as string).trimEnd()).toBe(result.context);
     expect(result.context).not.toContain("\x1b");
-    expect(headers(result.context).every((h) => h === "GRAPH")).toBe(true);
+    expect(headers(result.context)).toContain("GRAPH [unsourced]");
+    expect(headers(result.context).every((h) => h === "GRAPH" || h === "GRAPH [unsourced]")).toBe(true);
     expect(result.subgraph.relations[0]!.properties.quote).toBe(payload);
   });
 
@@ -1331,7 +1332,8 @@ describe("agent trust over the CLI and MCP", () => {
         context: string;
         subgraph: { relations: Array<{ properties: { quote: string } }> };
       };
-      expect(headers(result.context).every((h) => h === "GRAPH")).toBe(true);
+      expect(headers(result.context)).toContain("GRAPH [unsourced]");
+      expect(headers(result.context).every((h) => h === "GRAPH" || h === "GRAPH [unsourced]")).toBe(true);
       expect(result.context).toContain(`\\n${FORGED}`);
       expect(result.subgraph.relations[0]!.properties.quote).toBe(payload);
     } finally {

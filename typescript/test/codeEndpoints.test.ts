@@ -95,6 +95,53 @@ class Api:
         @shared.get("/status")
         def status(): ...
 `;
+const SHADOWED = `from fastapi import APIRouter
+router = APIRouter(prefix="/admin")
+
+
+def looped():
+    for router in [APIRouter()]:
+        @router.get("/loop")
+        def one(): ...
+
+
+def entered():
+    with make() as router:
+        @router.get("/with")
+        def two(): ...
+
+
+def imported():
+    from .api import router
+
+    @router.get("/import")
+    def three(): ...
+
+
+def aliased():
+    from .api import api as router
+
+    @router.get("/alias")
+    def four(): ...
+
+
+def plain():
+    import router
+
+    @router.get("/plain")
+    def five(): ...
+
+
+def dotted():
+    import router.api
+
+    @router.get("/dotted")
+    def six(): ...
+
+
+@router.get("/kept")
+def seven(): ...
+`;
 const EXPOSED = [
   "function:py/users.py:user endpoint:get-/users/{user_id} ",
   "function:py/users.py:user endpoint:put-/users/{user_id} ",
@@ -279,6 +326,19 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
       ["GET", "/v1/b"],
       ["POST", "/api/c"],
       ["POST", "/v1/c"],
+    ]);
+  });
+
+  it("lets a loop variable, a with target and a local import shadow the router prefix", async () => {
+    const model = await parseFile({ root: 0, path: "r.py", source_id: "r.py", language: "python", text: SHADOWED });
+    expect(model.routes.map((r) => `${r.method} ${r.path}`)).toEqual([
+      "GET /loop",
+      "GET /with",
+      "GET /import",
+      "GET /alias",
+      "GET /plain",
+      "GET /dotted",
+      "GET /admin/kept",
     ]);
   });
 
