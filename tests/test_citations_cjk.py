@@ -20,6 +20,21 @@ def test_chinese_answer_holds_when_it_drops_or_reorders_a_phrase_of_the_record()
         assert (report.ok, report.unsupported, report.uncited) == (True, [], []), answer
 
 
+def test_a_wrong_year_inside_a_run_is_unsupported():
+    for answer in ("阿克米公司在202年收购了环球公司[1]。", "阿克米公司在21年收购了环球公司[1]。"):
+        report = check_citations(answer, EVIDENCE)
+        assert report.ok is False, answer
+        assert len(report.unsupported) == 1, answer
+
+
+def test_a_wrong_latin_name_inside_a_run_is_unsupported():
+    evidence = [{"n": 4, "kind": "passage", "id": "p4", "text": "Intellectual property: Acme收购了Globex。"}]
+    assert check_citations("Acme收购了Globex[4]。", evidence).ok
+    report = check_citations("Intel收购了Globex[4]。", evidence)
+    assert report.ok is False
+    assert len(report.unsupported) == 1
+
+
 def test_japanese_answer_holds_when_it_quotes_the_end_of_the_record():
     report = check_citations("本社はパリにあります[2]。", EVIDENCE)
     assert (report.ok, report.unsupported, report.uncited) == (True, [], [])

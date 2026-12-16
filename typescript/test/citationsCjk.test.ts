@@ -21,6 +21,22 @@ it("holds a Chinese answer that drops or reorders a phrase of the record", () =>
   }
 });
 
+it("flags a wrong year inside a run", () => {
+  for (const answer of ["阿克米公司在202年收购了环球公司[1]。", "阿克米公司在21年收购了环球公司[1]。"]) {
+    const report = checkCitations(answer, EVIDENCE);
+    expect(report.ok).toBe(false);
+    expect(report.unsupported).toHaveLength(1);
+  }
+});
+
+it("flags a wrong Latin name inside a run", () => {
+  const evidence = [{ n: 4, kind: "passage", id: "p4", text: "Intellectual property: Acme收购了Globex。" }];
+  expect(checkCitations("Acme收购了Globex[4]。", evidence).ok).toBe(true);
+  const report = checkCitations("Intel收购了Globex[4]。", evidence);
+  expect(report.ok).toBe(false);
+  expect(report.unsupported).toHaveLength(1);
+});
+
 it("holds a Japanese answer that quotes the end of the record", () => {
   const report = checkCitations("本社はパリにあります[2]。", EVIDENCE);
   expect([report.ok, report.unsupported, report.uncited]).toEqual([true, [], []]);

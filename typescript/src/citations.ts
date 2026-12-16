@@ -1,5 +1,6 @@
 import { ValidationError } from "./errors.js";
 import { normalizeText, wordRuns } from "./ids.js";
+import { MARK_CLASS } from "./internal/marks.js";
 import { PY_WS_CLASS, pyStrip } from "./internal/py.js";
 import { DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import type { CitationReport, RetrievalResult, UnsupportedSentence } from "./models.js";
@@ -12,7 +13,6 @@ import {
   fold,
   groupSearch,
   IRREGULAR,
-  MARK,
   STOPWORDS,
   UNSPACED,
 } from "./retrieval.js";
@@ -166,25 +166,47 @@ function terms(sentence: string): string[] {
 }
 
 /**
+ * Match a digit or Latin stretch only where no ASCII letter or digit touches it on either side.
+ *
+ * @param stretch (string): the folded stretch.
+ * @return (RegExp): the bounded pattern.
+ */
+function wholeWord(stretch: string): RegExp {
+  const escaped = stretch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![0-9A-Za-z])${escaped}(?![0-9A-Za-z])`, "u");
+}
+
+const ATOM = new RegExp(`${UNSPACED.source}[${MARK_CLASS}]*|[^${UNSPACED.source.slice(1, -1)}]+`, "gu");
+
+/**
  * Report whether an unspaced run splits into pieces that each occur in a text, so a dropped phrase still passes.
  *
  * @param run (string): the folded run.
  * @param texts (readonly string[]): the folded cited texts.
- * @return (boolean): true when pieces of two or more characters, none cut before a combining mark, cover the run; a run of one character must occur itself.
+ * @return (boolean): true when pieces of two or more characters, cut only between CJK/Thai characters and never before a combining mark, cover the run, with each digit or Latin stretch inside a piece matched as a whole word or digit group in the same text; a run of one character must occur itself.
  */
 function pieces(run: string, texts: readonly string[]): boolean {
   const chars = Array.from(run);
   if (chars.length === 1) return texts.some((text) => text.includes(run));
-  const reach = [true, ...chars.map(() => false)];
-  for (let i = 0; i < chars.length; i++) {
+  const atoms = run.match(ATOM) ?? [];
+  const bounded = atoms.map((atom) => (UNSPACED.test(Array.from(atom)[0]!) ? null : wholeWord(atom)));
+  const reach = [true, ...atoms.map(() => false)];
+  for (let i = 0; i < atoms.length; i++) {
     if (!reach[i]) continue;
-    for (let j = i + 2; j <= chars.length; j++) {
-      const piece = chars.slice(i, j).join("");
-      if (!texts.some((text) => text.includes(piece))) break;
-      reach[j] = reach[j] || j === chars.length || !MARK.test(chars[j]);
+    let piece = "";
+    for (let j = i; j < atoms.length; j++) {
+      piece += atoms[j];
+      if (
+        Array.from(piece).length >= 2 &&
+        texts.some((text) => text.includes(piece) && bounded.slice(i, j + 1).every((b) => b === null || b.test(text)))
+      ) {
+        reach[j + 1] = true;
+      } else if (!texts.some((text) => text.includes(piece))) {
+        break;
+      }
     }
   }
-  return reach[chars.length];
+  return reach[atoms.length];
 }
 
 /**

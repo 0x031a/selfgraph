@@ -7,6 +7,7 @@ from typing import TypedDict
 
 from typing_extensions import NotRequired
 
+from ._marks import MARK_CLASS
 from ._unicode import DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS, LazyPattern
 from .errors import ValidationError
 from .ids import _word_runs, normalize_text, type_name
@@ -16,7 +17,6 @@ from .retrieval import (
     _DASHES,
     _FILLER,
     _IRREGULAR,
-    _MARK,
     _STOPWORDS,
     _UNSPACED,
     _digit_groups,
@@ -338,24 +338,44 @@ def _terms(sentence: str) -> list[str]:
     return list(found)
 
 
+def _whole(stretch: str) -> re.Pattern[str]:
+    """Match a digit or Latin stretch only where no letter or digit touches it on either side.
+
+    @param stretch (str): the folded stretch.
+    @return (re.Pattern[str]): the bounded pattern.
+    """
+    return re.compile(rf"(?<![0-9A-Za-z]){re.escape(stretch)}(?![0-9A-Za-z])")
+
+
+_ATOM = LazyPattern(f"{_UNSPACED._source}[{MARK_CLASS}]*|[^{_UNSPACED._source[1:-1]}]+")
+
+
 def _pieces(run: str, texts: Sequence[str]) -> bool:
     """Report whether an unspaced run splits into pieces that each occur in a text, so a dropped phrase still passes.
 
     @param run (str): the folded run.
     @param texts (Sequence[str]): the folded cited texts.
-    @return (bool): True when pieces of two or more characters, none cut before a combining mark, cover the run; a run
-        of one character must occur itself.
+    @return (bool): True when pieces of two or more characters, cut only between CJK/Thai characters and never before
+        a combining mark, cover the run, and each digit or Latin stretch inside a piece occurs in the same text as a
+        whole word or digit group; a run of one character must occur itself.
     """
     if len(run) == 1:
         return any(run in text for text in texts)
-    reach = [True] + [False] * len(run)
-    for i in range(len(run)):
+    atoms = _ATOM.findall(run)
+    bounded = [None if _UNSPACED.match(atom) else _whole(atom) for atom in atoms]
+    reach = [True] + [False] * len(atoms)
+    for i in range(len(atoms)):
         if not reach[i]:
             continue
-        for j in range(i + 2, len(run) + 1):
-            if not any(run[i:j] in text for text in texts):
+        piece = ""
+        for j in range(i, len(atoms)):
+            piece += atoms[j]
+            if len(piece) >= 2 and any(
+                piece in text and all(b is None or b.search(text) for b in bounded[i : j + 1]) for text in texts
+            ):
+                reach[j + 1] = True
+            elif not any(piece in text for text in texts):
                 break
-            reach[j] = reach[j] or not (j < len(run) and _MARK.match(run, j))
     return reach[-1]
 
 
