@@ -82,6 +82,7 @@ const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 const MAX_WRITE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024;
 const WRITE_BATCH = 1000;
 const DELETE_BATCH = 1024;
+const COUNT_PAGE = 4096;
 const DROP_LABEL_BATCH = 4;
 const TRANSIENT_MARKERS = ["snapshot", "epoch", "transient", "serializ", "conflict", "lock"];
 const OTHER_ENGINE_MARKERS = [
@@ -1519,7 +1520,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Count the edges between two node labels in each namespace with one grouped count.
+   * Count the edges between two node labels in each namespace, walking the edge id index a page at a time.
    *
    * @param fromLabel (string): the source node label.
    * @param toLabel (string): the destination node label.
@@ -1531,17 +1532,21 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     toLabel: string,
     options: CountEdgesOptions = {},
   ): Promise<Map<string, number>> {
-    const where = [same("r", "fl", "from_label"), same("r", "tl", "to_label")];
-    const params: Props = { from_label: fromLabel, to_label: toLabel };
-    if (options.current_only) {
-      where.push(same("r", "is_current", "current"));
-      params.current = true;
+    const counts = new Map<string, number>();
+    let after: unknown = -1;
+    while (true) {
+      const res = await this._run(
+        `MATCH ()-[r:${EDGE}]->() WHERE r.id > $after RETURN r.id AS iid, r.ns AS ns, r.fl AS fl, r.tl AS tl, ` +
+          "r.is_current AS active ORDER BY r.id LIMIT $limit",
+        { after, limit: COUNT_PAGE },
+      );
+      for (const { ns, fl, tl, active } of res.rows) {
+        if (ns == null || fl !== fromLabel || tl !== toLabel) continue;
+        if (!options.current_only || active === true) counts.set(ns as string, (counts.get(ns as string) ?? 0) + 1);
+      }
+      if (res.rows.length < COUNT_PAGE) return counts;
+      after = res.rows.at(-1)!.iid;
     }
-    const res = await this._run(
-      `MATCH (:${fromLabel})-[r:${EDGE}]->(:${toLabel}) WHERE ${where.join(" AND ")} RETURN r.ns AS ns, count(*) AS c`,
-      params,
-    );
-    return perNamespace(res.rows);
   }
 
   /** Count nodes of one label in a namespace. */
