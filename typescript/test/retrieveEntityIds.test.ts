@@ -141,6 +141,8 @@ function suite(spec: StoreSpec): void {
 
   it("caps decisions after the as_of visibility check", async () => {
     const g = open();
+    const eventTime = new Date(Date.UTC(2020, 0, 1));
+    const validTime = new Date(Date.UTC(2030, 0, 1));
     await g.insert.facts({
       entities: [
         { type: "Tool", name: "Postgres" },
@@ -149,23 +151,25 @@ function suite(spec: StoreSpec): void {
       ],
     });
     await g.relations.create("tool:postgres", "USED_BY", "person:jane");
-    const cut = await instant();
-    await g.insert.facts({ entities: [{ type: "Tool", name: "Late" }] });
+    const near = [];
     for (let i = 0; i < 3; i++) {
-      await g.decisions.create(`Near ${i}`, {
-        outcome_entity: "tool:postgres",
-        alternative_entities: ["tool:late"],
-        event_time: cut,
-      });
+      near.push(
+        await g.decisions.create(`Near ${i}`, { outcome_entity: "tool:postgres", event_time: eventTime }),
+      );
     }
     for (let i = 0; i < 2; i++) {
-      await g.decisions.create(`Far ${i}`, { actor_entity: "person:jane", outcome_entity: "topic:x", event_time: cut });
+      await g.decisions.create(`Far ${i}`, {
+        actor_entity: "person:jane",
+        outcome_entity: "topic:x",
+        event_time: eventTime,
+      });
     }
+    const cut = await instant();
+    await g.insert.facts({ entities: [{ type: "Tool", name: "Late" }] });
+    for (const decision of near) await g.decisions.update(decision.id, { alternative_entities: ["tool:late"] });
     for (const max_nodes of [2, 50]) {
-      const result = await g.retrieve("Postgres", { as_of: cut, max_nodes });
-      expect(result.subgraph.decisions.map((d) => d.title).sort()).toEqual(
-        max_nodes === 2 ? ["Near 0", "Near 1"] : ["Far 0", "Far 1", "Near 0", "Near 1", "Near 2"],
-      );
+      const result = await g.retrieve("Postgres", { as_of: validTime, known_at: cut, max_nodes });
+      expect(result.subgraph.decisions.map((d) => d.title).sort()).toEqual(["Far 0", "Far 1"]);
     }
   });
 
