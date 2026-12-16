@@ -117,11 +117,7 @@ def test_retrieve_caps_decisions_after_the_as_of_visibility_check():
     run(g.relations.create("tool:postgres", "USED_BY", "person:jane", event_time=utc(2020)))
     future = run(g.relations.create("person:cy", "KNOWS", "person:dee", event_time=utc(2030)))
     for i in range(3):
-        run(
-            g.decisions.create(
-                f"Near {i}", actor_entity="tool:postgres", steps=[future.id], event_time=utc(2020)
-            )
-        )
+        run(g.decisions.create(f"Near {i}", actor_entity="tool:postgres", steps=[future.id], event_time=utc(2020)))
     for i in range(2):
         run(g.decisions.create(f"Far {i}", actor_entity="person:jane", outcome_entity="topic:x", event_time=utc(2020)))
     known = instant()
