@@ -2121,6 +2121,8 @@ async def merge_entities(
     schema: Schema | None,
     decision: tuple[float, str] = (1.0, "manual"),
     source_id: str | None = None,
+    contradiction: str = "off",
+    caps: Mapping[str, _ops.RelationCap] | None = None,
 ) -> InsertResult:
     """Merge one stored entity into another as a resolver merge would, so unmerge reverses it.
 
@@ -2131,6 +2133,8 @@ async def merge_entities(
     @param schema (Schema | None): the active schema, for type compatibility.
     @param decision (tuple[float, str]): the confidence and reason the merge record keeps.
     @param source_id (str | None): the insert that made the merge, which its record and warnings name.
+    @param contradiction (str): whether to settle contradictions on moved facts.
+    @param caps (Mapping[str, RelationCap] | None): the schema's relation limits.
     @return (InsertResult): the survivor, what moved onto it, the merge record, and its warnings.
     """
     pair = [_ids.canonical_entity_id(survivor_id), _ids.canonical_entity_id(absorbed_id)]
@@ -2278,19 +2282,29 @@ async def merge_entities(
     for pid in sorted(prefs):
         if moved[pid] == pid:
             await runner.delete_edges(ns, pid)
+    settlement_warnings: list[InsertWarning] = []
     relations = await _ops.upsert_relations(
         runner,
         ns,
         items,
         default_event_time=None,
         created_at=at,
+        contradiction=contradiction,
+        caps=caps,
+        warnings=settlement_warnings,
         via=[
             [_ops.moved_via(row, resolution.statements(rel)) for row in raw[rid]]
             for rid, (rel, _) in zip(raw, items, strict=True)
         ],
     )
     preferences = await _ops.upsert_preferences(
-        runner, ns, list(rewritten.preferences), default_event_time=None, created_at=at, settle=False
+        runner,
+        ns,
+        list(rewritten.preferences),
+        default_event_time=None,
+        created_at=at,
+        settle=contradiction == "supersede",
+        warnings=settlement_warnings,
     )
     renamed = {**{rid: _rid_of(rel) for rid, (rel, _) in zip(evidence, items, strict=True)}, **moved}
     ended = [*(r for r in current if not r.is_current), *(p for p in prefs.values() if not p.is_current)]
@@ -2330,6 +2344,7 @@ async def merge_entities(
         decisions=decisions,
         warnings=[
             *merge_warnings(records),
+            *settlement_warnings,
             *(w.model_copy(update={"source_id": source_id}) for w in resolution.warnings),
         ],
         merges=records,
@@ -3349,6 +3364,43 @@ async def _undo_preference(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewr
         return
     if await _stated_since(runner, ns, rw.id, _parse_iso(edges[len(kept)]["props"]["created_at"])):
         return
+    last = kept[-1]
+    invalidator = last["props"].get("invalidated_by")
+    known = last["props"].get("invalidated_known_at")
+    if invalidator and known and not await _ops.preference_exists(runner, ns, invalidator):
+        rows = await _ops._paged(partial(runner.match_nodes, ns, L_MERGE, equals={"created_at": known}))
+        merges = await decode_merges(runner, ns, rows)
+        reverted = any(
+            m.reverted_at and any(r.kind == "preference" and r.id == invalidator for r in m.rewrites) for m in merges
+        )
+        current = await _ops._paged(
+            partial(
+                runner.match_edges,
+                ns,
+                from_label=L_PROFILE,
+                to_label=None,
+                current_only=True,
+                equals={"subject_entity": last["props"]["subject_entity"], "key": last["props"]["key"]},
+            )
+        )
+        rival = any(
+            _ops._is_preference_type(e["type"])
+            and e["props"].get("value_entity") == last["props"].get("value_entity")
+            and e["type"] != last["type"]
+            for e in current
+        )
+        if reverted and not rival:
+            last = {
+                **last,
+                "props": {
+                    **last["props"],
+                    "is_current": True,
+                    "invalidated_at": None,
+                    "invalidated_by": None,
+                    "invalidated_known_at": None,
+                },
+            }
+            kept[-1] = last
     await runner.delete_edges(ns, rw.id)
     await runner.create_edges(
         ns, L_PROFILE, L_ENTITY, [(e["type"], e["from_id"], e["to_id"], e["props"]) for e in kept]
@@ -3793,13 +3845,21 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         if not (await exists(subject) and await exists(value)):
             continue
         current = await _ops.get_preference(runner, ns, rw.id)
+        versions = await _ops._typed_edge_versions(runner, ns, rw.id, _ops._is_preference_type)
+        latest = max(versions, key=_ops._revision) if versions else None
+        if current is None and latest is not None:
+            by = latest["props"].get("invalidated_by")
+            if not by or not await _ops.preference_exists(runner, ns, by):
+                latest = None
         values = {"strength": original.strength, "properties": original.properties, "event_time": original.event_time}
-        if current is not None and not rw.existed:
+        if latest is not None and not rw.existed:
+            removed_edge = await runner.get_current_edge(ns, rw.id) if current is not None else latest
+            current = current or _ops._preference_of(latest)
             values = {"strength": current.strength, "properties": current.properties, "event_time": current.event_time}
             if _backed_elsewhere(rw, rec, siblings):
                 handed.add((rw.kind, rw.id))
             else:
-                removed.append(await runner.get_current_edge(ns, rw.id))
+                removed.append(removed_edge)
                 await runner.delete_edges(ns, rw.id)
         elif rw.existed and not _backed_elsewhere(rw, rec, siblings):
             await _undo_preference(runner, ns, rec, rw)

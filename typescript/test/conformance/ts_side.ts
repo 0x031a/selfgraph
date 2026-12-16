@@ -7692,7 +7692,65 @@ export async function unmerge(graph: SelfGraph): Promise<Record<string, unknown>
     const evidence = await graph.relations.evidence(rid);
     out[from] = { source_count: rel?.source_count ?? null, sources: evidence.items.map((e) => e.source_id).sort() };
   }
+  out.manual_settlement = await manualMergeSettlement(graph);
   return out;
+}
+
+/**
+ * Compare settlement and restoration of chained manual merges.
+ * @param graph (SelfGraph): graph whose store hosts the case.
+ * @return (Promise<unknown[]>): current facts after merge and each unmerge order.
+ */
+async function manualMergeSettlement(graph: SelfGraph): Promise<unknown[]> {
+  const schema = {
+    relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 }, to: { types: ["Company"] } }],
+  };
+  const result = [];
+  for (const [i, order] of [
+    [0, [0, 1]],
+    [1, [1, 0]],
+  ] as const) {
+    const g = new SelfGraph(graph.store, {
+      namespace: `${graph.namespace}_manual_settlement_${i}`,
+      schema,
+      contradiction: "supersede",
+    });
+    for (const [name, kind] of [
+      ["Ann", "Person"],
+      ["Annie", "Person"],
+      ["Anna", "Person"],
+      ["Acme", "Company"],
+      ["Globex", "Company"],
+      ["Initech", "Company"],
+      ["HydraDB", "Database"],
+    ])
+      await g.entities.create(name!, kind!);
+    for (const [person, company, year, stance] of [
+      ["ann", "acme", "2020", "preference"],
+      ["annie", "globex", "2021", "disinterest"],
+      ["anna", "initech", "2022", "preference"],
+    ] as const) {
+      await g.relations.create(`person:${person}`, "WORKS_AT", `company:${company}`, { event_time: `${year}-01-01` });
+      await g.preferences.create(`person:${person}`, "database", "database:hydradb", {
+        stance,
+        event_time: `${year}-01-01`,
+      });
+    }
+    const records = [];
+    for (const name of ["annie", "anna"])
+      records.push((await g.entities.merge("person:ann", `person:${name}`)).merges[0]!.id);
+    const snapshot = async () => ({
+      relations: (await g.relations.list()).items.map((r) => [r.from_entity, r.to_entity]).sort(),
+      preferences: (await g.preferences.list()).items.map((p) => [p.subject_entity, p.stance]).sort(),
+    });
+    const states = [await snapshot()];
+    for (const index of order) {
+      await g.entities.unmerge(records[index]!);
+      states.push(await snapshot());
+    }
+    result.push(states);
+  }
+  return result;
 }
 
 /**

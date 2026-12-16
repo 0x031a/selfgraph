@@ -328,8 +328,10 @@ the survivor, the moved objects, the record, and the `entity_merged` and
 `merge_self_loop` warnings.
 
 The record has reason `manual` and confidence 1.0, so `entities.merges` lists it
-and `unmerge` reverses it. Moved relations are written with contradiction checks
-off, as `unmerge` writes them back.
+and `unmerge` reverses it. With `contradiction="supersede"`, moving facts settles
+capped relation endpoints and opposite preference stances by event time. Unmerge
+restores facts retired by the merge. In other modes, the move leaves contradiction
+checks off; unmerge writes facts back with checks off in every mode.
 
 - Both entities must exist (`NotFoundError`) and differ (`ValidationError`).
 - Their types must be compatible as for a resolver merge: the same, or related

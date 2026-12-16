@@ -5050,7 +5050,60 @@ async def unmerge(graph):
             "sources": sorted(e.source_id for e in evidence.items),
         }
 
+    out["manual_settlement"] = await manual_merge_settlement(graph)
     return out
+
+
+async def manual_merge_settlement(graph):
+    """Compare settlement and restoration of chained manual merges.
+
+    @param graph (SelfGraph): the graph whose store hosts the case.
+    @return (list): current facts after merge and after each unmerge order.
+    """
+    schema = {
+        "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Company"]}}]
+    }
+    result = []
+    for i, order in enumerate(((0, 1), (1, 0))):
+        g = SelfGraph(
+            store=graph.store,
+            namespace=f"{graph.namespace}_manual_settlement_{i}",
+            schema=schema,
+            contradiction="supersede",
+        )
+        for name, kind in (
+            ("Ann", "Person"),
+            ("Annie", "Person"),
+            ("Anna", "Person"),
+            ("Acme", "Company"),
+            ("Globex", "Company"),
+            ("Initech", "Company"),
+            ("HydraDB", "Database"),
+        ):
+            await g.entities.create(name, kind)
+        for person, company, year, stance in (
+            ("ann", "acme", 2020, "preference"),
+            ("annie", "globex", 2021, "disinterest"),
+            ("anna", "initech", 2022, "preference"),
+        ):
+            await g.relations.create(f"person:{person}", "WORKS_AT", f"company:{company}", event_time=f"{year}-01-01")
+            await g.preferences.create(
+                f"person:{person}", "database", "database:hydradb", stance=stance, event_time=f"{year}-01-01"
+            )
+        records = [(await g.entities.merge("person:ann", f"person:{name}")).merges[0].id for name in ("annie", "anna")]
+
+        async def snapshot(g=g):
+            return {
+                "relations": sorted([r.from_entity, r.to_entity] for r in (await g.relations.list()).items),
+                "preferences": sorted([p.subject_entity, p.stance] for p in (await g.preferences.list()).items),
+            }
+
+        states = [await snapshot()]
+        for index in order:
+            await g.entities.unmerge(records[index])
+            states.append(await snapshot())
+        result.append(states)
+    return result
 
 
 async def supersede(graph):

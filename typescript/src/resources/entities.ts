@@ -218,9 +218,25 @@ export class Entities extends Resource {
    * @return (InsertResult): the survivor, the moved relations, preferences, and decisions, the merge record, and the entity_merged and merge_self_loop warnings.
    */
   async merge(survivorId: string, absorbedId: string): Promise<InsertResult> {
+    const { contradiction, caps } = this.graph.contradictionFor(null, this.graph.schema);
+    const settle = contradiction === "supersede";
     return this.graph.write(async (tx, ns) => {
       const since = upcoming();
-      return ops.insertOutcomes(await mergeEntities(tx, ns, survivorId, absorbedId, this.graph.schema), [], since);
+      return ops.insertOutcomes(
+        await mergeEntities(
+          tx,
+          ns,
+          survivorId,
+          absorbedId,
+          this.graph.schema,
+          undefined,
+          null,
+          settle ? contradiction : "off",
+          settle ? caps : null,
+        ),
+        [],
+        since,
+      );
     });
   }
 

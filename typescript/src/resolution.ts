@@ -2652,6 +2652,8 @@ export async function mergeEntities(
   schema: ParsedSchema | null,
   decision: [number, string] = [1.0, "manual"],
   sourceId: string | null = null,
+  contradiction = "off",
+  caps: ReadonlyMap<string, ops.RelationCap> | null = null,
 ): Promise<InsertResult> {
   const pair = [ids.canonicalEntityId(survivorId), ids.canonicalEntityId(absorbedId)] as const;
   [survivorId, absorbedId] = pair;
@@ -2853,12 +2855,24 @@ export async function mergeEntities(
     if (ridOf(items[i]![0]) === rid) await runner.deleteEdges(ns, rid);
   }
   for (const pid of oldPids) if (moved.get(pid) === pid) await runner.deleteEdges(ns, pid);
+  const settlementWarnings: InsertWarning[] = [];
   const relations = await ops.upsertRelations(runner, ns, items, null, at, {
+    contradiction,
+    caps,
+    warnings: settlementWarnings,
     via: [...raw.values()].map((rows, i) =>
       rows.map((row) => ops.movedVia(row, statementsOf(resolution, items[i]![0]))),
     ),
   });
-  const preferences = await ops.upsertPreferences(runner, ns, rewritten.preferences, null, at, null, false);
+  const preferences = await ops.upsertPreferences(
+    runner,
+    ns,
+    rewritten.preferences,
+    null,
+    at,
+    settlementWarnings,
+    contradiction === "supersede",
+  );
   const renamed = new Map([...[...evidence.keys()].map((rid, i) => [rid, ridOf(items[i]![0])] as const), ...moved]);
   const ended = [...current, ...prefs.values()].filter((v) => !v.is_current);
   await ops.retireMoved(runner, ns, ended, renamed, at);
@@ -2895,7 +2909,11 @@ export async function mergeEntities(
     relations: ops.uniqueById(relations),
     preferences: ops.uniqueById(preferences),
     decisions,
-    warnings: [...mergeWarnings(merges), ...resolution.warnings.map((w) => ({ ...w, source_id: sourceId }))],
+    warnings: [
+      ...mergeWarnings(merges),
+      ...settlementWarnings,
+      ...resolution.warnings.map((w) => ({ ...w, source_id: sourceId })),
+    ],
     merges,
     tiers: {},
     source_diff: null,
@@ -3669,6 +3687,39 @@ async function undoPreference(runner: Runner, ns: string, rec: MergeRecord, rw: 
   }
   if (!kept.length || kept.length === edges.length) return;
   if (await statedSince(runner, ns, rw.id, edges[kept.length]!.props.created_at as string)) return;
+  const last = kept.at(-1)!;
+  const invalidator = last.props.invalidated_by as string | null;
+  const known = last.props.invalidated_known_at as string | null;
+  if (invalidator && known && !(await ops.preferenceExists(runner, ns, invalidator))) {
+    const rows = await ops.scan(ops.nodeListing(runner, ns, L_MERGE, { equals: { created_at: known } }));
+    const merges = await decodeMerges(runner, ns, rows);
+    const reverted = merges.some(
+      (m) => m.reverted_at && m.rewrites.some((r) => r.kind === "preference" && r.id === invalidator),
+    );
+    const current = await ops.allEdges(runner, ns, {
+      from_label: L_PROFILE,
+      to_label: null,
+      current_only: true,
+      equals: { subject_entity: last.props.subject_entity, key: last.props.key },
+    });
+    const rival = current.some(
+      (e) =>
+        PREFERENCE_EDGE_TYPES.includes(e.type) &&
+        e.props.value_entity === last.props.value_entity &&
+        e.type !== last.type,
+    );
+    if (reverted && !rival)
+      kept[kept.length - 1] = {
+        ...last,
+        props: {
+          ...last.props,
+          is_current: true,
+          invalidated_at: null,
+          invalidated_by: null,
+          invalidated_known_at: null,
+        },
+      };
+  }
   await runner.deleteEdges(ns, rw.id);
   await runner.createEdges(
     ns,
@@ -3855,6 +3906,28 @@ function originalIds(rec: MergeRecord, kind: "relation" | "preference"): Map<str
   return new Map(
     rec.rewrites.filter((rw) => rw.kind === kind && !(rw.existed || rw.dropped)).map((rw) => [rw.id, idOf(rw)]),
   );
+}
+
+/**
+ * Read the latest preference version, including one retired by a later merge.
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @param id (string): preference id.
+ * @return (Promise<[EdgeRow | undefined, Preference | null]>): newest edge and decoded preference.
+ */
+async function latestPreference(
+  runner: Runner,
+  ns: string,
+  id: string,
+): Promise<[EdgeRow | undefined, Preference | null]> {
+  const current = await ops.getPreference(runner, ns, id);
+  let latest = (await ops.preferenceEdges(runner, ns, id)).at(-1);
+  if (current) latest = (await runner.getCurrentEdge(ns, id)) ?? undefined;
+  if (!current && latest) {
+    const by = latest.props.invalidated_by as string | null;
+    if (!by || !(await ops.preferenceExists(runner, ns, by))) latest = undefined;
+  }
+  return [latest, current ?? (latest ? ops.preferenceOf(latest) : null)];
 }
 
 /**
@@ -4160,12 +4233,12 @@ export async function unmerge(
     const value = await end(original.value_entity, rewritten.value_entity);
     const about = await end(original.about_entity, rewritten.about_entity);
     if (!((await exists(subject)) && (await exists(value)))) continue;
-    const current = await ops.getPreference(runner, ns, rw.id);
+    const [latest, current] = await latestPreference(runner, ns, rw.id);
     const kept = current !== null && !rw.existed ? current : original;
     if (kept === current) {
       if (backedElsewhere(rw, rec, siblings)) handed.add(JSON.stringify([rw.kind, rw.id]));
       else {
-        removed.push((await runner.getCurrentEdge(ns, rw.id))!);
+        removed.push(latest!);
         await runner.deleteEdges(ns, rw.id);
       }
     } else if (rw.existed && !backedElsewhere(rw, rec, siblings)) await undoPreference(runner, ns, rec, rw);
