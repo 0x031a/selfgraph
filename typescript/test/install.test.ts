@@ -176,10 +176,12 @@ it("keeps skill files edited since install unless forced", () => {
   expect(install(where, ["claude", "--dry-run"]).out).toEqual([
     "claude: unchanged .mcp.json",
     `claude: would keep ${kept}`,
+    "claude: unchanged CLAUDE.md",
     "Dry run: nothing was written.",
   ]);
   expect(install(where, ["claude", "--tools", "core"]).out.slice(1)).toEqual([
     `claude: kept ${kept}`,
+    "claude: wrote CLAUDE.md",
     "Restart or reload the agent to pick up the change.",
   ]);
   expect(readFileSync(memory, "utf8").endsWith("my note\n")).toBe(true);
@@ -200,8 +202,9 @@ it("updates a skill installed without a record and writes the record", () => {
   expect(install(where, ["claude"]).code).toBe(0);
   unlinkSync(record);
   writeFileSync(join(folder, "references/time.md"), "old release\n");
-  expect(install(where, ["claude"]).out.slice(1, 3)).toEqual([
+  expect(install(where, ["claude"]).out.slice(1, 4)).toEqual([
     "claude: wrote .claude/skills/selfgraph/references/time.md",
+    "claude: unchanged CLAUDE.md",
     "Restart or reload the agent to pick up the change.",
   ]);
   expect(existsSync(record)).toBe(true);
@@ -1038,6 +1041,7 @@ describe("selfgraph install", () => {
     expect(res.out).toEqual([
       "claude: wrote .mcp.json",
       ...SKILL_FILES.map((f) => `claude: wrote ${f}`),
+      "claude: wrote CLAUDE.md",
       "cursor: wrote .cursor/mcp.json",
       "cursor: wrote .cursor/rules/selfgraph.mdc",
       "vscode: wrote .vscode/mcp.json",
@@ -1075,9 +1079,13 @@ describe("selfgraph install", () => {
       "claude: wrote ~/.claude.json",
       "claude: wrote ~/.claude/skills/selfgraph/SKILL.md",
     ]);
+    expect(res.out.at(-2)).toBe("claude: wrote ~/.claude/CLAUDE.md");
     expect(json(join(where.home, ".claude.json"))).toEqual({
       mcpServers: { selfgraph: { type: "stdio", ...where.server, env: startLocal } },
     });
+    expect(readFileSync(join(where.home, ".claude/CLAUDE.md"), "utf8")).toBe(
+      `<!-- >>> selfgraph memory >>> -->\n${MEMORY}<!-- <<< selfgraph memory <<< -->\n`,
+    );
     expect(readdirSync(where.project)).toEqual([]);
   });
 
@@ -1191,6 +1199,21 @@ describe("selfgraph install", () => {
       expect(readFileSync(path, "utf8")).toBe(`${mine}\nMore rules.\n`);
     });
   }
+
+  it("puts the Claude Code memory block in CLAUDE.md", () => {
+    const where = dirs();
+    const path = join(where.project, "CLAUDE.md");
+    const mine = "# Rules\n\nUse tabs.\n";
+    const block = (memory: string) => `<!-- >>> selfgraph memory >>> -->\n${memory}<!-- <<< selfgraph memory <<< -->\n`;
+    writeFileSync(path, mine);
+    expect(install(where, ["claude"]).code).toBe(0);
+    expect(readFileSync(path, "utf8")).toBe(mine + block(MEMORY));
+    expect(install(where, ["claude"]).out).toContain("claude: unchanged CLAUDE.md");
+    expect(install(where, ["claude", "--read-only"]).code).toBe(0);
+    expect(readFileSync(path, "utf8")).toBe(mine + block(READ_ONLY_MEMORY));
+    expect(install(where, ["claude", "--remove"]).code).toBe(0);
+    expect(readFileSync(path, "utf8")).toBe(mine);
+  });
 
   it("removes the Claude Code skill", () => {
     const where = dirs();
@@ -1392,6 +1415,7 @@ describe("selfgraph install", () => {
     expect(preview.filter((line) => line.includes(": would ") || line.startsWith("Dry run:"))).toEqual([
       "claude: would write .mcp.json",
       ...SKILL_FILES.map((f) => `claude: would write ${f}`),
+      "claude: would write CLAUDE.md",
       "gemini: would write .gemini/settings.json",
       "gemini: would write GEMINI.md",
       "Dry run: nothing was written.",
@@ -1418,6 +1442,7 @@ describe("selfgraph install", () => {
     expect(preview.filter((line) => line.includes(": would ")).map((line) => line.split(":")[0])).toEqual([
       "claude",
       ...SKILL_FILES.map(() => "claude"),
+      "claude",
       "vscode",
       "vscode",
     ]);
