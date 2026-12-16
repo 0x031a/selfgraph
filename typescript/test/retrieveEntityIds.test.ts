@@ -43,11 +43,11 @@ function suite(spec: StoreSpec): void {
     expect(result.seeds).toEqual([{ id: "service:auth", score: 1, entity: await g.entities.get("service:auth") }]);
     expect([result.query, result.tiers]).toEqual(["", { seeds: "entity_ids", traversal: "bfs", rerank: "off" }]);
     expect(result.subgraph.entities.map((e) => e.id).sort()).toEqual(["service:auth", "service:db", "team:core"]);
-    expect(result.context).toContain("GRAPH [certified] | Core -[OWNS]-> Auth");
-    expect(result.context).toContain("GRAPH | Auth -[DEPENDS_ON]-> DB");
+    expect(result.context).toContain("GRAPH [certified] [unsourced] | Core -[OWNS]-> Auth");
+    expect(result.context).toContain("GRAPH [unsourced] | Auth -[DEPENDS_ON]-> DB");
     expect(result.context).toContain("SOURCE | Auth keeps sessions short.");
     const deep = await g.retrieve(null, { entity_ids: ["service:auth"], depth: 2 });
-    expect(deep.context).toContain("GRAPH | DB -[RUNS_ON]-> H1");
+    expect(deep.context).toContain("GRAPH [unsourced] | DB -[RUNS_ON]-> H1");
     const both = await g.retrieve(null, { entity_ids: ["host:h1", "team:core"], k: 1, depth: 0, strategy: "ppr" });
     expect(both.seeds).toEqual([
       { id: "host:h1", score: 1, entity: await g.entities.get("host:h1") },
@@ -104,7 +104,7 @@ function suite(spec: StoreSpec): void {
       rationale: "best temporal support",
     });
     const line =
-      "GRAPH | Decision: Pick the database; outcome Postgres; alternatives MySQL; rationale best temporal support";
+      "GRAPH [unsourced] | Decision: Pick the database; outcome Postgres; alternatives MySQL; rationale best temporal support";
     expect((await g.retrieve("Jane")).context.split("\n")).toContain(line);
     for (const eid of ["person:jane", "tool:postgres", "tool:mysql"]) {
       const result = await g.retrieve(null, { entity_ids: [eid], depth: 0 });
@@ -131,7 +131,9 @@ function suite(spec: StoreSpec): void {
     }
     const result = await g.retrieve("Postgres", { budget_tokens: 60 });
     expect(result.subgraph.decisions[0].title).toBe("Choose Postgres over MySQL");
-    expect(result.context.split("\n")).toContain("GRAPH | Decision: Choose Postgres over MySQL; outcome Postgres");
+    expect(result.context.split("\n")).toContain(
+      "GRAPH [unsourced] | Decision: Choose Postgres over MySQL; outcome Postgres",
+    );
     const capped = await g.retrieve("Postgres", { max_nodes: 2 });
     expect(capped.subgraph.decisions[0].title).toBe("Choose Postgres over MySQL");
     expect(capped.subgraph.decisions).toHaveLength(2);
@@ -192,11 +194,15 @@ function suite(spec: StoreSpec): void {
       const decisions = Object.fromEntries(
         result.context_records.filter((r) => r.kind === "decision").map((r) => [r.text, r.labels]),
       );
-      expect(decisions).toEqual({ [reversedLine]: ["reversed"], [liveLine]: [], [forgedLine]: [] });
+      expect(decisions).toEqual({
+        [reversedLine]: ["reversed", "unsourced"],
+        [liveLine]: [],
+        [forgedLine]: ["unsourced"],
+      });
       if (fmt === "json") continue;
-      expect(result.context).toContain(`GRAPH [reversed] | ${reversedLine}`);
+      expect(result.context).toContain(`GRAPH [reversed] [unsourced] | ${reversedLine}`);
       expect(result.context).toContain(`GRAPH | ${liveLine}`);
-      expect(result.context).toContain(`GRAPH | ${forgedLine}`);
+      expect(result.context).toContain(`GRAPH [unsourced] | ${forgedLine}`);
     }
   });
 

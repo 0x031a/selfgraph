@@ -33,7 +33,7 @@ def test_retrieval_names_a_placeholder_by_its_id_and_check_answerable_skips_it()
     g = fresh_graph("ph_read")
     run(g.insert.facts(FACTS, placeholders=True))
     context = run(g.retrieve("acme")).context
-    assert "GRAPH | person:jane-doe -[WORKS_AT]-> Acme" in context
+    assert "GRAPH [unsourced] | person:jane-doe -[WORKS_AT]-> Acme" in context
     assert "jane doe" not in context
     assert "[person]" not in context
     report = run(g.check_answerable("jane doe"))

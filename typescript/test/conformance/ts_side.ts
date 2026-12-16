@@ -2152,6 +2152,10 @@ const CODE_PARSE_FILES: [string, string][] = [
       'dynamic.get("/hidden", show);\n' +
       `server.use(\`/v\${n}\`, dynamic);\n`,
   ],
+  [
+    "api/shadow.py",
+    'from fastapi import APIRouter\nrouter = APIRouter(prefix="/admin")\n\n\ndef looped():\n    for router in [APIRouter()]:\n        @router.get("/loop")\n        def one(): ...\n\n\ndef entered():\n    with make() as router:\n        @router.get("/with")\n        def two(): ...\n\n\ndef imported():\n    from .api import router\n\n    @router.get("/import")\n    def three(): ...\n\n\ndef aliased():\n    from .api import api as router\n\n    @router.get("/alias")\n    def four(): ...\n\n\ndef plain():\n    import router\n\n    @router.get("/plain")\n    def five(): ...\n\n\ndef dotted():\n    import router.api\n\n    @router.get("/dotted")\n    def six(): ...\n\n\n@router.get("/kept")\ndef seven(): ...\n',
+  ],
   ["lib/bad.cpp", "void A\x01::f() {}\nclass EXPORT_API B { int x; };\nvoid g() {}\n"],
 ];
 
@@ -2441,6 +2445,7 @@ export async function termFolding(): Promise<{
     const answerable = [];
     for (const q of TERM_FOLDING_QUESTIONS) answerable.push(await g.checkAnswerable(q));
     answerable.push(await g.checkAnswerable("x", { terms: ["Ann Lee", "2025"] }));
+    answerable.push(await g.checkAnswerable("x", { terms: ["🚀".repeat(500)] }));
     return {
       tokens: TERM_FOLDING_TEXTS.map(tokenList),
       hits,
@@ -2709,6 +2714,10 @@ const FACTS_TYPE_CASES: unknown[] = [
   { relations: [{ ...JOINED, evidence: [{ source_id: "s", confidence: "0.5" }] }] },
   { preferences: [{ ...LIKES, strength: "0.9" }] },
   { preferences: [{ ...LIKES, strength: false }] },
+  ...[Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY].flatMap((value) => [
+    { relations: [{ ...JOINED, evidence: [{ source_id: "s", confidence: value }] }] },
+    { preferences: [{ ...LIKES, strength: value }] },
+  ]),
   { preferences: [{ ...LIKES, event_time: "20210304T" }] },
   { decisions: [{ title: "t", event_time: 1700000000 }] },
   { decisions: [{ title: "t", event_time: "soon", steps: [] }] },
@@ -3434,6 +3443,8 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["retrieve", { query: "x", max_nodes: -1 }],
   ["retrieve", { query: "x", budget_tokens: 0 }],
   ["check_answerable", { question: "x", depth: 0 }],
+  ["check_answerable", { question: "x", depth: 5 }],
+  ["check_answerable", { question: "x", terms: ["🚀".repeat(501)] }],
   ["list_entities", { limit: 1.5 }],
   ["retrieve", { query: "x", k: 9007199254740992 }],
   ["list_entities", { limit: -9007199254740992 }],
@@ -4309,6 +4320,7 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
       await errorOf(() => graph.relations.list({ type: "" })),
       await errorOf(() => graph.relations.list({ type: " " })),
     ],
+    list_range_with_as_of: await errorOf(() => graph.relations.list({ as_of: "2024-08-01", valid_from: "2024-07-01" })),
     range_bad_mode: await errorOf(() =>
       graph.retrieve("x", { valid_from: "2024-07-01", valid_mode: "during" as never }),
     ),
@@ -5074,6 +5086,58 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     ]);
   }
   out.unmerge_supersede = unmergedVersions;
+  const keeps = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}_merge_retired`,
+    resolver: "exact",
+    schema: USES_SPEC,
+    contradiction: "supersede",
+  });
+  const keptPeople = ["Robert", "Rob"].map((name) => ({ type: "Person", name }));
+  await keeps.insert.facts({ entities: [...keptPeople, ..."abc".split("").map((name) => ({ type: "Tool", name }))] });
+  for (const [tool, year] of [
+    ["a", 2020],
+    ["b", 2021],
+    ["c", 2022],
+  ] as const) {
+    const used = { from_entity: "person:rob", type: "USES", to_entity: `tool:${tool}`, event_time: `${year}-01-01` };
+    await keeps.insert.facts({ relations: [used] });
+  }
+  const liked = { subject_entity: "person:rob", key: "editor", value_entity: "tool:a" };
+  await keeps.insert.facts({ preferences: [liked] }, { source_id: "p1" });
+  await keeps.sources.retire("p1");
+  const keptHistory = async (): Promise<string[]> =>
+    (await keeps.relations.list({ include_invalidated: true, limit: 100 })).items
+      .map((r) => `${r.from_entity} ${r.to_entity} ${Number(r.is_current)} ${r.event_time!.getUTCFullYear()}`)
+      .sort(comparePy);
+  const keptMerge = (await keeps.entities.merge("person:robert", "person:rob")).merges[0]!;
+  const keptMerged = await keptHistory();
+  const prefRewrites = keptMerge.rewrites.filter((r) => r.kind === "preference");
+  const prefVersions = await Promise.all(prefRewrites.map((rw) => keeps.preferences.versions(rw.id)));
+  const keptPrefs = prefVersions.flat().map((p) => `${p.subject_entity} ${p.value_entity} ${Number(p.is_current)}`);
+  await keeps.entities.unmerge(keptMerge.id);
+  const keptUnmerged = await keptHistory();
+  const again = { from_entity: "person:robert", type: "USES", to_entity: "tool:a", event_time: "2023-01-01" };
+  const second = (await keeps.entities.merge("person:robert", "person:rob")).merges[0]!;
+  await keeps.insert.facts({ relations: [again] }, { source_id: "later" });
+  await keeps.entities.unmerge(second.id);
+  const keptEvidence = await keeps.store.matchNodes(keeps.namespace, "Evidence", { limit: 100 });
+  const statedSince: unknown[][] = [];
+  for (const r of (await keeps.relations.list({ include_invalidated: true, limit: 100 })).items) {
+    for (const v of await keeps.relations.versions(r.id)) {
+      statedSince.push([v.id, v.revision, v.is_current, v.source_count, v.invalidated_by]);
+    }
+  }
+  const byId = (a: unknown[], b: unknown[]): number =>
+    comparePy(a[0] as string, b[0] as string) || Number(a[1]) - Number(b[1]);
+  out.merge_retired_history = {
+    rewrites: keptMerge.rewrites.map((rw) => `${rw.kind} ${Number(rw.retired)}`).sort(comparePy),
+    merged: keptMerged,
+    preferences: keptPrefs,
+    unmerged: keptUnmerged,
+    carried: second.rewrites.map((rw) => [rw.id, rw.carried.map((v) => v.revision)]).sort(byId),
+    stated_since: statedSince.sort(byId),
+    evidence: keptEvidence.map((e) => [e.target_id, e.source_id === "later", e.via ?? null]).sort(byId),
+  };
   const mixed = new SelfGraph(graph.store, { namespace: `${graph.namespace}_mixed_case`, resolver: "fuzzy" });
   await mixed.insert.facts({ entities: [{ type: "Person", name: "Jane Doe", aliases: ["JD"] }] });
   const mixedFuzzy = await mixed.insert.facts({
@@ -5330,6 +5394,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.diagrams = await diagrams(graph);
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.citations = await citations(graph);
+  out.unmerged_preference = await unmergedPreference(graph);
   out.text_summaries = await textSummaries(graph);
   out.entity_lookup = await entityLookup(graph);
   const migrated = new SelfGraph(graph.store, { namespace: `${graph.namespace}_attr` });
@@ -5355,6 +5420,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.stated_again = await statedAgain(graph);
   out.restated_facts = await restatedFacts(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
+  out.retrieval_phrase_ranking = await phraseRanking(graph);
   out.retrieval_rerank = await rerankTiers(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
   out.search = await searchHits(graph);
@@ -5431,6 +5497,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   }
   out.context_boundary = await contextBoundary(graph);
   out.context_conflicts = await contextConflicts(graph);
+  out.context_unsourced = await contextUnsourced(graph);
   const capped = new SelfGraph(graph.store, {
     namespace: graph.namespace,
     schema: USES_SPEC,
@@ -5813,7 +5880,10 @@ async function contextBoundary(graph: SelfGraph): Promise<unknown> {
   const result = await g.retrieve("Ann Acme", { budget_tokens: 4000 });
   const stored = await g.relations.get(rel.id);
   strictEqual(result.context.includes("SOURCE | Ann ⎡certified⎤"), true);
-  strictEqual(result.context.split("\n").filter((line) => line.startsWith("GRAPH [certified] | ")).length, 1);
+  strictEqual(
+    result.context.split("\n").filter((line) => line.startsWith("GRAPH [certified] [unsourced] | ")).length,
+    1,
+  );
   deepStrictEqual(stored!.properties, props);
   deepStrictEqual(result.subgraph.relations[0]!.properties, props);
   const budgets: string[] = [];
@@ -5858,6 +5928,37 @@ async function contextConflicts(graph: SelfGraph): Promise<unknown> {
   for (const format of ["prompt", "compact", "markdown", "json"] as const) {
     const result = await g.retrieve("Ann", { numbered: true, context_format: format });
     out[format] = [result.context, result.context_records, result.conflicts];
+  }
+  return out;
+}
+
+/**
+ * Compare the unsourced marks and their tie order that retrieve builds for facts with no evidence across SDKs.
+ *
+ * @param graph (SelfGraph): the conformance graph with a shared store.
+ * @return (unknown): each format's context and records.
+ */
+async function contextUnsourced(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_unsourced` });
+  const board = [{ type: "Claim", name: "Leak" }, ...["Heap", "Gc"].map((name) => ({ type: "Observation", name }))];
+  const links = ["heap", "gc"].map((n) => ({
+    from_entity: `observation:${n}`,
+    type: "SUPPORTS",
+    to_entity: "claim:leak",
+  }));
+  await g.insert.facts({
+    entities: board,
+    relations: [{ ...links[0]!, evidence: [{ source_id: "obs", quote: "q" }] }],
+  });
+  await g.insert.facts({
+    relations: [links[1]!],
+    preferences: [{ subject_entity: "observation:gc", key: "cause", value_entity: "claim:leak" }],
+    decisions: [{ title: "Cap", outcome_entity: "claim:leak", status: "reversed" }],
+  });
+  const out: Record<string, unknown> = {};
+  for (const format of ["prompt", "compact", "markdown", "json"] as const) {
+    const result = await g.retrieve("Leak", { numbered: true, context_format: format });
+    out[format] = [result.context, result.context_records];
   }
   return out;
 }
@@ -5937,6 +6038,40 @@ async function passageRanking(graph: SelfGraph): Promise<{ tied: string; ranked:
   const ranked: Record<string, string> = {};
   for (const word of ["word3", "word4", "word9"]) ranked[word] = (await g.retrieve(`Ann ${word}`)).context;
   return { tied: (await g.retrieve("Ann")).context, ranked };
+}
+
+/**
+ * Search and retrieve passages that hold the query words next to each other, in order, reversed, or apart.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<{ hits: Record<string, Array<[string, number]>>; context: string }>): the passage hits of each query, as source id and score, and the context of a phrase question.
+ */
+async function phraseRanking(
+  graph: SelfGraph,
+): Promise<{ hits: Record<string, Array<[string, number]>>; context: string }> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_phrase` });
+  const long =
+    "Ann keeps the API docs in the wiki. The key for the vault is with Bob. Linear holds the tickets. ".repeat(3);
+  for (let i = 0; i < 3; i++) await g.insert.text(`Note ${i}. ${long}`, { source_id: `long-${i}` });
+  await g.insert.text("The Linear API key is in the vault.", { source_id: "phrase" });
+  await g.insert.text("The key API of Linear is old.", { source_id: "reversed" });
+  await g.insert.text("Linear API keys and the API key list.", { source_id: "repeated" });
+  await g.insert.text("Linear. API key rotation.", { source_id: "break" });
+  await g.insert.text("apiKey unrelated vaultToken.", { source_id: "camel" });
+  const hits: Record<string, Array<[string, number]>> = {};
+  const queries = [
+    "linear api key",
+    "the API keys for Linear",
+    "key key api",
+    "linearApiKey",
+    "apiKey rotation",
+    "key vault",
+  ];
+  for (const query of queries) {
+    const found = (await g.search(query, { kinds: ["passage"] })).hits;
+    hits[query] = found.map((h): [string, number] => [h.passage!.source_id, h.score]);
+  }
+  return { hits, context: (await g.retrieve("where is the linear api key")).context };
 }
 
 /**
@@ -6124,6 +6259,14 @@ async function citations(graph: SelfGraph): Promise<unknown> {
     "Oslo hosts 9 schools [40, 41].",
     "She teaches 3 robots in oslo [1].",
     "Zoë is in Århus [4, 5].",
+    "Zoë s'est installée à Århus en 2021 [1].",
+    "Zoë l'enseigne d'Oslo, die 3 classes qu’elle a [1].",
+    "Für Zoë à Oslo, the UN met Ed [1].",
+    "However, Zoë moved to Århus in 2021 [1].",
+    "Under it, she teaches 3 classes within Århus [1].",
+    "Zoë rides Via to Århus in 2021 [1].",
+    "Bob asked “Why?” Zoë lives in Århus [2].",
+    "U.S. schools expanded (for now.) Zoë lives in Århus [2].",
   ];
   const figures = [
     { n: 1, kind: "passage", id: "p1", text: "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%." },
@@ -6145,8 +6288,43 @@ async function citations(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.checkCitations(null as never, [])),
       await errorOf(async () => g.checkCitations("x", await g.retrieve("Zoë"))),
       await errorOf(() => g.checkCitations("x", { evidence: [] })),
+      await errorOf(() =>
+        g.checkCitations("x", [
+          { n: 2, text: "a" },
+          { n: 2, text: "b" },
+        ]),
+      ),
+      await errorOf(() =>
+        g.checkCitations("x", [
+          { n: 1, text: "a" },
+          { n: 1.0, text: "b" },
+        ]),
+      ),
+      await g.checkCitations("a [1].", [{ n: 1.0, text: "a" }]),
     ],
   });
+}
+
+/**
+ * Merge and unmerge onto a preference its source had withdrawn, listing the versions of both preferences.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown>): each preference's versions, as value, revision, and whether it is current.
+ */
+async function unmergedPreference(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_unmerged_preference` });
+  const names = ["Globex", "Initech"].map((name) => ({ type: "Company", name }));
+  await g.insert.facts({ entities: [{ type: "Person", name: "Ann" }, ...names] });
+  const ids: string[] = [];
+  for (const company of ["globex", "initech"]) {
+    const stated = { subject_entity: "person:ann", key: "vendor", value_entity: `company:${company}` };
+    const options = { source_id: "note", facts: { preferences: [stated] }, replace_source: true };
+    ids.push(...(await g.insert.text(company, options)).preferences.map((p) => p.id));
+  }
+  const [merge] = (await g.entities.merge("company:globex", "company:initech")).merges;
+  await g.entities.unmerge(merge!.id);
+  const versions = await Promise.all(ids.map((pid) => g.preferences.versions(pid)));
+  return versions.map((found) => found.map((v) => [v.value_entity, v.revision, v.is_current]));
 }
 
 /** Render real insert, search, list, and preference results as the CLI's text summaries, verbose and quiet. */

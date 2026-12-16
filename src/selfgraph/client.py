@@ -20,6 +20,7 @@ from ._cypher_guard import (
     check_cypher_limits,
     check_run_limits,
     cypher_rows_error,
+    cypher_writes,
 )
 from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._embedding_cache import EmbeddingCache
@@ -101,12 +102,13 @@ from .resolution import (
     merge_warnings,
     plan_resolution,
     require_resolver,
+    revise_restated,
     save_merges,
     trim_resolution,
 )
 from .resources import Decisions, Entities, Maintenance, Preferences, Relations, Sources
 from .resources._common import page_limit
-from .retrieval import KINDS, first_number, followed, require_hops
+from .retrieval import KINDS, MAX_TERM_CHARS, MAX_TERMS, first_number, followed, require_hops
 from .retrieval import check_answerable as _check_answerable
 from .retrieval import find_path as _find_path
 from .retrieval import neighbors as _neighbors
@@ -163,6 +165,14 @@ async def release_store(store: Any, every: bool = False) -> None:
     close = getattr(store, "close", None)
     if close is not None and (held > 0 or not every):
         await close()
+
+
+async def _wrote_raw(_tx: Any) -> None:
+    """Write nothing: the transaction around a raw Cypher write stores only the namespace's new write token.
+
+    @param _tx (Any): the transaction.
+    @return (None): nothing.
+    """
 
 
 @cache
@@ -415,6 +425,7 @@ class SelfGraph:
         self._embeddings = EmbeddingCache()
         self._seed_index: dict[str, tuple[str | None, list | None]] = {}
         self._answer_index: dict[str, tuple[str | None, tuple]] = {}
+        self._schedule: dict[str, tuple[tuple[str, str], dict | None]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
             tiers.require_tier("extraction", extraction)
@@ -716,7 +727,8 @@ class SelfGraph:
         if at_commit is not None:
             known = await commit_known_at(reader, self.namespace, at_commit, known_at)
             at = _ops.parse_as_of(as_of, known, valid_from, valid_to, valid_mode)
-        return await _ops.read_at(reader, self.namespace, at)
+        held = self._schedule if getattr(self.store, "seed_candidates", None) is None else None
+        return await _ops.read_at(reader, self.namespace, at, held)
 
     async def close(self) -> None:
         """Wait for running writes, close the store if no other open SelfGraph holds it; later calls fail."""
@@ -760,7 +772,8 @@ class SelfGraph:
         writes. The MCP run_cypher tool, by contrast, rejects write clauses. The query sees each
         backend's physical storage, including internal fields, and what it accepts differs per
         backend; see docs/backends.md. A query that runs past `timeout` or returns more than
-        `max_rows` rows raises StoreError with code cypher_run_limit.
+        `max_rows` rows raises StoreError with code cypher_run_limit. A query that writes stores a new
+        write token for this graph's namespace, so other graphs on the store drop what they cached.
 
         Args:
             query: the Cypher statement.
@@ -783,11 +796,16 @@ class SelfGraph:
         check_run_limits(timeout, max_rows)
         max_rows = int(max_rows)
         await self._ensure_ready()
+        writes = cypher_writes(query)
         try:
             result = await self.store.run_cypher(query, params, timeout=timeout, max_rows=max_rows)
+            writes = writes or bool(result.counters)
         finally:
             self._seed_index.clear()
             self._answer_index.clear()
+            self._schedule.clear()
+            if writes:
+                await self._in_tx(_wrote_raw)
         if len(result.rows) > max_rows:
             raise cypher_rows_error(max_rows)
         return result
@@ -1061,10 +1079,16 @@ class SelfGraph:
             if not terms or not all(isinstance(t, str) and t.strip() for t in terms):
                 raise ValidationError("terms must be a non-empty list of non-empty strings")
             terms = list(dict.fromkeys(t.strip() for t in terms))
-        _ops._require_int("depth", depth)
+            if len(terms) > MAX_TERMS:
+                raise ValidationError(f"terms must name at most {MAX_TERMS} phrases, got {len(terms)}", field="terms")
+            long = next((t for t in terms if len(t) > MAX_TERM_CHARS), None)
+            if long is not None:
+                raise ValidationError(
+                    f"a term is too long ({len(long)} characters); keep terms at most {MAX_TERM_CHARS} characters",
+                    field="terms",
+                )
+        require_hops("depth", depth)
         depth = int(depth)
-        if depth < 1:
-            raise ValidationError(f"depth must be >= 1, got {depth}", field="depth")
         as_of = await self._read_at(as_of, known_at)
         report = await _check_answerable(self, question, terms=terms, as_of=as_of, depth=depth)
         if report.missing and self._seeds == "embeddings":
@@ -1450,6 +1474,7 @@ class SelfGraph:
             finally:
                 self._seed_index.clear()
                 self._answer_index.clear()
+                self._schedule.clear()
 
     async def _write(self, op: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
         """Run an _ops write inside a transaction with the namespace injected.
@@ -1790,6 +1815,7 @@ class SelfGraph:
                 warnings=found,
                 returned=returned,
             )
+            preferences = await revise_restated(tx, ns, source_id, preferences, created_at)
 
             decisions = []
             for dec in resolved.decisions:

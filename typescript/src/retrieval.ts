@@ -6,7 +6,7 @@ import { readAtCommit } from "./code/git.js";
 import { constructs } from "./code/languages.js";
 import { type ContextFormat, type ContextRenderer, fitContext, promptLine, validateContextFormat } from "./context.js";
 import { ValidationError } from "./errors.js";
-import { canonicalEntityId, contentHash, embeddingKey, normalizeText, profileId, wordRuns } from "./ids.js";
+import { canonicalEntityId, contentHash, embeddingKey, FORMAT, normalizeText, profileId, wordRuns } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { loads } from "./internal/json.js";
 import { MARK_CLASS } from "./internal/marks.js";
@@ -51,6 +51,7 @@ import type {
 import * as ops from "./ops.js";
 import type { AnswerVocabulary, EdgeRow, Embedder, GraphPrimitives, Props } from "./protocols.js";
 import { canonicalEntityType, type ParsedSchema, relationTypeForms } from "./schema.js";
+import { lookupSeeds, typeKeep } from "./seedScan.js";
 import { decodeEntity } from "./serde.js";
 import { definitionIndex, expandTokens, groundedTerms, relationPhrases, schemaForms, spells, stem } from "./terms.js";
 import type { RerankTier, SeedTier } from "./tiers.js";
@@ -166,6 +167,7 @@ const SEED_PAGE = 5000;
 const SEED_DOC_UNITS = 1 << 20;
 const SEED_ENTRY_UNITS = 256;
 const SEED_INDEX_MAX = 200_000;
+export const SEED_LIMITS = { historyBytes: 16 << 20 };
 const NEIGHBOR_PARTS = 8;
 const MAX_PASSAGES = 6;
 const PASSAGE_BUDGET_PERCENT = 60;
@@ -181,15 +183,26 @@ const PPR_TOLERANCE = 1e-6;
 const EMBED_BATCH = 64;
 const PASSAGE_CACHE = 20_000;
 type CountedDoc = [length: number, counts: Map<string, number>];
-export type SeedDoc = [entity: Entity, folded: string, length: number, counts: Map<string, number>, name: string];
+type PassageDoc = [length: number, counts: Map<string, number>, seq: Uint32Array];
+const SPAN_END = 0xffffffff;
+const SPAN_MARK = "A";
+export type SeedDoc = [
+  entity: Entity,
+  folded: string,
+  length: number,
+  counts: Map<string, number>,
+  name: string,
+  history: ops.PropertyVersion[] | null,
+];
 export type AnswerIndex = [owners: Map<string, Map<string, Entity>>, vocabulary: AnswerVocabulary];
 type AnswerReads = [
   candidates: (keys: string[], every: boolean) => Promise<Entity[]>,
   vocabulary: () => Promise<AnswerVocabulary>,
 ];
-export const passageDocs = new Map<string, CountedDoc>();
+export const passageDocs = new Map<string, PassageDoc>();
 const passageStems = new Map<string, Set<string>>();
 const RRF_K = 60;
+const PHRASE_BREAK = /[.!?;](?=[ \t\r\n]|$)|[\n\u3002\uff01\uff1f\uff1b]/;
 const CASE_BREAK = /(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[a-z])/g;
 export const KINDS = ["entity", "passage"] as const;
 export const HUB_DEGREE = 50;
@@ -517,11 +530,15 @@ function corpusStats(query: Set<string>, docs: Iterable<string[]>, stats: Corpus
  * Accumulate corpus statistics like corpusStats from documents already counted by stem.
  *
  * @param terms (Set<string>): the query stems.
- * @param docs (Iterable<CountedDoc>): each document's token count and stem counts.
+ * @param docs (Iterable<CountedDoc | PassageDoc>): each document's token count and stem counts, then anything else it carries.
  * @param stats (CorpusStats | null): the statistics so far, or null to start.
  * @return (CorpusStats): the document count, total length, and each query stem's document frequency.
  */
-function countStats(terms: Set<string>, docs: Iterable<CountedDoc>, stats: CorpusStats | null = null): CorpusStats {
+function countStats(
+  terms: Set<string>,
+  docs: Iterable<CountedDoc | PassageDoc>,
+  stats: CorpusStats | null = null,
+): CorpusStats {
   const out = stats ?? { n: 0, total: 0, df: new Map([...terms].map((t) => [t, 0])) };
   for (const [length, counts] of docs) {
     out.n += 1;
@@ -601,24 +618,136 @@ function bm25Counts(terms: Set<string>, idf: Map<string, number>, doc: CountedDo
 }
 
 /**
- * Tokenize a chunk for BM25 once per process, kept by its section and text, so a later query reuses the counts.
+ * List the distinct pairs of different stems that stand next to each other, in first-occurrence order.
+ *
+ * @param stems (string[]): the stems in text order.
+ * @return (Array<[string, string]>): each adjacent pair, first stem first.
+ */
+function stemPairs(stems: string[]): Array<[string, string]> {
+  const seen = new Map<string, [string, string]>();
+  for (let i = 1; i < stems.length; i++) {
+    const [a, b] = [stems[i - 1]!, stems[i]!];
+    if (a !== b && !seen.has(`${a} ${b}`)) seen.set(`${a} ${b}`, [a, b]);
+  }
+  return [...seen.values()];
+}
+
+/**
+ * List the adjacent stem pairs of a text within each sentence or line, camelCase words split where they stand.
+ *
+ * @param text (string): the text to read.
+ * @return (Array<[string, string]>): each adjacent pair of different stems, in first-occurrence order.
+ */
+function textPairs(text: string): Array<[string, string]> {
+  const pairs = new Map<string, [string, string]>();
+  for (const span of text.split(PHRASE_BREAK)) {
+    for (const pair of stemPairs(tokenList(span.replace(CASE_BREAK, " ")).map(stem))) {
+      if (!pairs.has(`${pair[0]} ${pair[1]}`)) pairs.set(`${pair[0]} ${pair[1]}`, pair);
+    }
+  }
+  return [...pairs.values()];
+}
+
+/**
+ * List the adjacent query stem pairs that earn a passage the phrase bonus.
+ *
+ * @param query (string): the query.
+ * @param terms (Set<string>): the query stems BM25 weighs; a pair needs both of its stems among them.
+ * @return (Array<[string, string]>): each adjacent pair of different stems, in query order.
+ */
+function queryPairs(query: string, terms: Set<string>): Array<[string, string]> {
+  return textPairs(query).filter(([a, b]) => terms.has(a) && terms.has(b));
+}
+
+/**
+ * Score a passage by BM25 plus, for each query stem pair it holds next to each other, the mean weight of the two.
+ *
+ * @param terms (Set<string>): the query stems.
+ * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs.
+ * @param idf (Map<string, number>): each query stem's weight, from weights.
+ * @param doc (PassageDoc): the passage's passageDoc.
+ * @param avgdl (number): the corpus's average document length.
+ * @return (number): the score.
+ */
+function passageScore(
+  terms: Set<string>,
+  pairs: Array<[string, string]>,
+  idf: Map<string, number>,
+  doc: PassageDoc,
+  avgdl: number,
+): number {
+  const counts = doc[1];
+  const score = bm25Counts(terms, idf, [doc[0], counts], avgdl);
+  let bonus = 0;
+  let held = false;
+  let ids: Map<string, number> | null = null;
+  for (const [a, b] of pairs) {
+    if (!counts.has(a) || !counts.has(b)) continue;
+    ids ??= new Map([...counts.keys()].map((s, i) => [s, i]));
+    if (!follows(doc[2], ids.get(a)!, ids.get(b)!)) continue;
+    bonus += ((idf.get(a) ?? 0) + (idf.get(b) ?? 0)) / 2;
+    held = true;
+  }
+  return held ? roundScore(score + bonus) : score;
+}
+
+/**
+ * Tell whether two stem ids stand next to each other, in that order, in a passage's stem id sequence.
+ *
+ * @param seq (Uint32Array): the passage's stem ids, from passageDoc.
+ * @param first (number): the id of the first stem.
+ * @param second (number): the id of the second stem.
+ * @return (boolean): whether the second id directly follows the first one.
+ */
+function follows(seq: Uint32Array, first: number, second: number): boolean {
+  for (let i = 1; i < seq.length; i++) if (seq[i - 1] === first && seq[i] === second) return true;
+  return false;
+}
+
+/**
+ * Tokenize a chunk once per process, camelCase split in place, SPAN_MARK at each sentence or line break.
  *
  * @param section (string): the chunk's section, or "".
  * @param text (string): the chunk's stripped text.
- * @return (CountedDoc): the chunk's token count and stem counts in first-occurrence order.
+ * @return (PassageDoc): the chunk's token count and stem counts in first-occurrence order, each camelCase word also counted whole as codeWords gives it, and the stem ids (positions in the counts) in text order, SPAN_END between sentences, lines, and the section and the text.
  */
-function passageDoc(section: string, text: string): CountedDoc {
+function passageDoc(section: string, text: string): PassageDoc {
   const identity = `${section}\n${text}`;
   const key = contentHash(new TextEncoder().encode(identity));
   let doc = passageDocs.get(key);
   if (doc === undefined) {
-    const words = tokenList(codeWords(identity));
+    const plain = identity.replaceAll("\u200b", " ").replace(FORMAT, "");
+    const split = plain.replace(CASE_BREAK, " ");
+    const marked = fold(split).split(PHRASE_BREAK).join(` ${SPAN_MARK} `);
     const counts = new Map<string, number>();
-    for (const word of words) {
-      const token = stem(word);
+    const ids = new Map<string, number>();
+    const stems = new Map<string, string>();
+    const seq: number[] = [];
+    let length = 0;
+    for (const word of plainRuns(marked).flatMap(grams)) {
+      if (word === SPAN_MARK) {
+        seq.push(SPAN_END);
+        continue;
+      }
+      const token = stems.get(word) ?? stem(word);
+      stems.set(word, token);
       counts.set(token, (counts.get(token) ?? 0) + 1);
+      if (!ids.has(token)) ids.set(token, ids.size);
+      seq.push(ids.get(token)!);
+      length += 1;
     }
-    doc = [words.length, counts];
+    const wholes = new Map<string, number>();
+    for (const whole of split !== plain ? wordRuns(identity).filter((w) => w.search(CASE_BREAK) >= 0) : []) {
+      wholes.set(whole, (wholes.get(whole) ?? 0) + 1);
+    }
+    for (const [whole, times] of wholes) {
+      for (const word of tokenList(whole)) {
+        const token = stem(word);
+        counts.set(token, (counts.get(token) ?? 0) + times);
+        length += times;
+      }
+    }
+    doc = [length, counts, Uint32Array.from(seq)];
     if (passageDocs.size >= PASSAGE_CACHE) passageDocs.clear();
     passageDocs.set(key, doc);
   }
@@ -685,8 +814,13 @@ function bestSeeds(scored: Array<[Entity, number]>, k: number): Array<[Entity, n
  */
 export function grepScore(terms: Set<string>, text: string): number {
   let n = 0;
-  for (const t of terms) if ((cpLen(t) >= GREP_MIN_ASCII || NON_ASCII.test(t)) && text.includes(t)) n++;
+  for (const t of terms) if (grepTerm(t) && text.includes(t)) n++;
   return n;
+}
+
+/** Check whether a term can score a substring match. @param term (string): query token. @return (boolean): eligible. */
+function grepTerm(term: string): boolean {
+  return cpLen(term) >= GREP_MIN_ASCII || NON_ASCII.test(term);
 }
 
 /**
@@ -728,9 +862,13 @@ async function scanSeeds(
   index: Map<string, readonly [string | null, SeedDoc[] | null]> | null = null,
   accented: Set<string> = new Set(),
 ): Promise<Array<[Entity, number]>> {
-  const entries = asOf !== null || index === null ? null : await seedIndex(store, ns, index);
-  if (entries !== null) {
-    const found = await live(store, ns, indexScores(entries, queryTokens, exact, keep), null, k);
+  let entries = index === null ? null : await seedIndex(store, ns, index);
+  if (entries !== null && (asOf === null || entries[0]?.[5] !== null)) {
+    if (asOf !== null) {
+      entries = await indexAt(store, ns, entries, asOf, valid, keep, queryTokens, exact);
+      keep = null;
+    }
+    const found = await live(store, ns, indexScores(entries, queryTokens, exact, keep), asOf, k);
     return found.map(([e, s]) => [
       Object.fromEntries(
         Object.entries(e).map(([key, v]) => [key, v instanceof Date ? v : structuredClone(v)]),
@@ -782,7 +920,7 @@ async function scanSeeds(
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
  * @param index (Map): the graph's seed index cache by namespace.
- * @return (SeedDoc[] | null): each entity with its folded text, token count, stem counts in first-occurrence order, and folded name, in id order, or null for a store that reads seed candidates, a namespace no write token covers, or one over SEED_INDEX_MAX.
+ * @return (SeedDoc[] | null): each entity with its folded text, token count, stem counts in first-occurrence order, folded name, and property history, in id order, or null for a store that reads seed candidates, a namespace no write token covers, or one over SEED_INDEX_MAX. Every history is null once the namespace's stored histories pass SEED_LIMITS.historyBytes.
  */
 async function seedIndex(
   store: GraphPrimitives,
@@ -795,15 +933,16 @@ async function seedIndex(
   const held = index.get(ns);
   if (held !== undefined && held[0] === token) return held[1];
   let entries: SeedDoc[] | null = [];
-  for await (const page of decodedPages(ops.scanNodes(store, ns, L_ENTITY, SEED_PAGE))) {
-    for (const entity of page) {
-      const [folded, words] = entityDoc(entity);
-      const counts = new Map<string, number>();
-      for (const word of words) {
-        const token = stem(word);
-        counts.set(token, (counts.get(token) ?? 0) + 1);
+  let historyBytes = 0;
+  for await (const rows of ops.scanNodes(store, ns, L_ENTITY, SEED_PAGE)) {
+    for (const row of rows) {
+      const stored = (row.history_json as string | null | undefined) ?? "";
+      if (historyBytes <= SEED_LIMITS.historyBytes) {
+        historyBytes += Buffer.byteLength(stored);
+        if (historyBytes > SEED_LIMITS.historyBytes) for (const entry of entries) entry[5] = null;
       }
-      entries.push([entity, folded, words.length, counts, plain(entity.name)]);
+      const history = historyBytes <= SEED_LIMITS.historyBytes ? loads<ops.PropertyVersion[]>(stored, []) : null;
+      entries.push(seedDocument(decodeEntity(row), history));
     }
     if (entries.length > SEED_INDEX_MAX) {
       entries = null;
@@ -815,6 +954,81 @@ async function seedIndex(
 }
 
 /**
+ * Build an entity's seeding document for the seed index.
+ *
+ * @param entity (Entity): the entity.
+ * @param history (PropertyVersion[] | null): its decoded property history, for reads at an earlier time, or null when the index does not keep it.
+ * @return (SeedDoc): the entity, its folded text, token count, stem counts in first-occurrence order, folded name, and history.
+ */
+export function seedDocument(entity: Entity, history: ops.PropertyVersion[] | null = []): SeedDoc {
+  const [folded, words] = entityDoc(entity);
+  const counts = new Map<string, number>();
+  for (const word of words) {
+    const token = stem(word);
+    counts.set(token, (counts.get(token) ?? 0) + 1);
+  }
+  return [entity, folded, words.length, counts, plain(entity.name), history];
+}
+
+/**
+ * Give the seeding documents of the entities visible at asOf as they stood then, as entityPages reads them.
+ *
+ * Only an entity that can score gets the source count known at asOf.known, since the corpus statistics do not use it.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace.
+ * @param entries (SeedDoc[]): the namespace's seeding documents, from seedIndex.
+ * @param asOf (AsOf): the valid time, and the time the graph knew it by.
+ * @param valid (Preference[] | null): the preference versions valid at asOf.
+ * @param keep (((e: Entity) => boolean) | null): keep only the entities it accepts, or null for all.
+ * @param queryTokens (Set<string>): the content tokens from the query.
+ * @param exact (Set<string>): short query tokens that seed an entity whose whole name equals one.
+ * @return (SeedDoc[]): the documents of the visible entities as they stood at asOf, in id order.
+ */
+async function indexAt(
+  store: GraphPrimitives,
+  ns: string,
+  entries: SeedDoc[],
+  asOf: ops.AsOf,
+  valid: Preference[] | null,
+  keep: ((e: Entity) => boolean) | null,
+  queryTokens: Set<string>,
+  exact: Set<string>,
+): Promise<SeedDoc[]> {
+  const kept = keep === null ? entries : entries.filter(([entity]) => keep(entity));
+  if (valid === null) return kept;
+  const visible = await visibleAt(
+    store,
+    ns,
+    kept.map(([entity]) => entity),
+    asOf,
+    valid,
+  );
+  const out: SeedDoc[] = [];
+  for (const entry of kept) {
+    const [entity, , , , , history] = entry;
+    if (!visible.has(entity.id)) continue;
+    const then = ops.entityAt(entity, history ?? [], asOf);
+    out.push(then === entity ? entry : seedDocument(then, history));
+  }
+  if (asOf.known === null) return out;
+  const terms = stemSet(queryTokens);
+  const hits = out.flatMap(([, folded, , counts, name], i) =>
+    [...terms].some((t) => counts.has(t)) || exact.has(name) || grepScore(queryTokens, folded) > 0 ? [i] : [],
+  );
+  const counted = await ops.withKnownSources(
+    store,
+    ns,
+    hits.map((i) => out[i]![0]),
+    asOf.known,
+  );
+  hits.forEach((i, j) => {
+    out[i] = [counted[j]!, ...out[i]!.slice(1)] as SeedDoc;
+  });
+  return out;
+}
+
+/**
  * Score the indexed entities as seedScores does over the corpus of those keep accepts.
  *
  * @param entries (SeedDoc[]): the namespace's seeding documents, from seedIndex.
@@ -823,13 +1037,43 @@ async function seedIndex(
  * @param keep (((e: Entity) => boolean) | null): score only the entities it accepts, or null for all.
  * @return (Array<[Entity, number]>): the entities with a positive score, with it.
  */
-function indexScores(
+export function indexScores(
   entries: SeedDoc[],
   queryTokens: Set<string>,
   exact: Set<string>,
   keep: ((e: Entity) => boolean) | null,
 ): Array<[Entity, number]> {
   const terms = stemSet(queryTokens);
+  const { stats, hits } =
+    lookupSeeds(entries, terms, exact, [...queryTokens].filter(grepTerm), keep) ??
+    scanEntries(entries, terms, exact, queryTokens, keep);
+  const [idf, avgdl] = weights(stats);
+  const scored: Array<[Entity, number]> = [];
+  for (const [entity, folded, length, counts, name] of hits) {
+    const lexical = terms.size ? bm25Counts(terms, idf, [length, counts], avgdl) : 0;
+    const score = lexical + GREP_WEIGHT * (grepScore(queryTokens, folded) + (exact.has(name) ? 1 : 0));
+    if (score > 0) scored.push([entity, score / naturalLog(Math.E + entity.source_count)]);
+  }
+  return scored;
+}
+
+/**
+ * Collect seed candidates directly when folded texts cannot share a string.
+ *
+ * @param entries (SeedDoc[]): the namespace's seeding documents.
+ * @param terms (Set<string>): query stems.
+ * @param exact (Set<string>): query tokens matching whole names.
+ * @param queryTokens (Set<string>): query tokens for substring matches.
+ * @param keep (function | null): optional entity filter.
+ * @return (object): corpus statistics and candidate documents in index order.
+ */
+function scanEntries(
+  entries: SeedDoc[],
+  terms: Set<string>,
+  exact: Set<string>,
+  queryTokens: Set<string>,
+  keep: ((e: Entity) => boolean) | null,
+): { stats: CorpusStats; hits: SeedDoc[] } {
   const stats: CorpusStats = { n: 0, total: 0, df: new Map([...terms].map((t) => [t, 0])) };
   const hits: SeedDoc[] = [];
   for (const entry of entries) {
@@ -846,15 +1090,7 @@ function indexScores(
     }
     if (held || exact.has(name) || grepScore(queryTokens, folded) > 0) hits.push(entry);
   }
-  const [idf, avgdl] = weights(stats);
-  const scored: Array<[Entity, number]> = [];
-  for (const [entity, folded, length, counts, name] of hits) {
-    const tf = new Map([...counts].filter(([t]) => terms.has(t)));
-    const lexical = terms.size ? bm25Counts(terms, idf, [length, tf], avgdl) : 0;
-    const score = lexical + GREP_WEIGHT * (grepScore(queryTokens, folded) + (exact.has(name) ? 1 : 0));
-    if (score > 0) scored.push([entity, score / naturalLog(Math.E + entity.source_count)]);
-  }
-  return scored;
+  return { stats, hits };
 }
 
 /**
@@ -1780,6 +2016,16 @@ const decisionRefs = (d: DecisionTrace): string[] =>
     ...d.steps.flatMap((step) => [step.from_entity, step.to_entity]),
   ].filter((r): r is string => Boolean(r));
 
+/**
+ * Rank a decision by its nearest named entity.
+ *
+ * @param d (DecisionTrace): the decision trace.
+ * @param dist (Map<string, number>): entity id to closeness rank to the query, lower first.
+ * @return (number): the lowest rank among the entities it names, or one past the last rank when none was reached.
+ */
+const nearest = (d: DecisionTrace, dist: Map<string, number>): number =>
+  Math.min(dist.size + 1, ...decisionRefs(d).map(distanceIn(dist)));
+
 async function collectDecisions(
   store: GraphPrimitives,
   ns: string,
@@ -1792,10 +2038,8 @@ async function collectDecisions(
     ops.tracesTouchingRelations(store, ns, [...relationIds].sort(comparePy)),
     ops.tracesNamingEntities(store, ns, [...dist.keys()].sort(comparePy)),
   ]);
-  const distOf = distanceIn(dist);
-  const nearest = (t: DecisionTrace): number => Math.min(dist.size + 1, ...decisionRefs(t).map(distOf));
   const traces = (await ops.getTraces(store, ns, [...new Set([...stepped.keys(), ...named])].sort(comparePy)))
-    .sort((a, b) => nearest(a) - nearest(b) || comparePy(a.id, b.id))
+    .sort((a, b) => nearest(a, dist) - nearest(b, dist) || comparePy(a.id, b.id))
     .filter(
       (t) =>
         asOf === null ||
@@ -1942,6 +2186,7 @@ async function chunkTexts(
  * @param dist (Map<string, number>): each entity's closeness rank to the query, lower first (hops, or PageRank rank).
  * @param queryTokens (Set<string>): the content tokens from the query.
  * @param asOf (ops.AsOf | null): skip source versions that took effect after its valid time or were written after its known time.
+ * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs, for the phrase bonus.
  * @return (Map<string, string>): passage texts and their chunk ids, most query-relevant first; a version replaced by a newer one of its source (insert.text with replace_source) by then is skipped.
  */
 async function collectPassages(
@@ -1951,6 +2196,7 @@ async function collectPassages(
   dist: Map<string, number>,
   queryTokens: Set<string>,
   asOf: ops.AsOf | null = null,
+  pairs: Array<[string, string]> = [],
 ): Promise<Map<string, string>> {
   const distOf = distanceIn(dist);
   const terms = stemSet(queryTokens);
@@ -1987,9 +2233,12 @@ async function collectPassages(
 
   let stats: CorpusStats | null = null;
   const seenTexts = new Set<string>();
+  const retained: Array<Map<string, Array<[string, string, string]>>> = [];
   for (const batch of ops.batches([...svDist.keys()])) {
-    const docs: CountedDoc[] = [];
-    for (const texts of (await chunkTexts(store, ns, batch)).values()) {
+    const textsByVersion = await chunkTexts(store, ns, batch);
+    retained.push(textsByVersion);
+    const docs: PassageDoc[] = [];
+    for (const texts of textsByVersion.values()) {
       for (const [section, text] of texts) {
         const passage = quoted(section, text);
         const digest = contentHash(new TextEncoder().encode(passage));
@@ -2007,10 +2256,10 @@ async function collectPassages(
   const byRank = (a: Ranked, b: Ranked): number =>
     a[1][0] - b[1][0] || a[1][1] - b[1][1] || comparePy(a[1][2], b[1][2]);
   let best = new Map<string, [number, number, string]>();
-  for (const batch of ops.batches([...svDist.keys()])) {
-    for (const [sv, texts] of await chunkTexts(store, ns, batch)) {
+  for (const textsByVersion of retained) {
+    for (const [sv, texts] of textsByVersion) {
       for (const [section, text, cid] of texts) {
-        const score = bm25Counts(terms, idf, passageDoc(section, text), avgdl);
+        const score = passageScore(terms, pairs, idf, passageDoc(section, text), avgdl);
         const passage = quoted(section, text);
         const key: [number, number, string] = [-score, svDist.get(sv)!, cid];
         const prev = best.get(passage);
@@ -2182,6 +2431,7 @@ async function rerankRecords(
  * @param rerank (((records: ContextRecord[]) => Promise<ContextRecord[]>) | null): reorders the records before the budget and numbering.
  * @param seedIds (readonly string[]): the seed entity ids, best first; they break ties between equally close relations.
  * @param conflicted (ReadonlySet<string>): the relation ids at an endpoint over a schema max_count, to mark.
+ * @param unsourced (ReadonlySet<string>): the relation, preference, and decision ids with no evidence, to mark and to put after the records they tie with.
  * @return ([string, ContextRecord[]]): the budgeted prompt and its complete records.
  */
 async function assemble(
@@ -2196,6 +2446,7 @@ async function assemble(
   rerank: ((records: ContextRecord[]) => Promise<ContextRecord[]>) | null,
   seedIds: readonly string[],
   conflicted: ReadonlySet<string>,
+  unsourced: ReadonlySet<string>,
 ): Promise<[string, ContextRecord[]]> {
   const { entities, relations, preferences, decisions } = subgraph;
   const nameOf = (id: string): string => names.get(id) ?? id;
@@ -2241,16 +2492,18 @@ async function assemble(
   const distOf = distanceIn(dist);
   const seedRank = new Map(seedIds.map((id, i) => [id, i]));
   const rankOf = (id: string): number => seedRank.get(id) ?? seedRank.size;
-  const relRank = (r: Relation): [number, number, number, number, number] => {
+  const lacking = (id: string): number => (unsourced.has(id) ? 1 : 0);
+  const relRank = (r: Relation): [number, number, number, number, number, number] => {
     const a = distOf(r.from_entity);
     const b = distOf(r.to_entity);
     const seed = Math.min(rankOf(r.from_entity), rankOf(r.to_entity));
-    return [Math.min(a, b), Math.max(a, b), seed, r.certified_at === null ? 1 : 0, -epochMicros(r.created_at)];
+    const uncertified = r.certified_at === null ? 1 : 0;
+    return [Math.min(a, b), Math.max(a, b), seed, uncertified, lacking(r.id), -epochMicros(r.created_at)];
   };
   const ordered = [...relations].sort((x, y) => {
-    const [a0, a1, a2, a3, a4] = relRank(x);
-    const [b0, b1, b2, b3, b4] = relRank(y);
-    return a0 - b0 || a1 - b1 || a2 - b2 || a3 - b3 || a4 - b4;
+    const [a0, a1, a2, a3, a4, a5] = relRank(x);
+    const [b0, b1, b2, b3, b4, b5] = relRank(y);
+    return a0 - b0 || a1 - b1 || a2 - b2 || a3 - b3 || a4 - b4 || a5 - b5;
   });
   for (const r of ordered) {
     let line = `${nameOf(r.from_entity)} -[${r.type}]-> ${nameOf(r.to_entity)}`;
@@ -2259,23 +2512,30 @@ async function assemble(
     const labels: ContextLabel[] = [];
     if (r.certified_at !== null) labels.push("certified");
     if (conflicted.has(r.id)) labels.push("conflict");
+    if (unsourced.has(r.id)) labels.push("unsourced");
     if (hubs.has(r.from_entity) || hubs.has(r.to_entity)) labels.push("via_hub");
     records.push(record("relation", r.id, line, labels));
   }
 
-  for (const p of [...preferences].sort((a, b) => distOf(a.subject_entity) - distOf(b.subject_entity))) {
+  const byPreference = (a: Preference, b: Preference): number =>
+    distOf(a.subject_entity) - distOf(b.subject_entity) || lacking(a.id) - lacking(b.id);
+  for (const p of [...preferences].sort(byPreference)) {
     const verb = preferenceEdgeType(p.stance).toLowerCase();
     let line = `${nameOf(p.subject_entity)} ${verb} ${nameOf(p.value_entity)} (${p.key})`;
     if (p.strength !== null) line += ` [strength ${pyFloatRepr(p.strength)}]`;
-    records.push(record("preference", p.id, line));
+    records.push(record("preference", p.id, line, unsourced.has(p.id) ? ["unsourced"] : []));
   }
 
-  for (const d of decisions) {
+  const byDecision = (a: DecisionTrace, b: DecisionTrace): number =>
+    nearest(a, dist) - nearest(b, dist) || lacking(a.id) - lacking(b.id);
+  for (const d of [...decisions].sort(byDecision)) {
     const parts = [`Decision: ${d.title}`];
     if (d.outcome_entity) parts.push(`outcome ${nameOf(d.outcome_entity)}`);
     if (d.alternative_entities.length) parts.push(`alternatives ${d.alternative_entities.map(nameOf).join(", ")}`);
     if (d.rationale) parts.push(`rationale ${d.rationale}`);
-    records.push(record("decision", d.id, parts.join("; "), d.status === "reversed" ? ["reversed"] : []));
+    const labels: ContextLabel[] = d.status === "reversed" ? ["reversed"] : [];
+    if (unsourced.has(d.id)) labels.push("unsourced");
+    records.push(record("decision", d.id, parts.join("; "), labels));
   }
 
   const shown = entities.filter((e) => !e.placeholder).sort((a, b) => distOf(a.id) - distOf(b.id));
@@ -2299,25 +2559,22 @@ async function assemble(
 }
 
 /**
- * Set each record's sources: a passage's source and version, else the sources of its evidence quotable at asOf.
+ * Map each id to the sources of its evidence quotable at asOf and recorded by its known time.
  *
  * @param store (GraphPrimitives): the graph to read.
  * @param ns (string): the namespace to read.
- * @param records (ContextRecord[]): the admitted records, updated in place.
+ * @param ids (string[]): the entity, relation, preference, and decision ids.
  * @param asOf (AsOf | null): the point in time read, or null for now.
- * @return (Promise<void>): the records carry source_id, source_version, and source_ids.
+ * @return (Promise<Map<string, Set<string>>>): the source ids of each id that has such evidence.
  */
-async function attachSources(
+async function evidenceSources(
   store: GraphPrimitives,
   ns: string,
-  records: ContextRecord[],
+  ids: string[],
   asOf: ops.AsOf | null,
-): Promise<void> {
-  const facts = records.filter((r) => r.kind !== "passage").map((r) => r.id);
-  const rows = facts.length ? await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", facts) : [];
-  const versionOf = (id: string): string => id.slice(0, id.lastIndexOf(":chunk:"));
-  const chunked = records.filter((r) => r.kind === "passage").map((r) => versionOf(r.id));
-  const wanted = [...new Set([...chunked, ...rows.map((row) => row.source_version as string)])];
+): Promise<Map<string, Set<string>>> {
+  const rows = ids.length ? await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", ids) : [];
+  const wanted = [...new Set(rows.map((row) => row.source_version as string))];
   const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, wanted);
   const sources = new Map<string, Set<string>>();
   for (const row of rows) {
@@ -2330,6 +2587,27 @@ async function attachSources(
       sources.set(row.target_id as string, found.add(row.source_id as string));
     }
   }
+  return sources;
+}
+
+/**
+ * Set each record's sources: a passage's source and version, else the sources of its evidence.
+ *
+ * @param store (GraphPrimitives): the graph to read.
+ * @param ns (string): the namespace to read.
+ * @param records (ContextRecord[]): the admitted records, updated in place.
+ * @param sources (ReadonlyMap<string, ReadonlySet<string>>): the source ids of each fact with evidence, from evidenceSources.
+ * @return (Promise<void>): the records carry source_id, source_version, and source_ids.
+ */
+async function attachSources(
+  store: GraphPrimitives,
+  ns: string,
+  records: ContextRecord[],
+  sources: ReadonlyMap<string, ReadonlySet<string>>,
+): Promise<void> {
+  const versionOf = (id: string): string => id.slice(0, id.lastIndexOf(":chunk:"));
+  const chunked = [...new Set(records.filter((r) => r.kind === "passage").map((r) => versionOf(r.id)))];
+  const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, chunked);
   for (const record of records) {
     if (record.kind === "passage") {
       record.source_version = versionOf(record.id);
@@ -2493,7 +2771,11 @@ export async function retrieve(
   validateContextFormat(format);
   return flagsPartial(() =>
     graph.read(async (store, ns) =>
-      run(graph, store, ns, query, { ...opts, asOf: await readAtCommit(store, ns, asOf, options), format }),
+      run(graph, store, ns, query, {
+        ...opts,
+        asOf: await readAtCommit(store, ns, asOf, options, graph.heldSchedule()),
+        format,
+      }),
     ),
   );
 }
@@ -2574,7 +2856,7 @@ async function run(
     queryTokens = tokens(topic);
     seeded = "entity_ids";
   } else {
-    queryTokens = tokens(query);
+    queryTokens = tokens(codeWords(query));
     [seedsScored, seeded] = await seed(graph, store, ns, query, k, seeds, asked, valid);
   }
   const seedIds = seedsScored.map(([e]) => e.id);
@@ -2617,8 +2899,12 @@ async function run(
   const capped = new Set([...stepped, ...named.map((d) => d.id)]);
   decisions = decisions.filter((d) => capped.has(d.id));
   const shown = new Map(entities.map((e) => [e.id, e]));
-  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf);
-  if (query !== null) passages = fusePassages(passages, await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf));
+  const pairs = query !== null ? queryPairs(query, stemSet(queryTokens)) : [];
+  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf, pairs);
+  if (query !== null) {
+    const namespaceHits = await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf, false, pairs);
+    passages = fusePassages(passages, namespaceHits);
+  }
   const names = new Map(entities.map((e) => [e.id, displayName(e)]));
   const mentioned = new Set<string>();
   for (const p of preferences) mentioned.add(p.subject_entity).add(p.value_entity);
@@ -2639,7 +2925,11 @@ async function run(
   const seedSet = new Set(seedIds);
   const marked = new Set([...hubs].filter((h) => !seedSet.has(h)));
   const order = rerank === "off" ? null : (records: ContextRecord[]) => rerankRecords(graph, rerank, topic, records);
-  const conflicts = await conflictsAt(store, ns, graph.caps(), relations, asOf);
+  const facts = [...entities, ...relations, ...preferences, ...decisions].map((x) => x.id);
+  const [conflicts, sources] = await Promise.all([
+    conflictsAt(store, ns, graph.caps(), relations, asOf),
+    evidenceSources(store, ns, facts, asOf),
+  ]);
   const [prompt, admitted] = await assemble(
     passages,
     subgraph,
@@ -2652,8 +2942,9 @@ async function run(
     order,
     seedIds,
     new Set(conflicts.flatMap((c) => c.relations)),
+    new Set([...relations, ...preferences, ...decisions].map((x) => x.id).filter((id) => !sources.has(id))),
   );
-  await attachSources(store, ns, admitted, asOf);
+  await attachSources(store, ns, admitted, sources);
   const [context, records] = fitContext(format, { subgraph, records: admitted }, prompt, budgetTokens, countTokens);
   const evidence = records.flatMap(({ labels: _, n, ...rest }) => (n === null ? [] : [{ n, ...rest }]));
 
@@ -2726,6 +3017,7 @@ function matched(found: Set<string>, folded: string, stems: Set<string> | Map<st
  * @param k (number): the most passages to keep.
  * @param asOf (AsOf | null): read only the source versions quotable at this time, as retrieve does.
  * @param lone (boolean): also keep a chunk when it holds a lone unspaced-script query character.
+ * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs, for the phrase bonus.
  * @return (SearchHit[]): the best k passage hits, ties by chunk id.
  */
 async function passageHits(
@@ -2735,14 +3027,15 @@ async function passageHits(
   k: number,
   asOf: ops.AsOf | null,
   lone = false,
+  pairs: Array<[string, string]> = [],
 ): Promise<SearchHit[]> {
   const terms = stemSet(queryTokens);
   let stats: CorpusStats | null = null;
-  const found = new Map<string, [string, SearchPassage, CountedDoc]>();
+  const found = new Map<string, [string, SearchPassage, PassageDoc]>();
   const seenTexts = new Set<string>();
   for await (const page of ops.scanNodes(store, ns, L_SOURCE_VERSION)) {
     const versions = new Map(page.filter((v) => quotable(v, asOf)).map((v) => [v.id as string, v]));
-    const docs: CountedDoc[] = [];
+    const docs: PassageDoc[] = [];
     for (const [sv, chunks] of await chunkTexts(store, ns, [...versions.keys()])) {
       for (const [section, text, cid] of chunks) {
         const doc = passageDoc(section, text);
@@ -2766,7 +3059,7 @@ async function passageHits(
   if (stats === null) return [];
   const [idf, avgdl] = weights(stats);
   const hits = [...found.values()].map(([id, passage, doc]): SearchHit => {
-    const score = bm25Counts(terms, idf, doc, avgdl);
+    const score = passageScore(terms, pairs, idf, doc, avgdl);
     return { kind: "passage", id, score, matched: matched(queryTokens, "", doc[1]), entity: null, passage };
   });
   return hits.sort((a, b) => b.score - a.score || comparePy(a.id, b.id)).slice(0, k);
@@ -2819,7 +3112,7 @@ export async function search(graph: GraphAccess, query: string, options: SearchO
   );
   const wanted = kinds ?? KINDS;
   return graph.read(async (store, ns) => {
-    const asOf = await ops.readAt(store, ns, given);
+    const asOf = await ops.readAtHeld(store, ns, given, graph.heldSchedule());
     let hits: SearchHit[] = [];
     let tier = "bm25";
     if (wanted.includes("entity")) {
@@ -2827,7 +3120,7 @@ export async function search(graph: GraphAccess, query: string, options: SearchO
       const valid = asked === null ? null : await ops.preferencesAsOf(store, ns, asked);
       const key = (etype: string): string => ops.entityTypeKey(etype, (t) => canonicalEntityType(t, graph.schema));
       const keys = types === null ? null : new Set(types.map(key));
-      const keep = keys === null ? null : (e: Entity): boolean => keys.has(key(e.type));
+      const keep = keys === null ? null : typeKeep(key, keys);
       const [scored, ran, found] = await seed(graph, store, ns, query, k, seeds, asked, valid, keep, true);
       tier = ran;
       for (const [entity, score] of scored) {
@@ -2836,7 +3129,10 @@ export async function search(graph: GraphAccess, query: string, options: SearchO
         hits.push({ kind: "entity", id: entity.id, score, matched: hit, entity, passage: null });
       }
     }
-    if (wanted.includes("passage")) hits.push(...(await passageHits(store, ns, tokens(codeWords(query)), k, asOf)));
+    if (wanted.includes("passage")) {
+      const words = tokens(codeWords(query));
+      hits.push(...(await passageHits(store, ns, words, k, asOf, false, queryPairs(query, stemSet(words)))));
+    }
     if (rerank !== "off" && hits.length) {
       const texts = hits.map((h) => (h.entity ? entityText(h.entity) : h.passage!.text));
       const scores = await rerankScores(graph, rerank, query, texts);
@@ -2857,6 +3153,10 @@ export const DIRECTIONS = ["out", "in", "both"] as const;
 export type Direction = (typeof DIRECTIONS)[number];
 
 export const MAX_DEPTH = 4;
+
+export const MAX_TERMS = 1000;
+
+export const MAX_TERM_CHARS = 500;
 
 export const NEIGHBORS_DEFAULTS = { depth: 1, direction: "both", limit: 100 } as const;
 
@@ -2912,7 +3212,7 @@ type Step = [Relation, "out" | "in", string];
  * @param name (string): the argument name, for the message.
  * @param value (unknown): the hop bound.
  */
-function requireHops(name: string, value: unknown): asserts value is number {
+export function requireHops(name: string, value: unknown): asserts value is number {
   requireInt(name, value);
   if (value < 1 || value > MAX_DEPTH) {
     throw new ValidationError(`${name} must be between 1 and ${MAX_DEPTH}, got ${value}`, { field: name });
@@ -3127,7 +3427,7 @@ export async function listNeighbors(
   );
   return flagsPartial(() =>
     graph.read(async (store, ns) => {
-      const asOf = await readAtCommit(store, ns, given, options);
+      const asOf = await readAtCommit(store, ns, given, options, graph.heldSchedule());
       const start = await endpoint(store, ns, eid);
       const { entities, dist, walked, truncated } = await walk(
         store,
@@ -3192,7 +3492,7 @@ export async function codeImpact(
   const walkOptions = await impactWalk(graph, options);
   return flagsPartial(() =>
     graph.read(async (store, ns) => {
-      const asOf = await readAtCommit(store, ns, walkOptions.given, options);
+      const asOf = await readAtCommit(store, ns, walkOptions.given, options, graph.heldSchedule());
       const start = await endpoint(store, ns, eid);
       const { entities, dist, via, truncated } = await impactFrom(store, ns, [start], walkOptions, asOf);
       const [first, ...rest] = entities;
@@ -3223,7 +3523,7 @@ export async function codeChangeImpact(
   const walkOptions = await impactWalk(graph, options);
   return flagsPartial(() =>
     graph.read(async (store, ns) => {
-      const asOf = await readAtCommit(store, ns, walkOptions.given, options);
+      const asOf = await readAtCommit(store, ns, walkOptions.given, options, graph.heldSchedule());
       const adjacency = (nodes: string[]) => neighbors(store, ns, nodes, asOf);
       const { changed, deleted, notices } = await locate(store, ns, parsed, asOf, adjacency);
       const { entities, dist, via, truncated } = await impactFrom(store, ns, changed, walkOptions, asOf);
@@ -3430,7 +3730,7 @@ export async function findPath(
   const given = ops.parseAsOf(options.as_of, options.known_at);
   return flagsPartial<PathResult>(() =>
     graph.read(async (store, ns) => {
-      const asOf = await ops.readAt(store, ns, given);
+      const asOf = await ops.readAtHeld(store, ns, given, graph.heldSchedule());
       const start = await endpoint(store, ns, source);
       const end = await endpoint(store, ns, target);
       const path = await shortest(store, ns, start.id, end.id, maxDepth, direction, types, asOf);
@@ -3886,8 +4186,17 @@ function near(start: Set<string>, adjacency: Map<string, Set<string>>, hops: num
   const seen = new Set(start);
   let level = [...start];
   for (let hop = 0; hop < hops; hop++) {
-    level = level.flatMap((node) => [...(adjacency.get(node) ?? [])].filter((other) => !seen.has(other)));
-    for (const node of level) seen.add(node);
+    if (!level.length) break;
+    const following: string[] = [];
+    for (const node of level) {
+      for (const other of adjacency.get(node) ?? []) {
+        if (!seen.has(other)) {
+          seen.add(other);
+          following.push(other);
+        }
+      }
+    }
+    level = following;
   }
   return seen;
 }
@@ -3913,6 +4222,7 @@ function reaches(
   const seen = new Set(start);
   let level = [...start];
   for (let hop = 0; hop < depth; hop++) {
+    if (!level.length) break;
     const following: string[] = [];
     for (const node of level) {
       if (hubs.has(node) && !start.has(node)) continue;
@@ -3927,6 +4237,85 @@ function reaches(
     level = following;
   }
   return false;
+}
+
+/**
+ * Collect the entities at most depth hops from a set of entities, without passing through a hub.
+ *
+ * @param start (Set<string>): the entities to walk from.
+ * @param adjacency (Map<string, Set<string>>): the undirected neighbours of each entity.
+ * @param depth (number): the most hops.
+ * @param hubs (ReadonlySet<string>): entities the walk may end at but not pass through.
+ * @return (Set<string>): the start entities and every entity reached.
+ */
+function reachSet(
+  start: Set<string>,
+  adjacency: Map<string, Set<string>>,
+  depth: number,
+  hubs: ReadonlySet<string>,
+): Set<string> {
+  const seen = new Set(start);
+  let level = [...start];
+  for (let hop = 0; hop < depth; hop++) {
+    if (!level.length) break;
+    const following: string[] = [];
+    for (const node of level) {
+      if (hubs.has(node) && !start.has(node)) continue;
+      for (const other of adjacency.get(node) ?? []) {
+        if (!seen.has(other)) {
+          seen.add(other);
+          following.push(other);
+        }
+      }
+    }
+    level = following;
+  }
+  return seen;
+}
+
+/**
+ * Report whether every pair of terms' entities connect within depth hops, and the pairs only a hub joins.
+ *
+ * @param linked (Map<string, Set<string>>): each term's matched entities.
+ * @param adjacency (Map<string, Set<string>>): the undirected neighbours of each entity.
+ * @param depth (number): the most hops.
+ * @param hubs (ReadonlySet<string>): entities a path may end at but not pass through.
+ * @return ({ allJoined: boolean, hubOnly: [string, string][] }): whether all pairs join, and the pairs joined only through a hub.
+ */
+function termLinks(
+  linked: Map<string, Set<string>>,
+  adjacency: Map<string, Set<string>>,
+  depth: number,
+  hubs: ReadonlySet<string>,
+): { allJoined: boolean; hubOnly: [string, string][] } {
+  const named = [...linked.keys()];
+  if (named.length < 2) return { allJoined: true, hubOnly: [] };
+  const none = new Set<string>();
+  const reached = new Map<string, Set<string>>();
+  const withinCached = (ids: Set<string>, useHubs: boolean): Set<string> => {
+    const key = `${useHubs ? "h" : "f"}:${JSON.stringify([...ids].sort(comparePy))}`;
+    let set = reached.get(key);
+    if (!set) {
+      set = reachSet(ids, adjacency, depth, useHubs ? hubs : none);
+      reached.set(key, set);
+    }
+    return set;
+  };
+  const free = new Map(named.map((term) => [term, withinCached(linked.get(term)!, false)]));
+  const guarded = hubs.size ? new Map(named.map((term) => [term, withinCached(linked.get(term)!, true)])) : free;
+  const hubOnly: [string, string][] = [];
+  let allJoined = true;
+  named.forEach((a, i) => {
+    for (const b of named.slice(i + 1)) {
+      const goal = linked.get(b)!;
+      if ([...goal].some((id) => free.get(a)!.has(id))) {
+        if (hubs.size && ![...goal].some((id) => guarded.get(a)!.has(id))) hubOnly.push([a, b]);
+      } else {
+        allJoined = false;
+      }
+    }
+  });
+  return { allJoined, hubOnly };
 }
 
 /**
@@ -4059,16 +4448,10 @@ export function answerability(
     if (status === "passage") quoted.push(new Set(matched));
     coverage.push({ term, status, matches: [...new Set(matched)].sort(comparePy).slice(0, MAX_MATCHES), certified });
   }
-  const named = [...linked.keys()];
-  const pairs = named.flatMap((a, i) => named.slice(i + 1).map((b) => [a, b] as const));
-  const none = new Set<string>();
-  const joined = pairs.filter(([a, b]) => reaches(linked.get(a)!, linked.get(b)!, adjacency, depth, none));
-  const hubOnly = joined
-    .filter(([a, b]) => !reaches(linked.get(a)!, linked.get(b)!, adjacency, depth, hubs))
-    .map(([a, b]) => [a, b]);
+  const { allJoined, hubOnly } = termLinks(linked, adjacency, depth, hubs);
   const missing = coverage.filter((c) => c.status === "schema_only" || c.status === "missing").map((c) => c.term);
   const shared = !quoted.length || [...quoted[0]!].some((cid) => quoted.every((cids) => cids.has(cid)));
-  const connected = joined.length === pairs.length && shared;
+  const connected = allJoined && shared;
   let verdict: AnswerabilityReport["verdict"] = "answerable";
   if (missing.length === coverage.length) verdict = "not_answerable";
   else if (missing.length) verdict = "partial";

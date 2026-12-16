@@ -211,7 +211,7 @@ def test_check_answerable_reads_the_graph_now_and_as_of():
     for kwargs, message in (
         ({"terms": []}, "terms must be a non-empty list"),
         ({"terms": ["ok", " "]}, "terms must be a non-empty list"),
-        ({"depth": 0}, "depth must be >= 1"),
+        ({"depth": 0}, "depth must be between 1 and 4, got 0"),
     ):
         with pytest.raises(ValidationError, match=message):
             run(g.check_answerable("Ann", **kwargs))
@@ -258,7 +258,7 @@ def test_retrieve_lists_hubs_marks_lines_through_them_and_can_skip_them():
     )
     result = run(g.retrieve("Ada", k=1, depth=2))
     assert result.hubs == ["thing:hub"]
-    assert "GRAPH (via hub) | Hub -[HAS]-> Ada" in result.context.splitlines()
+    assert "GRAPH [unsourced] (via hub) | Hub -[HAS]-> Ada" in result.context.splitlines()
     assert "thing:bo" in {e.id for e in result.subgraph.entities}
     skipped = run(g.retrieve("Ada", k=1, depth=2, skip_hubs=True))
     assert {e.id for e in skipped.subgraph.entities} == {"thing:ada", "thing:hub"}
@@ -343,8 +343,8 @@ def test_certified_relations_survive_supersede_and_lead_retrieval():
         assert [w.code for w in result.warnings] == ["certified_kept"]
         assert run(g.relations.get(old.id)).is_current
         context = run(g.retrieve("Ann")).context
-        assert "GRAPH [certified] [conflict] | Ann -[WORKS_AT]-> Acme" in context
-        assert "GRAPH [conflict] | Ann -[WORKS_AT]-> Globex" in context
+        assert "GRAPH [certified] [conflict] [unsourced] | Ann -[WORKS_AT]-> Acme" in context
+        assert "GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Globex" in context
         bumped = run(
             g.relations.uncertify(old.id)
             if action == "uncertify"
@@ -1160,6 +1160,21 @@ def test_uncertifying_settles_certification_surplus(mode, side, caplog):
         assert len(run(g.relations.list()).items) == 2
     if mode == "warn":
         assert "schema warning [contradiction]" in caplog.text
+
+
+def test_uncertify_in_warn_mode_names_only_the_other_relation_it_contradicts():
+    g = employment_graph("uncertify-warn", contradiction="warn")
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))
+    run(g.relations.certify(acme.id, by="reviewer"))
+    globex = run(g.relations.create("person:ann", "WORKS_AT", "company:globex"))
+    result = run(g.relations.uncertify(acme.id))
+    assert [(w.code, w.message) for w in result.warnings] == [
+        (
+            "contradiction",
+            f"relation {acme.id} contradicts current WORKS_AT relation(s) {globex.id} "
+            "at from entity person:ann (max_count 1)",
+        )
+    ]
 
 
 @pytest.mark.skipif(not KUZU, reason="Kuzu auto-commit settlement recovery")
