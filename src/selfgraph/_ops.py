@@ -2498,6 +2498,42 @@ async def bury(
         await runner.upsert_nodes(ns, L_TOMBSTONE, batch)
 
 
+async def _drop_alternatives(runner: Any, ns: str, tid: str, alternatives: set[str]) -> None:
+    """Drop considered alternatives from a kept trace in one node write, leaving its links to the entity delete.
+
+    The considered links stay until the entities are deleted with them, so a delete cut off after this write and
+    retried still finds the trace by those links and sees nothing left to drop.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param tid (str): trace id.
+    @param alternatives (set[str]): the alternative entity ids to drop.
+    @return (None): nothing.
+    """
+    await runner.lock_node(ns, L_TRACE, tid)
+    trace = await get_trace(runner, ns, tid)
+    if trace is None:
+        return
+    remaining = [a for a in trace.alternative_entities if a not in alternatives]
+    if remaining == trace.alternative_entities:
+        return
+    props = encode_trace_props(
+        ns=ns,
+        id=tid,
+        title=trace.title,
+        actor_entity=trace.actor_entity,
+        summary=trace.summary,
+        rationale=trace.rationale,
+        status=trace.status,
+        outcome_entity=trace.outcome_entity,
+        alternative_entities=remaining,
+        event_time=trace.event_time,
+        created_at=trace.created_at,
+        updated_at=now(),
+    )
+    await runner.upsert_node(ns, L_TRACE, tid, props)
+
+
 async def delete_entities(
     runner: Any, ns: str, eids: list[str], caps: Mapping[str, RelationCap] | None = None, cause: str = "delete"
 ) -> dict[str, Any]:
@@ -2564,11 +2600,8 @@ async def delete_entities(
     for edge in considered_edges:
         considered.setdefault(edge["from_id"], set()).add(edge["to_id"])
     for tid, alternatives in sorted(considered.items()):
-        trace = None if tid in traces else await get_trace(runner, ns, tid)
-        if trace is not None:
-            remaining = [a for a in trace.alternative_entities if a not in alternatives]
-            if remaining != list(trace.alternative_entities):
-                await update_trace(runner, ns, tid, alternative_entities=remaining)
+        if tid not in traces:
+            await _drop_alternatives(runner, ns, tid, alternatives)
 
     counts["deleted_preference_versions"] = _authored_versions(authored)
     for pref in about:
