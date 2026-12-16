@@ -109,7 +109,7 @@ function regexExtract(text: string): { entities: RawEntity[]; relations: RawRela
 }
 
 /**
- * Log and return the warning that the regex pass skipped text in a script without capital letters.
+ * Build the warning that the regex pass skipped text in a script without capital letters.
  *
  * @return (InsertWarning): the caseless_script warning.
  */
@@ -117,19 +117,31 @@ function caselessWarning(): InsertWarning {
   const message =
     "the heuristic regex finds names by their capital letters, so it skipped text in a script without them, " +
     `such as Chinese, Japanese, Arabic, or Hindi; for model-based extraction, ${LLM_HINT}`;
-  log(`caseless_script: ${message}`);
   return insertWarning("caseless_script", message);
 }
 
 export class NERExtractor extends WarningSink implements Extractor {
   readonly tier = "regex";
 
+  /**
+   * An LLM-free extractor that uses the heuristic regex pass.
+   *
+   * @param logged (Set<string>): warning codes already logged, shared across a graph's inserts so each is logged once.
+   */
+  constructor(private readonly logged: Set<string> = new Set()) {
+    super();
+  }
+
   async extract(document: ParsedDocument): Promise<ParsedExtraction> {
     const { entities, relations } = regexExtract(document.text);
     const message = `extracted without an LLM using heuristic regex; for model-based extraction, ${LLM_HINT}`;
-    log(`basic_extraction: ${message}`);
     this.warnings = [insertWarning("basic_extraction", message)];
     if (NON_ASCII.test(document.text) && CASELESS.test(document.text)) this.warnings.push(caselessWarning());
+    for (const warning of this.warnings) {
+      if (this.logged.has(warning.code)) continue;
+      this.logged.add(warning.code);
+      log(`${warning.code}: ${warning.message}`);
+    }
     const facts = assembleExtraction(entities, relations, [], [], this.warnings);
     logPartialFailures(this.warnings);
     return facts;

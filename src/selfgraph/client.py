@@ -434,6 +434,7 @@ class SelfGraph:
             opted_in = default_llm is not None or any(tasks.get(name, {}).get("enabled") is True for name in PASSES)
             extraction = "llm" if opted_in else preset["extraction"]
         self._extraction = None if extraction is None else tiers.clamp("extraction", extraction, max_tier)
+        self._extraction_logged: set[str] = set()
         self._llm = default_llm
         extracts = self._extraction == "llm" and extractor is None
         self._passes = resolved_passes(tasks, default_llm, llm) if extracts else {}
@@ -1594,7 +1595,7 @@ class SelfGraph:
         if self._extraction != "llm":
             from .extraction.basic import NERExtractor
 
-            return NERExtractor(engine=self._extraction or "spacy")
+            return NERExtractor(engine=self._extraction or "spacy", logged=self._extraction_logged)
         return LLMExtractor(
             self._llm,
             llm_tasks=self._passes,
