@@ -754,31 +754,37 @@ RETYPE_HINT = "use entities.retype to change its type"
 KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
 
 
-def on_path(name: str) -> str | None:
+def on_path(name: str, *, absolute: bool = False) -> str | None:
     """Find an executable in the non-empty PATH entries only.
 
     shutil.which reads an empty entry, such as a trailing colon, as the working folder, so a cloned repo's own
     `./docker` would run; this lookup skips those entries, as the TypeScript SDK does.
 
     @param name (str): the command, such as docker.
+    @param absolute (bool): True to skip relative entries such as `.` too.
     @return (str | None): the path of the first executable file with that name, or None when no entry holds one.
     """
     suffixes = os.environ.get("PATHEXT", ".EXE").split(";") if sys.platform == "win32" else [""]
     for folder in os.environ.get("PATH", os.defpath).split(os.pathsep):
-        for suffix in suffixes if folder else ():
+        for suffix in suffixes if folder and (os.path.isabs(folder) or not absolute) else ():
             path = os.path.join(folder, name + suffix)
             if os.path.isfile(path) and os.access(path, os.X_OK):
                 return path
     return None
 
 
-def pip_command() -> list[str]:
+def pip_command(*, isolated: bool = False) -> list[str]:
     """The command that installs packages into this interpreter, through uv when it is on the path.
 
+    @param isolated (bool): True to find uv only in absolute PATH entries and keep the working folder's uv config and
+        modules out of the install.
     @return (list[str]): the command, before the package specs.
     """
-    uv = on_path("uv")
-    return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
+    uv = on_path("uv", absolute=True) if isolated else on_path("uv")
+    if uv:
+        return [uv, *(["--no-config"] if isolated else []), "pip", "install", "--python", sys.executable]
+    safe = ["-P"] if isolated and sys.version_info >= (3, 11) else []
+    return [sys.executable, *safe, "-m", "pip", "install"]
 
 
 def install_command(*extras: str) -> str:
