@@ -1029,7 +1029,7 @@ function suite(spec: StoreSpec): void {
       let text: string;
       try {
         text = (
-          await checkedCypher(g, `MATCH (n:\`${etype}\`) WHERE n.ns = 'none' RETURN count(*) AS c`)
+          await checkedCypher(g, `MATCH (n:\`${etype}\`) WHERE n.ns = 'none' RETURN n.name AS name`)
         ).warnings.join(" ");
       } catch (exc) {
         if (!(exc instanceof StoreError)) throw exc;
