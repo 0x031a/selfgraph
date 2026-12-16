@@ -20,7 +20,7 @@ from .hydradb import HydraDBStore
 
 __all__ = ["LocalHydraDBStore", "node_cert", "node_port", "node_token", "on_path"]
 
-IMAGE = "ghcr.io/hydra-db/hydradb:0.5.0"
+IMAGE = "ghcr.io/hydra-db/hydradb:0.6.0"
 _START_SECONDS = 60
 _PULL_SECONDS = 600
 _DOCKER_SECONDS = 120
@@ -38,6 +38,7 @@ _NODE_ENV = {
     "GRAPH_NODE_LOG": "warn",
     "RUST_MIN_STACK": "33554432",
     "GRAPH_GRACEFUL_SHUTDOWN_MS": "5000",
+    "GRAPH_WAL_FLUSH_INTERVAL_MS": "1",
 }
 _LEASES = ("store", "graph", "data", "namespaces", "*", "graphs", "*", "_writer_leases", "*", "*")
 _TLS = "tls"

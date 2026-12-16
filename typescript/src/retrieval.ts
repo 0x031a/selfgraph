@@ -8,7 +8,7 @@ import { type ContextFormat, type ContextRenderer, fitContext, promptLine, valid
 import { ValidationError } from "./errors.js";
 import { canonicalEntityId, contentHash, embeddingKey, FORMAT, normalizeText, profileId, wordRuns } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
-import { loads } from "./internal/json.js";
+import { loads, loadsStored } from "./internal/json.js";
 import { MARK_CLASS } from "./internal/marks.js";
 import { comparePy, cpLen, NON_ASCII, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, fromIso } from "./internal/time.js";
@@ -130,6 +130,18 @@ const FIGURE = new RegExp(
     `(?:(?![${WORD_CLASS}${MARK_CLASS}])|(?=${UNSPACED.source}))`,
   "gu",
 );
+const CURRENCY =
+  "$\\u{a2}-\\u{a5}\\u{58f}\\u{60b}\\u{7fe}\\u{7ff}\\u{9f2}\\u{9f3}\\u{9fb}\\u{af1}\\u{bf9}\\u{e3f}\\u{17db}\\u{20a0}-\\u{20c0}\\u{a838}\\u{fdfc}" +
+  "\\u{fe69}\\u{ff04}\\u{ffe0}\\u{ffe1}\\u{ffe5}\\u{ffe6}";
+const NUMBER = new RegExp(
+  `(?:(?<![${WORD_CLASS}${MARK_CLASS}])|(?<=${UNSPACED.source}))(?<![${DECIMAL_CLASS}][.,/:])` +
+    `(-?)((?:(?:us\\$|usd|eur|gbp) ?|[${CURRENCY}])?)` +
+    `([${DECIMAL_CLASS}]+(?:[-/:][${DECIMAL_CLASS}]+)+|[${DECIMAL_CLASS}]+(?:[.,][${DECIMAL_CLASS}]+)*)` +
+    `(?:( ?(?:%|percent|usd|eur|gbp)| ?[${CURRENCY}])(?:(?![${WORD_CLASS}])|(?=${UNSPACED.source})))?`,
+  "gu",
+);
+const WORD_TAIL = new RegExp(`[${WORD_CLASS}${MARK_CLASS}]*`, "uy");
+const MARK_FOLDS: Record<string, string> = { $: "usd", us$: "usd", "€": "eur", "£": "gbp", percent: "%" };
 const HIRAGANA = /[\u{3041}-\u{309f}]+/u;
 const ALL_HIRAGANA = /^[\u{3041}-\u{309f}]+$/u;
 const HAN = "\\u{3005}\\u{3400}-\\u{4dbf}\\u{4e00}-\\u{9fff}\\u{f900}-\\u{faff}\\u{20000}-\\u{323af}";
@@ -1713,10 +1725,11 @@ async function probeHubsCurrent(store: GraphPrimitives, ns: string, nodes: strin
       out.set(chunk[0]!, await ops.listRelations(store, ns, { from_entity: chunk[0], skip: 0, limit: HUB_DEGREE }));
       continue;
     }
-    const rows = await ops.listRelations(store, ns, { skip: 0, limit: HUB_DEGREE, from_in: chunk });
+    const page = HUB_DEGREE * chunk.length;
+    const rows = await ops.listRelations(store, ns, { skip: 0, limit: page, from_in: chunk });
     const grouped = new Map<string, Relation[]>(chunk.map((n) => [n, []]));
     for (const rel of rows) grouped.get(rel.from_entity)?.push(rel);
-    if (rows.length < HUB_DEGREE) {
+    if (rows.length < page) {
       for (const [n, rels] of grouped) out.set(n, rels);
       continue;
     }
@@ -1801,13 +1814,14 @@ async function probeIncomingCurrent(
       if (degree(n, inc) >= HUB_DEGREE) found.add(n);
       continue;
     }
-    const rows = await ops.listRelations(store, ns, { skip: 0, limit: HUB_DEGREE, to_in: chunk });
+    const page = HUB_DEGREE * chunk.length;
+    const rows = await ops.listRelations(store, ns, { skip: 0, limit: page, to_in: chunk });
     const grouped = new Map<string, Relation[]>(chunk.map((n) => [n, []]));
     for (const rel of rows) grouped.get(rel.to_entity)?.push(rel);
     const uncertain: string[] = [];
     for (const n of chunk) {
       if (degree(n, grouped.get(n) ?? []) >= HUB_DEGREE) found.add(n);
-      else if (rows.length === HUB_DEGREE) uncertain.push(n);
+      else if (rows.length === page) uncertain.push(n);
     }
     for (const wave of waves(uncertain)) {
       const probed = await Promise.all(
@@ -2131,7 +2145,7 @@ function quotable(version: Props | undefined, asOf: ops.AsOf | null): boolean {
   }
   if (asOf === null) return version.replaced_at == null;
   const valid = epochMicros(asOf.valid);
-  return !loads<Array<Record<string, string | null>>>(version.replacements_json, []).some(
+  return !loadsStored<Array<Record<string, string | null>>>(version, "replacements_json", [], "array").some(
     (r) =>
       epochMicros(fromIso(r.at)!) <= valid &&
       ops.knownBy(fromIso(r.known_at), asOf.known) &&
@@ -2177,6 +2191,37 @@ async function chunkTexts(
   return new Map([...ordered].map(([sv, found]) => [sv, triples(found)]));
 }
 
+/** The evidence records by target and the source versions by id (null for one not stored) that one retrieve read. */
+interface EvidenceRead {
+  rows: Map<string, Props[]>;
+  versions: Map<string, Props | null>;
+}
+
+/**
+ * An empty record of what one retrieve read.
+ *
+ * @return (EvidenceRead): no rows and no versions.
+ */
+function newEvidenceRead(): EvidenceRead {
+  return { rows: new Map(), versions: new Map() };
+}
+
+/**
+ * Take the stored source versions a retrieve already read from the wanted ids.
+ *
+ * @param read (EvidenceRead): what the retrieve read.
+ * @param wanted (string[]): the source version ids.
+ * @return (Map<string, Props>): each wanted version that is held and stored.
+ */
+function heldVersions(read: EvidenceRead, wanted: string[]): Map<string, Props> {
+  const versions = new Map<string, Props>();
+  for (const sv of wanted) {
+    const held = read.versions.get(sv);
+    if (held) versions.set(sv, held);
+  }
+  return versions;
+}
+
 /**
  * Gather the most query-relevant source passages behind the retrieved entities.
  *
@@ -2187,6 +2232,7 @@ async function chunkTexts(
  * @param queryTokens (Set<string>): the content tokens from the query.
  * @param asOf (ops.AsOf | null): skip source versions that took effect after its valid time or were written after its known time.
  * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs, for the phrase bonus.
+ * @param read (EvidenceRead): filled with the evidence records read by target and the source versions read by id (null for one not stored), so evidenceSources and attachSources read them once.
  * @return (Map<string, string>): passage texts and their chunk ids, most query-relevant first; a version replaced by a newer one of its source (insert.text with replace_source) by then is skipped.
  */
 async function collectPassages(
@@ -2197,6 +2243,7 @@ async function collectPassages(
   queryTokens: Set<string>,
   asOf: ops.AsOf | null = null,
   pairs: Array<[string, string]> = [],
+  read: EvidenceRead = newEvidenceRead(),
 ): Promise<Map<string, string>> {
   const distOf = distanceIn(dist);
   const terms = stemSet(queryTokens);
@@ -2208,13 +2255,18 @@ async function collectPassages(
   const seen = new Map<string, number>();
   for (const batch of ops.batches(ordered.map((e) => e.id))) {
     const fetch = ops.nodeListing(store, ns, L_EVIDENCE, { any_of: { target_id: batch } });
+    for (const eid of batch) read.rows.set(eid, []);
     for (let skip = 0; ; ) {
       const rows = await fetch(skip, PAGE);
       const unseen = [...new Set(rows.map((r) => r.source_version as string).filter((sv) => !usable.has(sv)))];
       const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, unseen);
-      for (const sv of unseen) usable.set(sv, quotable(versions.get(sv), asOf));
+      for (const sv of unseen) {
+        read.versions.set(sv, versions.get(sv) ?? null);
+        usable.set(sv, quotable(versions.get(sv), asOf));
+      }
       for (const row of rows) {
         const target = row.target_id as string;
+        read.rows.get(target)!.push(row);
         const pos = seen.get(target) ?? 0;
         seen.set(target, pos + 1);
         const sv = row.source_version as string;
@@ -2565,6 +2617,7 @@ async function assemble(
  * @param ns (string): the namespace to read.
  * @param ids (string[]): the entity, relation, preference, and decision ids.
  * @param asOf (AsOf | null): the point in time read, or null for now.
+ * @param read (EvidenceRead): the evidence records and source versions this read already holds (see collectPassages); only the rest are read.
  * @return (Promise<Map<string, Set<string>>>): the source ids of each id that has such evidence.
  */
 async function evidenceSources(
@@ -2572,10 +2625,15 @@ async function evidenceSources(
   ns: string,
   ids: string[],
   asOf: ops.AsOf | null,
+  read: EvidenceRead = newEvidenceRead(),
 ): Promise<Map<string, Set<string>>> {
-  const rows = ids.length ? await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", ids) : [];
+  const unread = ids.filter((id) => !read.rows.has(id));
+  const rows = ids.flatMap((id) => read.rows.get(id) ?? []);
+  if (unread.length) rows.push(...(await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", unread)));
   const wanted = [...new Set(rows.map((row) => row.source_version as string))];
-  const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, wanted);
+  const versions = heldVersions(read, wanted);
+  const missing = wanted.filter((sv) => !read.versions.has(sv));
+  for (const [sv, version] of await ops.nodesById(store, ns, L_SOURCE_VERSION, missing)) versions.set(sv, version);
   const sources = new Map<string, Set<string>>();
   for (const row of rows) {
     const version = versions.get(row.source_version as string);
@@ -2597,6 +2655,7 @@ async function evidenceSources(
  * @param ns (string): the namespace to read.
  * @param records (ContextRecord[]): the admitted records, updated in place.
  * @param sources (ReadonlyMap<string, ReadonlySet<string>>): the source ids of each fact with evidence, from evidenceSources.
+ * @param read (EvidenceRead): the source versions this read already holds (see collectPassages); only the rest are read.
  * @return (Promise<void>): the records carry source_id, source_version, and source_ids.
  */
 async function attachSources(
@@ -2604,10 +2663,13 @@ async function attachSources(
   ns: string,
   records: ContextRecord[],
   sources: ReadonlyMap<string, ReadonlySet<string>>,
+  read: EvidenceRead = newEvidenceRead(),
 ): Promise<void> {
   const versionOf = (id: string): string => id.slice(0, id.lastIndexOf(":chunk:"));
   const chunked = [...new Set(records.filter((r) => r.kind === "passage").map((r) => versionOf(r.id)))];
-  const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, chunked);
+  const versions = heldVersions(read, chunked);
+  const missing = chunked.filter((sv) => !read.versions.has(sv));
+  for (const [sv, version] of await ops.nodesById(store, ns, L_SOURCE_VERSION, missing)) versions.set(sv, version);
   for (const record of records) {
     if (record.kind === "passage") {
       record.source_version = versionOf(record.id);
@@ -2900,7 +2962,8 @@ async function run(
   decisions = decisions.filter((d) => capped.has(d.id));
   const shown = new Map(entities.map((e) => [e.id, e]));
   const pairs = query !== null ? queryPairs(query, stemSet(queryTokens)) : [];
-  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf, pairs);
+  const read = newEvidenceRead();
+  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf, pairs, read);
   if (query !== null) {
     const namespaceHits = await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf, false, pairs);
     passages = fusePassages(passages, namespaceHits);
@@ -2928,7 +2991,7 @@ async function run(
   const facts = [...entities, ...relations, ...preferences, ...decisions].map((x) => x.id);
   const [conflicts, sources] = await Promise.all([
     conflictsAt(store, ns, graph.caps(), relations, asOf),
-    evidenceSources(store, ns, facts, asOf),
+    evidenceSources(store, ns, facts, asOf, read),
   ]);
   const [prompt, admitted] = await assemble(
     passages,
@@ -2944,7 +3007,7 @@ async function run(
     new Set(conflicts.flatMap((c) => c.relations)),
     new Set([...relations, ...preferences, ...decisions].map((x) => x.id).filter((id) => !sources.has(id))),
   );
-  await attachSources(store, ns, admitted, sources);
+  await attachSources(store, ns, admitted, sources, read);
   const [context, records] = fitContext(format, { subgraph, records: admitted }, prompt, budgetTokens, countTokens);
   const evidence = records.flatMap(({ labels: _, n, ...rest }) => (n === null ? [] : [{ n, ...rest }]));
 
@@ -3271,11 +3334,26 @@ function* steps(
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
  * @param eid (string): the canonical entity id.
- * @return (Entity): the entity; throws NotFoundError when it does not exist.
+ * @param asOf (AsOf | null): when explicit, require the entity to be visible at that point in time.
+ * @return (Entity): the entity; throws NotFoundError when it does not exist or is not visible at asOf.
  */
-async function endpoint(store: GraphPrimitives, ns: string, eid: string): Promise<Entity> {
+async function endpoint(
+  store: GraphPrimitives,
+  ns: string,
+  eid: string,
+  asOf: ops.AsOf | null = null,
+): Promise<Entity> {
   const entity = await ops.getEntity(store, ns, eid);
   if (entity === null) throw await ops.missingEntity(store, ns, eid);
+  const asked = ops.explicit(asOf);
+  const hidden =
+    asked !== null &&
+    (asked.window
+      ? !ops.knownBy(entity.created_at, asked.known)
+      : !(await visibleIds(store, ns, [entity], asked)).has(eid));
+  if (hidden) {
+    throw await ops.missingEntity(store, ns, eid);
+  }
   return entity;
 }
 
@@ -3428,7 +3506,7 @@ export async function listNeighbors(
   return flagsPartial(() =>
     graph.read(async (store, ns) => {
       const asOf = await readAtCommit(store, ns, given, options, graph.heldSchedule());
-      const start = await endpoint(store, ns, eid);
+      const start = await endpoint(store, ns, eid, asOf);
       const { entities, dist, walked, truncated } = await walk(
         store,
         ns,
@@ -3731,8 +3809,8 @@ export async function findPath(
   return flagsPartial<PathResult>(() =>
     graph.read(async (store, ns) => {
       const asOf = await ops.readAtHeld(store, ns, given, graph.heldSchedule());
-      const start = await endpoint(store, ns, source);
-      const end = await endpoint(store, ns, target);
+      const start = await endpoint(store, ns, source, asOf);
+      const end = await endpoint(store, ns, target, asOf);
       const path = await shortest(store, ns, start.id, end.id, maxDepth, direction, types, asOf);
       const known = new Map([
         [start.id, start],
@@ -3765,12 +3843,32 @@ export async function findPath(
  * @return (string[]): the content tokens, repeats kept.
  */
 /**
- * Split text into content runs like termWords, but keep a number with . or , between digits whole.
+ * Split text into content runs like termWords, but keep a number with . or , between digits whole, and a number with a sign, currency mark, or percent mark whole with the rest of the word it starts.
  *
  * @param text (string): the question, name, or synonym.
  * @return (string[]): the content tokens, repeats kept.
  */
 function figureWords(text: string): string[] {
+  const words: string[] = [];
+  let last = 0;
+  for (const [start, end, [sign, mark, , percent]] of numberSpans(text)) {
+    if (start >= last && (sign || mark || percent)) {
+      words.push(...unsignedWords(text.slice(last, start)));
+      WORD_TAIL.lastIndex = end;
+      last = end + WORD_TAIL.exec(text)![0].length;
+      words.push(plain(fold(text.slice(start, last))));
+    }
+  }
+  return words.concat(unsignedWords(text.slice(last)));
+}
+
+/**
+ * Split text into content runs like termWords, but keep a number with . or , between digits whole.
+ *
+ * @param text (string): the question, name, or synonym.
+ * @return (string[]): the content tokens, repeats kept.
+ */
+function unsignedWords(text: string): string[] {
   const words: string[] = [];
   let last = 0;
   for (const m of text.matchAll(FIGURE)) {
@@ -3992,7 +4090,7 @@ function graphNames(entities: Iterable<Entity>, forms: Record<string, Map<string
  */
 function termParts(term: string, explicit: boolean): [string[], boolean, string] {
   const folded = pyStrip(plain(term));
-  const runs = wordRuns(fold(term));
+  const runs = wordRuns(fold(unmarked(term)));
   const words = runs.filter((t) => !explicit || !STOPWORDS.has(t)).map(plain);
   return [words, explicit && (cpLen(folded) === 1 || (runs.length > 0 && !words.length)), folded];
 }
@@ -4011,7 +4109,8 @@ function namesMatch(entity: Entity, words: string[], exact: boolean, folded: str
   if (exact) return names.some((n) => pyStrip(plain(n)) === folded);
   const figs = figures(folded);
   const groups = digitGroups(folded);
-  return words.length > 0 && names.some((n) => covers(words, n, false, figs, groups));
+  const wanted = numbers(folded);
+  return words.length > 0 && names.some((n) => covers(words, n, false, figs, groups, wanted));
 }
 
 /**
@@ -4095,6 +4194,87 @@ export const DASHES = /[\u2010-\u2015\u2212]/gu;
 const DIGIT_GROUP = new RegExp(`(?<![${DECIMAL_CLASS}])[${DECIMAL_CLASS}]+(?:[-/:][${DECIMAL_CLASS}]+)+`, "gu");
 const GROUP_SEARCHES = new Map<string, RegExp>();
 
+export type NumberMarks = readonly [sign: string, mark: string, digits: string, percent: boolean];
+
+/**
+ * Find the numbers of a text with their sign, currency mark, and percent mark. A - or minus sign counts only right before a digit or a currency mark and not after a letter or digit. A mark is folded so $ and US$ read as usd, euro as eur, pound as gbp, and percent as %.
+ *
+ * @param text (string): the text.
+ * @return (Array<[number, number, NumberMarks]>): each number's start, end, and its sign, currency mark, digits as written, and whether a percent mark follows.
+ */
+export function numberSpans(text: string): Array<[number, number, NumberMarks]> {
+  const lowered = text.replace(DASHES, "-").replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return [...lowered.matchAll(NUMBER)].map((m) => {
+    const before = m[2]!.trim();
+    const suffix = (m[4] ?? "").trim();
+    const after = MARK_FOLDS[suffix] ?? suffix;
+    const mark = (MARK_FOLDS[before] ?? before) || (after === "%" ? "" : after);
+    return [m.index, m.index + m[0].length, [m[1]!, mark, m[3]!, after === "%"]];
+  });
+}
+
+/**
+ * List the numbers of a text with their sign and marks; see numberSpans.
+ *
+ * @param text (string): the text.
+ * @return (NumberMarks[]): each number's sign, currency mark, digits, and percent flag.
+ */
+export function numbers(text: string): NumberMarks[] {
+  return numberSpans(text).map(([, , number]) => number);
+}
+
+/**
+ * Blank the currency codes and percent words that numbers carry, so they are not checked as words.
+ *
+ * @param text (string): the text.
+ * @return (string): the text with those words replaced by spaces.
+ */
+export function unmarked(text: string): string {
+  for (const [start, end] of numberSpans(text).reverse()) {
+    text = text.slice(0, start) + text.slice(start, end).replace(/[A-Za-z]/g, " ") + text.slice(end);
+  }
+  return text;
+}
+
+const DIGITS_SEARCHES = new Map<string, RegExp>();
+
+/**
+ * Build the search for a number's digits on piece boundaries, not inside a number with . or , between digits.
+ *
+ * @param digits (string): the digits as written.
+ * @return (RegExp): the compiled search.
+ */
+function digitsSearch(digits: string): RegExp {
+  let found = DIGITS_SEARCHES.get(digits);
+  if (!found) {
+    const d = DECIMAL_CLASS;
+    found = new RegExp(
+      `(?<![${d}])(?<![${d}][.,])${digits.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![${d}])(?![.,][${d}])`,
+      "u",
+    );
+    if (DIGITS_SEARCHES.size >= 256) DIGITS_SEARCHES.clear();
+    DIGITS_SEARCHES.set(digits, found);
+  }
+  return found;
+}
+
+/**
+ * Tell whether a text's numbers hold every number of a term with the same sign, and its marks when it has them.
+ *
+ * @param held (readonly NumberMarks[]): the text's numbers, from numbers.
+ * @param wanted (Iterable<NumberMarks>): the term's numbers.
+ * @return (boolean): true when each one is held.
+ */
+export function holdsNumbers(held: readonly NumberMarks[], wanted: Iterable<NumberMarks>): boolean {
+  for (const [sign, mark, digits, percent] of wanted) {
+    const search = digitsSearch(digits);
+    if (!held.some(([s, m, d, p]) => s === sign && (!mark || m === mark) && (p || !percent) && search.test(d))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Find the digit groups joined by -, / or : in folded text, such as a date, a time, or a phone number.
  *
@@ -4134,13 +4314,14 @@ function holdsGroups(text: string, groups: string[]): boolean {
 }
 
 /**
- * Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long enough and substring is set, as a substring.
+ * Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long enough and substring is set, as a substring, every number with . or , between digits appears whole, and every number has its sign and marks there.
  *
  * @param words (string[]): the term's content tokens.
  * @param text (string): the name, type, or key to match.
  * @param substring (boolean): also accept a token found inside a longer word.
  * @param figs (ReadonlySet<string>): the term's numbers with . or , between digits.
  * @param groups (string[]): the term's digit groups, each of which the text must also hold as written.
+ * @param wanted (readonly NumberMarks[]): the term's numbers with their sign and marks.
  * @return (boolean): true when the text covers the term.
  */
 function covers(
@@ -4149,6 +4330,7 @@ function covers(
   substring = true,
   figs: ReadonlySet<string> = NO_FIGURES,
   groups: string[] = [],
+  wanted: readonly NumberMarks[] = [],
 ): boolean {
   const folded = plain(text);
   const stems = new Set(plainRuns(fold(text)).map(stem));
@@ -4156,6 +4338,7 @@ function covers(
   return (
     [...figs].every((f) => written.has(f)) &&
     holdsGroups(folded, groups) &&
+    holdsNumbers(numbers(folded), wanted) &&
     words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0))
   );
 }
@@ -4406,6 +4589,7 @@ export function answerability(
     if (!matched.length && !exact) {
       let declared: Array<readonly [string, boolean]> = [];
       const figs = figures(plain(term));
+      const wanted = numbers(plain(term));
       const stems = stemSet([...tokens(question), ...tokens(term)]);
       const need = stemSet(words.flatMap(grams));
       const heard = [spoken, phrase(term)];
@@ -4413,10 +4597,11 @@ export function answerability(
         kind === "passage"
           ? holds(need, said.get(form)!, form) &&
             [...figs].every((f) => figures(plain(form)).has(f)) &&
-            holdsGroups(plain(form), groups)
+            holdsGroups(plain(form), groups) &&
+            holdsNumbers(numbers(plain(form)), wanted)
           : kind !== "type" || typeNames.has(form)
-            ? covers(words, form, true, figs, groups) && (kind !== "relation" || says(form, phrases, heard))
-            : covers(words, form, false, figs, groups) && spells(form, stems, tokens);
+            ? covers(words, form, true, figs, groups, wanted) && (kind !== "relation" || says(form, phrases, heard))
+            : covers(words, form, false, figs, groups, wanted) && spells(form, stems, tokens);
       for (const [kind, named] of kinds) {
         const covered = words.length ? [...named.keys()].filter((form) => names(kind, form)) : [];
         const hits = covered.flatMap((form) => named.get(form)!);

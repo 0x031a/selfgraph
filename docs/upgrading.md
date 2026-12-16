@@ -56,6 +56,10 @@ details. Do not delete the Kuzu file before the migration finishes.
   After: `selfgraph --namespace work search acme`.
 - `export obsidian DIR` refuses a non-empty `DIR`. Add `--force` to write into it.
 - `selfgraph sync` exits 1 when any source failed, so a script that ignored failures now stops.
+- `selfgraph llm enable` installs the LLM extra with an isolated installer: an empty working folder, no uv
+  configuration files, and uv only from absolute `PATH` entries. Before: an index or credential set in your own
+  `uv.toml` applied to that install. After: it does not, so set `UV_INDEX_URL` or install the extra yourself when
+  the command fails with `missing_package`.
 
 ## Python and TypeScript API
 

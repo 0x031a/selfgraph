@@ -68,6 +68,7 @@ from selfgraph.errors import (
     graph_unavailable,
     internal_error,
     mask_uri,
+    mcp_warning_hints,
     read_only_store,
     redact_uri,
     redact_uris,
@@ -1080,7 +1081,7 @@ def generated_property_outcome(properties):
 def schema_warnings():
     """Validate each schema case and return its warnings as code and message pairs, plus unknown-key errors.
 
-    @return (dict): one list of {code, message} per case, one message per unknown-key case, the schema drafted from tables, the errors for invalid table references, the schema term forms, the expanded tokens per question, the forms and expansion of a definition shared by two entities, the fields the Neo4j export drops, the Ossie export document and warnings, and how NaN and Infinity parse.
+    @return (dict): one list of {code, message} per case, one message per unknown-key case, the schema drafted from tables, the errors for invalid table references, the schema term forms, the expanded tokens per question, the forms and expansion of a definition shared by two entities, the fields the Neo4j export drops, the Ossie export document and warnings, the MCP warning hints per profile, and how NaN and Infinity parse.
     """
     schema = Schema.model_validate(SCHEMA_SPEC)
     cases = [Extraction.model_validate(case) for case in SCHEMA_CASES]
@@ -1309,6 +1310,7 @@ def schema_warnings():
         "mcp_read_only": mcp_read_only(),
         "mcp_tool_bounds": mcp_tool_bounds(),
         "mcp_facts_schema": mcp_server.FACTS_SCHEMA,
+        "mcp_warning_hints": {profile: mcp_warning_hints(profile) for profile in TOOL_PROFILES},
         "iso_times": iso_times(),
         "relative_times": relative_times(),
         "intervals": intervals(),
@@ -3853,6 +3855,13 @@ async def write(graph):
             "Apollo 13 met Apollo 17. Stroustrup made C++20, C++ and C#. 马云 founded Alibaba.", source_id="near-miss"
         )
     )
+    openers = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_openers", extraction="regex")
+    out["opener_text"] = to_jsonable(
+        await openers.insert.text(
+            "Yesterday Evan Hall visited Berlin. However, Bob Stone left. In March, Ann met June Carter.",
+            source_id="openers",
+        )
+    )
     works_at = ids.relation_id("person:jane-doe", "WORKS_AT", "company:acme")
     out["rel_update"] = to_jsonable(
         await graph.relations.update(
@@ -4960,6 +4969,12 @@ async def placeholders(graph):
     out["stored_filled"] = await g.store.get_node(g.namespace, "Entity", "person:jane-doe")
     out["listed_after"] = [e.id for e in (await g.entities.list(placeholder=True)).items]
     out["context_after"] = (await g.retrieve("acme editor")).context
+    sched = SelfGraph(graph.store, namespace=f"{g.namespace}-sched-dec")
+    actor = await sched.entities.create("Alice", "Person")
+    await sched.decisions.create("Ship now", actor_entity=actor.id, event_time="2020-01-01")
+    await sched.decisions.create("Use SQLite", actor_entity=actor.id, event_time="2099-01-01")
+    out["scheduled_decision_readiness"] = (await sched.readiness()).counts["decisions"]
+    out["scheduled_decision_stored"] = sorted(d.title for d in (await sched.decisions.list()).items)
     return to_jsonable(out)
 
 
@@ -5859,7 +5874,6 @@ async def navigation(graph):
                 path(await g.find_path("thing:e", "thing:a", direction="out")),
                 path(await g.find_path("thing:e", "thing:a", direction="in")),
                 path(await g.find_path("thing:a", "thing:g")),
-                path(await g.find_path("thing:a", "thing:g", as_of="2025-01-01")),
                 path(await g.find_path("thing:a", "thing:e", max_depth=2)),
                 path(await g.find_path("thing:f", "thing:b", types=["OWNS"])),
                 path(await g.find_path("thing:a", "thing:a")),
@@ -5874,6 +5888,7 @@ async def navigation(graph):
                 await error_of(g.neighbors("thing:a", types=[])),
                 await error_of(g.neighbors("thing:a", limit=0)),
                 await error_of(g.neighbors("nocolon")),
+                await error_of(g.find_path("thing:a", "thing:g", as_of="2025-01-01")),
             ],
         }
     )
@@ -6334,6 +6349,9 @@ async def citations(graph):
         "Sales rose 5.3% to $2.1 billion [1].",
         "Sales had 250,1 staff and fell -0.4. [1]",
         "Sales rose 3. [1]",
+        "Sales rose 3.5 percent to US$1.2 billion and fell −0.4% [1].",
+        "Sales rose -3.5% to €1.2 billion and fell 0.4 [1].",
+        "Sales rose 3.5 to 1.2 billion USD [1].",
     ]
     return to_jsonable(
         {
@@ -7128,7 +7146,7 @@ async def hydradb_versions():
     driver.session.return_value.__aenter__.return_value.run = AsyncMock(return_value=pending)
     fields = []
     with patch("selfgraph.stores.hydradb.bolt_driver", return_value=driver):
-        for version in ("0.4.0", "0.5.0-rc.1", "0.5.0", "0.10.0", "unknown"):
+        for version in ("0.5.0", "0.6.0-rc.1", "0.6.0", "0.10.0", "unknown"):
             agent = f"Neo4j/5.26.0 compatible - SlateDBGraph/{version}"
             pending.consume = AsyncMock(
                 return_value=SimpleNamespace(server=SimpleNamespace(agent=agent), counters=None)
@@ -7614,7 +7632,41 @@ async def determinism():
         ]:
             await passages.insert.text(text, source_id=source)
         passage_scores = [hit.score for hit in (await passages.search("chargeCard", kinds=["passage"])).hits]
+        stored = {
+            "id": "person:ada",
+            "ns": "conformance",
+            "type": "Person",
+            "name": "Ada",
+            "created_at": "2024-01-01T00:00:00+00:00",
+            "updated_at": "2024-01-01T00:00:00+00:00",
+        }
+
+        async def decode(props):
+            return _serde.decode_entity(props)
+
+        async def decode_history(text):
+            return _serde._stored_json({**stored, "history_json": text}, "history_json", [], list)
+
+        absent = _serde.decode_entity(stored)
+        decoded = _serde.decode_entity(
+            {**stored, "external_ids_json": '{"orcid": "1"}', "properties_json": '{"2": [true, 1.0]}'}
+        )
+        stored_errors = []
+        for text in ('{"title": "v4"', "[]", "null"):
+            stored_errors.append(await error_of(decode({**stored, "properties_json": text})))
+        for text in ("[]", "5"):
+            stored_errors.append(await error_of(decode({**stored, "external_ids_json": text})))
+        for text in ("5", '{"properties": {}}'):
+            stored_errors.append(await error_of(decode_history(text)))
+        for text in ("[NaN]", "[Infinity]", "[-Infinity]"):
+            stored_errors.append(await error_of(decode_history(text)))
+        stored_json = {
+            "absent": {"external_ids": absent.external_ids, "properties": absent.properties},
+            "valid": {"external_ids": decoded.external_ids, "properties": decoded.properties},
+            "errors": stored_errors,
+        }
         return {
+            "stored_json": stored_json,
             "resource_verbs": [kept, cleared],
             "write_feedback": feedback,
             "result_entities": [item.entity.id for item in items],

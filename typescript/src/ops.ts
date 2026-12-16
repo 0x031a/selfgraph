@@ -3,9 +3,9 @@ import { randomBytes, randomInt } from "node:crypto";
 
 import { ConflictError, NotFoundError, RETYPE_HINT, StoreError, TransientError, ValidationError } from "./errors.js";
 import * as ids from "./ids.js";
-import { casefold } from "./internal/casefold.js";
+import { casefold, unfold } from "./internal/casefold.js";
 import { warnSchema } from "./internal/execution.js";
-import { dumps, loads } from "./internal/json.js";
+import { dumps, loads, loadsStored } from "./internal/json.js";
 import { comparePy, deepEqual, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
 import { endOfMilli, epochMicros, fromIso, jsonIso, now, toIso } from "./internal/time.js";
 import { ALNUM_CLASS, lower } from "./internal/unicode.js";
@@ -519,7 +519,9 @@ export function aliasList(name: string, items: readonly string[]): string[] {
 
 export const PAGE = 500;
 const BATCH = 1000;
+const TYPE_PREFIXES = 64;
 const LIVE_SLACK = 16;
+const LIVE_PAGE = 256;
 const RELATION_ID_BATCH = 256;
 const EXISTS_BATCH = 256;
 const WRITE_GENERATION_SLOTS = 16;
@@ -785,7 +787,7 @@ async function writeSourceCounts(runner: Runner, ns: string, counts: ReadonlyMap
   const rids = [...counts.keys()].filter((rid) => !entities.has(rid));
   const current = new Map<string, EdgeRow>();
   for (const batch of batches(rids, RELATION_ID_BATCH)) {
-    let rows = runner.edgeVersions ? await runner.edgeVersions(ns, L_ENTITY, L_ENTITY, batch) : null;
+    const rows = runner.edgeVersions ? await runner.edgeVersions(ns, L_ENTITY, L_ENTITY, batch) : null;
     if (rows === null) {
       for (const rid of batch) {
         const edge = await runner.getCurrentEdge(ns, rid);
@@ -1369,7 +1371,7 @@ export async function preserveEntityWrites(
         ["external_ids", Object.keys(fields.external_ids ?? {})],
       ] as const) {
         const column = `added_${key}_json`;
-        props[column] = dumps(loads<string[]>(props[column], []).filter((v) => !values.includes(v)));
+        props[column] = dumps(loadsStored<string[]>(props, column, [], "array").filter((v) => !values.includes(v)));
       }
     }
     if (!deepEqual(props, row)) {
@@ -1548,6 +1550,23 @@ export function placeholderWarning(entity: Entity): InsertWarning {
   );
 }
 
+const FOLD_ADVICE = { entity: "later properties win", relation: "give each row its own id to keep them apart" };
+
+/**
+ * The insert warning that reports rows of one call that share an id and were stored as one.
+ *
+ * @param kind ("entity" | "relation"): the kind of row.
+ * @param key (string): the shared id.
+ * @param count (number): how many rows share it.
+ * @return (InsertWarning): a "rows_folded" warning naming the row count, the id, and how such rows are kept apart.
+ */
+export function foldWarning(kind: keyof typeof FOLD_ADVICE, key: string, count: number): InsertWarning {
+  return insertWarning(
+    "rows_folded",
+    `${count} ${kind} rows share id ${pyRepr(key)} and were stored as one; ${FOLD_ADVICE[kind]}`,
+  );
+}
+
 /**
  * The insert warnings that report differing entity or relation rows of one call that share an id.
  *
@@ -1555,26 +1574,17 @@ export function placeholderWarning(entity: Entity): InsertWarning {
  * @return (InsertWarning[]): a "rows_folded" warning per shared id whose rows differ in more than their evidence, which is joined, with booleans distinct from numbers, entities first, in first-appearance order.
  */
 export function foldedWarnings(facts: ParsedExtraction): InsertWarning[] {
-  const kinds: [string, [string, object][], string][] = [
-    ["entity", facts.entities.map((e) => [e.id || ids.entityId(e.type, e.name), e]), "later properties win"],
-    [
-      "relation",
-      facts.relations.map((r) => [r.id || ids.relationId(r.from_entity, r.type, r.to_entity), r]),
-      "give each row its own id to keep them apart",
-    ],
+  const kinds: [keyof typeof FOLD_ADVICE, [string, object][]][] = [
+    ["entity", facts.entities.map((e) => [e.id || ids.entityId(e.type, e.name), e])],
+    ["relation", facts.relations.map((r) => [r.id || ids.relationId(r.from_entity, r.type, r.to_entity), r])],
   ];
-  return kinds.flatMap(([kind, keyed, advice]) => {
+  return kinds.flatMap(([kind, keyed]) => {
     const groups = new Map<string, unknown[]>();
     for (const [key, row] of keyed)
       groups.set(key, [...(groups.get(key) ?? []), { ...row, id: key, evidence: undefined }]);
     return [...groups]
       .filter(([, rows]) => rows.some((row) => !deepEqual(row, rows[0])))
-      .map(([key, rows]) =>
-        insertWarning(
-          "rows_folded",
-          `${rows.length} ${kind} rows share id ${pyRepr(key)} and were stored as one; ${advice}`,
-        ),
-      );
+      .map(([key, rows]) => foldWarning(kind, key, rows.length));
   });
 }
 
@@ -1908,15 +1918,82 @@ function requireDistinct(kind: string, given: readonly string[]): void {
 }
 
 /**
- * List entities, optionally filtered by type, exact name, and placeholder mark.
+ * The id prefixes an entity of one of these types can carry, since an entity id starts with its type's id form.
  *
- * The type filter ignores letter case, as entity ids do, and compares both sides after canonical (the schema's
- * alias canonicalization) when given. Stores match properties exactly, so a type or placeholder filter reads
- * entities in id order and filters them here.
+ * Ids lowercase the type and the filter folds its case, so a prefix holds every lowercase spelling with the same case
+ * folding, such as straße: for strasse:.
+ *
+ * @param types (readonly string[]): the types, cleaned.
+ * @return (Array<[string, boolean]> | null): each prefix in order, true when it is a type's own id form; null when
+ * there are more than TYPE_PREFIXES.
+ */
+function idPrefixes(types: readonly string[]): Array<[string, boolean]> | null {
+  const own = new Set(types.map((type) => ids.slug(type)));
+  const found = new Set(own);
+  for (const spelling of own) {
+    const variants = unfold(casefold(spelling), TYPE_PREFIXES);
+    for (const variant of variants ?? []) found.add(variant);
+    if (variants === null || found.size > TYPE_PREFIXES) return null;
+  }
+  return [...found]
+    .map((prefix): [string, boolean] => [`${prefix}:`, own.has(prefix)])
+    .sort(([a], [b]) => comparePy(a, b));
+}
+
+/**
+ * Read the entities whose id starts with one of some prefixes, in id order, until want of them pass keep.
+ *
+ * Each prefix is read from its first id on and stops at the first id past it. A prefix that is not a type's own id
+ * form rarely holds an entity, so its first read asks for one row; each further read asks for at least twice the rows
+ * of the last, so a filter that rejects most rows takes few reads.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param args ({ type?: string | null; name?: string | null; skip: number; limit: number; canonical?: (type: string) => string; after?: string | null; placeholder?: boolean | null }): the type filter, exact name filter, page, schema type canonicalizer, the id to list after for keyset paging, and true for placeholders only or false for the rest.
+ * @param equals (Props): the exact property filters.
+ * @param prefixes (Array<[string, boolean]>): the id prefixes in order, each true when it is a type's own id form.
+ * @param after (string | null | undefined): read only ids after this one.
+ * @param want (number): the most entities to return.
+ * @param keep ((row: Props) => boolean): the filter an entity must pass.
+ * @return (Props[]): the entities, in id order.
+ */
+async function readPrefixes(
+  runner: Runner,
+  ns: string,
+  equals: Props,
+  prefixes: Array<[string, boolean]>,
+  after: string | null | undefined,
+  want: number,
+  keep: (row: Props) => boolean,
+): Promise<Props[]> {
+  const found: Props[] = [];
+  for (const [prefix, own] of prefixes) {
+    if (found.length >= want) break;
+    if (after != null && comparePy(after, prefix) > 0 && !after.startsWith(prefix)) continue;
+    let cursor = after != null && comparePy(after, prefix) > 0 ? after : prefix;
+    let size = own ? Math.min(BATCH, want - found.length) : 1;
+    for (;;) {
+      const rows = await runner.matchNodes(ns, L_ENTITY, { equals, skip: 0, limit: size, id_gt: cursor });
+      const inside = rows.filter((row) => (row.id as string).startsWith(prefix));
+      found.push(...inside.filter(keep));
+      if (inside.length < size || found.length >= want) break;
+      cursor = inside[inside.length - 1]!.id as string;
+      size = Math.min(BATCH, Math.max(want - found.length, 2 * size));
+    }
+  }
+  return found;
+}
+
+/**
+ * List entities, optionally filtered by type, exact name, and placeholder mark.
+ *
+ * The type filter ignores letter case, as entity ids do, and compares both sides after canonical (the schema's
+ * alias canonicalization) when given. Stores match properties exactly, so a type filter reads only the ids that
+ * start with the id form of a type spelling that can match, and a placeholder filter alone reads entities in id
+ * order; both filter what they read here.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param args ({ type?: string | null; name?: string | null; skip: number; limit: number; canonical?: (type: string) => string; spellings?: (type: string) => string[]; after?: string | null; placeholder?: boolean | null }): the type filter, exact name filter, page, schema type canonicalizer, every type a stored entity can carry and still match the filter, the id to list after for keyset paging, and true for placeholders only or false for the rest.
  * @return (Entity[]): the entities.
  */
 export async function listEntities(
@@ -1928,6 +2005,7 @@ export async function listEntities(
     skip: number;
     limit: number;
     canonical?: (type: string) => string;
+    spellings?: (type: string) => string[];
     after?: string | null;
     placeholder?: boolean | null;
   },
@@ -1948,16 +2026,25 @@ export async function listEntities(
   const keep = (row: Props): boolean =>
     (wanted === null || key(row.type as string) === wanted) &&
     (placeholder === null || Boolean(row.placeholder) === placeholder);
+  const want = args.skip + args.limit;
+  if (args.type != null) {
+    const clean = cleanText(args.type);
+    const prefixes = idPrefixes(args.spellings ? args.spellings(clean) : [clean]);
+    if (prefixes !== null) {
+      const found = await readPrefixes(runner, ns, equals, prefixes, args.after, want, keep);
+      return found.slice(args.skip, want).map(decodeEntity);
+    }
+  }
   const found: Props[] = [];
   let cursor: string | null | undefined = args.after;
-  while (found.length < args.skip + args.limit) {
+  while (found.length < want) {
     const rows = await runner.matchNodes(ns, L_ENTITY, { equals, skip: 0, limit: BATCH, id_gt: cursor });
     if (!rows.length) break;
     cursor = rows[rows.length - 1]!.id as string;
     found.push(...rows.filter(keep));
     if (rows.length < BATCH) break;
   }
-  return found.slice(args.skip, args.skip + args.limit).map(decodeEntity);
+  return found.slice(args.skip, want).map(decodeEntity);
 }
 
 /**
@@ -2132,7 +2219,10 @@ async function tracesWithAlternatives(
 }
 
 /**
- * Drop considered alternatives from a decision trace without deleting the trace.
+ * Drop considered alternatives from a kept trace in one node write, leaving its links to the entity delete.
+ *
+ * The considered links stay until the entities are deleted with them, so a delete cut off after this write and
+ * retried still finds the trace by those links and sees nothing left to drop.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -2145,12 +2235,26 @@ async function pruneTraceAlternatives(
   tid: string,
   eids: ReadonlySet<string>,
 ): Promise<void> {
+  await runner.lockNode(ns, L_TRACE, tid);
   const trace = await getTrace(runner, ns, tid);
   if (trace === null) return;
   const remaining = trace.alternative_entities.filter((a) => !eids.has(a));
-  if (!deepEqual(remaining, trace.alternative_entities)) {
-    await updateTrace(runner, ns, tid, { alternative_entities: remaining });
-  }
+  if (deepEqual(remaining, trace.alternative_entities)) return;
+  const props = encodeTraceProps({
+    ns,
+    id: tid,
+    title: trace.title,
+    actor_entity: trace.actor_entity,
+    summary: trace.summary,
+    rationale: trace.rationale,
+    status: trace.status,
+    outcome_entity: trace.outcome_entity,
+    alternative_entities: remaining,
+    event_time: trace.event_time,
+    created_at: trace.created_at,
+    updated_at: now(),
+  });
+  await runner.upsertNode(ns, L_TRACE, tid, props);
 }
 
 /**
@@ -5765,7 +5869,7 @@ export async function relationsAsOf(
  */
 function replacedBy(version: Props | undefined, known: Date): boolean {
   if (version === undefined) return false;
-  return loads<Array<Record<string, string | null>>>(version.replacements_json, []).some(
+  return loadsStored<Array<Record<string, string | null>>>(version, "replacements_json", [], "array").some(
     (r) => knownBy(fromIso(r.known_at!), known) && !(r.until && knownBy(fromIso(r.until), known)),
   );
 }
@@ -5822,8 +5926,8 @@ export function propertyHistory(
   at: Date | null = null,
 ): Props {
   if (stored === undefined) return {};
-  const history = loads<PropertyVersion[]>(stored.history_json, []);
-  const old = loads<JsonObject>(stored.properties_json, {});
+  const history = loadsStored<PropertyVersion[]>(stored, "history_json", [], "array");
+  const old = loadsStored<JsonObject>(stored, "properties_json", {}, "object");
   if (properties !== null && at !== null && !deepEqual(old, properties))
     history.push({ properties: old, until: toIso(at)! });
   return history.length ? { history_json: dumps(history) } : {};
@@ -5849,7 +5953,9 @@ export async function entitiesAsOf(runner: Runner, ns: string, entities: Entity[
     L_ENTITY,
     entities.map((e) => e.id),
   );
-  const out = entities.map((e) => entityAt(e, loads<PropertyVersion[]>(stored.get(e.id)?.history_json, []), asOf));
+  const out = entities.map((e) =>
+    entityAt(e, loadsStored<PropertyVersion[]>(stored.get(e.id) ?? {}, "history_json", [], "array"), asOf),
+  );
   return withKnownSources(runner, ns, out, asOf.known);
 }
 
@@ -6371,7 +6477,9 @@ const unreplaced = (rows: Props[]): string[] =>
 /**
  * List the entities with evidence only from replaced source versions and no current relation, as a removed file's.
  *
- * An entity with no evidence, such as one written by hand, is never retired.
+ * An entity with no evidence, such as one written by hand, is never retired. Reading an entity's evidence stops at
+ * its first record from a version not replaced, so an entity named by many sources costs about one page; the read
+ * resumes after the last record id, so no record is read twice.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -6379,22 +6487,35 @@ const unreplaced = (rows: Props[]): string[] =>
  * @return (Set<string>): the retired entity ids.
  */
 export async function retiredEntities(runner: Runner, ns: string, entityIds: readonly string[]): Promise<Set<string>> {
-  const support = new Map<string, Array<string | null>>();
-  for (const row of await nodesWhere(runner, ns, L_EVIDENCE, "target_id", entityIds)) {
-    const held = support.get(row.target_id as string) ?? [];
-    held.push((row.source_version as string | undefined) ?? null);
-    support.set(row.target_id as string, held);
+  const held = new Set<string>();
+  const live = new Set<string>();
+  const replaced = new Map<string, boolean>();
+  for (const batch of batches(dedupList(entityIds))) {
+    let open = batch;
+    let after: string | null = null;
+    while (open.length) {
+      const rows = await runner.matchNodes(ns, L_EVIDENCE, {
+        any_of: { target_id: open },
+        limit: LIVE_PAGE,
+        id_gt: after,
+      });
+      const unseen = dedupList(
+        rows
+          .map((row) => (row.source_version as string | null | undefined) ?? "")
+          .filter((sv) => sv && !replaced.has(sv)),
+      );
+      const found = await nodesById(runner, ns, L_SOURCE_VERSION, unseen);
+      for (const sv of unseen) replaced.set(sv, (found.get(sv)?.replaced_by ?? null) !== null);
+      for (const row of rows) {
+        held.add(row.target_id as string);
+        if (!replaced.get((row.source_version as string | null | undefined) ?? "")) live.add(row.target_id as string);
+      }
+      if (rows.length < LIVE_PAGE) break;
+      open = open.filter((eid) => !live.has(eid));
+      after = rows.at(-1)!.id as string;
+    }
   }
-  const versions = [...new Set([...support.values()].flat().filter((v): v is string => !!v))];
-  const replaced = new Set(
-    [...(await nodesById(runner, ns, L_SOURCE_VERSION, versions))]
-      .filter(([, row]) => (row.replaced_by ?? null) !== null)
-      .map(([sv]) => sv),
-  );
-  const stale = [...support]
-    .filter(([, held]) => held.every((v) => v !== null && replaced.has(v)))
-    .map(([eid]) => eid)
-    .sort(comparePy);
+  const stale = [...held].filter((eid) => !live.has(eid)).sort(comparePy);
   const linked = new Set<string>();
   const page = (filter: { from_in?: string[]; to_in?: string[] }) => (skip: number, limit: number) =>
     listRelations(runner, ns, { skip, limit, ...filter });
@@ -6482,7 +6603,7 @@ export async function markSynced(
  */
 export async function storedSchema(runner: Runner, ns: string): Promise<JsonObject | null> {
   const props = await runner.getNode(ns, L_SCHEMA, L_SCHEMA);
-  return props === null ? null : loads<JsonObject | null>(props.schema_json, null);
+  return props === null ? null : loadsStored<JsonObject | null>(props, "schema_json", null, "object");
 }
 
 /**
@@ -6561,7 +6682,10 @@ export async function replaceSource(
 ): Promise<[string[], InsertWarning[], NodeRow[]]> {
   const stored = restated ? null : await runner.getNode(ns, L_SOURCE_VERSION, version);
   if (stored !== null && (stored.replaced_by ?? null) === null) {
-    at = sourceVersionStart(stored);
+    at = sourceVersionStart(
+      stored,
+      loadsStored<Array<Record<string, string | null>>>(stored, "replacements_json", [], "array"),
+    );
   }
   return supersedeSource(runner, ns, sourceId, version, version, stale, at, known, restated, wasCurrent);
 }
@@ -6954,12 +7078,12 @@ async function restoreStances(
 /**
  * Read the effective start of a source version's most recent activation.
  * @param row (Props): the stored source version.
+ * @param history (Array<Record<string, string | null>>): its decoded replacements_json.
  * @return (Date): its most recent restore time or its first effective time.
  */
-function sourceVersionStart(row: Props): Date {
-  const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+function sourceVersionStart(row: Props, history: Array<Record<string, string | null>>): Date {
   let following: Record<string, string | null> | undefined;
-  for (const replacement of history.reverse()) {
+  for (const replacement of [...history].reverse()) {
     const restored = fromIso(replacement.valid_until);
     const shortened =
       restored !== null &&
@@ -6979,11 +7103,22 @@ function sourceVersionStart(row: Props): Date {
  * @param keep (string): the version being added or restored.
  * @param at (Date): when the version takes effect.
  * @param known (Date): when the graph learned about the write.
+ * @param histories (Map<string, Array<Record<string, string | null>>>): each version's decoded replacements_json, by id.
  * @return (NodeRow[] | null): the changed rows, or null for a write at the end of the timeline.
  */
-function sourceBackfillMarks(rows: Props[], keep: string, at: Date, known: Date): NodeRow[] | null {
+function sourceBackfillMarks(
+  rows: Props[],
+  keep: string,
+  at: Date,
+  known: Date,
+  histories: Map<string, Array<Record<string, string | null>>>,
+): NodeRow[] | null {
   const atMicros = epochMicros(at);
-  const starts = rows.map((row) => ({ row, id: idOf(row), start: sourceVersionStart(row) }));
+  const starts = rows.map((row) => ({
+    row,
+    id: idOf(row),
+    start: sourceVersionStart(row, histories.get(idOf(row))!),
+  }));
   const later = starts
     .filter(({ id, start }) => id !== keep && epochMicros(start) > atMicros)
     .sort((a, b) => epochMicros(a.start) - epochMicros(b.start) || comparePy(a.id, b.id))[0];
@@ -6997,7 +7132,7 @@ function sourceBackfillMarks(rows: Props[], keep: string, at: Date, known: Date)
     const successor = id === keep ? later.id : keep;
     if (end !== null && epochMicros(end) === epochMicros(boundary) && row.replaced_by === successor) continue;
     const newEnd = toIso(boundary);
-    const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+    const history = histories.get(id)!;
     if (end !== null) {
       history.at(-1)!.until = knownAt;
       history.at(-1)!.valid_until = id === keep ? toIso(at) : (row.replaced_at as string);
@@ -7042,8 +7177,14 @@ async function supersedeSource(
   wasCurrent = false,
 ): Promise<[string[], InsertWarning[], NodeRow[]]> {
   const rows = await versionNodes(runner, ns, sourceId);
+  const histories = new Map(
+    rows.map(
+      (row) =>
+        [idOf(row), loadsStored<Array<Record<string, string | null>>>(row, "replacements_json", [], "array")] as const,
+    ),
+  );
   const knownAt = toIso(known);
-  const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known);
+  const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known, histories);
   const candidates = [...new Set(stale)].sort(comparePy);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
@@ -7124,7 +7265,7 @@ async function supersedeSource(
   const marks = historicalMarks ?? [];
   for (const row of historicalMarks === null ? rows : []) {
     const replacedBy = row.replaced_by ?? null;
-    const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+    const history = histories.get(row.id as string)!;
     if (row.id === keep && replacedBy !== null) {
       history.at(-1)!.until = knownAt;
       history.at(-1)!.valid_until = toIso(at);
