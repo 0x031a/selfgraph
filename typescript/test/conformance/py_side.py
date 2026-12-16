@@ -7128,7 +7128,7 @@ async def hydradb_versions():
     driver.session.return_value.__aenter__.return_value.run = AsyncMock(return_value=pending)
     fields = []
     with patch("selfgraph.stores.hydradb.bolt_driver", return_value=driver):
-        for version in ("0.4.0", "0.5.0-rc.1", "0.5.0", "0.10.0", "unknown"):
+        for version in ("0.5.0", "0.6.0-rc.1", "0.6.0", "0.10.0", "unknown"):
             agent = f"Neo4j/5.26.0 compatible - SlateDBGraph/{version}"
             pending.consume = AsyncMock(
                 return_value=SimpleNamespace(server=SimpleNamespace(agent=agent), counters=None)

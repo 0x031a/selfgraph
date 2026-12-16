@@ -2753,7 +2753,7 @@ export function localNode(): Array<[number, string[], string]> {
 
 export async function hydradbVersions(): Promise<Array<object | string>> {
   const fields = [];
-  for (const version of ["0.4.0", "0.5.0-rc.1", "0.5.0", "0.10.0", "unknown"]) {
+  for (const version of ["0.5.0", "0.6.0-rc.1", "0.6.0", "0.10.0", "unknown"]) {
     const agent = `Neo4j/5.26.0 compatible - SlateDBGraph/${version}`;
     const summary = { server: { agent }, counters: { updates: () => ({}) } };
     const result = Object.assign(Promise.resolve({ summary, records: [] }), { keys: async () => [] });
