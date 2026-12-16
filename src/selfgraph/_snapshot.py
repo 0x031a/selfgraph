@@ -19,6 +19,7 @@ from ._serde import (
     L_PROFILE,
     L_SCHEMA,
     L_SOURCE,
+    L_SOURCE_COUNT,
     L_SOURCE_VERSION,
     L_TOMBSTONE,
     L_TRACE,
@@ -38,7 +39,8 @@ from .models import SnapshotEdge, SnapshotEnd, SnapshotHeader, SnapshotImport, S
 from .protocols import GraphPrimitives
 
 SNAPSHOT_VERSION = 1
-_SNAPSHOT_LABELS = tuple(label for label in LABELS if label not in (L_EDGE_KEY, L_WRITE_GENERATION))
+_DERIVED_LABELS = (L_WRITE_GENERATION, L_SOURCE_COUNT)
+_SNAPSHOT_LABELS = tuple(label for label in LABELS if label not in (L_EDGE_KEY, *_DERIVED_LABELS))
 _NODE_DECODERS = {
     L_ENTITY: decode_entity,
     L_EVIDENCE: decode_evidence,
@@ -349,10 +351,12 @@ async def drop_rows(runner: GraphPrimitives, ns: str, *, dry_run: bool = False) 
     if dry_run:
         held = {label: await runner.count_nodes_in_ns(ns, label) for label in _SNAPSHOT_LABELS}
     elif batch is not None:
-        held = await batch(ns, (L_WRITE_GENERATION, *_SNAPSHOT_LABELS))
-        held.pop(L_WRITE_GENERATION, None)
+        held = await batch(ns, (*_DERIVED_LABELS, *_SNAPSHOT_LABELS))
+        for label in _DERIVED_LABELS:
+            held.pop(label, None)
     else:
-        await runner.delete_nodes_by(ns, L_WRITE_GENERATION, equals={})
+        for label in _DERIVED_LABELS:
+            await runner.delete_nodes_by(ns, label, equals={})
         held = {label: await runner.delete_nodes_by(ns, label, equals={}) for label in _SNAPSHOT_LABELS}
     counts["nodes"] = sum(held.values())
     counts.update({name: held[label] for name, label in _DROP_COUNTS.items()})

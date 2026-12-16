@@ -11,7 +11,7 @@ from array import array
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
-from functools import lru_cache, partial, wraps
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from . import _ops, _seedscan
@@ -159,6 +159,7 @@ _CLITIC = LazyPattern(
     rf"n(?<=[{WORD_CLASS}]n)['’ʼ]t(?![{WORD_CLASS}])|['’ʼ](?<=[{WORD_CLASS}]['’ʼ])(?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
 )
 _DASHES = str.maketrans(dict.fromkeys(map(chr, (*range(0x2010, 0x2016), 0x2212)), "-"))
+_DIGIT = LazyPattern(f"[{DECIMAL_CLASS}]")
 _DIGIT_GROUP = LazyPattern(rf"(?<![{DECIMAL_CLASS}])[{DECIMAL_CLASS}]+(?:[-/:][{DECIMAL_CLASS}]+)+")
 _ACCENT = re.compile("([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+")
 _CJK = (
@@ -3519,15 +3520,35 @@ def _unmarked(text: str) -> str:
     return text
 
 
-@lru_cache(maxsize=256)
-def _digits_search(digits: str) -> re.Pattern[str]:
-    """Build the search for a number's digits on piece boundaries, not inside a number with . or , between digits.
+def _on_boundary(text: str, piece: str, figures: bool) -> bool:
+    """Tell whether a piece occurs in text with no digit right before or after it, nor . or , then a digit if figures.
 
-    @param digits (str): the digits as written.
-    @return (re.Pattern[str]): the compiled search.
+    @param text (str): the text to search.
+    @param piece (str): the digits or digit group, as written.
+    @param figures (bool): also refuse a piece inside a number with . or , between digits.
+    @return (bool): True when some occurrence sits on piece boundaries.
     """
-    d = DECIMAL_CLASS
-    return re.compile(f"(?<![{d}])(?<![{d}][.,]){re.escape(digits)}(?![{d}])(?![.,][{d}])")
+
+    def digit(i: int) -> bool:
+        return 0 <= i < len(text) and _DIGIT.match(text, i) is not None
+
+    at = text.find(piece)
+    while at >= 0:
+        end = at + len(piece)
+        if not (
+            digit(at - 1)
+            or digit(end)
+            or (
+                figures
+                and (
+                    (text[at - 1 : at] in (".", ",") and digit(at - 2))
+                    or (text[end : end + 1] in (".", ",") and digit(end + 1))
+                )
+            )
+        ):
+            return True
+        at = text.find(piece, at + 1)
+    return False
 
 
 def _holds_numbers(held: Sequence[tuple[str, str, str, bool]], numbers: Iterable[tuple[str, str, str, bool]]) -> bool:
@@ -3539,7 +3560,7 @@ def _holds_numbers(held: Sequence[tuple[str, str, str, bool]], numbers: Iterable
     """
     return all(
         any(
-            s == sign and (not mark or m == mark) and (p or not percent) and _digits_search(digits).search(d)
+            s == sign and (not mark or m == mark) and (p or not percent) and _on_boundary(d, digits, figures=True)
             for s, m, d, p in held
         )
         for sign, mark, digits, percent in numbers
@@ -3555,16 +3576,6 @@ def _digit_groups(text: str) -> list[str]:
     return [m[0] for m in _DIGIT_GROUP.finditer(text.translate(_DASHES))]
 
 
-@lru_cache(maxsize=256)
-def _group_search(group: str) -> re.Pattern[str]:
-    """Build the search for a digit group that starts and ends on a piece boundary, so 10:30 is in 10:30-11:30.
-
-    @param group (str): the digit group.
-    @return (re.Pattern[str]): the compiled search.
-    """
-    return re.compile(f"(?<![{DECIMAL_CLASS}]){re.escape(group)}(?![{DECIMAL_CLASS}])")
-
-
 def _holds_groups(text: str, groups: Iterable[str]) -> bool:
     """Tell whether folded text holds every digit group as written, on piece boundaries.
 
@@ -3573,7 +3584,7 @@ def _holds_groups(text: str, groups: Iterable[str]) -> bool:
     @return (bool): True when each one occurs.
     """
     text = text.translate(_DASHES)
-    return all(_group_search(g).search(text) for g in groups)
+    return all(_on_boundary(text, g, figures=False) for g in groups)
 
 
 def _covers(
