@@ -229,9 +229,10 @@ await graph.retrieve(
 )
 ```
 
-These raise `ValidationError`: an empty `query` (`query cannot be empty`),
-both or neither of `query` and `entity_ids`, a negative `depth`, or a `k`,
-`max_nodes`, or `budget_tokens` below 1.
+`query` and `entity_ids` are mutually exclusive. Supply exactly one.
+Passing both or neither raises `ValidationError`, as does an empty `query`
+(`query cannot be empty`), a negative `depth`, or a `k`, `max_nodes`, or
+`budget_tokens` below 1.
 
 ## Which one do I want: neighbors or retrieve from entity ids?
 
@@ -692,6 +693,12 @@ path = await graph.find_path("person:ann", "company:globex")         # how Ann a
 
 **`neighbors(entity_id, *, depth=1, direction="both", types=None, limit=100, as_of=None, known_at=None)`**
 lists the entities within `depth` hops (1 to 4).
+
+`types` filters the relations the walk follows. For a `Company` connected to
+a `Filing` by `FILED`, use `direction="out", types=["FILED"]` from the
+company. `types=["Filing"]` would look for a relation named `Filing`.
+To select neighbors by entity type, filter the returned entries on
+`entity.type` after the walk has applied `limit`.
 
 | Field | Holds |
 |-------|-------|

@@ -853,7 +853,7 @@ class SelfGraph:
         See also search for ranked hits without context, and neighbors for a filtered walk from one entity.
 
         Args:
-            query: the natural-language query to seed from; give this or entity_ids.
+            query: the natural-language query to seed from. Supply exactly one of query and entity_ids.
             entity_ids: the entities to start from instead, each a seed at score 1.0 kept in
                 seeds whatever k is; ids are canonicalized as neighbors does, and a missing one raises NotFoundError.
             strategy: "bfs" or "dfs" traversal order, "ppr" for personalized PageRank ranking, or
@@ -1125,8 +1125,8 @@ class SelfGraph:
             entity_id: the entity to start from.
             depth: the most hops, from 1 to 4.
             direction: "out" for what it points at, "in" for what points at it, or "both".
-            types: follow only relations of these types; with a schema, an alias matches its
-                type. None follows every type.
+            types: relation types to follow (e.g. FILED for Company to Filing). Entity types do not
+                filter the results here. Schema aliases match their relation type. None follows all types.
             limit: the most entities to return, nearest first, then by id.
             as_of: walk the relations valid at this time (naive means UTC), as retrieve
                 does, or None for the current ones.
