@@ -1960,6 +1960,28 @@ function suite(spec: StoreSpec): void {
     );
   });
 
+  it("a decision reads with the status stored at known_at", async () => {
+    const g = open();
+    await g.entities.create("Ann", "Person");
+    const hire = { decisions: [{ title: "Hire", actor_entity: "person:ann", status: "active" as const }] };
+    const [dec] = (await g.insert.facts(hire, { source_id: "note" })).decisions;
+    const times = [await instant()];
+    await g.sources.retire("note");
+    times.push(await instant());
+    await g.decisions.update(dec!.id, { status: "completed" });
+    times.push(await instant());
+    await g.decisions.update(dec!.id, { status: "reversed" });
+    const history = (await g.decisions.get(dec!.id))!.status_history;
+    expect(history.map((c) => c.status)).toEqual(["active", "reversed", "completed"]);
+    const held = await Promise.all(times.map((t) => g.decisions.get(dec!.id, { known_at: t })));
+    expect(held.map((d) => d!.status)).toEqual(["active", "reversed", "completed"]);
+    expect((await g.decisions.get(dec!.id, { as_of: times[0] }))!.status).toBe("active");
+    const old = await g.retrieve("Ann Hire", { known_at: times[0] });
+    expect(old.subgraph.decisions.map((d) => [d.id, d.status])).toEqual([[dec!.id, "active"]]);
+    expect(old.context).not.toContain("[reversed]");
+    expect((await g.retrieve("Ann Hire", { known_at: times[1] })).context).toContain("[reversed]");
+  });
+
   it("reads an entity or decision without times without the scheduled versions", async () => {
     const g = open();
     await g.entities.create("Ann", "Person");

@@ -87,6 +87,7 @@ from .models import (
     SourceInfo,
     Stance,
     Status,
+    StatusChange,
     _entity_error,
     as_input,
     check_options,
@@ -2730,6 +2731,7 @@ async def _drop_alternatives(runner: Any, ns: str, tid: str, alternatives: set[s
         event_time=trace.event_time,
         created_at=trace.created_at,
         updated_at=now(),
+        status_history=trace.status_history,
     )
     await runner.upsert_node(ns, L_TRACE, tid, props)
 
@@ -5408,6 +5410,20 @@ def _known_by(stamp: datetime | None, known: datetime | None) -> bool:
     return stamp is None or known is None or aware(stamp) <= known
 
 
+def trace_as_of(trace: DecisionTrace, as_of: AsOf) -> DecisionTrace:
+    """Show a decision with the status stored at a point in time, undoing the status changes written after it.
+
+    @param trace (DecisionTrace): the decision as stored now.
+    @param as_of (AsOf): the valid time, and the time the graph knew it by.
+    @return (DecisionTrace): the decision with the status stored at the earlier of as_of.valid and as_of.known.
+    """
+    cutoff = as_of.valid if as_of.known is None else min(as_of.valid, as_of.known)
+    kept = [c for c in trace.status_history if aware(c.at) <= cutoff]
+    if len(kept) == len(trace.status_history):
+        return trace
+    return trace.model_copy(update={"status": trace.status_history[len(kept)].status, "status_history": kept})
+
+
 def _as_known(version: Any, known: datetime | None) -> Any:
     """Show a version with the event time it had at a known time, undoing the corrections written after it.
 
@@ -6785,9 +6801,10 @@ async def _supersede_source(
     for rid in unstated:
         if rid in traces:
             if traces[rid]["status"] != "reversed":
-                await runner.upsert_node(
-                    ns, L_TRACE, rid, {**traces[rid], "status": "reversed", "updated_at": to_iso(known)}
-                )
+                was = {"status": traces[rid]["status"], "at": known_at}
+                history = _dumps([*_stored_json(traces[rid], "status_history_json", [], list), was])
+                props = {**traces[rid], "status": "reversed", "updated_at": known_at, "status_history_json": history}
+                await runner.upsert_node(ns, L_TRACE, rid, props)
                 message = f"decision {rid} was marked reversed: {reason}"
                 warnings.append(InsertWarning(code="fact_retired_by_source", message=message))
             continue
@@ -7752,6 +7769,10 @@ async def upsert_trace(
     ):
         return existing
     made_at = existing.created_at if existing is not None else created_at
+    stamp = updated_at or created_at
+    history = [] if existing is None else list(existing.status_history)
+    if existing is not None and existing.status != status:
+        history.append(StatusChange(status=existing.status, at=stamp))
     props = encode_trace_props(
         ns=ns,
         id=tid,
@@ -7764,7 +7785,8 @@ async def upsert_trace(
         alternative_entities=alternative_entities,
         event_time=event_time,
         created_at=made_at,
-        updated_at=updated_at or created_at,
+        updated_at=stamp,
+        status_history=history,
     )
     await _precheck_nodes(runner, ns, L_TRACE, [(tid, props)])
     keep_steps = existing is not None and existing.steps == steps and await _step_links_intact(runner, ns, existing)

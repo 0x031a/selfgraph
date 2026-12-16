@@ -4515,6 +4515,21 @@ async def write(graph):
         "decisions": [[d.title, d.status] for d in (await memory_src.decisions.list()).items],
         "preferences": [p.id for p in (await memory_src.preferences.list("person:ann")).items],
     }
+    reversal_src = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_reversal")
+    await reversal_src.insert.text("Ann likes Stripe.", source_id="note", facts=memory_facts)
+    before_reversal = datetime.now(timezone.utc)
+    await reversal_src.insert.text("Nothing.", source_id="note", replace_source=True, facts={})
+    [reversed_] = (await reversal_src.decisions.list()).items
+    out["decision_reversal"] = [
+        [d.status, [c.status for c in d.status_history]]
+        for d in [
+            reversed_,
+            await reversal_src.decisions.get(reversed_.id, as_of=before_reversal),
+            await reversal_src.decisions.get(reversed_.id, known_at=before_reversal),
+        ]
+    ]
+    held = ["active", []]
+    assert out["decision_reversal"] == [["reversed", ["active"]], held, held], out["decision_reversal"]
     out["restated_source_supersede"] = {}
     for name, schema in (("plain", None), ("capped", SUPERSEDE_SCHEMA)):
         restating = SelfGraph(

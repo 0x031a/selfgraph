@@ -2058,7 +2058,8 @@ async function collectDecisions(
       (t) =>
         asOf === null ||
         (epochMicros(ops.effectiveTime(t)) <= epochMicros(asOf.valid) && ops.knownBy(t.created_at, asOf.known)),
-    );
+    )
+    .map((t) => (asOf === null ? t : ops.traceAsOf(t, asOf)));
   return [traces, new Set(stepped.keys())];
 }
 
@@ -2110,7 +2111,8 @@ export async function entityAt(
  * @param ns (string): the namespace to read.
  * @param trace (DecisionTrace): the trace.
  * @param asOf (AsOf): the valid time, and the time the graph knew it by.
- * @return (DecisionTrace | null): the trace, or null when it took effect later or names an entity not visible then.
+ * @return (DecisionTrace | null): the trace with the status it had then, or null when it took effect later or names
+ *   an entity not visible then.
  */
 export async function decisionAt(
   store: GraphPrimitives,
@@ -2124,7 +2126,7 @@ export async function decisionAt(
   const known = new Map<string, Entity>();
   await load(store, ns, known, decisionRefs(trace));
   const visible = await visibleIds(store, ns, [...known.values()], asOf);
-  return decisionRefs(trace).every((r) => visible.has(r)) ? trace : null;
+  return decisionRefs(trace).every((r) => visible.has(r)) ? ops.traceAsOf(trace, asOf) : null;
 }
 
 /**

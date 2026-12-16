@@ -5467,6 +5467,17 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     decisions: (await memorySrc.decisions.list()).items.map((d) => [d.title, d.status]),
     preferences: (await memorySrc.preferences.list("person:ann")).items.map((p) => p.id),
   };
+  const reversalSrc = new SelfGraph(graph.store, { namespace: `${graph.namespace}_reversal` });
+  await reversalSrc.insert.text("Ann likes Stripe.", { source_id: "note", facts: memoryFacts });
+  const beforeReversal = new Date();
+  await new Promise((r) => setTimeout(r, 2));
+  await reversalSrc.insert.text("Nothing.", { source_id: "note", replace_source: true, facts: {} });
+  const [reversed] = (await reversalSrc.decisions.list()).items;
+  out.decision_reversal = [
+    reversed!,
+    await reversalSrc.decisions.get(reversed!.id, { as_of: beforeReversal }),
+    await reversalSrc.decisions.get(reversed!.id, { known_at: beforeReversal }),
+  ].map((d) => [d!.status, d!.status_history.map((c) => c.status)]);
   const restatedSupersede: Record<string, unknown> = {};
   for (const [name, schema] of [
     ["plain", undefined],
