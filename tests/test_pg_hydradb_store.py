@@ -51,8 +51,8 @@ def test_retrieve_from_a_question_finds_the_rows_that_answer_it(work):
     g = _graph(work)
     result = run(g.retrieve("who works at Acme"))
     assert result.seeds[0].id == "company:acme"
-    assert "GRAPH | Ann Lee -[WORKS_AT]-> Acme" in result.context
-    assert "GRAPH | Chloé Durand -[WORKS_AT]-> Acme" in result.context
+    assert "GRAPH [unsourced] | Ann Lee -[WORKS_AT]-> Acme" in result.context
+    assert "GRAPH [unsourced] | Chloé Durand -[WORKS_AT]-> Acme" in result.context
     assert "company:globex" not in {s.id for s in result.seeds}
     assert "truncated" not in result.model_dump()
 
@@ -85,7 +85,7 @@ def test_a_row_the_application_writes_shows_up_on_the_next_read(work):
             f"INSERT INTO {work[0]}.people VALUES (5, 'Dana Wu'); INSERT INTO {work[0]}.employment VALUES (13, 5, 'globex')"
         )
     )
-    assert "GRAPH | Dana Wu -[WORKS_AT]-> Globex" in run(g.retrieve("who works at Globex")).context
+    assert "GRAPH [unsourced] | Dana Wu -[WORKS_AT]-> Globex" in run(g.retrieve("who works at Globex")).context
 
 
 def test_check_answerable_judges_the_rows_a_question_names_and_their_walk(work):
@@ -106,6 +106,8 @@ def test_writes_and_full_scans_are_refused_with_a_code(work):
     assert _code(lambda: g.insert.facts({"entities": [{"type": "Person", "name": "Eve"}]})) == "read_only_store"
     assert _code(lambda: g.store.upsert_node("default", "Entity", "person:9", {})) == "read_only_store"
     assert _code(lambda: g.drop_namespace()) == "read_only_store"
+    assert _code(lambda: g.store.count_nodes_in_ns("default", "Entity")) == "unsupported_read"
+    assert _code(lambda: g.store.count_edge_versions_in_ns("default")) == "unsupported_read"
     assert _code(lambda: g.entities.list()) == "unsupported_read"
     assert _code(lambda: g.run_cypher("MATCH (n) RETURN n")) == "unsupported_read"
     grants = run(_owner("SELECT privilege_type FROM information_schema.role_table_grants WHERE grantee = $1", work[0]))
@@ -246,7 +248,7 @@ def test_the_cli_and_the_mcp_server_read_the_graph_from_settings(work, capsys):
     run(srv.configure(GraphSettings(store="postgres", uri=reader, database=name, read_only=True)))
     try:
         result = run(srv.retrieve(query="who works at Acme"))
-        assert "GRAPH | Ann Lee -[WORKS_AT]-> Acme" in result["context"]
+        assert "GRAPH [unsourced] | Ann Lee -[WORKS_AT]-> Acme" in result["context"]
     finally:
         run(srv.close())
 
@@ -277,7 +279,7 @@ def test_an_edge_row_whose_kind_gives_no_type_is_left_out_and_marks_the_read_par
     try:
         result = run(g.retrieve("who advises Acme"))
         assert result.truncated
-        assert "GRAPH | Ann Lee -[ADVISES]-> Acme" in result.context
+        assert "GRAPH [unsourced] | Ann Lee -[ADVISES]-> Acme" in result.context
         near = run(g.neighbors("company:acme"))
         assert near.truncated
         assert [n.entity.id for n in near.neighbors] == ["person:1"]
@@ -301,7 +303,9 @@ def test_a_text_key_with_capitals_or_spaces_works_as_an_id(work):
     assert run(g.entities.get(firm)).name == "ACME Corp"
     assert [n.entity.id for n in run(g.neighbors(firm)).neighbors] == ["person:2"]
     assert run(g.relations.get("relation:works_at:14")).to_entity == firm
-    assert "GRAPH | Bob Stone -[WORKS_AT]-> ACME Corp" in run(g.retrieve(entity_ids=[firm], depth=1)).context
+    assert (
+        "GRAPH [unsourced] | Bob Stone -[WORKS_AT]-> ACME Corp" in run(g.retrieve(entity_ids=[firm], depth=1)).context
+    )
 
 
 def test_a_renamed_table_or_column_is_read_again_from_the_registry(work):

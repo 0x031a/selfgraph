@@ -381,8 +381,11 @@ A concurrent write conflicted and the SDK's own retries ran out. Run the same
 call again: ids are deterministic and inserts are upserts, so a retry does not
 duplicate anything.
 
-On SQLite the message names the locked file. The store waits up to 5 seconds
-for the other writer and the SDK does not retry on top of that wait.
+On SQLite the message names the locked file and the busy timeout setting.
+The store waits up to that timeout (5 seconds by default, set with
+`busy_timeout` / `busyTimeout`, `--sqlite-busy-timeout`, or
+`SELFGRAPH_SQLITE_BUSY_TIMEOUT`) for the other writer and the SDK does not
+retry on top of that wait.
 On FalkorDB the message names the graph, and on HydraDB the database, whose
 write lease another writer holds. The store waits up to 5 seconds per try and
 the SDK retries, as [Concurrency](backends.md#concurrency) describes. On HydraDB
@@ -427,15 +430,15 @@ Another process has the embedded database open. Stop the process holding that da
 
 #### `store_migration_required`
 
-An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run `selfgraph migrate` to copy the graph into HydraDB with its history, or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.
+An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.
 
 No store is set, this project has no default SQLite file and has not been migrated, and its default Kuzu file exists, or with none `~/.selfgraph/default.kuzu` exists and the project has no local node folder yet. In the shared-file case the message also names `--store hydradb` to start this project empty. SelfGraph refuses to start an empty HydraDB graph beside it ([switching from Kuzu or SQLite](backends.md#switching-from-kuzu-or-sqlite)).
 
 #### `store_not_started`
 
-No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any, then run the start command in the message, or set `start_local` (`--start-local`, `SELFGRAPH_START_LOCAL=1`) so SelfGraph starts the node with HydraDB's `graph-node` or Docker from PATH, then reconnect. Do not switch the store to `sqlite` unless the user asks.
+No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node (`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks.
 
-No store is set (or the store is `hydradb` with no URI) and nothing answers on this project's local node port. Without `start_local` SelfGraph only looks for the node; with it, SelfGraph found neither `graph-node` nor `docker` on PATH, `docker run` failed (the message holds Docker's error), or the node it started did not answer within 60 seconds. Two projects can map to the same port: when the node on the port rejects this project's token, the message says another node or Bolt service holds the port and names the container SelfGraph would have started there. The message holds the Docker command that starts the node with this project's data and token ([the local node](backends.md#the-local-hydradb-node)). `readiness` reports it as unreachable with this message.
+No store is set (or the store is `hydradb` with no URI) and nothing answers on this project's local node port. With `start_local` off SelfGraph only looks for the node; with it on (the default), SelfGraph found neither `graph-node` nor `docker` on PATH, a docker command failed or passed its time limit (the message holds Docker's error), or the node it started did not answer within 60 seconds. Two projects can map to the same port: when the node on the port rejects this project's token, the message says another node or Bolt service holds the port and names the container SelfGraph would have started there. A server on the port that does not prove it holds this project's TLS certificate gets the same kind of message, and SelfGraph does not send it the token. A node that answers but fails every write with an internal error most often has a write lease left by a node that stopped without a clean shutdown (`node.log` names the cause): the message names the `docker stop` command, and the next call deletes the lease and starts the node again. The message holds the Docker command that starts the node with this project's data and token ([the local node](backends.md#the-local-hydradb-node)). `readiness` reports it as unreachable with this message.
 
 #### `store_auth_failed`
 
@@ -545,8 +548,10 @@ Hints name the setting for the surface you use:
 
 MCP names the tool where the library names a call that has one.
 
-A missing optional package names an install command that works in every shell,
-such as `pip install "selfgraph[falkordb]"`. Times in messages are UTC with a `Z`
+A missing optional package names an install command that works in every shell.
+In Python the command installs into the running interpreter, such as
+`/path/to/venv/bin/python -m pip install "selfgraph[falkordb]"`, or goes through
+`uv tool` or `pipx` when one of them installed SelfGraph. Times in messages are UTC with a `Z`
 suffix, as in JSON output.
 
 ## Connections
@@ -572,7 +577,7 @@ port, or a non-Bolt URI such as `http://` fails there.
 | No token | `HydraDB needs a token: pass auth=TOKEN to HydraDBStore (or set SELFGRAPH_AUTH)` | `pass --auth TOKEN (or SELFGRAPH_AUTH)` |
 | Protocol mismatch, or a missing database reported by Neo4j or Memgraph | adds `if this is Neo4j or Memgraph, pass store="neo4j" (or store="memgraph")` | adds `pass --store neo4j (or memgraph)` |
 | Missing database on HydraDB | `database 'foo' not found` | `database 'foo' not found` |
-| HydraDB version below 0.5.0 | `unsupported_store_version` names the server version and minimum | Same message and upgrade hint |
+| HydraDB version below 0.6.0 | `unsupported_store_version` names the server version and minimum | Same message and upgrade hint |
 
 **Neo4j and Memgraph.** `initialize()` lists the existing constraints first and
 skips the constraint DDL when they are all in place. Concurrent CLI calls do not
@@ -686,6 +691,17 @@ changed on purpose.
 With `placeholders`, a reference named an entity the graph did not hold, so a
 placeholder was stored under that id. Insert or create the entity with that id
 to fill it in.
+
+#### `duplicate_name`
+
+An entity was renamed to a name another entity of the same type already has,
+so a lookup by that name finds both. Merge them with `entities.merge` if they
+are one entity, or give one of them another name.
+
+`entities.update` and `entities.update_many` add one per renamed entity. The
+rename is written either way, and the old name stays as an alias. A name the
+other entity holds only as an alias does not count, so two entities that swap
+names give no warning.
 
 #### `rows_folded`
 

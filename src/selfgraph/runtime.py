@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import logging
 import math
@@ -35,10 +36,10 @@ from ._ops import (
 )
 from ._redact import redactor
 from ._serde import EDGE_TYPES, L_TOMBSTONE, LABELS, PREFERENCE_EDGE_TYPES, json_iso
-from ._snapshot import holds_rows
+from ._snapshot import ImportReceipt, holds_rows, migration_receipt
 from ._unicode import casefold
 from .client import SelfGraph
-from .code._files import ignore_rules, outer_rules
+from .code._files import ignore_rules, is_directory, outer_rules
 from .code._ignore import Rule, ignored
 from .code._remote import checked_source, remote_name
 from .errors import (
@@ -52,6 +53,7 @@ from .errors import (
     StoreError,
     ValidationError,
     escape_controls,
+    install_command,
     mask_uri,
     missing_store,
     needs_llm,
@@ -134,10 +136,10 @@ _log = logging.getLogger("selfgraph")
 STORES = ("neo4j", "cypher", "memgraph", "hydradb", "falkordb", "postgres", "kuzu", "ladybug", "sqlite")
 _FILE_STORES = ("kuzu", "ladybug", "sqlite")
 _IGNORED_BY_STORE = {
-    "kuzu": ("auth", "database"),
-    "ladybug": ("auth", "database"),
+    "kuzu": ("auth", "database", "sqlite_busy_timeout"),
+    "ladybug": ("auth", "database", "sqlite_busy_timeout"),
     "sqlite": ("auth", "database"),
-    "postgres": ("auth",),
+    "postgres": ("auth", "sqlite_busy_timeout"),
 }
 _POSTGRES_SCHEMES = ("postgres", "postgresql")
 _FALKOR_SCHEMES = ("redis", "rediss", "falkor", "falkors")
@@ -183,6 +185,7 @@ class GraphSettings:
     tools: str | None = None
     start_local: bool | str | None = None
     redact: bool | str | Sequence[str] | None = None
+    sqlite_busy_timeout: float | str | None = None
 
     def __repr__(self) -> str:
         """Show the settings with the API key, the auth password, and URI credentials masked.
@@ -805,14 +808,14 @@ def _build_store(settings: GraphSettings) -> GraphStore:
 
         path = settings.uri or _default_store_path(kind)
         _require_store_file(os.path.expanduser(path), read_only)
-        return SQLiteStore(path, read_only=read_only)
+        return SQLiteStore(path, read_only=read_only, busy_timeout=_sqlite_busy_timeout(settings.sqlite_busy_timeout))
     if kind == "hydradb" and not settings.uri:
         return _local_store(settings, read_only)
     if kind in ("neo4j", "cypher", "memgraph"):
         from .stores.cypher import CypherStore, Neo4jStore
 
         store_cls = Neo4jStore if kind == "neo4j" else CypherStore
-        return store_cls(settings.uri, auth=settings.auth, database=settings.database)
+        return store_cls(settings.uri, auth=settings.auth, database=settings.database, read_only=read_only)
     if kind == "falkordb":
         return _falkor_store(settings.uri, settings)
     if kind == "postgres":
@@ -843,24 +846,29 @@ def _local_store(settings: GraphSettings, read_only: bool) -> GraphStore:
             "to copy it into HydraDB, the default store",
             sqlite,
         )
-        return SQLiteStore(sqlite, read_only=read_only)
+        return SQLiteStore(sqlite, read_only=read_only, busy_timeout=_sqlite_busy_timeout(settings.sqlite_busy_timeout))
     if legacy == "kuzu":
         kuzu = _kuzu_file()
         shared = (
-            f"; it is the file every project shared in earlier releases, so {STORE_HYDRADB_HINT} to start this "
-            "project empty"
+            f"; it is the file every project shared in earlier releases, so migrate copies all of it into this "
+            f"project, or {STORE_HYDRADB_HINT} to start this project empty"
             if kuzu != _default_store_path()
             else ""
         )
+        steps = [] if importlib.util.find_spec("kuzu") else [install_command("kuzu")]
+        steps += [
+            "selfgraph migrate",
+            "selfgraph install again for the agents you set up, such as selfgraph install claude",
+        ]
         raise StoreError(
             f"no store is set, so SelfGraph now uses HydraDB, but this project's graph is in the Kuzu file "
-            f"{kuzu!r}; run selfgraph migrate to copy it into HydraDB, or {STORE_KUZU_HINT}{shared}",
+            f"{kuzu!r}; to copy it into HydraDB run {', then '.join(steps)}; or {STORE_KUZU_HINT}{shared}",
             code="store_migration_required",
             field="store",
         )
     folder = _default_store_path("hydradb")
     _require_store_file(folder, read_only)
-    local = LocalHydraDBStore(folder, database=settings.database, start=_switch(settings.start_local, "start_local"))
+    local = LocalHydraDBStore(folder, database=settings.database, start=_start_local(settings.start_local))
     if not settings.store and not read_only:
         opened = local.initialize
 
@@ -897,8 +905,8 @@ def _is_sqlite(path: str) -> bool:
     try:
         with open(path, "rb") as head:
             return head.read(16) == b"SQLite format 3\x00"
-    except OSError:
-        if os.path.isdir(path):
+    except OSError as error:
+        if isinstance(error, PermissionError) or os.path.isdir(path):
             return False
         raise
 
@@ -1006,7 +1014,7 @@ async def _copy_graph(
     """Copy every namespace of one store, history included, into another that holds none, through snapshots.
 
     @param source (GraphStore | str): the store to read, or a Kuzu file to read in a child process.
-    @param target (GraphStore): the store to write; the namespaces this call wrote are dropped when it fails.
+    @param target (GraphStore): the store to write; only unchanged imported rows are removed on failure.
     @param to (str): the target's path or URI, for the error when it already holds data.
     @param hint (str): how to proceed when the target already holds data.
     @param only (str | None): the one namespace to copy, else every one.
@@ -1031,17 +1039,24 @@ async def _copy_graph(
                 f"cannot migrate into {to!r}: it already holds data in {', '.join(map(repr, sorted(held)))}; {hint}",
                 field="to",
             )
-        copied, written = [], []
+        copied = []
+        written: dict[str, ImportReceipt] = {}
         try:
             for ns in names:
                 rows = await export(ns)
-                written.append(ns)
-                counts = await _in_namespace(target, ns, SelfGraph.import_snapshot, rows)
+                written[ns] = ImportReceipt()
+                token = migration_receipt.set(written[ns])
+                try:
+                    counts = await _in_namespace(target, ns, SelfGraph.import_snapshot, rows)
+                finally:
+                    migration_receipt.reset(token)
                 copied.append({"namespace": ns, **counts.model_dump()})
         except BaseException:
-            for ns in written:
-                with suppress(Exception):
-                    await _in_namespace(target, ns, SelfGraph.drop_namespace)
+            for ns, receipt in written.items():
+                if receipt.nodes:
+                    with suppress(Exception):
+                        async with target.transaction() as tx:
+                            await receipt.undo(tx, ns)
             raise
     return copied
 
@@ -1060,7 +1075,7 @@ async def migrate_graph(
         ~/.selfgraph/default.kuzu.
     @param target (str | None): a new or empty SQLite file to copy into instead of this project's HydraDB node, or
         the LadybugDB file with to_store ladybug (default this project's).
-    @param start (bool | str | None): the start_local setting: start the project's node when none runs.
+    @param start (bool | str | None): the start_local setting, on by default: start the project's node when none runs.
     @param to_store (str | None): ladybug to copy into a LadybugDB file, else None.
     @param into (GraphSettings | None): the store settings to copy into instead, its namespaces kept apart from the
         target's others; no migrated marker is written.
@@ -1115,7 +1130,7 @@ async def migrate_graph(
         reader = SQLiteStore(source) if sqlite else KuzuStore(source)
         open_target, sidecars = SQLiteStore, ("", "-wal", "-shm")
     if target is None:
-        local = LocalHydraDBStore(_default_store_path("hydradb"), start=_switch(start, "start_local"))
+        local = LocalHydraDBStore(_default_store_path("hydradb"), start=_start_local(start))
         to = f"bolt://127.0.0.1:{local.port}"
         copied = await _copy_graph(
             reader,
@@ -1147,6 +1162,7 @@ async def migrate_graph(
 
 
 _LLM_TIMEOUT_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_SQLITE_BUSY_TIMEOUT_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _LLM_CONCURRENCY_NUMBER = re.compile(r"\+?([0-9]+)")
 
 
@@ -1191,6 +1207,30 @@ def _positive_integer(value: int | str | None, field: str) -> int | None:
     if type(text) is not int or not 1 <= text <= MAX_SAFE_INTEGER:
         raise ValidationError(f"{field} must be a positive integer, got {value!r}", code="invalid_setting", field=field)
     return text
+
+
+def _sqlite_busy_timeout(value: float | str | None) -> float:
+    """Parse the SQLite busy timeout setting: seconds as a non-negative number, default 5; 0 waits not at all.
+
+    @param value (float | str | None): the setting, or None for the default.
+    @return (float): the timeout in seconds.
+    """
+    if value is None or value == "":
+        return 5.0
+    text = value.strip() if isinstance(value, str) else value
+    if isinstance(text, bool) or (isinstance(text, str) and not _SQLITE_BUSY_TIMEOUT_NUMBER.fullmatch(text)):
+        text = math.nan
+    try:
+        seconds = float(text)
+    except (TypeError, ValueError, OverflowError):
+        seconds = math.nan
+    if not seconds >= 0 or math.isinf(seconds):
+        raise ValidationError(
+            f"sqlite_busy_timeout must be a non-negative number of seconds, got {value!r}",
+            code="invalid_setting",
+            field="sqlite_busy_timeout",
+        )
+    return seconds
 
 
 def _llm_concurrency(value: int | str | None) -> int:
@@ -1253,6 +1293,15 @@ def _switch(value: bool | str | None, field: str = "read_only") -> bool:
             field=field,
         )
     return _READ_ONLY_WORDS[text]
+
+
+def _start_local(value: bool | str | None) -> bool:
+    """Parse start_local, which is on unless set off.
+
+    @param value (bool | str | None): the setting, or None for the default.
+    @return (bool): whether SelfGraph may start this project's local node.
+    """
+    return True if value is None else _switch(value, "start_local")
 
 
 def _pinned_namespace(settings: GraphSettings) -> bool:
@@ -1391,10 +1440,11 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
     _llm_timeout(settings.llm_timeout)
     _llm_concurrency(settings.llm_concurrency)
     _llm_max_tokens(settings.llm_max_tokens)
+    _sqlite_busy_timeout(settings.sqlite_busy_timeout)
     read_only = _switch(settings.read_only)
     pin_namespace = _pinned_namespace(settings)
     allow_remote_code = _switch(settings.allow_remote_code, "allow_remote_code")
-    start_local = _switch(settings.start_local, "start_local")
+    start_local = _start_local(settings.start_local)
     tools = _tool_profile(settings.tools)
     redact = _redact_setting(settings.redact)
     tasks = check_llm_tasks(_json_setting(settings.llm_tasks, "llm_tasks"))
@@ -1590,6 +1640,9 @@ def sync_glob(pattern: str) -> Glob:
     @param pattern (str): the glob, such as notes/?.txt.
     @return (Glob): the glob, for fullmatch.
     """
+    pattern = pattern.replace("\\", "/")
+    while pattern.startswith("./"):
+        pattern = pattern[2:]
     tokens: list[Token] = []
     i = 0
     while i < len(pattern):
@@ -1656,7 +1709,7 @@ def scan_folder(folder: Path, globs: list[Glob]) -> FolderScan:
         rules = [*rules, *found]
         for entry in entries:
             path = prefix + entry.name
-            is_dir = entry.is_dir(follow_symlinks=False)
+            is_dir = is_directory(entry)
             if ignored(rules, at + path, is_dir):
                 masked = masked or _could_sync(entry.name, path, is_dir, globs)
                 continue

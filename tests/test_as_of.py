@@ -51,8 +51,8 @@ def test_relations_read_as_the_revision_valid_then():
     assert to_jsonable(run(g.retrieve("Ann", as_of=None))) == to_jsonable(run(g.retrieve("Ann")))
     first = instant()
     run(g.relations.update(rel.id, set_properties={"role": "cto"}))
-    assert "GRAPH | Ann -[WORKS_AT]-> Acme {role=dev}" in lines(g, first)
-    assert "GRAPH | Ann -[WORKS_AT]-> Acme {role=cto}" in lines(g, instant())
+    assert "GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme {role=dev}" in lines(g, first)
+    assert "GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme {role=cto}" in lines(g, instant())
     picked = run(g.retrieve("Ann", as_of=first)).subgraph.relations
     assert [(r.id, r.revision) for r in picked] == [(rel.id, 1)]
 
@@ -104,9 +104,9 @@ def test_backdated_facts_show_on_the_valid_time_axis():
     def at(year):
         return run(g.retrieve("Ann Acme", as_of=utc(year, 6)))
 
-    assert "GRAPH | Ann -[WORKS_AT]-> Acme {role=dev}" in at(2021).context.splitlines()
+    assert "GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme {role=dev}" in at(2021).context.splitlines()
     assert {e.id for e in at(2021).subgraph.entities} == {"person:ann", "company:acme"}
-    assert "GRAPH | Ann -[WORKS_AT]-> Acme {role=cto}" in at(2023).context.splitlines()
+    assert "GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme {role=cto}" in at(2023).context.splitlines()
     early = at(2019)
     assert (early.seeds, early.subgraph.entities, early.subgraph.relations, early.context) == ([], [], [], "")
 
@@ -119,7 +119,7 @@ def test_backdated_preferences_name_their_entities_and_decisions_need_visible_en
     run(g.preferences.create("person:jane-q-doe", "tool", "tool:python", event_time=t2020))
     run(g.decisions.create("Pick Rust", steps=[rel.id], outcome_entity="tool:rust", event_time=t2020))
     result = run(g.retrieve("Jane", as_of=utc(2021)))
-    assert "GRAPH | Jane Q Doe prefers Python (tool)" in result.context.splitlines()
+    assert "GRAPH [unsourced] | Jane Q Doe prefers Python (tool)" in result.context.splitlines()
     assert "tool:python" not in result.context
     assert result.subgraph.decisions == []
     assert [d.title for d in run(g.retrieve("Jane")).subgraph.decisions] == ["Pick Rust"]
@@ -197,9 +197,9 @@ def test_the_highest_revision_in_effect_wins_even_when_backdated():
     g = graph()
     rel = run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))
     run(g.relations.update(rel.id, set_properties={"title": "Dev"}, event_time=utc(2025)))
-    assert "GRAPH | Ann -[WORKS_AT]-> Acme {title=Dev}" in lines(g, instant())
-    assert "GRAPH | Ann -[WORKS_AT]-> Acme {title=Dev}" in lines(g, utc(2099))
-    assert "GRAPH | Ann -[WORKS_AT]-> Acme {title=Dev}" in lines(g, utc(2025, 6))
+    assert "GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme {title=Dev}" in lines(g, instant())
+    assert "GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme {title=Dev}" in lines(g, utc(2099))
+    assert "GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme {title=Dev}" in lines(g, utc(2025, 6))
     assert run(g.retrieve("Ann", as_of=utc(2024))).subgraph.relations == []
 
 
@@ -636,6 +636,31 @@ def test_entity_property_edits_read_as_of_and_known_at():
     assert props(as_of=third, known_at=first) == {"title": "Engineer"}
     assert run(g.neighbors("human:ann", as_of=first)).start.properties == {"title": "Engineer"}
     assert run(g.search("Ann", as_of=second)).hits[0].entity.properties == {"title": "CTO"}
+
+
+def test_check_answerable_reads_entity_properties_as_of_and_known_at():
+    g = fresh_graph("asof")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann", "properties": {"title": "Engineer"}}]}))
+    first = instant()
+    run(g.entities.update("person:ann", properties={"salary": 100}, remove_properties=["title"]))
+    second = instant()
+    run(g.maintenance.migrate_attributes("Person", "rename", from_key="salary", to_key="compensation", dry_run=False))
+
+    def judge(question: str, **at):
+        report = run(g.check_answerable(question, **at))
+        return report.verdict, report.missing
+
+    assert judge("what is Ann's title", as_of=first) == ("answerable", [])
+    assert judge("what is Ann's salary", as_of=first) == ("partial", ["salary"])
+    assert judge("what is Ann's title", known_at=first) == ("answerable", [])
+    assert judge("what is Ann's salary", known_at=first) == ("partial", ["salary"])
+    assert judge("what is Ann's title", as_of=second, known_at=first) == ("answerable", [])
+    assert judge("what is Ann's salary", as_of=second, known_at=first) == ("partial", ["salary"])
+    assert judge("what is Ann's salary", as_of=second) == ("answerable", [])
+    assert judge("what is Ann's title", as_of=second) == ("partial", ["title"])
+    assert judge("what is Ann's compensation", as_of=second) == ("partial", ["compensation"])
+    assert judge("what is Ann's compensation") == ("answerable", [])
+    assert judge("what is Ann's salary") == ("partial", ["salary"])
 
 
 def test_point_reads_take_as_of_and_known_at_like_retrieve(capsys):
