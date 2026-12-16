@@ -4730,6 +4730,13 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
       source_id: "near-miss",
     }),
   );
+  const openers = new SelfGraph(graph.store, { namespace: `${graph.namespace}_openers`, extraction: "regex" });
+  out.opener_text = toJsonable(
+    await openers.insert.text(
+      "Yesterday Evan Hall visited Berlin. However, Bob Stone left. In March, Ann met June Carter.",
+      { source_id: "openers" },
+    ),
+  );
   const worksAt = ids.relationId("person:jane-doe", "WORKS_AT", "company:acme");
   out.rel_update = toJsonable(
     await graph.relations.update(worksAt, {
