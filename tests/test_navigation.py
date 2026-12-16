@@ -300,6 +300,9 @@ def test_historical_navigation_rejects_endpoints_created_after_cutoff():
             run(g.neighbors(alice.id, **kw))
         with pytest.raises(NotFoundError, match=f"Entity '{alice.id}' does not exist"):
             run(g.find_path(alice.id, alice.id, **kw))
+    window = {"known_at": before, "valid_from": "1990-01-01", "valid_to": "2100-01-01"}
+    with pytest.raises(NotFoundError, match=f"Entity '{alice.id}' does not exist"):
+        run(g.neighbors(alice.id, **window))
     with pytest.raises(NotFoundError, match=f"Entity '{alice.id}' does not exist"):
         run(g.find_path(alice.id, bob.id, as_of=before))
     with pytest.raises(NotFoundError, match=f"Entity '{alice.id}' does not exist"):

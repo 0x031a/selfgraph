@@ -192,6 +192,8 @@ function suite(spec: StoreSpec): void {
       await expect(g.findPath(alice.id, alice.id, opts)).rejects.toThrow(NotFoundError);
       await expect(g.findPath(alice.id, alice.id, opts)).rejects.toThrow(`Entity '${alice.id}' does not exist`);
     }
+    const window = { known_at: before, valid_from: "1990-01-01", valid_to: "2100-01-01" };
+    await expect(g.neighbors(alice.id, window)).rejects.toThrow(`Entity '${alice.id}' does not exist`);
     await expect(g.findPath(alice.id, bob.id, { as_of: before })).rejects.toThrow(NotFoundError);
     await expect(g.findPath(alice.id, bob.id, { as_of: before })).rejects.toThrow(
       `Entity '${alice.id}' does not exist`,

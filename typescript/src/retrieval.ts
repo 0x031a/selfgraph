@@ -3283,7 +3283,12 @@ async function endpoint(
   const entity = await ops.getEntity(store, ns, eid);
   if (entity === null) throw await ops.missingEntity(store, ns, eid);
   const asked = ops.explicit(asOf);
-  if (asked !== null && !asked.window && !(await visibleIds(store, ns, [entity], asked)).has(eid)) {
+  const hidden =
+    asked !== null &&
+    (asked.window
+      ? !ops.knownBy(entity.created_at, asked.known)
+      : !(await visibleIds(store, ns, [entity], asked)).has(eid));
+  if (hidden) {
     throw await ops.missingEntity(store, ns, eid);
   }
   return entity;

@@ -2818,10 +2818,10 @@ async def _endpoint(graph: SelfGraph, ns: str, eid: str, as_of: AsOf | None = No
     entity = await _ops.get_entity(graph.store, ns, eid)
     if entity is None:
         raise await _ops.missing_entity(graph.store, ns, eid)
-    if (
-        (asked := _ops.explicit(as_of)) is not None
-        and asked.window is None
-        and eid not in await _visible_ids(graph, [entity], asked)
+    if (asked := _ops.explicit(as_of)) is not None and (
+        not _ops._known_by(entity.created_at, asked.known)
+        if asked.window is not None
+        else eid not in await _visible_ids(graph, [entity], asked)
     ):
         raise await _ops.missing_entity(graph.store, ns, eid)
     return entity
