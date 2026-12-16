@@ -645,6 +645,43 @@ function suite(spec: StoreSpec): void {
     expect((await g.readiness()).lint.map((i) => i.code)).toContain("unsupported_fact");
   });
 
+  it("lints stored facts that break a schema added later", async () => {
+    const g = open();
+    const facts = {
+      entities: [
+        { type: "Person", name: "Ann", properties: { age: "unknown" } },
+        { type: "Person", name: "Bob" },
+        { type: "Company", name: "Acme" },
+        { type: "Company", name: "Globex" },
+      ],
+      relations: [
+        { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" },
+        { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:globex" },
+        { from_entity: "company:acme", type: "WORKS_AT", to_entity: "person:bob" },
+        { from_entity: "person:cy", type: "WORKS_AT", to_entity: "company:acme" },
+        { from_entity: "person:cy", type: "WORKS_AT", to_entity: "company:globex" },
+      ],
+    };
+    const inserted = (await g.insert.facts(facts, { source_id: "crm", placeholders: true })).relations;
+    const wrongWay = inserted.find((r) => r.from_entity === "company:acme")!.id;
+    const schema = {
+      entities: [
+        { name: "Person", properties: [{ name: "age", type: "integer" as const, required: true }] },
+        { name: "Company" },
+      ],
+      relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 }, to: { types: ["Company"] } }],
+    };
+    const strict = new SelfGraph(g.store, { namespace: g.namespace, schema, schema_mode: "strict" });
+    expect(Object.fromEntries((await strict.readiness()).lint.map((i) => [i.code, [i.count, i.sample]]))).toEqual({
+      missing_required_property: [1, ["person:bob"]],
+      property_type_mismatch: [1, ["person:ann"]],
+      endpoint_type_violation: [1, [wrongWay]],
+      cardinality_violation: [1, ["person:ann"]],
+      unresolved_placeholder: [1, ["person:cy"]],
+    });
+    expect((await g.readiness()).lint.map((i) => i.code)).toEqual(["unresolved_placeholder"]);
+  });
+
   it("excludes scheduled decisions from readiness counts before their event time", async () => {
     const g = open();
     const alice = await g.entities.create("Alice", "Person");

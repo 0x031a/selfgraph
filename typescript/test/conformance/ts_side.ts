@@ -5786,6 +5786,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.repeated_id_replays = await repeatedIdReplays(graph);
   out.rows_folded = await rowsFolded(graph);
   out.placeholders = await placeholders(graph);
+  out.stored_schema_lint = await storedSchemaLint(graph);
   out.markdown_chunking = await markdownChunking(graph);
   out.tied_move = await tiedMove(graph);
   out.passage_seeds = await passageSeeds(graph);
@@ -5926,6 +5927,50 @@ const PLACEHOLDER_FACTS: Extraction = {
   preferences: [{ subject_entity: "person:jane-doe", key: "editor", value_entity: "tool:vim--9" }],
   decisions: [{ title: "Pick", actor_entity: "person:jane-doe", alternative_entities: ["tool:emacs"] }],
 };
+
+/**
+ * Insert facts with no schema, then lint them against a schema that they break.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown>): the readiness lint without the schema and with it.
+ */
+async function storedSchemaLint(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_stored_schema` });
+  const facts: Extraction = {
+    entities: [
+      { type: "Person", name: "Ann", properties: { age: "unknown" } },
+      { type: "Person", name: "Bob" },
+      { type: "Contractor", name: "Dee", properties: { age: 40.0 } },
+      { type: "Company", name: "Acme" },
+      { type: "Company", name: "Globex" },
+    ],
+    relations: [
+      { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" },
+      { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:globex" },
+      { from_entity: "company:acme", type: "WORKS_AT", to_entity: "person:bob" },
+      { from_entity: "contractor:dee", type: "works at", to_entity: "company:globex", properties: { since: "2020" } },
+      { from_entity: "person:cy", type: "WORKS_AT", to_entity: "company:acme" },
+    ],
+  };
+  await g.insert.facts(facts, { source_id: "crm", placeholders: true });
+  const schema = {
+    entities: [
+      { name: "Person", properties: [{ name: "age", type: "integer" as const, required: true }] },
+      { name: "Contractor", parent: "Person" },
+      { name: "Company" },
+    ],
+    relations: [
+      {
+        type: "WORKS_AT",
+        from: { types: ["Person"], max_count: 1 },
+        to: { types: ["Company"] },
+        properties: [{ name: "since", type: "integer" as const }],
+      },
+    ],
+  };
+  const strict = new SelfGraph(graph.store, { namespace: g.namespace, schema, schema_mode: "strict" });
+  return { plain: (await g.readiness()).lint, strict: (await strict.readiness()).lint };
+}
 
 /**
  * Insert facts whose references are not in the graph yet as placeholders, then fill two of them in.
