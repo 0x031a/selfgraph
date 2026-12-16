@@ -408,12 +408,8 @@ def decode_relation(props: dict[str, Any], *, from_entity: str, to_entity: str, 
         relevance_at=from_iso(props.get("relevance_at")),
         certified_at=from_iso(props.get("certified_at")),
         certified_by=props.get("certified_by"),
-<<<<<<< HEAD
         certifications=_stored_json(props, "certifications_json", [], list),
-=======
-        certifications=_loads(props.get("certifications_json"), []),
-        corrections=_loads(props.get("corrections_json"), []),
->>>>>>> main
+        corrections=_stored_json(props, "corrections_json", [], list),
     )
 
 
@@ -485,7 +481,7 @@ def decode_preference(props: dict[str, Any], *, value_entity: str, profile_id: s
         invalidated_at=from_iso(props.get("invalidated_at")),
         invalidated_by=props.get("invalidated_by"),
         invalidated_known_at=from_iso(props.get("invalidated_known_at")),
-        corrections=_loads(props.get("corrections_json"), []),
+        corrections=_stored_json(props, "corrections_json", [], list),
     )
 
 

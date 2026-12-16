@@ -218,7 +218,7 @@ export function encodeRelationProps(args: {
  * @return (Correction[]): each earlier event time and when it was corrected, oldest first.
  */
 function correctionsOf(props: Props): Correction[] {
-  const stored = loads<Array<{ event_time: string | null; at: string }>>(props.corrections_json, []);
+  const stored = loadsStored<Array<{ event_time: string | null; at: string }>>(props, "corrections_json", [], "array");
   return stored.map((c) => ({ event_time: fromIso(c.event_time), at: date(c.at) }));
 }
 
@@ -244,19 +244,13 @@ export function decodeRelation(props: Props, edge: { from_entity: string; to_ent
       relevance_at: fromIso(props.relevance_at),
       certified_at: fromIso(props.certified_at),
       certified_by: optStr(props.certified_by),
-<<<<<<< HEAD
       certifications: loadsStored<Array<{ by: string; at: string; until: string | null }>>(
         props,
         "certifications_json",
         [],
         "array",
-      ).map((c) => ({ by: c.by, at: fromIso(c.at)!, until: fromIso(c.until) })),
-=======
-      certifications: loads<Array<{ by: string; at: string; until: string | null }>>(props.certifications_json, []).map(
-        (c) => ({ by: str(c.by), at: date(c.at), until: fromIso(c.until) }),
-      ),
+      ).map((c) => ({ by: str(c.by), at: date(c.at), until: fromIso(c.until) })),
       corrections: correctionsOf(props),
->>>>>>> main
     };
   } catch (exc) {
     if (exc instanceof StoreError) throw exc;
