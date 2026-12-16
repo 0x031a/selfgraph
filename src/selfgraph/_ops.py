@@ -6339,11 +6339,14 @@ async def _supersede_source(
                     newest is not None
                     and not newest["props"]["is_current"]
                     and newest["props"].get("invalidated_by") == by
-                    and (
-                        not (restated and was_current)
-                        or (_is_relation_type(newest["type"]) and await retired_by(runner, ns, [newest], {rid}))
-                    )
                 ):
+                    if restated and was_current:
+                        if not _is_relation_type(newest["type"]):
+                            continue
+                        displaced = await retired_by(runner, ns, [newest], {rid})
+                        ids = [rival["props"]["id"] for rival in displaced]
+                        if not ids or not await _stated_elsewhere(runner, ns, source_id, ids):
+                            continue
                     if _is_preference_type(newest["type"]):
                         warnings.append(
                             InsertWarning(

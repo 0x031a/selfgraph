@@ -128,6 +128,57 @@ def _replace_without_repeating_retirement(g, globex):
     assert versions_after_third[0].invalidated_by == first.source_version
 
 
+def test_same_text_replace_does_not_re_report_retirement_with_no_supported_rival():
+    schema = {
+        **WORKS_AT_SPEC,
+        "relations": [*WORKS_AT_SPEC["relations"], {"type": "ADVISES", "from": {"types": ["Person"], "max_count": 1}}],
+    }
+    g = fresh_graph("sources-restated-unsupported", schema=schema, contradiction="supersede")
+    oldco = {"type": "Company", "name": "Oldco"}
+    initech = {"type": "Company", "name": "Initech"}
+    old_rel = {**ADVISES, "to_entity": "company:oldco"}
+    new_rel = {**ADVISES, "to_entity": "company:initech"}
+    old_id, new_id = relation_id(**old_rel), relation_id(**new_rel)
+    globex = {**WORKS, "to_entity": "company:globex"}
+    text = "Ann works at Globex and advises Initech."
+    run(
+        g.insert.text(
+            "Ann advises Oldco.",
+            source_id="doc0",
+            event_time="2010-01-01",
+            facts={"entities": [PEOPLE[0], oldco], "relations": [old_rel]},
+        )
+    )
+    run(
+        g.insert.text(
+            text,
+            source_id="doc2",
+            replace_source=True,
+            event_time="2024-01-01",
+            facts={"entities": [PEOPLE[0], PEOPLE[2], initech], "relations": [globex, new_rel]},
+        )
+    )
+    assert run(g.relations.versions(old_id))[0].invalidated_by == new_id
+    run(g.sources.retire("doc0"))
+
+    def record():
+        return run(
+            g.insert.text(
+                text,
+                source_id="doc2",
+                replace_source=True,
+                facts={"entities": [PEOPLE[0], PEOPLE[2]], "relations": [globex]},
+            )
+        )
+
+    assert record().source_diff.retired == [new_id]
+    retried = record()
+    assert retried.source_diff.retired == []
+    assert not any(w.code == "fact_retired_by_source" for w in retried.warnings)
+    assert run(g.relations.get(old_id)) is None
+    assert run(g.relations.get(new_id)) is None
+
+
 @pytest.mark.parametrize("mode", ["retire", "replace", "restated"])
 def test_a_retire_or_replace_cut_off_before_restore_finishes_on_retry(monkeypatch, mode):
     schema = {**WORKS_AT_SPEC, "relations": [*WORKS_AT_SPEC["relations"], {"type": "ADVISES"}]}

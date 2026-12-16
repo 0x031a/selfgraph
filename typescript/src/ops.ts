@@ -6835,13 +6835,13 @@ async function supersedeSource(
         const newest = newestEdge(
           await typedEdgeVersions(runner, ns, rid, (t) => isRelationType(t) || isPreferenceType(t)),
         );
-        if (
-          newest !== null &&
-          !newest.props.is_current &&
-          newest.props.invalidated_by === by &&
-          (!(restated && wasCurrent) ||
-            (isRelationType(newest.type) && (await retiredBy(runner, ns, [newest], new Set([rid]))).length > 0))
-        ) {
+        if (newest !== null && !newest.props.is_current && newest.props.invalidated_by === by) {
+          if (restated && wasCurrent) {
+            if (!isRelationType(newest.type)) continue;
+            const displaced = await retiredBy(runner, ns, [newest], new Set([rid]));
+            const ids = displaced.map((rival) => idOf(rival.props));
+            if (ids.length === 0 || (await statedElsewhere(runner, ns, sourceId, ids)).size === 0) continue;
+          }
           if (isPreferenceType(newest.type)) {
             warnings.push(insertWarning("fact_retired_by_source", `preference ${rid} was retired: ${reason}`));
             stances.push(newest);
