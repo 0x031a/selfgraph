@@ -143,10 +143,10 @@ def _start_command(folder, port):
         f"docker run -d --rm --name selfgraph-hydradb-{port} {user}-p 127.0.0.1:{port}:7687 "
         f"--mount 'type=bind,\"src={folder}\",dst=/data' "
         "-e CLOUD_PROVIDER=local -e GRAPH_NODE_LOG=warn -e RUST_MIN_STACK=33554432 "
-        "-e GRAPH_GRACEFUL_SHUTDOWN_MS=5000 "
+        "-e GRAPH_GRACEFUL_SHUTDOWN_MS=5000 -e GRAPH_WAL_FLUSH_INTERVAL_MS=1 "
         "-e LOCAL_PATH=/data/store -e GRAPH_DATA_CACHE_DIR=/data/cache -e GRAPH_AUTH_TOKEN_FILE=/data/auth-token "
         "-e GRAPH_TLS_CERTIFICATE=/data/tls/node.crt -e GRAPH_TLS_PRIVATE_KEY=/data/tls/node.key "
-        "--entrypoint sh ghcr.io/hydra-db/hydradb:0.5.0 -c '[ -s /data/tls/node.crt ] || { t=$(mktemp -d "
+        "--entrypoint sh ghcr.io/hydra-db/hydradb:0.6.0 -c '[ -s /data/tls/node.crt ] || { t=$(mktemp -d "
         "/data/tls.XXXXXX) && openssl req -x509 -newkey rsa:2048 -nodes -days 36500 -subj /CN=127.0.0.1 -addext "
         "subjectAltName=IP:127.0.0.1 -keyout $t/node.key -out $t/node.crt 2>/dev/null && mv -T $t /data/tls || "
         "rm -rf $t; }; exec graph-node'"
@@ -214,6 +214,7 @@ def test_a_missing_local_node_starts_with_graph_node_from_path_only_when_asked(p
         "GRAPH_NODE_LOG": "warn",
         "RUST_MIN_STACK": "33554432",
         "GRAPH_GRACEFUL_SHUTDOWN_MS": "5000",
+        "GRAPH_WAL_FLUSH_INTERVAL_MS": "1",
         "LOCAL_PATH": os.path.join(folder, "store"),
         "GRAPH_DATA_CACHE_DIR": os.path.join(folder, "cache"),
         "GRAPH_AUTH_TOKEN_FILE": os.path.join(folder, "auth-token"),

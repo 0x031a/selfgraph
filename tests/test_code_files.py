@@ -1,5 +1,8 @@
 import os
+import stat
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -7,6 +10,7 @@ from selfgraph import ValidationError
 from selfgraph.cli import _code_stamps
 from selfgraph.code._files import MAX_ROOTS, check_limits, check_roots, walk
 from selfgraph.models import CodeLimits
+from selfgraph.runtime import scan_folder, sync_glob
 
 
 def scan(root, files, limits=None, **options):
@@ -133,6 +137,62 @@ def test_the_watch_poll_sees_edits_in_a_folder_a_not_rule_keeps(tmp_path):
     ]
     (tmp_path / "src" / "build" / "a.py").write_text("x = 22\n")
     assert _code_stamps([str(tmp_path)], ["!vendor/"]) != before
+
+
+def junction(monkeypatch, path):
+    """Make lstat and scandir report a directory the way Windows reports an NTFS junction.
+
+    @param monkeypatch (pytest.MonkeyPatch): the patcher.
+    @param path (Path): the directory to report as a junction.
+    """
+    tag, real_lstat, real_scandir = 0xA0000003, os.lstat, os.scandir
+
+    def lstat(target, *args, **kwargs):
+        info = real_lstat(target, *args, **kwargs)
+        return SimpleNamespace(st_mode=info.st_mode, st_reparse_tag=tag) if str(target) == str(path) else info
+
+    class Entry:
+        def __init__(self, entry):
+            self.name, self.path = entry.name, entry.path
+
+        def is_dir(self, follow_symlinks=True):
+            return True
+
+        def is_file(self, follow_symlinks=True):
+            return False
+
+        def stat(self, follow_symlinks=True):
+            return lstat(self.path)
+
+    @contextmanager
+    def scandir(target):
+        with real_scandir(target) as listing:
+            yield [Entry(entry) if entry.path == str(path) else entry for entry in listing]
+
+    monkeypatch.setattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", tag, raising=False)
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+def test_a_windows_junction_is_skipped_like_a_symbolic_link(tmp_path, monkeypatch):
+    scan(tmp_path, {"app.py": "def main():\n    return 0\n", "junc/outside_mod.py": "def helper():\n    return 1\n"})
+    junction(monkeypatch, tmp_path / "junc")
+    out = scan(tmp_path, {})
+    assert ([f.path for f in out.files], out.ignored) == (["app.py"], 1)
+    with pytest.raises(ValidationError, match="must be a directory, not a file or a symbolic link"):
+        check_roots([str(tmp_path / "junc")])
+    assert [Path(p).name for p in _code_stamps([str(tmp_path)], [])] == ["app.py"]
+    folder = scan_folder(tmp_path, [sync_glob("**/*.py")])
+    assert (sorted(folder.found), sorted(folder.kept)) == (["app.py"], ["junc"])
+
+
+def test_watch_rejects_a_junction_root_before_scanning_it(tmp_path, monkeypatch):
+    root = tmp_path / "junction"
+    root.mkdir()
+    junction(monkeypatch, root)
+    monkeypatch.setattr(os, "scandir", lambda path: pytest.fail(f"unexpected scan of {path}"))
+    with pytest.raises(ValidationError, match="must be a directory, not a file or a symbolic link"):
+        _code_stamps([str(root)], [])
 
 
 def test_a_file_is_read_with_lf_line_endings_and_no_bom(tmp_path):

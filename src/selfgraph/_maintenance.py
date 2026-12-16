@@ -21,7 +21,7 @@ from ._serde import (
     L_TRACE,
     R_CONSIDERED,
     _dumps,
-    _loads,
+    _stored_json,
     aware,
     decode_entity,
     decode_evidence,
@@ -881,9 +881,13 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
         pids[p["id"]] = _ids.preference_id(subject, stance, p["key"], value) if derived else p["id"]
         props = {**p, "id": pids[p["id"]], "subject_entity": subject, "about_entity": swap(p.get("about_entity"))}
         rows.append((e["type"], _ids.profile_id(subject), value, props))
+    for *_, props in rows:
+        if props.get("invalidated_by") in pids:
+            props["invalidated_by"] = pids[props["invalidated_by"]]
     await _ops.schedule(runner, ns, [props for *_, props in rows])
     await runner.create_edges(ns, L_PROFILE, L_ENTITY, rows)
     dids = await _move_traces(runner, ns, tids, swap, rids)
+    await _move_evidence(runner, ns, {**pids, **dids})
     merges = await _ops._nodes_where(runner, ns, L_MERGE, "survivor_id", eids)
     await runner.upsert_nodes(ns, L_MERGE, [(m["id"], {**m, "survivor_id": swap(m["survivor_id"])}) for m in merges])
     await _move_merge_rewrites(runner, ns, moved, {"relation": rids, "preference": pids, "decision": dids})
@@ -973,7 +977,7 @@ async def _move_merge_rewrites(
     ]
     rows = []
     for row in (await _ops._nodes_by_id(runner, ns, L_MERGE_ENTRY, wanted)).values():
-        value = _dumps(_moved_rewrite(_loads(row["value_json"], {}), ents, ids))
+        value = _dumps(_moved_rewrite(_stored_json(row, "value_json", {}, dict), ents, ids))
         if value != row["value_json"]:
             rows.append((row["id"], {**row, "value_json": value}))
     await _ops._precheck_nodes(runner, ns, L_MERGE_ENTRY, rows)
@@ -1141,6 +1145,12 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
     relations = await scan_relations(runner, ns, at)
     preferences = await _ops.preferences_as_of(runner, ns, at)
     decisions = await _ops._paged(partial(_ops.list_traces, runner, ns, actor_entity=None, status=None))
+    cutoff = at.valid if at is not None else _ops.now()
+    in_effect = [
+        d
+        for d in decisions
+        if _ops.effective_time(d) <= cutoff and (at is None or _ops._known_by(d.created_at, at.known))
+    ]
     sources = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE, order_by="id"))
     versions = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE_VERSION, order_by="id"))
     live = {row["source_id"] for row in versions if row.get("replaced_by") is None}
@@ -1149,7 +1159,7 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
         "entities": len(entities),
         "relations": len(relations),
         "preferences": len(preferences),
-        "decisions": len(decisions),
+        "decisions": len(in_effect),
         "sources": sum(row["source_id"] in live for row in sources),
         "entity_types": _by_type(entities),
         "relation_types": _by_type(relations),

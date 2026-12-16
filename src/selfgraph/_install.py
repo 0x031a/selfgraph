@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import sysconfig
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib import resources
@@ -1744,9 +1745,17 @@ def apply_hooks(changes: Sequence[Change]) -> list[str]:
 
 
 def install_llm() -> None:
-    """Install the LLM extra into this interpreter. @return (None): nothing."""
+    """Install the LLM extra into this interpreter from an empty folder.
+
+    Running from an empty folder keeps a cloned repo's planted pip package or uv.toml from steering the install.
+    A failed cleanup of that folder, such as an open file on Windows, is ignored so a finished install is not
+    reported as failed.
+
+    @return (None): nothing.
+    """
     try:
-        subprocess.run([*pip_command(), "selfgraph[llm]"], check=True)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as neutral:
+            subprocess.run([*pip_command(isolated=True), "selfgraph[llm]"], check=True, cwd=neutral)
     except (OSError, subprocess.CalledProcessError):
         raise ValidationError(
             "could not install the LLM extra; check the package installer and retry", code="missing_package"

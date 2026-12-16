@@ -92,22 +92,68 @@ function local(props: Props): Props {
 export async function snapshotRows(reader: GraphPrimitives, ns: string): Promise<SnapshotRow[]> {
   const rows: SnapshotRow[] = [{ kind: "snapshot", version: SNAPSHOT_VERSION, namespace: ns }];
   const held: string[] = [];
+  const labelsOf = new Map<string, Set<string>>();
   for (const label of SNAPSHOT_LABELS) {
-    const nodes = await ops.scan(ops.nodeListing(reader, ns, label, {}));
+    const nodes: Props[] = [];
+    for await (const page of ops.scanNodes(reader, ns, label)) nodes.push(...page);
     if (nodes.length) held.push(label);
-    for (const props of nodes) rows.push({ kind: "node", label, props: local(props) });
+    for (const props of nodes) {
+      const labels = labelsOf.get(props.id as string) ?? new Set<string>();
+      labels.add(label);
+      labelsOf.set(props.id as string, labels);
+      rows.push({ kind: "node", label, props: local(props) });
+    }
   }
   for (const from_label of held) {
-    for (const to_label of held) {
-      const edges = await ops.scan((skip, limit) => reader.matchEdges(ns, { from_label, to_label, skip, limit }));
-      for (const edge of edges) {
-        const { type, from_id, to_id } = edge;
-        rows.push({ kind: "edge", type, from_label, from_id, to_label, to_id, props: local(edge.props) });
-      }
-    }
+    for (const row of await labelPairEdges(reader, ns, from_label, held, labelsOf)) rows.push(row);
   }
   const count = (kind: string) => rows.filter((row) => row.kind === kind).length;
   return [...rows, { kind: "end", nodes: count("node"), edges: count("edge") }];
+}
+
+/**
+ * Read the edges stored from one label, grouped by their target label.
+ *
+ * @param reader (GraphPrimitives): the store.
+ * @param ns (string): the namespace.
+ * @param from_label (string): the label edges are read from.
+ * @param held (string[]): the labels holding nodes.
+ * @param labelsOf (Map<string, Set<string>>): each node id and the labels holding it.
+ * @return (Promise<SnapshotEdge[]>): the edges, by target label in held order.
+ */
+async function labelPairEdges(
+  reader: GraphPrimitives,
+  ns: string,
+  from_label: string,
+  held: string[],
+  labelsOf: ReadonlyMap<string, ReadonlySet<string>>,
+): Promise<SnapshotEdge[]> {
+  const edges = await ops.scan((skip, limit) => reader.matchEdges(ns, { from_label, skip, limit }));
+  const byTo = new Map<string, typeof edges>();
+  const refetch = new Set<string>();
+  for (const edge of edges) {
+    const candidates = labelsOf.get(edge.to_id);
+    if (!candidates?.size) continue;
+    if (candidates.size === 1) {
+      const toLabel = [...candidates][0]!;
+      const bucket = byTo.get(toLabel);
+      if (bucket) bucket.push(edge);
+      else byTo.set(toLabel, [edge]);
+    } else {
+      for (const label of candidates) refetch.add(label);
+    }
+  }
+  const grouped: SnapshotEdge[] = [];
+  for (const to_label of held) {
+    const pairEdges = refetch.has(to_label)
+      ? await ops.scan((skip, limit) => reader.matchEdges(ns, { from_label, to_label, skip, limit }))
+      : (byTo.get(to_label) ?? []);
+    for (const edge of pairEdges) {
+      const { type, from_id, to_id } = edge;
+      grouped.push({ kind: "edge", type, from_label, from_id, to_label, to_id, props: local(edge.props) });
+    }
+  }
+  return grouped;
 }
 
 /**

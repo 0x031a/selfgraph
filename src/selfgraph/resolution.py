@@ -32,6 +32,7 @@ from ._serde import (
     _dumps,
     _loads,
     _parse_iso,
+    _stored_json,
     decode_entity,
     decode_evidence,
     from_iso,
@@ -41,7 +42,7 @@ from ._serde import (
 )
 from ._tracing import traced
 from ._unicode import DECIMAL_CLASS, LETTER_CLASS, LazyPattern
-from .errors import ConflictError, ExtractionError, NotFoundError, ValidationError, needs_llm
+from .errors import ConflictError, ExtractionError, NotFoundError, ValidationError, needs_llm, stored_data_error
 from .extraction.extractor import _FALLBACK_TYPE
 from .llm.base import LLMArg, resolve_llm
 from .models import (
@@ -1919,19 +1920,24 @@ def _decode_merge(props: dict[str, Any], entries: Sequence[dict[str, Any]] = ())
     """
     listed: dict[str, list[Any]] = {"source": [], "rewrite": []}
     for row in sorted(entries, key=lambda r: int(r["seq"])):
-        listed[row["kind"]].append(_loads(row["value_json"], None))
+        value = _stored_json(row, "value_json", None)
+        if row["kind"] == "source" and not isinstance(value, str):
+            raise stored_data_error(row, "value_json", "a string")
+        if row["kind"] == "rewrite" and not isinstance(value, dict):
+            raise stored_data_error(row, "value_json", "a JSON object")
+        listed[row["kind"]].append(value)
     return MergeRecord(
         id=props["id"],
         survivor_id=props["survivor_id"],
         absorbed_id=props["absorbed_id"],
-        absorbed=_loads(props.get("absorbed_json"), {}),
+        absorbed=_stored_json(props, "absorbed_json", {}, dict),
         reason=props.get("reason") or "",
         confidence=float(props.get("confidence") or 0.0),
         source_id=props.get("source_id"),
         source_ids=listed["source"],
-        added_aliases=_loads(props.get("added_aliases_json"), []),
-        added_external_ids=_loads(props.get("added_external_ids_json"), []),
-        added_properties=_loads(props.get("added_properties_json"), []),
+        added_aliases=_stored_json(props, "added_aliases_json", [], list),
+        added_external_ids=_stored_json(props, "added_external_ids_json", [], list),
+        added_properties=_stored_json(props, "added_properties_json", [], list),
         rewrites=listed["rewrite"],
         created_at=from_iso(props["created_at"]),
         reverted_at=from_iso(props.get("reverted_at")),
@@ -2797,7 +2803,7 @@ async def _part_retired(runner: Any, ns: str, rw: MergeRewrite, versions: list[d
             out.stay_id = _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity)
         out.taken = bool(await _stored_versions(runner, ns, rw.kind, out.stay_id))
     if "source_count" in props:
-        await _ops._drop_witnesses(runner, ns, _ops._dedup_list([rw.id, rw.original["id"], out.stay_id]))
+        await _ops._drop_witnesses(runner, ns, _ops._dedup_list([rw.id, str(rw.original["id"]), out.stay_id]))
     return out
 
 
@@ -3816,6 +3822,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
     orig_restored.update((rid, rid) for rid in returned.values())
 
     decisions = []
+    left_behind: list[tuple[str, set[str]]] = []
     decision_rws = [r for r in rec.rewrites if r.kind == "decision"]
     dropped_sibling_ids: set[str] = set()
     sibling_step_map: dict[str, str] = {}
@@ -3865,8 +3872,6 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
             )
             if _backed_elsewhere(rw, rec, siblings):
                 handed.add((rw.kind, rw.id))
-            else:
-                await _ops._delete_trace_quietly(runner, ns, rw.id)
         later = rewritten.alternative_entities
         alternatives = [
             await end(o, later[i] if i < len(later) else None) for i, o in enumerate(original.alternative_entities)
@@ -3893,7 +3898,9 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
                 "alternative_entities": [a for a in alternatives if a is not None and await exists(a)],
             }
         )
-        existed = await runner.node_exists(ns, L_TRACE, back.id or _ids.decision_id(back.actor_entity, back.title))
+        tid = back.id or _ids.decision_id(back.actor_entity, back.title)
+        replaced = not rw.existed and (rw.kind, rw.id) not in handed
+        existed = not (replaced and current is not None and tid == rw.id) and await runner.node_exists(ns, L_TRACE, tid)
         trace = await _ops.upsert_trace(
             runner,
             ns,
@@ -3911,9 +3918,15 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         )
         decisions.append(trace)
         moved.append((rw, _moved_to(rw, trace.id, _dump(back), existed)))
+        if replaced and tid != rw.id:
+            touched = await _ops._traces_touching_relations(runner, ns, back.steps)
+            if current is not None or touched.get(rw.id):
+                left_behind.append((rw.id, touched.get(rw.id, set())))
 
     left = [(rw, to) for rw, to in moved if rw.kind != "relation" and not rw.existed]
     await _move_evidence(runner, ns, {rw.id: to.id for rw, to in left if (rw.kind, rw.id) not in handed})
+    for tid, found in left_behind:
+        await _ops._delete_moved_trace(runner, ns, tid, found)
     gone = [e for e in gone if e is not None]
     judged = await _ops.retired_by(runner, ns, gone, {e["props"]["id"] for e in gone})
     judged += [
