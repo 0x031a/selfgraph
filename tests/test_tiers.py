@@ -300,7 +300,7 @@ def test_retrieval_and_judge_render_properties_in_shared_key_order(reverse):
     assert f"1. Ann -[WORKS_AT]-> Acme {rendered}\n" in judge.prompts[0]
     context = run(g.retrieve("Ann")).context
     for company in ("Acme", "Globex"):
-        assert f"GRAPH | Ann -[WORKS_AT]-> {company} {rendered}" in context
+        assert f"GRAPH [unsourced] | Ann -[WORKS_AT]-> {company} {rendered}" in context
 
 
 def test_llm_judged_contradiction_retires_an_older_fact_without_a_schema():

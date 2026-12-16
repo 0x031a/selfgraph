@@ -33,11 +33,11 @@ def test_entity_ids_are_the_seeds_at_full_score_with_their_context():
     assert result.seeds[0].entity.id == "service:auth"
     assert (result.query, result.tiers) == ("", {"seeds": "entity_ids", "traversal": "bfs", "rerank": "off"})
     assert {e.id for e in result.subgraph.entities} == {"service:auth", "service:db", "team:core"}
-    assert "GRAPH [certified] | Core -[OWNS]-> Auth" in result.context
-    assert "GRAPH | Auth -[DEPENDS_ON]-> DB" in result.context
+    assert "GRAPH [certified] [unsourced] | Core -[OWNS]-> Auth" in result.context
+    assert "GRAPH [unsourced] | Auth -[DEPENDS_ON]-> DB" in result.context
     assert "SOURCE | Auth keeps sessions short." in result.context
     deep = run(g.retrieve(entity_ids=["service:auth"], depth=2))
-    assert "GRAPH | DB -[RUNS_ON]-> H1" in deep.context
+    assert "GRAPH [unsourced] | DB -[RUNS_ON]-> H1" in deep.context
     both = run(g.retrieve(entity_ids=["host:h1", "team:core"], k=1, depth=0, strategy="ppr"))
     assert [(s.id, s.score) for s in both.seeds] == [("host:h1", 1.0), ("team:core", 1.0)]
     assert {e.id for e in both.subgraph.entities} == {"host:h1", "team:core"}

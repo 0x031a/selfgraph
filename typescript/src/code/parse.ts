@@ -1091,7 +1091,10 @@ function mountedPrefix(
       .reduce((a, b) => (b[0] > a[0] || (b[0] === a[0] && b[1] < a[1]) ? b : a));
   const here = innermost(at);
   const starts = bindings
-    .filter((b) => ["var", "walrus"].includes(b.kind) && b.name === name && b.span.start < at)
+    .filter((b) => {
+      const bound = b.kind === "import" ? b.name || (b.value.split("#")[1] ?? b.value.split(".")[0]) : b.name;
+      return ["var", "walrus", "loop", "enter", "import"].includes(b.kind) && bound === name && b.span.start < at;
+    })
     .map((b) => b.span.start)
     .filter((begin) => {
       const scope = innermost(begin);

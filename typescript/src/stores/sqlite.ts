@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { errorMessage, maskUri, STORE_KUZU_HINT, StoreError, splitScheme, TransientError } from "../errors.js";
-import { comparePy, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
+import { comparePy, pyFloatRepr, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
 import { L_ENTITY } from "../labels.js";
 import type { CypherResult, CypherRow } from "../models.js";
@@ -171,13 +171,25 @@ function nodesFrom(
 }
 
 /**
- * Run a call, retrying it after a short random pause while the file is locked, until BUSY_MS runs out.
+ * Render a seconds value for error messages: Python's float text without a trailing .0.
+ *
+ * @param seconds (number): the value in seconds.
+ * @return (string): its text.
+ */
+function secondsText(seconds: number): string {
+  const text = pyFloatRepr(seconds);
+  return text.endsWith(".0") ? text.slice(0, -2) : text;
+}
+
+/**
+ * Run a call, retrying it after a short random pause while the file is locked, until the busy timeout runs out.
  *
  * @param call (() => T): the work, which may raise a locked error at once instead of waiting.
+ * @param timeoutMs (number): how long to keep retrying, in milliseconds.
  * @return (T): its result.
  */
-function whileLocked<T>(call: () => T): T {
-  const deadline = Date.now() + BUSY_MS;
+function whileLocked<T>(call: () => T, timeoutMs: number = BUSY_MS): T {
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
       return call();
@@ -193,6 +205,8 @@ const WRITE_QUEUES = new Map<string, object>();
 export interface SQLiteStoreOptions {
   /** Open an existing file read-only, so every write raises read_only_store. */
   read_only?: boolean;
+  /** Seconds a statement waits for another writer's lock before write_conflict; 0 waits not at all. Default 5. */
+  busyTimeout?: number;
 }
 
 export class SQLiteStore extends AutoCommitStore implements GraphStore {
@@ -200,6 +214,8 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   override readonly isolatesProcesses = true;
   readonly waitsForWriters = true;
   readonly path: string;
+  readonly busyTimeout: number;
+  private readonly busyMs: number;
   private readonly db: DatabaseSync;
   private inTransaction = false;
   private indexed: ReadonlySet<string> = new Set();
@@ -211,10 +227,20 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
    * Open a SQLite store on a file path, or ":memory:" for a database that lives only in this store.
    *
    * @param file (string): the database file, created with its folder when missing unless read_only is set.
-   * @param options (SQLiteStoreOptions): read_only opens an existing file read-only, so every write raises read_only_store.
+   * @param options (SQLiteStoreOptions): read_only opens an existing file read-only, so every write raises read_only_store;
+   * busyTimeout is the seconds a statement waits for another writer's lock before write_conflict, 0 for none.
    */
   constructor(file = "selfgraph.sqlite", options: SQLiteStoreOptions = {}) {
     super();
+    const busyGiven = options.busyTimeout === undefined ? 5 : options.busyTimeout;
+    if (typeof busyGiven !== "number" || !Number.isFinite(busyGiven) || busyGiven < 0) {
+      throw new StoreError(`busy_timeout must be a non-negative number of seconds, got ${pyRepr(busyGiven)}`, {
+        code: "invalid_setting",
+        field: "busy_timeout",
+      });
+    }
+    this.busyTimeout = busyGiven;
+    this.busyMs = busyGiven > 2_147_483.647 ? 2_147_483_647 : Math.round(busyGiven * 1000);
     if (splitScheme(file)[0]) {
       throw new StoreError(
         `SQLiteStore takes a local path, not the server URI ${pyRepr(maskUri(file))}; pass a file path for SQLite`,
@@ -227,9 +253,9 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     try {
       if (this.path !== ":memory:" && !readOnly) mkdirSync(dirname(this.path), { recursive: true });
       this.db = new sqlite.DatabaseSync(this.path, { readOnly });
-      this.db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`);
+      this.db.exec(`PRAGMA busy_timeout = ${this.busyMs}`);
       if (this.path !== ":memory:" && !readOnly) {
-        whileLocked(() => this.db.exec("PRAGMA journal_mode = WAL"));
+        whileLocked(() => this.db.exec("PRAGMA journal_mode = WAL"), this.busyMs);
         this.db.exec("PRAGMA synchronous = NORMAL");
       }
       this.db.exec("PRAGMA busy_timeout = 0");
@@ -273,9 +299,11 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       if (exc instanceof StoreError) throw exc;
       const message = errorMessage(exc);
       if (message.includes("database is locked")) {
-        throw new TransientError(`SQLite database ${pyRepr(this.path)} is locked by another writer`, {
-          code: "write_conflict",
-        });
+        throw new TransientError(
+          `SQLite database ${pyRepr(this.path)} is locked by another writer; wait longer with busy_timeout ` +
+            `(currently ${secondsText(this.busyTimeout)} seconds)`,
+          { code: "write_conflict" },
+        );
       }
       if (message.includes(READONLY)) {
         throw new StoreError("SQLite statement failed: this SQLite database is open read-only and refuses writes", {
@@ -287,13 +315,13 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Run one SQLite call, retrying a locked database with backoff off the event loop until BUSY_MS runs out.
+   * Run one SQLite call, retrying a locked database with backoff off the event loop until the busy timeout runs out.
    *
    * @param call (() => T): the call.
    * @return (Promise<T>): its result, or a write_conflict TransientError once the wait runs out.
    */
   private async retry<T>(call: () => T): Promise<T> {
-    const deadline = Date.now() + BUSY_MS;
+    const deadline = Date.now() + this.busyMs;
     for (let wait = 1; ; wait = Math.min(wait * 2, MAX_BACKOFF_MS)) {
       try {
         return this.sqlite(call);
