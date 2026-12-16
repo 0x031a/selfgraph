@@ -28,6 +28,7 @@ import { LANGUAGES, languageFor, tables } from "../../src/code/languages.js";
 import { available, parseFile } from "../../src/code/parse.js";
 import { checkedSource, remoteName } from "../../src/code/remote.js";
 import { resolve } from "../../src/code/resolve.js";
+import { subgraphDot, subgraphMermaid } from "../../src/diagram.js";
 import { diffTimeline } from "../../src/diff.js";
 import {
   connectionReason,
@@ -8338,6 +8339,8 @@ export async function determinism(): Promise<object> {
     write_feedback: feedback,
     result_entities: items.map((item) => item.entity!.id),
     context,
+    subgraph_mermaid: subgraphMermaid(retrieved.subgraph),
+    subgraph_dot: subgraphDot(retrieved.subgraph),
     embedding_seeds: scores.map((seed) => [seed.id, seed.score]),
     embedding_texts,
     provider: await providerCapabilities(graph.store),

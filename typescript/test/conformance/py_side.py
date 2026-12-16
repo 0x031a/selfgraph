@@ -40,6 +40,7 @@ from selfgraph import (
     neighbors_dot,
     neighbors_mermaid,
 )
+from selfgraph._diagram import subgraph_dot, subgraph_mermaid
 from selfgraph._human import summary
 from selfgraph._install import _merge_toml, apply_changes, hook_block, merge_hook, plan_install
 from selfgraph._ops import parse_interval, parse_time, store_schema, stored_schema
@@ -7718,6 +7719,8 @@ async def determinism():
             "write_feedback": feedback,
             "result_entities": [item.entity.id for item in items],
             "context": context,
+            "subgraph_mermaid": subgraph_mermaid(retrieved.subgraph),
+            "subgraph_dot": subgraph_dot(retrieved.subgraph),
             "embedding_seeds": [[seed.id, seed.score] for seed in scores],
             "embedding_texts": embedder.texts,
             "provider": await provider_capabilities(graph.store),
