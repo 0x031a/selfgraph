@@ -904,8 +904,8 @@ def _is_sqlite(path: str) -> bool:
     try:
         with open(path, "rb") as head:
             return head.read(16) == b"SQLite format 3\x00"
-    except OSError:
-        if os.path.isdir(path):
+    except OSError as error:
+        if isinstance(error, PermissionError) or os.path.isdir(path):
             return False
         raise
 

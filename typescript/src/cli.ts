@@ -750,18 +750,20 @@ function removeFiles(path: string, suffixes = ["", "-wal", "-shm"]): void {
   }
 }
 
+const NOT_READABLE = new Set(["EISDIR", "EACCES", "EPERM", "EBUSY"]);
+
 /**
  * Whether a path is a SQLite database file, by its header.
  *
  * @param path (string): the file or folder.
  * @return (boolean): true for a SQLite file.
  */
-function isSqlite(path: string): boolean {
+export function isSqlite(path: string): boolean {
   let fd: number;
   try {
     fd = openSync(path, "r");
   } catch (exc) {
-    if ((exc as NodeJS.ErrnoException).code === "EISDIR") return false;
+    if (NOT_READABLE.has((exc as NodeJS.ErrnoException).code ?? "")) return false;
     throw exc;
   }
   try {
@@ -769,6 +771,9 @@ function isSqlite(path: string): boolean {
     return (
       fstatSync(fd).isFile() && readSync(fd, head, 0, 16, 0) === 16 && head.toString("latin1") === "SQLite format 3\0"
     );
+  } catch (exc) {
+    if (NOT_READABLE.has((exc as NodeJS.ErrnoException).code ?? "")) return false;
+    throw exc;
   } finally {
     closeSync(fd);
   }
