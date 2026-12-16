@@ -427,6 +427,18 @@ await forEachStore("insert.text with facts", (spec) => {
     },
   );
 
+  it.each([
+    [58, 33],
+    [20, 0],
+  ])("takes the repeat ending nearest a lone end_offset %i", async (end, at) => {
+    const g = open();
+    const facts = withEvidence({ quote: "bob diaz joined payments", end_offset: end });
+    const result = await g.insert.text(repeated, { source_id: "doc1", facts });
+    expect(result.warnings).toEqual([]);
+    const [[, stored, , begin, stop]] = (await located(g, result.relations[0]!.id)) as [Located];
+    expect([stored, begin, stop]).toEqual(["Bob Diaz joined Payments", at, at + 24]);
+  });
+
   it("gives a quote the chunk that holds it and none when it spans two", async () => {
     const g = open();
     const text = "# Team\nAnn Lee leads Payments.\n\n# Hires\nBob Diaz joined Payments.\n";

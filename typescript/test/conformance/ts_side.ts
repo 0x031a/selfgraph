@@ -4570,19 +4570,23 @@ async function rowsFolded(graph: SelfGraph): Promise<Record<string, unknown>> {
 async function quotesLocated(graph: SelfGraph): Promise<Record<string, unknown>> {
   const ann = { type: "Person", name: "Ann Lee" };
   const acme = { type: "Company", name: "Acme" };
-  const cases: Record<string, [string, string, number | null]> = {
-    invented: ["The heap dump shows the cache at 3.1 GB.", "The heap dump proves a leak.", 5000],
-    folded: ["Ann Lee works at Acme today.", "ann lee  WORKS\nat acme", null],
-    repeated: ["Ann Lee works at Acme. Later, Ann Lee works at Acme.", "Ann Lee works at Acme", 20],
-    emoji_strasse: ["\u{1F680} Ann Lee works at Acme on Hauptstra\u00dfe.", "acme on HAUPTSTRASSE", null],
-    nel_space: ["Ann\x85Lee works at Acme.", "Ann Lee works", null],
-    bom_not_space: ["Ann\ufeffLee works at Acme.", "Ann Lee works", null],
+  const cases: Record<string, [string, string, number | null, number | null]> = {
+    invented: ["The heap dump shows the cache at 3.1 GB.", "The heap dump proves a leak.", 5000, null],
+    folded: ["Ann Lee works at Acme today.", "ann lee  WORKS\nat acme", null, null],
+    repeated: ["Ann Lee works at Acme. Later, Ann Lee works at Acme.", "Ann Lee works at Acme", 20, null],
+    end_only: ["Ann Lee works at Acme. Later, Ann Lee works at Acme.", "Ann Lee works at Acme", null, 52],
+    emoji_strasse: ["\u{1F680} Ann Lee works at Acme on Hauptstra\u00dfe.", "acme on HAUPTSTRASSE", null, null],
+    nel_space: ["Ann\x85Lee works at Acme.", "Ann Lee works", null, null],
+    bom_not_space: ["Ann\ufeffLee works at Acme.", "Ann Lee works", null, null],
   };
   const out: Record<string, unknown> = {};
-  for (const [name, [text, quote, start]] of Object.entries(cases)) {
+  for (const [name, [text, quote, start, end]] of Object.entries(cases)) {
     const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_quotes_${name}` });
     const rel = { from_entity: "person:ann-lee", type: "WORKS_AT", to_entity: "company:acme" };
-    const facts = { entities: [ann, acme], relations: [{ ...rel, evidence: [{ quote, start_offset: start }] }] };
+    const facts = {
+      entities: [ann, acme],
+      relations: [{ ...rel, evidence: [{ quote, start_offset: start, end_offset: end }] }],
+    };
     const result = await g.insert.text(text, { source_id: name, facts });
     const [ev] = (await g.relations.evidence(result.relations[0]!.id)).items;
     out[name] = {

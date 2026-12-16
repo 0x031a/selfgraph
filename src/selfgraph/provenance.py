@@ -162,15 +162,17 @@ def _folded(text: str) -> tuple[str, list[int]]:
     return "".join(out), at
 
 
-def _find_quote(folded: str, at: list[int], quote: str, near: int | None) -> tuple[int, int] | None:
+def _find_quote(folded: str, at: list[int], quote: str, start: int | None, end: int | None) -> tuple[int, int] | None:
     """Find a quote in a folded text, ignoring case and runs of whitespace.
 
     @param folded (str): the folded text.
     @param at (list[int]): the source offset of each folded character.
     @param quote (str): the quote as given.
-    @param near (int | None): the start offset the caller gave, to pick between repeats, or None for the first.
+    @param start (int | None): the start offset the caller gave; between repeats, the one starting nearest it wins.
+    @param end (int | None): the end offset the caller gave; without a start, the repeat ending nearest it wins.
     @return (tuple[int, int] | None): the start and end offsets in the source text, or None when it is not there.
     """
+    side, near = (0, start) if start is not None else (1, end)
     wanted = _folded(quote)[0].strip()
     best = None
     pos = folded.find(wanted) if wanted else -1
@@ -178,9 +180,9 @@ def _find_quote(folded: str, at: list[int], quote: str, near: int | None) -> tup
         stop = pos + len(wanted)
         if (pos == 0 or at[pos - 1] != at[pos]) and (stop == len(at) or at[stop] != at[stop - 1]):
             found = (at[pos], at[stop - 1] + 1)
-            if best is None or (near is not None and abs(found[0] - near) < abs(best[0] - near)):
+            if best is None or (near is not None and abs(found[side] - near) < abs(best[side] - near)):
                 best = found
-            if near is None or found[0] >= near:
+            if near is None or found[side] >= near:
                 break
         pos = folded.find(wanted, pos + 1)
     return best
@@ -210,7 +212,7 @@ def check_quotes(
         if ev.source_id != source_id or not ev.quote:
             return ev
         _require_clean_evidence(ev)
-        found = _find_quote(folded, at, ev.quote, ev.start_offset)
+        found = _find_quote(folded, at, ev.quote, ev.start_offset, ev.end_offset)
         if found is None:
             message = (
                 f"quote {ev.quote!r} is not in the text of source {source_id!r}; the relation was stored without it"

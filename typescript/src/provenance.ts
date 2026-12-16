@@ -174,10 +174,18 @@ function folded(text: string): [string, number[]] {
  * @param text (string): the folded text.
  * @param at (number[]): the source offset of each folded UTF-16 unit.
  * @param quote (string): the quote as given.
- * @param near (number | null): the start offset the caller gave, to pick between repeats, or null for the first.
+ * @param start (number | null): the start offset the caller gave; between repeats, the one starting nearest it wins.
+ * @param end (number | null): the end offset the caller gave; without a start, the repeat ending nearest it wins.
  * @return ([number, number] | null): the start and end code-point offsets in the source text, or null when it is not there.
  */
-function findQuote(text: string, at: number[], quote: string, near: number | null): [number, number] | null {
+function findQuote(
+  text: string,
+  at: number[],
+  quote: string,
+  start: number | null,
+  end: number | null,
+): [number, number] | null {
+  const [side, near]: [0 | 1, number | null] = start !== null ? [0, start] : [1, end];
   const wanted = folded(quote)[0].replace(/^ +| +$/g, "");
   let best: [number, number] | null = null;
   let pos = wanted ? text.indexOf(wanted) : -1;
@@ -185,8 +193,8 @@ function findQuote(text: string, at: number[], quote: string, near: number | nul
     const stop = pos + wanted.length;
     if ((pos === 0 || at[pos - 1] !== at[pos]) && (stop === at.length || at[stop] !== at[stop - 1])) {
       const found: [number, number] = [at[pos]!, at[stop - 1]! + 1];
-      if (best === null || (near !== null && Math.abs(found[0] - near) < Math.abs(best[0] - near))) best = found;
-      if (near === null || found[0] >= near) break;
+      if (best === null || (near !== null && Math.abs(found[side] - near) < Math.abs(best[side] - near))) best = found;
+      if (near === null || found[side] >= near) break;
     }
     pos = text.indexOf(wanted, pos + 1);
   }
@@ -220,7 +228,7 @@ export async function checkQuotes(
   const locate = (ev: ParsedEvidenceInput): ParsedEvidenceInput => {
     if (ev.source_id !== sourceId || !ev.quote) return ev;
     requireCleanEvidence(ev);
-    const found = findQuote(foldedText, at, ev.quote, ev.start_offset);
+    const found = findQuote(foldedText, at, ev.quote, ev.start_offset, ev.end_offset);
     if (found === null) {
       const message = `quote ${pyRepr(ev.quote)} is not in the text of source ${pyRepr(sourceId)}; the relation was stored without it`;
       warnings.push({ ...insertWarning("quote_not_in_source", message), source_id: sourceId });

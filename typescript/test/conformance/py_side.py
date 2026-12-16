@@ -3739,18 +3739,22 @@ async def quotes_located(graph):
     """
     ann, acme = {"type": "Person", "name": "Ann Lee"}, {"type": "Company", "name": "Acme"}
     cases = {
-        "invented": ("The heap dump shows the cache at 3.1 GB.", "The heap dump proves a leak.", 5000),
-        "folded": ("Ann Lee works at Acme today.", "ann lee  WORKS\nat acme", None),
-        "repeated": ("Ann Lee works at Acme. Later, Ann Lee works at Acme.", "Ann Lee works at Acme", 20),
-        "emoji_strasse": ("\U0001f680 Ann Lee works at Acme on Hauptstra\u00dfe.", "acme on HAUPTSTRASSE", None),
-        "nel_space": ("Ann\x85Lee works at Acme.", "Ann Lee works", None),
-        "bom_not_space": ("Ann\ufeffLee works at Acme.", "Ann Lee works", None),
+        "invented": ("The heap dump shows the cache at 3.1 GB.", "The heap dump proves a leak.", 5000, None),
+        "folded": ("Ann Lee works at Acme today.", "ann lee  WORKS\nat acme", None, None),
+        "repeated": ("Ann Lee works at Acme. Later, Ann Lee works at Acme.", "Ann Lee works at Acme", 20, None),
+        "end_only": ("Ann Lee works at Acme. Later, Ann Lee works at Acme.", "Ann Lee works at Acme", None, 52),
+        "emoji_strasse": ("\U0001f680 Ann Lee works at Acme on Hauptstra\u00dfe.", "acme on HAUPTSTRASSE", None, None),
+        "nel_space": ("Ann\x85Lee works at Acme.", "Ann Lee works", None, None),
+        "bom_not_space": ("Ann\ufeffLee works at Acme.", "Ann Lee works", None, None),
     }
     out = {}
-    for case, (text, quote, start) in cases.items():
+    for case, (text, quote, start, end) in cases.items():
         g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_quotes_{case}")
         rel = {"from_entity": "person:ann-lee", "type": "WORKS_AT", "to_entity": "company:acme"}
-        facts = {"entities": [ann, acme], "relations": [{**rel, "evidence": [{"quote": quote, "start_offset": start}]}]}
+        facts = {
+            "entities": [ann, acme],
+            "relations": [{**rel, "evidence": [{"quote": quote, "start_offset": start, "end_offset": end}]}],
+        }
         result = await g.insert.text(text, source_id=case, facts=facts)
         [ev] = (await g.relations.evidence(result.relations[0].id)).items
         out[case] = {
