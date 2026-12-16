@@ -240,6 +240,8 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
   it("matches sync globs the same in both languages, without backtracking", () => {
     const result = syncGlobs();
     expect(result[5]).toEqual([true, false]);
+    expect(result[6]).toEqual([true, false, false]);
+    expect(result[7]).toEqual([true, true, false]);
     expect(result).toEqual(py("sync_globs", "-", "-"));
   });
 

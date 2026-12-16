@@ -1493,6 +1493,8 @@ SYNC_GLOB_CASES = [
     ["a**/b", ["ab", "ax/y/b", "a/xb"]],
     ["[a].md", ["[a].md", "a.md"]],
     ["*a" * 10 + ".md", ["a" * 10 + ".md", "a" * 39 + "c"]],
+    ["./docs/*.md", ["docs/a.md", "./docs/a.md", "docs/x/a.md"]],
+    [".\\docs\\**\\*.md", ["docs/a.md", "docs/x/a.md", "docs\\a.md"]],
 ]
 CODE_LANGUAGE_NAMES = ["a.PY", "t.d.ts", "V.TSX", "k.cu", "m.Rb", "x.swift", "a.tar.gz", ".py", "Makefile", "s.css"]
 
