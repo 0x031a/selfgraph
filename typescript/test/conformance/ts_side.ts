@@ -4652,7 +4652,7 @@ async function canonicalFactIds(graph: SelfGraph): Promise<Record<string, unknow
 }
 
 /**
- * Insert entities whose names differ only by a plus, a number sign, or a leading dot, and read back the relations.
+ * Insert entities whose names differ only by a plus, a number sign, a sign, %, !, or a leading dot, and read back.
  *
  * @param graph (SelfGraph): the graph whose store hosts the isolated case.
  * @return (Promise<Record<string, unknown>>): the derived ids, the stored entities, and the endpoint of each relation.
@@ -4673,6 +4673,15 @@ async function symbolEntityIds(graph: SelfGraph): Promise<Record<string, unknown
     ".NET",
     "NET",
     "ASP.NET",
+    "-5",
+    "5",
+    "\u22125",
+    "Churn 50%",
+    "Churn 50",
+    "!=",
+    "=",
+    "Yahoo!",
+    "5-10",
   ];
   await g.insert.facts({
     entities: [

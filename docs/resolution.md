@@ -130,7 +130,7 @@ the same distinguishing tokens (`distinct_names`). Id derivation is unaffected.
 | Digit runs of the case-folded names, each with the letters right after it, must be identical as multisets. | `Employee1` and `Employee2`, `Project 12` and `Project 13`, `Server00` and `Server0`, `GPT-4` and `GPT-4o`, `3rd Avenue` and `3 Avenue` |
 | When both names have single letters, those must match. A single letter is a one-letter word or a lone capital that ends a word after a letter that is not a capital. | `Model A` and `Model B`, `CompanyA` and `CompanyB` (but `John F Kennedy` and `John Kennedy`, or `CompanyA` and `Company A`, can merge) |
 | Generational and regnal suffixes `Jr`, `Sr`, and the Roman numerals `II` to `XXXIX` must match. | `Bobby Tables Jr` and `Bobby Tables`, `Henry Ford II` and `Henry Ford III`, `Henry VII` and `Henry VIII`, `Louis XV` and `Louis XVI` |
-| The `+` and `#` symbols, read as the words `plus` and `sharp`, must match. | `C`, `C++`, and `C#`, `A` and `A+` (but `C++` and `C plus plus` can merge) |
+| The `+`, `#`, `%`, and `!` symbols, read as the words `plus`, `sharp`, `percent`, and `bang`, and a minus sign before a number, read as `minus`, must match. | `C`, `C++`, and `C#`, `A` and `A+`, `-5` and `5`, `Churn 50%` and `Churn 50` (but `C++` and `C plus plus` can merge) |
 | A dot that starts a word, read as the word `dot`, must match. | `.NET` and `NET` (but `.NET` and `Dot NET` can merge) |
 | When both names have several words, every word of the shorter one (of both, at equal length) needs a counterpart in the other. | `Katherine Zorkfuzzy` and `Katherine Zorkdefault` |
 
