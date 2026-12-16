@@ -68,6 +68,7 @@ None.
 - API keys and store passwords are masked in reprs, logs, errors, and printed settings (#949, #1051, #1155).
 - Extraction input stays inside its prompt fence (#870).
 - Obsidian export and code index file sources stay inside their root, and git hooks never write through symlinks (#1017, #1070).
+- `selfgraph llm enable` installs from an empty folder, with uv configuration files off and uv taken only from absolute `PATH` entries, so a cloned repo's `pip/`, `uv` or `uv.toml` cannot steer the install (#1568). **Python**
 
 ## 0.3.0
 

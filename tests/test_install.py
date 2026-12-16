@@ -5,6 +5,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -372,6 +373,51 @@ def test_pip_command_uses_safe_path_where_available(monkeypatch):
     if sys.version_info >= (3, 11):
         assert command[:3] == [sys.executable, "-P", "-m"]
     assert command[-3:] == ["-m", "pip", "install"]
+
+
+def test_llm_install_ignores_uv_config_even_when_the_temp_root_is_inside_the_checkout(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    temp = project / "temp"
+    temp.mkdir(parents=True)
+    (project / "uv.toml").write_text("index-url = 'http://127.0.0.1:9/simple'\n")
+    seen = {}
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    monkeypatch.chdir(project)
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda *_, **__: "uv")
+    monkeypatch.setattr(
+        _install.subprocess, "run", lambda args, **kwargs: seen.update(args=args, cwd=kwargs.get("cwd"))
+    )
+    _install.install_llm()
+    assert project in Path(seen["cwd"]).parents
+    assert "--no-config" in seen["args"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="PATHEXT is a Windows lookup")
+def test_llm_install_finds_uv_through_every_pathext_suffix(monkeypatch, tmp_path):
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    (trusted / "uv.CMD").write_text("")
+    monkeypatch.setenv("PATH", str(trusted))
+    monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+    assert Path(pip_command(isolated=True)[0]) == trusted / "uv.CMD"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to delete an open file")
+def test_a_locked_temp_folder_does_not_turn_a_successful_install_into_an_error(monkeypatch):
+    held = []
+
+    def run(args, **kwargs):
+        path = Path(kwargs["cwd"]) / "held.txt"
+        path.write_text("x")
+        held.append(path.open())
+
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda *_, **__: "uv")
+    monkeypatch.setattr(_install.subprocess, "run", run)
+    try:
+        _install.install_llm()
+    finally:
+        for file in held:
+            file.close()
 
 
 def test_dry_run_reports_a_missing_final_newline(capsys, dirs):

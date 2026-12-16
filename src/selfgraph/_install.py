@@ -1748,11 +1748,13 @@ def install_llm() -> None:
     """Install the LLM extra into this interpreter from an empty folder.
 
     Running from an empty folder keeps a cloned repo's planted pip package or uv.toml from steering the install.
+    A failed cleanup of that folder, such as an open file on Windows, is ignored so a finished install is not
+    reported as failed.
 
     @return (None): nothing.
     """
     try:
-        with tempfile.TemporaryDirectory() as neutral:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as neutral:
             subprocess.run([*pip_command(isolated=True), "selfgraph[llm]"], check=True, cwd=neutral)
     except (OSError, subprocess.CalledProcessError):
         raise ValidationError(
