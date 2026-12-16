@@ -326,7 +326,7 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. Matching takes time linear in the path length, whatever the glob. |
+| `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. A leading `./` is ignored and a backslash reads as a slash, so `.\notes\*.md` means `notes/*.md`. Matching takes time linear in the path length, whatever the glob. |
 | `--remove-missing` | | Retire the sources an earlier sync of `DIR` wrote for files now gone, such as a deleted file. A file still on disk keeps its source, even when `--glob` no longer matches it. |
 | `--force` | | Extract every file again, even when its text and extraction settings are unchanged. |
 | `--watch` | | Keep polling and sync what changed, until interrupted. |

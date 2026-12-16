@@ -1708,6 +1708,8 @@ const SYNC_GLOB_CASES: Array<[string, string[]]> = [
   ["a**/b", ["ab", "ax/y/b", "a/xb"]],
   ["[a].md", ["[a].md", "a.md"]],
   [`${"*a".repeat(10)}.md`, [`${"a".repeat(10)}.md`, `${"a".repeat(39)}c`]],
+  ["./docs/*.md", ["docs/a.md", "./docs/a.md", "docs/x/a.md"]],
+  [".\\docs\\**\\*.md", ["docs/a.md", "docs/x/a.md", "docs\\a.md"]],
 ];
 const CODE_LANGUAGE_NAMES = [
   "a.PY",

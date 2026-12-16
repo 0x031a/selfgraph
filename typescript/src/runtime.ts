@@ -307,12 +307,13 @@ const SYNC_TOKENS = new Map<string, readonly Token[]>([
  * @return (Glob): the glob, for test.
  */
 export function globPattern(pattern: string): Glob {
+  let rest = pattern.replaceAll("\\", "/");
+  while (rest.startsWith("./")) rest = rest.slice(2);
   const tokens: Token[] = [];
   let i = 0;
-  while (i < pattern.length) {
+  while (i < rest.length) {
     const part =
-      [...SYNC_TOKENS.keys()].find((key) => pattern.startsWith(key, i)) ??
-      String.fromCodePoint(pattern.codePointAt(i)!);
+      [...SYNC_TOKENS.keys()].find((key) => rest.startsWith(key, i)) ?? String.fromCodePoint(rest.codePointAt(i)!);
     tokens.push(...(SYNC_TOKENS.get(part) ?? [literal(part)]));
     i += part.length;
   }

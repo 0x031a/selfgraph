@@ -1606,6 +1606,9 @@ def sync_glob(pattern: str) -> Glob:
     @param pattern (str): the glob, such as notes/?.txt.
     @return (Glob): the glob, for fullmatch.
     """
+    pattern = pattern.replace("\\", "/")
+    while pattern.startswith("./"):
+        pattern = pattern[2:]
     tokens: list[Token] = []
     i = 0
     while i < len(pattern):
