@@ -263,10 +263,12 @@ node:
   `node.log` and the `docker stop` command that clears a leftover lease.
 - A node SelfGraph started on 0.5.0 keeps running and fails `initialize` with
   [`unsupported_store_version`](errors.md#unsupported_store_version). A 0.6.0
-  node started on a store that 0.5.0 wrote still reads it. To upgrade, export
-  the graph with `export_snapshot` from the SelfGraph release you ran on 0.5.0,
-  stop the container `selfgraph-hydradb-<port>`, move `store/` out of the
-  project's HydraDB folder, and import the snapshot into the new node with
+  node started on a store that 0.5.0 wrote still reads it, but relations stored
+  before this release have no list order, so an unfiltered relation list in
+  that namespace falls back to a slower full read. To upgrade, export the graph
+  with `export_snapshot` from the SelfGraph release you ran on 0.5.0, stop the
+  container `selfgraph-hydradb-<port>`, move `store/` out of the project's
+  HydraDB folder, and import the snapshot into the new node with
   `import_snapshot`.
 
 To use your own HydraDB server, pass its URI and token as below.
