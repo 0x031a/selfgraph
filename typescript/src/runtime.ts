@@ -103,8 +103,8 @@ export interface GraphSettings {
   uri: string | null;
   auth: string | readonly [string, string] | null;
   database: string | null;
-  tenant: string | null;
-  sub_tenant: string | null;
+  tenant?: string | null;
+  sub_tenant?: string | null;
   namespace: string;
   llm_provider: string | null;
   llm_model: string | null;

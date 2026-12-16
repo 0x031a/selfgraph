@@ -92,3 +92,15 @@ def test_default_migrate_copies_into_the_tenant_scope_later_commands_read(monkey
     argv = ["--database", "work", "--tenant", "acme", "--sub-tenant", "team-1", "migrate", "--from", os.fspath(source)]
     assert main(argv) != 0
     assert [(k["database"], k["tenant"], k["sub_tenant"]) for k in seen] == [("work", "acme", "team-1")]
+
+
+def test_distinct_tenants_never_share_a_scope():
+    from selfgraph.stores.hydradb import tenant_database
+
+    pairs = [("a", None), ("b", None), ("\ufffd", None), ("\u00e9", None), ("e\u0301", None), ("\U0001f600", None)]
+    pairs += [("a.b", None), ("a", "b"), ("ab", None), ("a", "_"), ("a_", None)]
+    names = [tenant_database(None, tenant, sub_tenant) for tenant, sub_tenant in pairs]
+    assert len(set(names)) == len(pairs)
+    for tenant in ("\ud800", "a\udfff"):
+        with pytest.raises(ValidationError):
+            tenant_database(None, tenant, None)

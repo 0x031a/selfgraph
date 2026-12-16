@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { HydraDBStore, ValidationError } from "../src/index.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, ignoredSettings } from "../src/runtime.js";
+import { tenantDatabase } from "../src/stores/hydradb.js";
 import { SQLiteStore } from "../src/stores/sqlite.js";
 
 const BAD_ID = "must be a nonempty string with no control characters or lone surrogates";
@@ -124,5 +125,25 @@ describe("HydraDB tenant scope", () => {
       vi.unstubAllEnvs();
       vi.resetModules();
     }
+  });
+
+  it("never puts distinct tenants in the same scope", () => {
+    const pairs: Array<[string, string | null]> = [
+      ["a", null],
+      ["b", null],
+      ["\ufffd", null],
+      ["é", null],
+      ["e\u0301", null],
+      ["\u{1f600}", null],
+      ["a.b", null],
+      ["a", "b"],
+      ["ab", null],
+      ["a", "_"],
+      ["a_", null],
+    ];
+    const names = pairs.map(([tenant, subTenant]) => tenantDatabase(null, tenant, subTenant));
+    expect(new Set(names).size).toBe(pairs.length);
+    for (const tenant of ["\ud800", "a\udfff"])
+      expect(() => tenantDatabase(null, tenant, null)).toThrow(ValidationError);
   });
 });
