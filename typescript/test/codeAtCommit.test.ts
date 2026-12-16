@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { gitDiff } from "../src/code/changes.js";
 import type { FileModel, ProjectModel, ResolvedEdge, SourceFile } from "../src/code/model.js";
 import {
   DEFAULT_SETTINGS,
@@ -517,6 +518,47 @@ function suite(spec: StoreSpec): void {
     await g.code.commits(clone).catch((exc) => {
       if (!(exc instanceof ValidationError)) throw exc;
     });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("never runs the signature program the repository's own config names, on code commits", async () => {
+    const repo = repository();
+    const marker = join(dirname(repo), "marker");
+    const parent = commit(repo, { "a.py": "def f\n" }, "first");
+    commit(repo, { "a.py": "def f\ndef g f\n" }, "second");
+    const tree = git(repo, "rev-parse", "HEAD^{tree}");
+    const signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n abcd\n -----END PGP SIGNATURE-----\n";
+    const stamp = "dev <dev@example.com> 1000000000 +0000";
+    const signed = join(dirname(repo), "signed");
+    writeFileSync(
+      signed,
+      `tree ${tree}\nparent ${parent}\nauthor ${stamp}\ncommitter ${stamp}\n${signature}\nsigned\n`,
+    );
+    git(repo, "update-ref", "HEAD", git(repo, "hash-object", "-t", "commit", "-w", signed));
+    const program = join(dirname(repo), "gpg.sh");
+    writeFileSync(program, `#!/bin/sh\n${marking(marker)}\n`, { mode: 0o755 });
+    git(repo, "config", "log.showSignature", "true");
+    for (const key of ["gpg.program", "gpg.ssh.program", "gpg.x509.program"]) git(repo, "config", key, program);
+    await open().code.commits(repo);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("never runs a submodule's own filter, on code index or a diff of the work tree", async () => {
+    const repo = repository();
+    const marker = join(dirname(repo), "marker");
+    const sub = join(dirname(repo), "sub");
+    mkdirSync(sub);
+    git(sub, "init", "-q", "-b", "main");
+    commit(sub, { ".gitattributes": "*.py filter=evil\n", "s.py": "def s\n" }, "sub");
+    commit(repo, { "a.py": "def f\n" }, "first");
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub");
+    git(repo, "commit", "-qm", "submodule");
+    git(repo, "config", "submodule.sub.ignore", "none");
+    git(join(repo, "sub"), "config", "filter.evil.clean", marking(marker, "cat"));
+    utimesSync(join(repo, "sub", "s.py"), 1_000_000_000, 1_000_000_000);
+    await open().code.index(repo);
+    expect(existsSync(marker)).toBe(false);
+    gitDiff("HEAD", "diff", repo);
     expect(existsSync(marker)).toBe(false);
   });
 }

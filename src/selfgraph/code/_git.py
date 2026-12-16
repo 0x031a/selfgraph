@@ -152,8 +152,9 @@ def work_tree_commit(root: str, config: str) -> tuple[str, frozenset[str], froze
     try:
         commit = git(["rev-parse", "--verify", "HEAD^{commit}"]).strip()
         tracked = git(["ls-tree", "-r", "-z", "--name-only", "HEAD"]).split("\0")
-        changed = git(["diff", "--name-only", "-z", "--relative", "HEAD"]).split("\0")
-        deleted = git(["diff", "--name-only", "-z", "--relative", "--diff-filter=D", "HEAD"])
+        diff = ["diff", "--ignore-submodules=dirty", "--name-only", "-z", "--relative"]
+        changed = git([*diff, "HEAD"]).split("\0")
+        deleted = git([*diff, "--diff-filter=D", "HEAD"])
     except ValidationError:
         return None
     return commit, frozenset(tracked) - frozenset(changed), frozenset(deleted.split("\0")) - {""}

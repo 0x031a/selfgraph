@@ -174,8 +174,9 @@ export function workTreeCommit(root: string, config: string): [string, Set<strin
   try {
     const commit = git(["rev-parse", "--verify", "HEAD^{commit}"]).trim();
     const tracked = new Set(git(["ls-tree", "-r", "-z", "--name-only", "HEAD"]).split("\0"));
-    for (const path of git(["diff", "--name-only", "-z", "--relative", "HEAD"]).split("\0")) tracked.delete(path);
-    const deleted = git(["diff", "--name-only", "-z", "--relative", "--diff-filter=D", "HEAD"]);
+    const diff = ["diff", "--ignore-submodules=dirty", "--name-only", "-z", "--relative"];
+    for (const path of git([...diff, "HEAD"]).split("\0")) tracked.delete(path);
+    const deleted = git([...diff, "--diff-filter=D", "HEAD"]);
     return [commit, tracked, deleted.split("\0").filter(Boolean)];
   } catch (exc) {
     if (exc instanceof ValidationError) return null;

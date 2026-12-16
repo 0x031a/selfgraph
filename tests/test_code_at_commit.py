@@ -8,6 +8,7 @@ from helpers import cli, fresh_graph, mcp_session, run
 from test_code_change_impact import facts
 
 from selfgraph import NotFoundError, ValidationError
+from selfgraph.code._changes import git_diff
 from selfgraph.code._languages import LANGUAGES
 from selfgraph.code._model import CallSite, Declaration, FileModel, ResolvedEdge, Span
 
@@ -450,4 +451,44 @@ def test_code_commits_never_lazily_fetches_with_the_repositorys_own_ssh_command(
     g = fresh_graph("code-no-fetch")
     with suppress(ValidationError):
         run(g.code.commits(str(clone)))
+    assert not marker.exists()
+
+
+def test_code_commits_never_runs_the_signature_program_the_repositorys_own_config_names(tmp_path, monkeypatch, parsed):
+    marker = tmp_path / "marker"
+    repo = repository(tmp_path)
+    parent = commit(repo, {"a.py": "def f\n"}, "first")
+    commit(repo, {"a.py": "def f\ndef g f\n"}, "second")
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+    signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n abcd\n -----END PGP SIGNATURE-----\n"
+    stamp = "dev <dev@example.com> 1000000000 +0000"
+    body = f"tree {tree}\nparent {parent}\nauthor {stamp}\ncommitter {stamp}\n{signature}\nsigned\n"
+    (tmp_path / "signed").write_text(body, encoding="utf-8")
+    git(repo, "update-ref", "HEAD", git(repo, "hash-object", "-t", "commit", "-w", str(tmp_path / "signed")))
+    program = tmp_path / "gpg.sh"
+    program.write_text(f"#!/bin/sh\n{marking(marker)}\n", encoding="utf-8")
+    program.chmod(0o755)
+    git(repo, "config", "log.showSignature", "true")
+    for key in ("gpg.program", "gpg.ssh.program", "gpg.x509.program"):
+        git(repo, "config", key, str(program))
+    run(fresh_graph("code-no-gpg").code.commits(str(repo)))
+    assert not marker.exists()
+
+
+def test_code_index_and_diff_never_run_a_submodules_own_filter(tmp_path, monkeypatch, parsed):
+    marker = tmp_path / "marker"
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    git(sub, "init", "-q", "-b", "main")
+    commit(sub, {".gitattributes": "*.py filter=evil\n", "s.py": "def s\n"}, "sub")
+    repo = repository(tmp_path)
+    commit(repo, {"a.py": "def f\n"}, "first")
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sub")
+    git(repo, "commit", "-qm", "submodule")
+    git(repo, "config", "submodule.sub.ignore", "none")
+    git(repo / "sub", "config", "filter.evil.clean", marking(marker, "cat"))
+    os.utime(repo / "sub" / "s.py", (1_000_000_000, 1_000_000_000))
+    run(fresh_graph("code-no-sub").code.index(str(repo)))
+    assert not marker.exists()
+    git_diff("HEAD", "diff", str(repo))
     assert not marker.exists()
