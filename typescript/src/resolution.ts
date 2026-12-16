@@ -2644,6 +2644,19 @@ async function moveRetired(
   for (const temporary of parked.values()) await runner.deleteEdges(ns, temporary);
 }
 
+/**
+ * Merge an entity into a survivor and record its moved facts for unmerge.
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @param survivorId (string): entity to keep.
+ * @param absorbedId (string): entity to absorb.
+ * @param schema (ParsedSchema | null): active schema.
+ * @param decision ([number, string]): confidence and reason.
+ * @param sourceId (string | null): source of the merge.
+ * @param contradiction (string): contradiction handling mode.
+ * @param caps (ReadonlyMap<string, ops.RelationCap> | null): relation limits.
+ * @return (Promise<InsertResult>): merged facts, warnings, and merge record.
+ */
 export async function mergeEntities(
   runner: Runner,
   ns: string,
