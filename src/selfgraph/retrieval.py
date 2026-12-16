@@ -11,7 +11,7 @@ from array import array
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
-from functools import lru_cache, partial, wraps
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from . import _ops, _seedscan
@@ -29,6 +29,7 @@ from ._serde import (
     L_TRACE,
     R_HAS_CHUNK,
     _loads,
+    _stored_json,
     decode_entity,
     from_iso,
     preference_edge_type,
@@ -158,6 +159,7 @@ _CLITIC = LazyPattern(
     rf"n(?<=[{WORD_CLASS}]n)['’ʼ]t(?![{WORD_CLASS}])|['’ʼ](?<=[{WORD_CLASS}]['’ʼ])(?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
 )
 _DASHES = str.maketrans(dict.fromkeys(map(chr, (*range(0x2010, 0x2016), 0x2212)), "-"))
+_DIGIT = LazyPattern(f"[{DECIMAL_CLASS}]")
 _DIGIT_GROUP = LazyPattern(rf"(?<![{DECIMAL_CLASS}])[{DECIMAL_CLASS}]+(?:[-/:][{DECIMAL_CLASS}]+)+")
 _ACCENT = re.compile("([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+")
 _CJK = (
@@ -2001,7 +2003,7 @@ def _quotable(version: dict | None, as_of: AsOf | None) -> bool:
             or not _ops._known_by(from_iso(r["until"]), as_of.known)
             or from_iso(r["valid_until"]) > as_of.valid
         )
-        for r in _loads(version.get("replacements_json"), [])
+        for r in _stored_json(version, "replacements_json", [], list)
     )
 
 
@@ -2033,6 +2035,7 @@ async def _collect_passages(
     query_tokens: set[str],
     as_of: AsOf | None = None,
     pairs: Sequence[tuple[str, str]] = (),
+    read: tuple[dict[str, list[dict]], dict[str, dict | None]] | None = None,
 ) -> dict[str, str]:
     """Gather the most query-relevant source passages behind the retrieved entities.
 
@@ -2044,9 +2047,13 @@ async def _collect_passages(
     @param as_of (AsOf | None): skip source versions that took effect after its valid time or were written after its
         known time.
     @param pairs (Sequence[tuple[str, str]]): the query's adjacent stem pairs, from _query_pairs, for the phrase bonus.
+    @param read (tuple[dict[str, list[dict]], dict[str, dict | None]] | None): filled with the evidence records read
+        by target and the source versions read by id (None for one not stored), so _evidence_sources and _attach_sources
+        read them once.
     @return (dict[str, str]): passage texts and their chunk ids, most query-relevant first; a version replaced by a
         newer one of its source (insert.text with replace_source) by then is skipped.
     """
+    rows_of, versions_of = read if read is not None else ({}, {})
     far = len(dist) + 1
     terms = _stems(query_tokens)
     ordered = [e for e in sorted(entities, key=lambda e: dist.get(e.id, far)) if not e.placeholder]
@@ -2057,13 +2064,16 @@ async def _collect_passages(
     seen: dict[str, int] = {}
     for batch in _ops._batches([e.id for e in ordered]):
         fetch = partial(graph.store.match_nodes, ns, L_EVIDENCE, any_of={"target_id": batch})
+        rows_of.update((eid, []) for eid in batch)
         skip = 0
         while True:
             rows = await fetch(skip=skip, limit=_PAGE)
             unseen = list(dict.fromkeys(r["source_version"] for r in rows if r["source_version"] not in usable))
             versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, unseen)
+            versions_of.update((sv, versions.get(sv)) for sv in unseen)
             usable.update((sv, _quotable(versions.get(sv), as_of)) for sv in unseen)
             for row in rows:
+                rows_of[row["target_id"]].append(row)
                 target = row["target_id"]
                 pos = seen.get(target, 0)
                 seen[target] = pos + 1
@@ -2367,18 +2377,32 @@ async def _assemble(
     return prompt, selected
 
 
-async def _evidence_sources(graph: SelfGraph, ns: str, ids: list[str], as_of: AsOf | None) -> dict[str, set[str]]:
+async def _evidence_sources(
+    graph: SelfGraph,
+    ns: str,
+    ids: list[str],
+    as_of: AsOf | None,
+    read: tuple[dict[str, list[dict]], dict[str, dict | None]] | None = None,
+) -> dict[str, set[str]]:
     """Map each id to the sources of its evidence quotable at as_of and recorded by its known time.
 
     @param graph (SelfGraph): the open graph to read.
     @param ns (str): the namespace to read.
     @param ids (list[str]): the entity, relation, preference, and decision ids.
     @param as_of (AsOf | None): the point in time read, or None for now.
+    @param read (tuple[dict[str, list[dict]], dict[str, dict | None]] | None): the evidence records and source
+        versions this read already holds (see _collect_passages); only the rest are read.
     @return (dict[str, set[str]]): the source ids of each id that has such evidence.
     """
-    rows = await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", ids) if ids else []
+    rows_of, versions_of = read if read is not None else ({}, {})
+    unread = [i for i in ids if i not in rows_of]
+    rows = [row for i in ids if i in rows_of for row in rows_of[i]]
+    rows += await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", unread) if unread else []
     wanted = _ops._dedup_list(row["source_version"] for row in rows)
-    versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, wanted)
+    versions = {sv: v for sv in wanted if (v := versions_of.get(sv)) is not None}
+    versions.update(
+        await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, [sv for sv in wanted if sv not in versions_of])
+    )
     sources: dict[str, set[str]] = {}
     for row in rows:
         version = versions.get(row["source_version"])
@@ -2390,7 +2414,11 @@ async def _evidence_sources(graph: SelfGraph, ns: str, ids: list[str], as_of: As
 
 
 async def _attach_sources(
-    graph: SelfGraph, ns: str, records: list[ContextRecord], sources: Mapping[str, Collection[str]]
+    graph: SelfGraph,
+    ns: str,
+    records: list[ContextRecord],
+    sources: Mapping[str, Collection[str]],
+    read: tuple[dict[str, list[dict]], dict[str, dict | None]] | None = None,
 ) -> None:
     """Set each record's sources: a passage's source and version, else the sources of its evidence.
 
@@ -2398,10 +2426,16 @@ async def _attach_sources(
     @param ns (str): the namespace to read.
     @param records (list[ContextRecord]): the admitted records, updated in place.
     @param sources (Mapping[str, Collection[str]]): the source ids of each fact with evidence, from _evidence_sources.
+    @param read (tuple[dict[str, list[dict]], dict[str, dict | None]] | None): the source versions this read already
+        holds (see _collect_passages); only the rest are read.
     @return (None): the records carry source_id, source_version, and source_ids.
     """
+    versions_of = read[1] if read is not None else {}
     chunked = _ops._dedup_list(r.id.rpartition(":chunk:")[0] for r in records if r.kind == "passage")
-    versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, chunked)
+    versions = {sv: v for sv in chunked if (v := versions_of.get(sv)) is not None}
+    versions.update(
+        await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, [sv for sv in chunked if sv not in versions_of])
+    )
     for record in records:
         if record.kind == "passage":
             record.source_version = record.id.rpartition(":chunk:")[0]
@@ -2577,7 +2611,8 @@ async def retrieve(
     decisions = [d for d in decisions if d.id in capped]
     shown = {e.id: e for e in entities}
     pairs = _query_pairs(query, _stems(query_tokens)) if query is not None else []
-    passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of, pairs)
+    read: tuple[dict[str, list[dict]], dict[str, dict | None]] = ({}, {})
+    passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of, pairs, read)
     if query is not None:
         namespace_hits = await _passage_hits(graph, ns, query_tokens, _MAX_PASSAGES, as_of, pairs=pairs)
         passages = _fuse_passages(passages, namespace_hits)
@@ -2596,7 +2631,7 @@ async def retrieve(
     order = None if rerank == "off" else partial(_rerank, graph, rerank, topic)
     facts = [x.id for group in (entities, relations, preferences, decisions) for x in group]
     conflicts = await _conflicts(graph, ns, relations, as_of)
-    sources = await _evidence_sources(graph, ns, facts, as_of)
+    sources = await _evidence_sources(graph, ns, facts, as_of, read)
     prompt, records = await _assemble(
         passages,
         entities,
@@ -2613,7 +2648,7 @@ async def retrieve(
         {rid for c in conflicts for rid in c.relations},
         {x.id for group in (relations, preferences, decisions) for x in group if x.id not in sources},
     )
-    await _attach_sources(graph, ns, records, sources)
+    await _attach_sources(graph, ns, records, sources, read)
     subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)
     context, records = fit_context(
         context_format, ContextData(subgraph=subgraph, records=records), prompt, budget_tokens
@@ -2821,16 +2856,23 @@ def _steps(relations: list[Relation], node: str, direction: str, types: frozense
             yield rel, rel.from_entity, "in"
 
 
-async def _endpoint(graph: SelfGraph, ns: str, eid: str) -> Entity:
+async def _endpoint(graph: SelfGraph, ns: str, eid: str, as_of: AsOf | None = None) -> Entity:
     """Read the entity a walk starts or ends at.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to read.
     @param eid (str): the canonical entity id.
-    @return (Entity): the entity; raises NotFoundError when it does not exist.
+    @param as_of (AsOf | None): when explicit, require the entity to be visible at that point in time.
+    @return (Entity): the entity; raises NotFoundError when it does not exist or is not visible at as_of.
     """
     entity = await _ops.get_entity(graph.store, ns, eid)
     if entity is None:
+        raise await _ops.missing_entity(graph.store, ns, eid)
+    if (asked := _ops.explicit(as_of)) is not None and (
+        not _ops._known_by(entity.created_at, asked.known)
+        if asked.window is not None
+        else eid not in await _visible_ids(graph, [entity], asked)
+    ):
         raise await _ops.missing_entity(graph.store, ns, eid)
     return entity
 
@@ -2954,7 +2996,7 @@ async def neighbors(
     @return (NeighborsResult): the start, each entity reached with its distance, the relations walked among them,
         and whether limit cut the list; raises NotFoundError when the start does not exist.
     """
-    start = await _endpoint(graph, graph.namespace, entity_id)
+    start = await _endpoint(graph, graph.namespace, entity_id, as_of)
     entities, dist, walked, _, truncated = await _walk(graph, [start], depth, direction, types, limit, as_of)
     return NeighborsResult(
         start=entities[0],
@@ -3114,8 +3156,8 @@ async def find_path(
         not exist.
     """
     ns = graph.namespace
-    start = await _endpoint(graph, ns, from_id)
-    end = await _endpoint(graph, ns, to_id)
+    start = await _endpoint(graph, ns, from_id, as_of)
+    end = await _endpoint(graph, ns, to_id, as_of)
     steps = await _shortest(graph, ns, start.id, end.id, max_depth, direction, types, as_of)
     known = {start.id: start, end.id: end}
     await _load(graph, ns, known, [eid for _, _, eid in steps or ()])
@@ -3478,15 +3520,35 @@ def _unmarked(text: str) -> str:
     return text
 
 
-@lru_cache(maxsize=256)
-def _digits_search(digits: str) -> re.Pattern[str]:
-    """Build the search for a number's digits on piece boundaries, not inside a number with . or , between digits.
+def _on_boundary(text: str, piece: str, figures: bool) -> bool:
+    """Tell whether a piece occurs in text with no digit right before or after it, nor . or , then a digit if figures.
 
-    @param digits (str): the digits as written.
-    @return (re.Pattern[str]): the compiled search.
+    @param text (str): the text to search.
+    @param piece (str): the digits or digit group, as written.
+    @param figures (bool): also refuse a piece inside a number with . or , between digits.
+    @return (bool): True when some occurrence sits on piece boundaries.
     """
-    d = DECIMAL_CLASS
-    return re.compile(f"(?<![{d}])(?<![{d}][.,]){re.escape(digits)}(?![{d}])(?![.,][{d}])")
+
+    def digit(i: int) -> bool:
+        return 0 <= i < len(text) and _DIGIT.match(text, i) is not None
+
+    at = text.find(piece)
+    while at >= 0:
+        end = at + len(piece)
+        if not (
+            digit(at - 1)
+            or digit(end)
+            or (
+                figures
+                and (
+                    (text[at - 1 : at] in (".", ",") and digit(at - 2))
+                    or (text[end : end + 1] in (".", ",") and digit(end + 1))
+                )
+            )
+        ):
+            return True
+        at = text.find(piece, at + 1)
+    return False
 
 
 def _holds_numbers(held: Sequence[tuple[str, str, str, bool]], numbers: Iterable[tuple[str, str, str, bool]]) -> bool:
@@ -3498,7 +3560,7 @@ def _holds_numbers(held: Sequence[tuple[str, str, str, bool]], numbers: Iterable
     """
     return all(
         any(
-            s == sign and (not mark or m == mark) and (p or not percent) and _digits_search(digits).search(d)
+            s == sign and (not mark or m == mark) and (p or not percent) and _on_boundary(d, digits, figures=True)
             for s, m, d, p in held
         )
         for sign, mark, digits, percent in numbers
@@ -3514,16 +3576,6 @@ def _digit_groups(text: str) -> list[str]:
     return [m[0] for m in _DIGIT_GROUP.finditer(text.translate(_DASHES))]
 
 
-@lru_cache(maxsize=256)
-def _group_search(group: str) -> re.Pattern[str]:
-    """Build the search for a digit group that starts and ends on a piece boundary, so 10:30 is in 10:30-11:30.
-
-    @param group (str): the digit group.
-    @return (re.Pattern[str]): the compiled search.
-    """
-    return re.compile(f"(?<![{DECIMAL_CLASS}]){re.escape(group)}(?![{DECIMAL_CLASS}])")
-
-
 def _holds_groups(text: str, groups: Iterable[str]) -> bool:
     """Tell whether folded text holds every digit group as written, on piece boundaries.
 
@@ -3532,7 +3584,7 @@ def _holds_groups(text: str, groups: Iterable[str]) -> bool:
     @return (bool): True when each one occurs.
     """
     text = text.translate(_DASHES)
-    return all(_group_search(g).search(text) for g in groups)
+    return all(_on_boundary(text, g, figures=False) for g in groups)
 
 
 def _covers(
