@@ -159,6 +159,7 @@ import { asSchema, type ParsedSchema, requireSchemaNotOlder, Schema, validateAga
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
+import { nodeCert, nodePort, startCommand } from "../../src/stores/localHydradb.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
 import { parseInterval, parseTime } from "../../src/validate.js";
 import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
@@ -2736,6 +2737,19 @@ const FACTS_TYPE_CASES: unknown[] = [
 
 export const TEXT =
   "Grace Hopper joined Remington Rand. Grace Hopper wrote COBOL. Zoë Ångström met Ada Lovelace in 北京.";
+
+/**
+ * The port, Docker start command, and certificate path of a project's local node, for folders that need quoting.
+ *
+ * @return (Array<[number, string[], string]>): one [port, command, cert] entry per folder.
+ */
+export function localNode(): Array<[number, string[], string]> {
+  const folders = [
+    "/home/u/.selfgraph/projects/app-0123456789ab.hydradb",
+    '/home/u/it\'s "x"/ünï-0123456789ab.hydradb',
+  ];
+  return folders.map((folder) => [nodePort(folder), startCommand(folder, nodePort(folder)), nodeCert(folder)]);
+}
 
 export async function hydradbVersions(): Promise<Array<object | string>> {
   const fields = [];
