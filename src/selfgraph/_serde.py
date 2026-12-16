@@ -6,7 +6,7 @@ import threading
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, wraps
-from typing import Any
+from typing import Any, NoReturn
 
 from .errors import ValidationError, stored_data_error
 from .models import (
@@ -239,6 +239,15 @@ def _loads(value: Any, fallback: Any) -> Any:
 _JSON_SHAPES = {dict: "a JSON object", list: "a JSON array"}
 
 
+def _reject_json_constant(value: str) -> NoReturn:
+    """Refuse a JSON constant that JSON does not define, so a stored field holding one reads as malformed.
+
+    @param value (str): the constant json.loads offered, such as NaN, Infinity, or -Infinity.
+    @return (NoReturn): nothing; always raises, which _stored_json reports as stored corruption.
+    """
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
 def _stored_json(props: Mapping[str, Any], key: str, fallback: Any, expect: type | None = None) -> Any:
     """Decode a persisted *_json field, taking the fallback only when the field is absent or null.
 
@@ -259,7 +268,7 @@ def _stored_json(props: Mapping[str, Any], key: str, fallback: Any, expect: type
     holds = "a JSON value" if expect is None else _JSON_SHAPES[expect]
     if isinstance(value, str):
         try:
-            value = json.loads(value)
+            value = json.loads(value, parse_constant=_reject_json_constant)
         except (ValueError, RecursionError) as exc:
             raise stored_data_error(props, key, holds) from exc
     elif not isinstance(value, dict | list):

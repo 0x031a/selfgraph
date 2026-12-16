@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { ConflictError, ExtractionError, NotFoundError, needsLlm, ValidationError } from "./errors.js";
+import { ConflictError, ExtractionError, NotFoundError, needsLlm, storedDataError, ValidationError } from "./errors.js";
 import { FALLBACK_TYPE } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
 import { dumps, loads, loadsStored } from "./internal/json.js";
@@ -2129,7 +2129,11 @@ async function loadEntries(runner: Runner, ns: string, records: readonly Props[]
 function decodeMerge(props: Props, entries: readonly Props[] = []): MergeRecord {
   const listed: Record<string, unknown[]> = { source: [], rewrite: [] };
   for (const row of [...entries].sort((a, b) => Number(a.seq) - Number(b.seq))) {
-    listed[row.kind as string]!.push(loadsStored<unknown>(row, "value_json", null));
+    const value = loadsStored<unknown>(row, "value_json", null);
+    if (row.kind === "source" && typeof value !== "string") throw storedDataError(row, "value_json", "a string");
+    if (row.kind === "rewrite" && (value === null || Array.isArray(value) || typeof value !== "object"))
+      throw storedDataError(row, "value_json", "a JSON object");
+    listed[row.kind as string]!.push(value);
   }
   return {
     id: props.id as string,

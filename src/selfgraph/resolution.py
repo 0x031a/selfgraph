@@ -42,7 +42,7 @@ from ._serde import (
 )
 from ._tracing import traced
 from ._unicode import DECIMAL_CLASS, LETTER_CLASS, LazyPattern
-from .errors import ConflictError, ExtractionError, NotFoundError, ValidationError, needs_llm
+from .errors import ConflictError, ExtractionError, NotFoundError, ValidationError, needs_llm, stored_data_error
 from .extraction.extractor import _FALLBACK_TYPE
 from .llm.base import LLMArg, resolve_llm
 from .models import (
@@ -1920,7 +1920,12 @@ def _decode_merge(props: dict[str, Any], entries: Sequence[dict[str, Any]] = ())
     """
     listed: dict[str, list[Any]] = {"source": [], "rewrite": []}
     for row in sorted(entries, key=lambda r: int(r["seq"])):
-        listed[row["kind"]].append(_stored_json(row, "value_json", None))
+        value = _stored_json(row, "value_json", None)
+        if row["kind"] == "source" and not isinstance(value, str):
+            raise stored_data_error(row, "value_json", "a string")
+        if row["kind"] == "rewrite" and not isinstance(value, dict):
+            raise stored_data_error(row, "value_json", "a JSON object")
+        listed[row["kind"]].append(value)
     return MergeRecord(
         id=props["id"],
         survivor_id=props["survivor_id"],
