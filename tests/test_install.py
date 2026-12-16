@@ -5,6 +5,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,14 @@ from helpers import mcp_session, run
 
 from selfgraph import SelfGraph, _install
 from selfgraph.cli import check_server_store, main
-from selfgraph.errors import ExtractionError, StoreError, ValidationError, install_command, setting_hint
+from selfgraph.errors import (
+    ExtractionError,
+    StoreError,
+    ValidationError,
+    install_command,
+    pip_command,
+    setting_hint,
+)
 from selfgraph.runtime import SETTING_KEYS
 from selfgraph.runtime import _default_store_path as default_store_path
 
@@ -302,10 +310,114 @@ def test_an_unset_or_empty_key_reference_names_the_variable(capsys, monkeypatch,
 
 def test_llm_extra_targets_the_running_interpreter(monkeypatch):
     calls = []
-    monkeypatch.setattr("selfgraph.errors.on_path", lambda _: "uv")
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda _, absolute=False: "uv" if absolute else None)
     monkeypatch.setattr(_install.subprocess, "run", lambda args, **kwargs: calls.append(args))
     _install.install_llm()
-    assert calls == [["uv", "pip", "install", "--python", sys.executable, "selfgraph[llm]"]]
+    assert calls == [["uv", "--no-config", "pip", "install", "--python", sys.executable, "selfgraph[llm]"]]
+
+
+def test_llm_install_skips_relative_path_entries(monkeypatch, tmp_path):
+    name = "uv.exe" if os.name == "nt" else "uv"
+    for folder in (tmp_path, tmp_path / "relative"):
+        folder.mkdir(exist_ok=True)
+        executable = folder / name
+        executable.write_text("")
+        executable.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "relative"]))
+    if os.name == "nt":
+        monkeypatch.setenv("PATHEXT", ".EXE;.BAT;.CMD")
+    command = pip_command(isolated=True)
+    assert command[0] == sys.executable
+
+
+def test_llm_install_uses_absolute_path_not_working_directory(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    trusted = tmp_path / "trusted"
+    project.mkdir()
+    trusted.mkdir()
+    name = "uv.exe" if os.name == "nt" else "uv"
+    for folder in (project, trusted):
+        executable = folder / name
+        executable.write_text("")
+        executable.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(trusted)]))
+    if os.name == "nt":
+        monkeypatch.setenv("PATHEXT", ".EXE;.BAT;.CMD")
+    command = pip_command(isolated=True)
+    assert Path(command[0]) == trusted / name
+    assert "--no-config" in command
+
+
+def test_llm_install_runs_outside_the_working_directory(monkeypatch, tmp_path):
+    seen = {}
+
+    def run(args, **kwargs):
+        seen["cwd"] = kwargs.get("cwd")
+        seen["contents"] = sorted(Path(kwargs["cwd"]).iterdir()) if kwargs.get("cwd") else None
+        seen["args"] = args
+
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda *_, **__: "uv")
+    monkeypatch.setattr(_install.subprocess, "run", run)
+    monkeypatch.chdir(tmp_path)
+    _install.install_llm()
+    assert seen["cwd"] and Path(seen["cwd"]) != tmp_path
+    assert seen["contents"] == []
+    assert not Path(seen["cwd"]).exists()
+
+
+def test_pip_command_uses_safe_path_where_available(monkeypatch):
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda *_, **__: None)
+    command = pip_command(isolated=True)
+    if sys.version_info >= (3, 11):
+        assert command[:3] == [sys.executable, "-P", "-m"]
+    assert command[-3:] == ["-m", "pip", "install"]
+
+
+def test_llm_install_ignores_uv_config_even_when_the_temp_root_is_inside_the_checkout(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    temp = project / "temp"
+    temp.mkdir(parents=True)
+    (project / "uv.toml").write_text("index-url = 'http://127.0.0.1:9/simple'\n")
+    seen = {}
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    monkeypatch.chdir(project)
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda *_, **__: "uv")
+    monkeypatch.setattr(
+        _install.subprocess, "run", lambda args, **kwargs: seen.update(args=args, cwd=kwargs.get("cwd"))
+    )
+    _install.install_llm()
+    assert project in Path(seen["cwd"]).parents
+    assert "--no-config" in seen["args"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="PATHEXT is a Windows lookup")
+def test_llm_install_finds_uv_through_every_pathext_suffix(monkeypatch, tmp_path):
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    (trusted / "uv.CMD").write_text("")
+    monkeypatch.setenv("PATH", str(trusted))
+    monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+    assert Path(pip_command(isolated=True)[0]) == trusted / "uv.CMD"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to delete an open file")
+def test_a_locked_temp_folder_does_not_turn_a_successful_install_into_an_error(monkeypatch):
+    held = []
+
+    def run(args, **kwargs):
+        path = Path(kwargs["cwd"]) / "held.txt"
+        path.write_text("x")
+        held.append(path.open())
+
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda *_, **__: "uv")
+    monkeypatch.setattr(_install.subprocess, "run", run)
+    try:
+        _install.install_llm()
+    finally:
+        for file in held:
+            file.close()
 
 
 def test_dry_run_reports_a_missing_final_newline(capsys, dirs):
@@ -1600,3 +1712,13 @@ def test_skill_files_skip_the_bytecode_pip_compiles(monkeypatch, tmp_path):
     (skill / "examples/__pycache__/code.cpython-312.pyc").write_bytes(b"\xe3\xff\x00")
     monkeypatch.setattr(_install.resources, "files", lambda package: tmp_path)
     assert _install._skill_files() == {"SKILL.md": "# skill\n", "examples/code.py": "print(1)\n"}
+
+
+def test_install_writes_nothing_when_the_hydradb_tenant_settings_are_bad(capsys, dirs, monkeypatch):
+    project, home = dirs
+    monkeypatch.setattr("selfgraph.cli.check_server_store", check_server_store)
+    before = snapshot(project, home)
+    code, out, err = install(capsys, "claude", "--sub-tenant", "team-1")
+    assert (code, out) == (2, [])
+    assert err[0].endswith("HydraDB sub_tenant needs a tenant")
+    assert snapshot(project, home) == before

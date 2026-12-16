@@ -35,6 +35,7 @@ import {
   HINTS,
   internalError,
   maskUri,
+  mcpWarningHints,
   readOnlyStore,
   redactUri,
   redactUris,
@@ -93,6 +94,7 @@ import {
 } from "../../src/index.js";
 import { applyChanges, hookBlock, mergeHook, mergeToml, planInstall } from "../../src/install.js";
 import { casefold } from "../../src/internal/casefold.js";
+import { loadsStored } from "../../src/internal/json.js";
 import { setLogger } from "../../src/internal/log.js";
 import { comparePy } from "../../src/internal/py.js";
 import { jsonIso } from "../../src/internal/time.js";
@@ -156,9 +158,12 @@ import {
   toolsSetting,
 } from "../../src/runtime.js";
 import { asSchema, type ParsedSchema, requireSchemaNotOlder, Schema, validateAgainstSchema } from "../../src/schema.js";
+import { decodeEntity } from "../../src/serde.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
+import { scopedDatabase } from "../../src/stores/hydradb.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
+import { nodeCert, nodePort, startCommand } from "../../src/stores/localHydradb.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
 import { parseInterval, parseTime } from "../../src/validate.js";
 import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
@@ -522,6 +527,35 @@ const UNKNOWN_KEY_CASES: Array<["facts" | "schema", unknown]> = [
   ["schema", { relations: [{ type: "X", from_: { max_count: -(2 ** 53) } }] }],
   ["schema", { relations: [{ type: "X", from: { types: ["A"] }, from_: { types: ["B"] } }] }],
 ];
+
+const HYDRADB_SCOPE_CASES: Array<[string, string | null, string | null]> = [
+  ["tenant-a", null, null],
+  ["acme", "team-1", "hydradb"],
+  ["acme", "", null],
+  ["café/ü?", "日本", "default"],
+  ["", null, null],
+  ["a\u007fb", null, null],
+  ["a", "b\u0000", null],
+  ["a\ud800", null, null],
+  ["a", "\udfff", null],
+  ["é".repeat(90), null, null],
+];
+
+/**
+ * Build HydraDB tenant scope database names from valid and refused tenant ids.
+ *
+ * @return (unknown[]): each case's database name, or the error code, field, and message.
+ */
+function hydradbScopeCases(): unknown[] {
+  return HYDRADB_SCOPE_CASES.map(([tenant, subTenant, base]) => {
+    try {
+      return scopedDatabase(tenant, subTenant, base);
+    } catch (exc) {
+      if (!(exc instanceof ValidationError)) throw exc;
+      return [exc.code, exc.field, exc.message];
+    }
+  });
+}
 
 const FALKOR_CREDENTIAL_CASES: Array<[string, string | null]> = [
   ["redis://default:100%@127.0.0.1:1", null],
@@ -1170,7 +1204,7 @@ function droppedExtractedItems(): { extraction: unknown; warnings: unknown } {
 /**
  * Validate each schema case and return its warnings as code and message pairs, plus unknown-key errors.
  *
- * @return ({ warnings: Array<Array<{ code: string; message: string }>>; unknown_keys: string[]; tables: unknown; tables_errors: string[]; term_forms: unknown; terms: unknown[]; shared_term_forms: unknown; shared_terms: string[][]; neo4j_dropped: string; ossie: { doc: unknown; warnings: string } }): one list per case, one message per unknown-key case, the schema drafted from tables, the errors for invalid table references, the schema term forms, the expanded tokens per question, the forms and expansion of a definition shared by two entities, the fields the Neo4j export drops, the Ossie export document and warnings, and how NaN and Infinity parse.
+ * @return ({ warnings: Array<Array<{ code: string; message: string }>>; unknown_keys: string[]; tables: unknown; tables_errors: string[]; term_forms: unknown; terms: unknown[]; shared_term_forms: unknown; shared_terms: string[][]; neo4j_dropped: string; ossie: { doc: unknown; warnings: string }; mcp_warning_hints: Record<string, Record<string, string>> }): one list per case, one message per unknown-key case, the schema drafted from tables, the errors for invalid table references, the schema term forms, the expanded tokens per question, the forms and expansion of a definition shared by two entities, the fields the Neo4j export drops, the Ossie export document and warnings, the MCP warning hints per profile, and how NaN and Infinity parse.
  */
 export function schemaWarnings(): {
   warnings: Array<Array<{ code: string; message: string }>>;
@@ -1203,6 +1237,7 @@ export function schemaWarnings(): {
   extraction_renders: string[][];
   datetime_errors: string[];
   falkor_credentials: unknown[];
+  hydradb_scopes: unknown[];
   llm_prefix_errors: unknown[];
   llm_config_errors: unknown[];
   llm_endpoint_aliases: unknown[];
@@ -1219,6 +1254,7 @@ export function schemaWarnings(): {
   };
   mcp_tool_bounds: Record<string, Record<string, Record<string, unknown>>>;
   mcp_facts_schema: Record<string, unknown>;
+  mcp_warning_hints: Record<string, Record<string, string>>;
   iso_times: string[];
   relative_times: string[];
   intervals: Array<number | string>;
@@ -1485,6 +1521,7 @@ export function schemaWarnings(): {
     ),
     terms: TERM_QUESTIONS.map((q) => [...expandTokens(tokens(q), terms, tokens)].sort(comparePy)),
     falkor_credentials: falkorCredentialCases(),
+    hydradb_scopes: hydradbScopeCases(),
     llm_prefix_errors: llmPrefixErrors(),
     llm_config_errors: llmConfigErrors(),
     llm_endpoint_aliases: llmEndpointAliases(),
@@ -1495,6 +1532,7 @@ export function schemaWarnings(): {
     mcp_read_only: mcpReadOnly(),
     mcp_tool_bounds: mcpToolBounds(),
     mcp_facts_schema: FACTS_SCHEMA,
+    mcp_warning_hints: Object.fromEntries(TOOL_PROFILES.map((profile) => [profile, mcpWarningHints(profile)])),
     error_hints: HINTS,
     extraction_prompts: DEFAULT_PROMPTS,
     extraction_renders: [
@@ -1708,6 +1746,8 @@ const SYNC_GLOB_CASES: Array<[string, string[]]> = [
   ["a**/b", ["ab", "ax/y/b", "a/xb"]],
   ["[a].md", ["[a].md", "a.md"]],
   [`${"*a".repeat(10)}.md`, [`${"a".repeat(10)}.md`, `${"a".repeat(39)}c`]],
+  ["./docs/*.md", ["docs/a.md", "./docs/a.md", "docs/x/a.md"]],
+  [".\\docs\\**\\*.md", ["docs/a.md", "docs/x/a.md", "docs\\a.md"]],
 ];
 const CODE_LANGUAGE_NAMES = [
   "a.PY",
@@ -2735,9 +2775,22 @@ const FACTS_TYPE_CASES: unknown[] = [
 export const TEXT =
   "Grace Hopper joined Remington Rand. Grace Hopper wrote COBOL. Zoë Ångström met Ada Lovelace in 北京.";
 
+/**
+ * The port, Docker start command, and certificate path of a project's local node, for folders that need quoting.
+ *
+ * @return (Array<[number, string[], string]>): one [port, command, cert] entry per folder.
+ */
+export function localNode(): Array<[number, string[], string]> {
+  const folders = [
+    "/home/u/.selfgraph/projects/app-0123456789ab.hydradb",
+    '/home/u/it\'s "x"/ünï-0123456789ab.hydradb',
+  ];
+  return folders.map((folder) => [nodePort(folder), startCommand(folder, nodePort(folder)), nodeCert(folder)]);
+}
+
 export async function hydradbVersions(): Promise<Array<object | string>> {
   const fields = [];
-  for (const version of ["0.4.0", "0.5.0-rc.1", "0.5.0", "0.10.0", "unknown"]) {
+  for (const version of ["0.5.0", "0.6.0-rc.1", "0.6.0", "0.10.0", "unknown"]) {
     const agent = `Neo4j/5.26.0 compatible - SlateDBGraph/${version}`;
     const summary = { server: { agent }, counters: { updates: () => ({}) } };
     const result = Object.assign(Promise.resolve({ summary, records: [] }), { keys: async () => [] });
@@ -2883,6 +2936,56 @@ export async function sqliteRead(path: string): Promise<{ nodes: Props[]; edges:
   const edges = await store.matchEdges("conf", { from_label: "Entity" });
   await store.close();
   return { nodes, edges };
+}
+
+/**
+ * Report busyTimeout parsing and the locked-write message for one SQLite file prefix.
+ *
+ * @param path (string): the file prefix both sides' cases derive their paths from.
+ * @return (Record<string, unknown>): each value's accepted seconds or error fields, and the locked write's error.
+ */
+export async function sqliteBusyTimeout(path: string): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = {};
+  const cases: Array<[string, unknown]> = [
+    ["neg", -1],
+    ["text", "30"],
+    ["inf", Number.POSITIVE_INFINITY],
+    ["frac", 1.5],
+    ["big", 1234567],
+    ["tiny", 0.000001],
+  ];
+  for (const [label, value] of cases) {
+    try {
+      const store = new SQLiteStore(`${path}-${label}.sqlite`, { busyTimeout: value as number });
+      out[label] = store.busyTimeout;
+      await store.close();
+    } catch (exc) {
+      const err = exc as { code?: string; field?: string; message: string };
+      out[label] = { code: err.code, field: err.field, error: err.message };
+    }
+  }
+  const lockedPath = `${path}-locked.sqlite`;
+  const store = new SQLiteStore(lockedPath, { busyTimeout: 0.000001 });
+  await store.initialize();
+  const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+  const holder = new sqlite.DatabaseSync(lockedPath);
+  holder.exec("BEGIN IMMEDIATE");
+  const locked = (await errorOf(() => store.upsertNode("conf", "Entity", "x:y", { id: "x:y", ns: "conf" }))) as Record<
+    string,
+    unknown
+  >;
+  holder.exec("ROLLBACK");
+  holder.close();
+  await store.close();
+  if (typeof locked.error === "string") {
+    locked.error = locked.error
+      .split(lockedPath.replaceAll("\\", "\\\\"))
+      .join("<path>")
+      .split(lockedPath)
+      .join("<path>");
+  }
+  out.locked = locked;
+  return out;
 }
 
 /**
@@ -3253,6 +3356,118 @@ export async function cutDecisionDeletes(
       if (!isDeepStrictEqual(left, whole)) failed_cuts.push(cut);
     }
     out[target] = { whole, failed_cuts };
+  }
+  await store.close();
+  await KuzuStore.closeDatabase(path);
+  return out;
+}
+
+interface CutSourceRestoreState {
+  current: string[];
+  globex_current: boolean;
+  doc2_current: boolean;
+}
+
+/**
+ * Run retire or replace_source with a failed write or restore, retry, and read the stored state back.
+ *
+ * @param store (KuzuStore): the store.
+ * @param ns (string): a fresh namespace.
+ * @param mode ("retire" | "replace"): the source operation under test.
+ * @param cut (number | "restore" | null): a write index, "restore" to fail createEdges on the restored edge, or null.
+ * @return (Promise<[number, CutSourceRestoreState]>): the number of store writes the first attempt made, and the state after retry.
+ */
+async function cutSourceRestoreCase(
+  store: KuzuStore,
+  ns: string,
+  mode: "retire" | "replace",
+  cut: number | "restore" | null,
+): Promise<[number, CutSourceRestoreState]> {
+  const schema = {
+    entities: [{ name: "Person" }, { name: "Company" }],
+    relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 } }],
+  };
+  const worksAt = (company: string) => ({
+    entities: [
+      { type: "Person", name: "Ann" },
+      { type: "Company", name: company },
+    ],
+    relations: [{ from_entity: "person:ann", type: "WORKS_AT", to_entity: `company:${company.toLowerCase()}` }],
+  });
+  const graph = new SelfGraph(store, { namespace: ns, schema, contradiction: "supersede" });
+  await graph.initialize();
+  await graph.insert.text("Ann works at Acme.", {
+    source_id: "doc1",
+    event_time: "2020-01-01",
+    facts: worksAt("Acme"),
+  });
+  await graph.insert.text("Ann works at Globex.", {
+    source_id: "doc2",
+    event_time: "2024-01-01",
+    facts: worksAt("Globex"),
+  });
+  const acme = ids.relationId("person:ann", "WORKS_AT", "company:acme");
+  const globex = ids.relationId("person:ann", "WORKS_AT", "company:globex");
+  const act = () =>
+    mode === "retire"
+      ? graph.sources.retire("doc2")
+      : graph.insert.text("Ann moved on.", {
+          source_id: "doc2",
+          replace_source: true,
+          facts: { entities: [], relations: [] },
+        });
+  let writes = 0;
+  if (cut === "restore") {
+    const original = store.createEdges.bind(store);
+    const target = store as unknown as {
+      createEdges?: KuzuStore["createEdges"];
+    };
+    target.createEdges = async (nsArg, fromLabel, toLabel, rows) => {
+      if (rows.some((row) => row[3].id === acme)) throw new Error("connection lost");
+      return original(nsArg, fromLabel, toLabel, rows);
+    };
+    try {
+      await act();
+    } catch (exc) {
+      if (!(exc instanceof Error) || exc.message !== "connection lost") throw exc;
+    } finally {
+      delete target.createEdges;
+    }
+  } else {
+    writes = await cutRun(store, cut, act);
+  }
+  await act();
+  const doc2 = await graph.sources.get("doc2");
+  return [
+    writes,
+    {
+      current: (await graph.relations.list()).items.map((r) => r.to_entity),
+      globex_current: (await graph.relations.get(globex)) !== null,
+      doc2_current: doc2 !== null && doc2.source_version !== null,
+    },
+  ];
+}
+
+/**
+ * Cut sources.retire and replace_source on restore and at every write, retry, and check the restored fact.
+ *
+ * @param path (string): a fresh Kuzu database path.
+ * @return (Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>>): per mode, the clean state, whether failing createEdges on restore recovered, and any failing cuts.
+ */
+export async function cutSourceRestore(
+  path: string,
+): Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>> {
+  const store = new KuzuStore(path);
+  const out: Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }> = {};
+  for (const mode of ["retire", "replace"] as const) {
+    const [writes, whole] = await cutSourceRestoreCase(store, `${mode}-clean`, mode, null);
+    const [, restoreState] = await cutSourceRestoreCase(store, `${mode}-restore`, mode, "restore");
+    const failed_cuts: number[] = [];
+    for (let cut = 0; cut < writes; cut++) {
+      const [, state] = await cutSourceRestoreCase(store, `${mode}-${cut}`, mode, cut);
+      if (!isDeepStrictEqual(state, whole)) failed_cuts.push(cut);
+    }
+    out[mode] = { whole, restore_ok: isDeepStrictEqual(restoreState, whole), failed_cuts };
   }
   await store.close();
   await KuzuStore.closeDatabase(path);
@@ -4137,6 +4352,12 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     entity_inf_property: await errorOf(() =>
       graph.entities.create("Inf", "Person", { properties: { d: Number.POSITIVE_INFINITY } }),
     ),
+    facts_entity_content: await Promise.all(
+      [
+        { type: "Person", name: "B\x07" },
+        { type: "Person", name: "Bob", aliases: ["B\x07"] },
+      ].map((bad) => errorOf(() => graph.insert.facts({ entities: [{ type: "Person", name: "Ann" }, bad] }))),
+    ),
     facts_unknown_key: await errorOf(() => graph.insert.facts({ entities: [{ nmae: "A", type: "Person" }] } as never)),
     entity_retype: await errorOf(() => graph.entities.update("person:jane-doe", { type: "Company" } as never)),
     entity_retype_missing: await errorOf(() => graph.entities.retype("person:jane-do", "Company")),
@@ -4551,6 +4772,13 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     await graph.insert.text("Apollo 13 met Apollo 17. Stroustrup made C++20, C++ and C#. 马云 founded Alibaba.", {
       source_id: "near-miss",
     }),
+  );
+  const openers = new SelfGraph(graph.store, { namespace: `${graph.namespace}_openers`, extraction: "regex" });
+  out.opener_text = toJsonable(
+    await openers.insert.text(
+      "Yesterday Evan Hall visited Berlin. However, Bob Stone left. In March, Ann met June Carter.",
+      { source_id: "openers" },
+    ),
   );
   const worksAt = ids.relationId("person:jane-doe", "WORKS_AT", "company:acme");
   out.rel_update = toJsonable(
@@ -5736,6 +5964,12 @@ async function placeholders(graph: SelfGraph): Promise<unknown> {
   out.stored_filled = await g.store.getNode(g.namespace, "Entity", "person:jane-doe");
   out.listed_after = (await g.entities.list({ placeholder: true })).items.map((e) => e.id);
   out.context_after = (await g.retrieve("acme editor")).context;
+  const sched = new SelfGraph(graph.store, { namespace: `${g.namespace}-sched-dec` });
+  const actor = await sched.entities.create("Alice", "Person");
+  await sched.decisions.create("Ship now", { actor_entity: actor.id, event_time: "2020-01-01" });
+  await sched.decisions.create("Use SQLite", { actor_entity: actor.id, event_time: "2099-01-01" });
+  out.scheduled_decision_readiness = (await sched.readiness()).counts.decisions;
+  out.scheduled_decision_stored = (await sched.decisions.list()).items.map((d) => d.title).sort();
   return toJsonable(out);
 }
 
@@ -6122,7 +6356,7 @@ async function pluralSeeds(
  * Number a retrieve's context from 1 and from 4, then check answers with markers, Unicode, and bad input.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
- * @return (Promise<unknown>): both numbered contexts and evidence, each report, and the errors.
+ * @return (Promise<unknown>): both numbered contexts and evidence, each report, the errors, and the unspaced-script reports.
  */
 async function citations(graph: SelfGraph): Promise<unknown> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_cite` });
@@ -6136,6 +6370,22 @@ async function citations(graph: SelfGraph): Promise<unknown> {
   await g.insert.text("Zoë moved to Århus in 2021.\nShe teaches 3 classes.", { source_id: "bio" });
   const first = await g.retrieve("Zoë Århus", { numbered: true });
   const later = await g.retrieve("Zoë", { numbered: 4, budget_tokens: 40 });
+  const unspaced = [
+    { n: 1, kind: "passage", id: "p1", text: "阿克米公司在2021年收购了环球公司。" },
+    { n: 2, kind: "passage", id: "p2", text: "環球公司の本社はパリにあります。" },
+    { n: 3, kind: "passage", id: "p3", text: "บริษัทแอคมีซื้อบริษัทโกลเบ็กซ์ในปี 2021" },
+  ];
+  const unspacedAnswers = [
+    "阿克米公司在2021年收购了环球公司[1]。",
+    "阿克米公司收购了环球公司[1]。",
+    "2021年，阿克米公司收购了环球公司[1]。",
+    "本社はパリにあります[2]。",
+    "บริษัทแอคมีซื้อบริษัทโกลเบ็กซ์ [3].",
+    "阿克米公司在2021年收购了环球公司[1]。环球公司的总部在东京。",
+    "阿克米公司收购了环球公司[1]！阿克米公司收购了苹果公司[1]？",
+    "本社はパリにあります[2]。本社はロンドンにあります[2]。",
+    "บริษัทแอคมีซื้อบริษัทโกลเบ็กซ์ [3]. บริษัทแอคมีซื้อบริษัทแอปเปิล [3].",
+  ];
   const answers = [
     "Zoë lives in Århus [2]. She moved in 2021 [1]!\r\nShe teaches 3 classes.[1][3]",
     "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
@@ -6164,6 +6414,9 @@ async function citations(graph: SelfGraph): Promise<unknown> {
     "Sales rose 5.3% to $2.1 billion [1].",
     "Sales had 250,1 staff and fell -0.4. [1]",
     "Sales rose 3. [1]",
+    "Sales rose 3.5 percent to US$1.2 billion and fell −0.4% [1].",
+    "Sales rose -3.5% to €1.2 billion and fell 0.4 [1].",
+    "Sales rose 3.5 to 1.2 billion USD [1].",
   ];
   return toJsonable({
     numbered: [first, later].map((r) => [r.context, r.evidence]),
@@ -6190,6 +6443,7 @@ async function citations(graph: SelfGraph): Promise<unknown> {
       ),
       await g.checkCitations("a [1].", [{ n: 1.0, text: "a" }]),
     ],
+    unspaced: unspacedAnswers.map((a) => checkCitations(a, unspaced)),
   });
 }
 
@@ -6338,7 +6592,6 @@ async function navigation(graph: SelfGraph): Promise<unknown> {
       path(await g.findPath("thing:e", "thing:a", { direction: "out" })),
       path(await g.findPath("thing:e", "thing:a", { direction: "in" })),
       path(await g.findPath("thing:a", "thing:g")),
-      path(await g.findPath("thing:a", "thing:g", { as_of: "2025-01-01" })),
       path(await g.findPath("thing:a", "thing:e", { max_depth: 2 })),
       path(await g.findPath("thing:f", "thing:b", { types: ["OWNS"] })),
       path(await g.findPath("thing:a", "thing:a")),
@@ -6353,6 +6606,7 @@ async function navigation(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.neighbors("thing:a", { types: [] })),
       await errorOf(() => g.neighbors("thing:a", { limit: 0 })),
       await errorOf(() => g.neighbors("nocolon")),
+      await errorOf(() => g.findPath("thing:a", "thing:g", { as_of: "2025-01-01" })),
     ],
   });
 }
@@ -8079,7 +8333,40 @@ export async function determinism(): Promise<object> {
     await passages.insert.text(text, { source_id });
   }
   const passage_scores = (await passages.search("chargeCard", { kinds: ["passage"] })).hits.map((hit) => hit.score);
+  const storedProps = {
+    id: "person:ada",
+    ns: "conformance",
+    type: "Person",
+    name: "Ada",
+    created_at: "2024-01-01T00:00:00+00:00",
+    updated_at: "2024-01-01T00:00:00+00:00",
+  };
+  const absent = decodeEntity(storedProps);
+  const decoded = decodeEntity({
+    ...storedProps,
+    external_ids_json: '{"orcid": "1"}',
+    properties_json: '{"2": [true, 1.0]}',
+  });
+  const storedErrors: unknown[] = [];
+  for (const text of ['{"title": "v4"', "[]", "null"])
+    storedErrors.push(await errorOf(async () => decodeEntity({ ...storedProps, properties_json: text })));
+  for (const text of ["[]", "5"])
+    storedErrors.push(await errorOf(async () => decodeEntity({ ...storedProps, external_ids_json: text })));
+  for (const text of ["5", '{"properties": {}}'])
+    storedErrors.push(
+      await errorOf(async () => loadsStored({ ...storedProps, history_json: text }, "history_json", [], "array")),
+    );
+  for (const text of ["[NaN]", "[Infinity]", "[-Infinity]"])
+    storedErrors.push(
+      await errorOf(async () => loadsStored({ ...storedProps, history_json: text }, "history_json", [], "array")),
+    );
+  const storedJson = {
+    absent: { external_ids: absent.external_ids, properties: absent.properties },
+    valid: { external_ids: decoded.external_ids, properties: decoded.properties },
+    errors: storedErrors,
+  };
   return {
+    stored_json: storedJson,
     resource_verbs: [kept, cleared],
     write_feedback: feedback,
     result_entities: items.map((item) => item.entity!.id),

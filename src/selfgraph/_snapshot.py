@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from functools import partial
+from hashlib import sha256
+from json import dumps
 from typing import Any
 
 from pydantic import BaseModel
@@ -16,11 +19,13 @@ from ._serde import (
     L_PROFILE,
     L_SCHEMA,
     L_SOURCE,
+    L_SOURCE_COUNT,
     L_SOURCE_VERSION,
     L_TOMBSTONE,
     L_TRACE,
     L_WRITE_GENERATION,
     LABELS,
+    R_HAS_PROFILE,
     decode_entity,
     decode_evidence,
     decode_source_version,
@@ -34,7 +39,8 @@ from .models import SnapshotEdge, SnapshotEnd, SnapshotHeader, SnapshotImport, S
 from .protocols import GraphPrimitives
 
 SNAPSHOT_VERSION = 1
-_SNAPSHOT_LABELS = tuple(label for label in LABELS if label not in (L_EDGE_KEY, L_WRITE_GENERATION))
+_DERIVED_LABELS = (L_WRITE_GENERATION, L_SOURCE_COUNT)
+_SNAPSHOT_LABELS = tuple(label for label in LABELS if label not in (L_EDGE_KEY, *_DERIVED_LABELS))
 _NODE_DECODERS = {
     L_ENTITY: decode_entity,
     L_EVIDENCE: decode_evidence,
@@ -70,13 +76,31 @@ async def snapshot_rows(reader: Any, ns: str) -> list[SnapshotRow]:
     """
     rows: list[SnapshotRow] = [SnapshotHeader(version=SNAPSHOT_VERSION, namespace=ns)]
     held = []
+    labels_of: dict[str, set[str]] = {}
     for label in _SNAPSHOT_LABELS:
-        nodes = await _ops._paged(partial(reader.match_nodes, ns, label))
+        nodes = [props async for page in _ops.scan_nodes(reader, ns, label) for props in page]
         held += [label] if nodes else []
+        for props in nodes:
+            labels_of.setdefault(props["id"], set()).add(label)
         rows += (SnapshotNode(label=label, props=_local(props)) for props in nodes)
     for from_label in held:
+        edges = await _ops._paged(partial(reader.match_edges, ns, from_label=from_label))
+        by_to: dict[str, list[dict]] = {}
+        refetch: set[str] = set()
+        for edge in edges:
+            candidates = labels_of.get(edge["to_id"])
+            if not candidates:
+                continue
+            if len(candidates) == 1:
+                by_to.setdefault(next(iter(candidates)), []).append(edge)
+            else:
+                refetch.update(candidates)
         for to_label in held:
-            edges = await _ops._paged(partial(reader.match_edges, ns, from_label=from_label, to_label=to_label))
+            pair_edges = (
+                await _ops._paged(partial(reader.match_edges, ns, from_label=from_label, to_label=to_label))
+                if to_label in refetch
+                else by_to.get(to_label, [])
+            )
             rows += (
                 SnapshotEdge(
                     type=edge["type"],
@@ -86,7 +110,7 @@ async def snapshot_rows(reader: Any, ns: str) -> list[SnapshotRow]:
                     to_id=edge["to_id"],
                     props=_local(edge["props"]),
                 )
-                for edge in edges
+                for edge in pair_edges
             )
     kinds = [row.kind for row in rows]
     return [*rows, SnapshotEnd(nodes=kinds.count("node"), edges=kinds.count("edge"))]
@@ -219,6 +243,54 @@ async def holds_rows(runner: Any, ns: str) -> bool:
     return False
 
 
+def _fingerprint(*parts: Any) -> bytes:
+    """Ignore top-level null properties, which native Cypher removes on write."""
+    props = {key: value for key, value in parts[-1].items() if value is not None}
+    return sha256(dumps((*parts[:-1], props), sort_keys=True).encode()).digest()
+
+
+class ImportReceipt:
+    """Track attempted batches and match only persisted rows during rollback."""
+
+    def __init__(self) -> None:
+        self.nodes: set[bytes] = set()
+        self.edges: set[bytes] = set()
+
+    async def undo(self, tx: Any, ns: str) -> None:
+        """Remove unchanged imported rows without detaching another writer's edges."""
+        if not self.nodes:
+            return
+        nodes: dict[str, str] = {}
+        protected: set[str] = set()
+        imported: list[SnapshotEdge] = []
+        for row in await snapshot_rows(tx, ns):
+            if isinstance(row, SnapshotNode) and _fingerprint(row.label, row.props) in self.nodes:
+                nodes[row.props["id"]] = row.label
+            elif isinstance(row, SnapshotEdge):
+                key = _fingerprint(row.from_label, row.to_label, row.type, row.from_id, row.to_id, row.props)
+                if key not in self.edges:
+                    protected.update((row.from_id, row.to_id))
+                else:
+                    imported.append(row)
+        if not nodes and not imported:
+            return
+        for edge in imported:
+            if edge.type == R_HAS_PROFILE and (edge.to_id in protected or edge.to_id not in nodes):
+                protected.add(edge.from_id)
+            elif "id" in edge.props and "revision" in edge.props:
+                await tx.delete_edges(ns, edge.props["id"], [edge.props["revision"]])
+        batches: dict[str, list[str]] = {}
+        for oid, label in nodes.items():
+            if oid not in protected:
+                batches.setdefault(label, []).append(oid)
+        for label, ids in batches.items():
+            await tx.delete_nodes(ns, label, ids)
+        await _ops.bump_write_generation(tx, ns)
+
+
+migration_receipt: ContextVar[ImportReceipt | None] = ContextVar("migration_receipt", default=None)
+
+
 async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> SnapshotImport:
     """Write checked snapshot rows into an empty namespace as stored, keeping a schema the namespace already stores.
 
@@ -248,9 +320,16 @@ async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> Snap
         await _ops._precheck_nodes(runner, ns, label, batch)
     for (from_label, to_label), batch in edges.items():
         await _ops._precheck_edges(runner, ns, from_label, to_label, batch)
+    receipt = migration_receipt.get()
     for (label, extra), batch in nodes.items():
+        if receipt is not None:
+            receipt.nodes.update(_fingerprint(label, _local(props)) for _, props in batch)
         await runner.upsert_nodes(ns, label, batch, extra_label=extra)
     for (from_label, to_label), batch in edges.items():
+        if receipt is not None:
+            receipt.edges.update(
+                _fingerprint(from_label, to_label, kind, src, dst, _local(props)) for kind, src, dst, props in batch
+            )
         await runner.create_edges(ns, from_label, to_label, batch)
     return SnapshotImport(nodes=sum(map(len, nodes.values())), edges=sum(map(len, edges.values())))
 
@@ -272,10 +351,12 @@ async def drop_rows(runner: GraphPrimitives, ns: str, *, dry_run: bool = False) 
     if dry_run:
         held = {label: await runner.count_nodes_in_ns(ns, label) for label in _SNAPSHOT_LABELS}
     elif batch is not None:
-        held = await batch(ns, (L_WRITE_GENERATION, *_SNAPSHOT_LABELS))
-        held.pop(L_WRITE_GENERATION, None)
+        held = await batch(ns, (*_DERIVED_LABELS, *_SNAPSHOT_LABELS))
+        for label in _DERIVED_LABELS:
+            held.pop(label, None)
     else:
-        await runner.delete_nodes_by(ns, L_WRITE_GENERATION, equals={})
+        for label in _DERIVED_LABELS:
+            await runner.delete_nodes_by(ns, label, equals={})
         held = {label: await runner.delete_nodes_by(ns, label, equals={}) for label in _SNAPSHOT_LABELS}
     counts["nodes"] = sum(held.values())
     counts.update({name: held[label] for name, label in _DROP_COUNTS.items()})

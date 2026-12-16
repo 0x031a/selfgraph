@@ -126,9 +126,12 @@ looked for in the source passages `retrieve` can quote (the current version of
 each source, or the one in effect at `as_of`). A passage covers the term when it
 holds every word of it as a whole word, ignoring a plain plural ending, and every
 number in it with `.` or `,` between digits whole (`$2.1 billion` is not covered by
-`$1.2 billion`). A term split from the question keeps such a number as one word
-too, so "Did Acme have 250,1 employees?" is not covered by "1,250 employees" when
-`terms` is left out. So after
+`$1.2 billion`). A number's sign, currency mark, and percent mark count as they do
+in [`check_citations`](retrieval.md#citing-the-context), so `-1.2 million`,
+`$1.2 million`, and `5%` are not covered by `1.2 million` and `5`. A term split
+from the question keeps such a number as one word too, so "Did Acme have 250,1
+employees?" is not covered by "1,250 employees" when `terms` is left out, and
+"Was revenue €1.2 million?" lists `€1.2` as missing against `$1.2 million`. So after
 inserting "Backups run nightly at 02:00 UTC." the question "When do backups
 run?" is `answerable` with both terms covered by that passage. When some term
 matches an entity, only a passage that names a matched entity in the words of
@@ -258,6 +261,8 @@ returns no rows. `warnings` names:
   `Big Co`: `match (n:Entity) and filter on n.type = 'Big Co'`.
 
 When the backend rejects the query instead (Kuzu does for an unknown label), the
-same notes are appended to the error. The notes read every entity and relation,
-so they run only for an empty or failed query. `graph.run_cypher` in the SDK
+same notes are appended to the error. On a store with a catalog read the notes
+take the stored types from it and look name literals up by their match keys;
+other stores read every entity and relation. Either way they run only for an
+empty or failed query. `graph.run_cypher` in the SDK
 does not add them.

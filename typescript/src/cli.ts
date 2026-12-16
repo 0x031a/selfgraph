@@ -25,7 +25,7 @@ import { CHUNKINGS, type Chunking } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
 import { gitDiff } from "./code/changes.js";
-import { ignoreRules, SKIPPED_RULES } from "./code/files.js";
+import { checkRoots, ignoreRules, SKIPPED_RULES } from "./code/files.js";
 import { ignored, parseRules, type Rule } from "./code/ignore.js";
 import { inside, remoteName } from "./code/remote.js";
 import { CONTEXT_FORMATS, type ContextFormat } from "./context.js";
@@ -135,7 +135,7 @@ import {
 } from "./runtime.js";
 import { CONTRADICTION_MODES, type ContradictionMode, SCHEMA_MODES, type Schema } from "./schema.js";
 import { generateSchemaTypes } from "./schemaCodegen.js";
-import { holdsRows } from "./snapshot.js";
+import { holdsRows, ImportReceipt, migrationReceipt } from "./snapshot.js";
 import { parseAuth } from "./stores/bolt.js";
 import { databasePath, KuzuStore } from "./stores/kuzu.js";
 import { LadybugStore } from "./stores/ladybug.js";
@@ -227,6 +227,8 @@ type GlobalOptions = {
   uri?: string;
   auth?: string;
   database?: string;
+  tenant?: string;
+  subTenant?: string;
   namespace?: string;
   llmProvider?: string;
   llmModel?: string;
@@ -250,6 +252,7 @@ type GlobalOptions = {
   color?: string;
   quiet?: true;
   verbose?: number | true;
+  sqliteBusyTimeout?: string;
 };
 
 const collect = (value: string, prev: string[] = []): string[] => [...prev, value];
@@ -505,8 +508,8 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
   const ignored = ignoredSettings(settings);
   const flags = cmd.optsWithGlobals();
   for (const key of ignored) {
-    if (flags[key] !== undefined)
-      process.stderr.write(`warning: --${key} is ignored by store ${resolvedKind(settings)}\n`);
+    if (flags[flag(key) as keyof GlobalOptions] !== undefined)
+      process.stderr.write(`warning: --${key.replaceAll("_", "-")} is ignored by store ${resolvedKind(settings)}\n`);
   }
   return { ...settings, ...Object.fromEntries(ignored.map((key) => [key, null])) };
 }
@@ -750,18 +753,20 @@ function removeFiles(path: string, suffixes = ["", "-wal", "-shm"]): void {
   }
 }
 
+const NOT_READABLE = new Set(["EISDIR", "EACCES", "EPERM", "EBUSY"]);
+
 /**
  * Whether a path is a SQLite database file, by its header.
  *
  * @param path (string): the file or folder.
  * @return (boolean): true for a SQLite file.
  */
-function isSqlite(path: string): boolean {
+export function isSqlite(path: string): boolean {
   let fd: number;
   try {
     fd = openSync(path, "r");
   } catch (exc) {
-    if ((exc as NodeJS.ErrnoException).code === "EISDIR") return false;
+    if (NOT_READABLE.has((exc as NodeJS.ErrnoException).code ?? "")) return false;
     throw exc;
   }
   try {
@@ -769,6 +774,9 @@ function isSqlite(path: string): boolean {
     return (
       fstatSync(fd).isFile() && readSync(fd, head, 0, 16, 0) === 16 && head.toString("latin1") === "SQLite format 3\0"
     );
+  } catch (exc) {
+    if (NOT_READABLE.has((exc as NodeJS.ErrnoException).code ?? "")) return false;
+    throw exc;
   } finally {
     closeSync(fd);
   }
@@ -788,14 +796,14 @@ async function inNamespace<T>(store: GraphStore, namespace: string, call: (g: Se
  * Copy every namespace of one store, history included, into another that holds none, through snapshots.
  *
  * @param source (GraphStore): the store to read.
- * @param target (GraphStore): the store to write; the namespaces this call wrote are dropped when it fails or SIGINT stops it.
+ * @param target (GraphStore): the store to write; only unchanged imported rows are removed on failure or SIGINT.
  * @param to (string): the target's path or URI, for the error when it already holds data.
  * @param hint (string): how to proceed when the target already holds data.
  * @param only (string | undefined): the one namespace to copy, else every one.
  * @param shared (boolean): refuse only the copied namespaces the target holds, not every one it holds.
  * @return (Promise<Record<string, unknown>[]>): the nodes and edges written per namespace.
  */
-async function copyGraph(
+export async function copyGraph(
   source: GraphStore,
   target: GraphStore,
   to: string,
@@ -810,7 +818,7 @@ async function copyGraph(
     signal = got;
     process.off("SIGINT", stop);
   };
-  const written: string[] = [];
+  const written = new Map<string, ImportReceipt>();
   try {
     await reader.initialize();
     let names = (await reader.namespaces()).map((info) => info.namespace);
@@ -842,7 +850,9 @@ async function copyGraph(
       });
     }
     const undo = async () => {
-      for (const ns of written) await inNamespace(target, ns, (g) => g.dropNamespace()).catch(() => {});
+      for (const [ns, receipt] of written) {
+        if (receipt.nodes.size) await target.transaction((tx) => receipt.undo(tx, ns)).catch(() => {});
+      }
     };
     const copied: Record<string, unknown>[] = [];
     process.on("SIGINT", stop);
@@ -850,8 +860,12 @@ async function copyGraph(
       for (const ns of names) {
         if (signal) break;
         const rows = await inNamespace(source, ns, (g) => g.exportSnapshot());
-        written.push(ns);
-        copied.push({ namespace: ns, ...(await inNamespace(target, ns, (g) => g.importSnapshot(rows))) });
+        const receipt = new ImportReceipt();
+        written.set(ns, receipt);
+        const counts = await migrationReceipt.run(receipt, () =>
+          inNamespace(target, ns, (g) => g.importSnapshot(rows)),
+        );
+        copied.push({ namespace: ns, ...counts });
       }
     } catch (exc) {
       process.off("SIGINT", stop);
@@ -880,6 +894,7 @@ async function copyGraph(
  * @param toStore (string | undefined): ladybug to copy into a LadybugDB file, else undefined.
  * @param into (GraphSettings | undefined): the store settings to copy into instead, its namespaces kept apart from the target's others; no migrated marker is written.
  * @param only (string | undefined): with into, the one namespace to copy, else every one.
+ * @param scope (GraphSettings | undefined): the settings whose database, tenant, and sub_tenant scope this project's HydraDB node, so the copy lands where later commands read; undefined for the node's default database.
  * @return (Promise<Record<string, unknown>>): the source path, the target path or URI, and the nodes and edges written per namespace.
  */
 async function migrateGraph(
@@ -889,6 +904,7 @@ async function migrateGraph(
   toStore?: string,
   into?: GraphSettings,
   only?: string,
+  scope?: GraphSettings,
 ): Promise<Record<string, unknown>> {
   if (into && (to !== undefined || toStore !== undefined)) {
     const flag = to !== undefined ? "--to" : "--to-store";
@@ -930,7 +946,13 @@ async function migrateGraph(
   const sidecars = ladybug ? ["", ".wal"] : ["", "-wal", "-shm"];
   if (ladybug) to ||= defaultStorePath("ladybug");
   if (!to) {
-    const local = new LocalHydraDBStore(defaultStorePath("hydradb"), null, start);
+    const local = new LocalHydraDBStore(
+      defaultStorePath("hydradb"),
+      scope?.database ?? null,
+      start,
+      scope?.tenant ?? null,
+      scope?.sub_tenant ?? null,
+    );
     const uri = `bolt://127.0.0.1:${local.port}`;
     const copied = await copyGraph(
       reader,
@@ -1237,7 +1259,8 @@ export async function* watchCode(graph: SelfGraph, directories: string[], o: Cod
   const seconds = o.watchInterval ?? 2;
   let seen: Map<string, string> | null = null;
   for (;;) {
-    const found = codeStamps(directories, o.ignore);
+    const [real] = await checkRoots(directories);
+    const found = codeStamps(real, o.ignore);
     if (seen === null || seen.size !== found.size || [...found].some(([path, stamp]) => seen!.get(path) !== stamp)) {
       for (const entry of inserted(await graph.code.index(directories, codeOptions(o))).files) {
         if (entry.status !== "unchanged") yield changedLine(entry.status, entry.path, entry.source_diff);
@@ -1877,6 +1900,8 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--database <db>",
       "Bolt: database name (default: server default); FalkorDB: graph name (default selfgraph); ignored by kuzu, ladybug, and sqlite",
     )
+    .option("--tenant <tenant>", "HydraDB tenant that scopes the database; ignored by every other store")
+    .option("--sub-tenant <subTenant>", "HydraDB sub-tenant within --tenant; ignored by every other store")
     .option("--namespace <ns>", `graph namespace (default '${DEFAULT_SETTINGS.namespace}')`)
     .option("--llm-provider <provider>", "an AI SDK provider, e.g. anthropic, openai, google, ollama")
     .option("--llm-model <model>", "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider")
@@ -1939,6 +1964,10 @@ export function buildParser(): Command<[], GlobalOptions> {
       "add warnings, tiers, and timings to text; -vv adds debug logs",
       (_v: string, n: number) => n + 1,
       0,
+    )
+    .option(
+      "--sqlite-busy-timeout <seconds>",
+      "seconds a SQLite statement waits for another writer's lock before write_conflict (default 5; 0 waits not at all)",
     )
     .hook("preAction", (_program, action) => {
       const misspelt = misspeltEnv(settingsOf(action).llm_api_key_env);
@@ -2262,7 +2291,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       const start = startLocalSetting(settings.start_local);
       const only = cmd.optsWithGlobals().namespace || process.env.SELFGRAPH_NAMESPACE;
       const into = settings.store ? settings : undefined;
-      await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only), started);
+      await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only, settings), started);
     });
   program
     .command("check-answerable <question...>")

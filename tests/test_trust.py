@@ -682,6 +682,46 @@ def test_checked_cypher_explains_an_empty_or_failed_query():
         assert found.rows and found.warnings == []
 
 
+def test_checked_cypher_notes_do_not_read_every_entity():
+    g = employment_graph("notes-rows")
+    if getattr(g.store, "catalog", None) is None:
+        pytest.skip("the store has no catalog read")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": f"filler{i}"} for i in range(200)]}))
+    run(g.insert.facts({"relations": [works_at("acme")]}))
+    counted = {"rows": 0}
+    store = g.store
+    for name in ("match_nodes", "match_edges"):
+        original = getattr(store, name)
+
+        async def counting(*args, _original=original, **kwargs):
+            rows = await _original(*args, **kwargs)
+            counted["rows"] += len(rows)
+            return rows
+
+        setattr(store, name, counting)
+    for name in ("iter_nodes", "iter_edges"):
+        stream = getattr(store, name, None)
+        if stream is None:
+            continue
+
+        async def counting_stream(*args, _stream=stream, **kwargs):
+            async for rows in _stream(*args, **kwargs):
+                counted["rows"] += len(rows)
+                yield rows
+
+        setattr(store, name, counting_stream)
+    query = "MATCH (p:Persn {name: 'ann'})-[:WORKZ_AT]->(c) RETURN p"
+    try:
+        notes = run(checked_cypher(g, query, None)).warnings
+    except StoreError as exc:
+        notes = [str(exc)]
+    text = " ".join(notes)
+    assert "label 'Persn' is not stored" in text and "stored: Company, Person" in text
+    assert "relationship type 'WORKZ_AT' is not stored" in text
+    assert "is named 'ann', but one is named 'Ann'" in text
+    assert counted["rows"] < 50
+
+
 def test_checked_cypher_points_a_typed_edge_at_the_store_relation_edge():
     edge = "R" if KUZU else "RELATES" if HYDRADB else None
     if edge is None:
@@ -1246,6 +1286,24 @@ def test_check_answerable_quotes_a_passage_only_when_it_names_a_matched_entity()
     )
 
 
+def test_readiness_excludes_scheduled_decisions_before_event_time():
+    g = fresh_graph("readiness-scheduled")
+    alice = run(g.entities.create("Alice", "Person"))
+    run(g.decisions.create("Ship now", actor_entity=alice.id, event_time="2020-01-01"))
+    run(g.decisions.create("Use SQLite", actor_entity=alice.id, event_time="2099-01-01"))
+    bob = run(g.entities.create("Bob", "Person"))
+    run(g.decisions.create("Move office", actor_entity=bob.id, event_time="2099-01-01"))
+    report = run(g.readiness())
+    assert report.counts["decisions"] == 1
+    assert [i for i in report.lint if i.code == "orphan_entity"] == []
+    assert sorted(d.title for d in run(g.decisions.list()).items) == ["Move office", "Ship now", "Use SQLite"]
+    assert [d.title for d in run(g.retrieve(entity_ids=[alice.id])).subgraph.decisions] == ["Ship now"]
+    assert sorted(d.title for d in run(g.retrieve(entity_ids=[alice.id], as_of="2099-01-01")).subgraph.decisions) == [
+        "Ship now",
+        "Use SQLite",
+    ]
+
+
 def test_check_answerable_keeps_a_number_with_a_decimal_or_group_separator_whole():
     g = fresh_graph("trust")
     none = {"entities": [], "relations": []}
@@ -1266,6 +1324,35 @@ def test_check_answerable_keeps_a_number_with_a_decimal_or_group_separator_whole
     assert run(named.check_answerable("x", terms=["Windows 1.3"])).missing == ["Windows 1.3"]
 
 
+def test_check_answerable_checks_the_sign_currency_and_percent_mark_of_a_number():
+    g = fresh_graph("trust")
+    run(
+        g.insert.text(
+            "Acme revenue was 1.2 million in 2021 at a rate of 5.",
+            source_id="d1",
+            facts={"entities": [{"name": "Acme", "type": "Company"}]},
+        )
+    )
+    for term, missing in (
+        ("1.2 million", []),
+        ("-1.2 million", ["-1.2 million"]),
+        ("$1.2 million", ["$1.2 million"]),
+        ("5%", ["5%"]),
+    ):
+        assert run(g.check_answerable("What was Acme's revenue?", terms=["Acme", term])).missing == missing, term
+    marked = fresh_graph("trust")
+    none = {"entities": [], "relations": []}
+    run(marked.insert.text("The low was -5C and revenue was $1.2 million at 5% growth.", source_id="m", facts=none))
+    for question, missing in (
+        ("Was the low -5C?", []),
+        ("Was revenue $1.2 million?", []),
+        ("Was revenue €1.2 million?", ["€1.2"]),
+        ("Was growth 5 percent?", []),
+        ("Was the low -$5?", ["-$5"]),
+    ):
+        assert run(marked.check_answerable(question)).missing == missing, question
+
+
 def test_check_answerable_keeps_a_number_whole_in_a_question_without_terms():
     g = fresh_graph("trust")
     none = {"entities": [], "relations": []}
@@ -1274,8 +1361,8 @@ def test_check_answerable_keeps_a_number_whole_in_a_question_without_terms():
         ("Did Acme have 1,250 employees?", None),
         ("Acme revenue rose 3.5%?", None),
         ("Did Acme have 250,1 employees?", "250,1"),
-        ("Acme revenue rose 5.3%?", "5.3"),
-        ("Was Acme revenue $2.1 billion?", "2.1"),
+        ("Acme revenue rose 5.3%?", "5.3%"),
+        ("Was Acme revenue $2.1 billion?", "$2.1"),
     ):
         result = run(g.check_answerable(question))
         if number is None:

@@ -8,7 +8,8 @@ import { main } from "../src/cli.js";
 import { KuzuStore, type LLMClient, SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
 import { storePackage } from "../src/install.js";
 import { sleep } from "../src/internal/time.js";
-import { writeGeneration } from "../src/ops.js";
+import { retiredEntities, writeGeneration } from "../src/ops.js";
+import { DEFAULT_PAGE_LIMIT } from "../src/resources/common.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath } from "../src/runtime.js";
 import { LocalHydraDBStore } from "../src/stores/localHydradb.js";
 import { tempDir } from "./helpers.js";
@@ -160,6 +161,77 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       .map((row) => row.detail)
       .join(" ");
     expect(plan).toContain("INDEX nodes_label");
+    await g.close();
+  });
+
+  it("reads each new evidence record of a named entity once in search and retrieve", async () => {
+    const g = new SelfGraph(new SQLiteStore(join(dir, "hub.sqlite")), { namespace: "hub" });
+    const original = g.store.matchNodes.bind(g.store);
+    const seen: string[] = [];
+    vi.spyOn(g.store, "matchNodes").mockImplementation(async (ns, label, options) => {
+      const found = await original(ns, label, options);
+      if (label === "Evidence") seen.push(...found.map((row) => row.id as string));
+      return found;
+    });
+    const reads = new Map<string, [number, number]>();
+    let written = 0;
+    for (const mentions of [270, 400]) {
+      for (; written < mentions; written++) {
+        await g.insert.facts(
+          {
+            entities: [
+              { type: "Person", name: `P${written}` },
+              { type: "Company", name: "Acme" },
+            ],
+            relations: [{ from_entity: `person:p${written}`, type: "WORKS_AT", to_entity: "company:acme" }],
+          },
+          { source_id: `s${written}` },
+        );
+      }
+      for (const [name, call] of [
+        ["search", () => g.search("Acme", { kinds: ["entity"] })],
+        ["retrieve", () => g.retrieve("Who works at Acme?")],
+      ] as const) {
+        seen.length = 0;
+        await call();
+        reads.set(`${name} ${mentions}`, [seen.length, new Set(seen).size]);
+      }
+    }
+    expect(reads.get("search 400")).toEqual(reads.get("search 270"));
+    const [before, after] = [reads.get("retrieve 270")!, reads.get("retrieve 400")!];
+    expect(after[0] - before[0]).toBe(after[1] - before[1]);
+    expect(after[1]).toBeGreaterThan(before[1]);
+    await g.close();
+  });
+
+  it("reads each evidence record once and stops at a live record when judging entities together", async () => {
+    const g = new SelfGraph(new SQLiteStore(join(dir, "mixed.sqlite")), { namespace: "mixed" });
+    for (let i = 0; i < 300; i++) {
+      await g.insert.facts({ entities: [{ type: "Thing", name: "Old" }] }, { source_id: `old${i}` });
+      await g.sources.retire(`old${i}`);
+      await g.insert.facts({ entities: [{ type: "Thing", name: "Hub" }] }, { source_id: `hub${i}` });
+    }
+    await g.insert.facts(
+      {
+        entities: [
+          { type: "Thing", name: "Live" },
+          { type: "Thing", name: "Kept" },
+        ],
+      },
+      { source_id: "new" },
+    );
+    const original = g.store.matchNodes.bind(g.store);
+    const seen: string[] = [];
+    vi.spyOn(g.store, "matchNodes").mockImplementation(async (ns, label, options) => {
+      const found = await original(ns, label, options);
+      if (label === "Evidence") seen.push(...found.map((row) => row.id as string));
+      return found;
+    });
+    const retired = await retiredEntities(g.store, g.namespace, ["thing:old", "thing:hub", "thing:live", "thing:kept"]);
+    expect([...retired]).toEqual(["thing:old"]);
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen.length).toBeGreaterThanOrEqual(302);
+    expect(seen.length).toBeLessThan(302 + 300);
     await g.close();
   });
 
@@ -514,6 +586,14 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await again.close();
   });
 
+  it("writes a file with synchronous NORMAL in WAL mode", async () => {
+    const store = new SQLiteStore(join(dir, "graph.sqlite"));
+    const db = (store as unknown as { db: { prepare(sql: string): { get(): Record<string, unknown> } } }).db;
+    expect(db.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
+    expect(db.prepare("PRAGMA synchronous").get()).toEqual({ synchronous: 1 });
+    await store.close();
+  });
+
   it("reads many edge ids at once like one read per id", async () => {
     let seed = 7;
     const pick = (n: number) => {
@@ -652,7 +732,7 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     expect(exc).toBeInstanceOf(TransientError);
     expect(exc).toMatchObject({
       code: "write_conflict",
-      message: `SQLite database '${path}' is locked by another writer`,
+      message: `SQLite database '${path.replaceAll("\\", "\\\\")}' is locked by another writer; wait longer with busy_timeout (currently 5 seconds)`,
     });
     expect((exc as TransientError).hint).toMatch(/^A concurrent write conflicted/);
     holder.exec("ROLLBACK");
@@ -674,11 +754,225 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     expect(exc).toBeInstanceOf(TransientError);
     expect(exc).toMatchObject({
       code: "write_conflict",
-      message: `SQLite database '${path}' is locked by another writer`,
+      message: `SQLite database '${path.replaceAll("\\", "\\\\")}' is locked by another writer; wait longer with busy_timeout (currently 5 seconds)`,
     });
     holder.exec("ROLLBACK");
     holder.close();
     await g.close();
+  });
+
+  it("catalog skips malformed and non-string types", async () => {
+    const path = join(dir, "catalog-malformed.sqlite");
+    const store = new SQLiteStore(path);
+    await store.initialize();
+    await store.upsertNode("sq", "Entity", "person:ada", { id: "person:ada", ns: "sq", type: "Person", name: "Ada" });
+    await store.upsertNode("sq", "Entity", "person:bo", { id: "person:bo", ns: "sq", type: "Person", name: "Bo" });
+    await store.upsertNode("sq", "Entity", "drink:cy", { id: "drink:cy", ns: "sq", type: "Drink", name: "Cy" });
+    const raw = new sqlite!.DatabaseSync(path);
+    const doc = JSON.parse(raw.prepare("SELECT doc FROM nodes WHERE id = 'person:ada'").get()!.doc as string) as Record<
+      string,
+      unknown
+    >;
+    doc.type = 123;
+    raw.prepare("UPDATE nodes SET doc = ? WHERE id = 'person:ada'").run(JSON.stringify(doc));
+    raw.exec("DROP INDEX IF EXISTS nodes_source_id");
+    raw.exec("DROP INDEX IF EXISTS nodes_target_id");
+    raw.prepare("UPDATE nodes SET doc = '{' WHERE id = 'person:bo'").run();
+    raw.close();
+    expect(await store.catalog("sq")).toEqual([["Drink"], []]);
+    await store.close();
+  });
+
+  it("pages snapshot nodes by keyset, not offset", async () => {
+    const path = join(dir, `snap-paging-${process.pid}-${Math.random()}.sqlite`);
+    const skips: string[] = [];
+    const original = SQLiteStore.prototype.matchNodes;
+    const spy = vi.spyOn(SQLiteStore.prototype, "matchNodes").mockImplementation(async function (
+      this: SQLiteStore,
+      ns: string,
+      label: string,
+      options: Parameters<typeof original>[2] = {},
+    ) {
+      if (options?.skip) skips.push(label);
+      return original.call(this, ns, label, options);
+    });
+    const store = new SQLiteStore(path);
+    const g = new SelfGraph(store, { namespace: "sq" });
+    await g.insert.facts({
+      entities: Array.from({ length: 600 }, (_, i) => ({ type: "Person", name: `P${i}` })),
+    });
+    skips.length = 0;
+    const rows = await g.exportSnapshot();
+    spy.mockRestore();
+    expect(skips).toEqual([]);
+    expect(rows[rows.length - 1]).toMatchObject({ kind: "end" });
+    await g.close();
+  });
+
+  it("reads scheduled preferences in batches, not one query each", async () => {
+    const path = join(dir, `sched-batch-${process.pid}-${Math.random()}.sqlite`);
+    const calls: string[] = [];
+    const original = SQLiteStore.prototype.listEdgeVersions;
+    const spy = vi.spyOn(SQLiteStore.prototype, "listEdgeVersions").mockImplementation(async function (
+      this: SQLiteStore,
+      ns: string,
+      eid: string,
+    ) {
+      calls.push(eid);
+      return original.call(this, ns, eid);
+    });
+    const store = new SQLiteStore(path);
+    const g = new SelfGraph(store, { namespace: "sq" });
+    const ahead = new Date(Date.now() + 30 * 86_400_000);
+    await g.entities.create("Ann", "Person");
+    for (let i = 0; i < 20; i++) {
+      await g.entities.create(`Drink${i}`, "Drink");
+      await g.preferences.create("person:ann", `drink${i}`, `drink:drink${i}`, {
+        stance: "disinterest",
+        event_time: ahead,
+      });
+    }
+    calls.length = 0;
+    const got = await g.preferences.list("person:ann");
+    spy.mockRestore();
+    expect(got.items).toEqual([]);
+    expect(calls).toEqual([]);
+    await g.close();
+  });
+
+  it("batches endpoint probes when inserting relations", async () => {
+    const path = join(dir, `edge-batch-${process.pid}-${Math.random()}.sqlite`);
+    const store = new SQLiteStore(path);
+    const g = new SelfGraph(store, { namespace: "sq" });
+    const n = 1000;
+    await g.insert.facts({
+      entities: [
+        ...Array.from({ length: n }, (_, i) => ({ type: "Person", name: `Person ${i}` })),
+        ...Array.from({ length: n }, (_, i) => ({ type: "Company", name: `Company ${i}` })),
+      ],
+    });
+    const prepares: string[] = [];
+    const sqliteMod = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+    const originalPrepare = sqliteMod.DatabaseSync.prototype.prepare;
+    const spy = vi.spyOn(sqliteMod.DatabaseSync.prototype, "prepare").mockImplementation(function (
+      this: InstanceType<typeof sqliteMod.DatabaseSync>,
+      sql: string,
+      ...rest: unknown[]
+    ) {
+      prepares.push(sql);
+      return (originalPrepare as (...args: unknown[]) => ReturnType<typeof originalPrepare>).call(this, sql, ...rest);
+    });
+    await g.insert.facts({
+      relations: Array.from({ length: n }, (_, i) => ({
+        from_entity: `person:person-${i}`,
+        type: "WORKS_AT",
+        to_entity: `company:company-${i}`,
+      })),
+    });
+    spy.mockRestore();
+    expect(prepares.length, `prepares=${prepares.length}`).toBeLessThan(3000);
+    expect((await g.relations.list({ limit: 1000 })).items).toHaveLength(n);
+    await g.close();
+  });
+
+  it("fails at once with busyTimeout 0 and names the setting in the write_conflict", async () => {
+    const path = join(dir, "busy-zero.sqlite");
+    const store = new SQLiteStore(path, { busyTimeout: 0 });
+    await store.initialize();
+    const holder = new sqlite!.DatabaseSync(path);
+    holder.exec("BEGIN IMMEDIATE");
+    const started = Date.now();
+    const exc = await store.upsertNode("ns", "Entity", "x:y", { id: "x:y", ns: "ns" }).catch((e: unknown) => e);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(exc).toMatchObject({
+      code: "write_conflict",
+      message: `SQLite database '${path.replaceAll("\\", "\\\\")}' is locked by another writer; wait longer with busy_timeout (currently 0 seconds)`,
+    });
+    holder.exec("ROLLBACK");
+    holder.close();
+    await store.close();
+  });
+
+  it("waits for a writer that releases the file within busyTimeout", async () => {
+    const path = join(dir, "busy-wait.sqlite");
+    const store = new SQLiteStore(path, { busyTimeout: 2 });
+    expect(store.busyTimeout).toBe(2);
+    await store.initialize();
+    const holder = new sqlite!.DatabaseSync(path);
+    holder.exec("BEGIN IMMEDIATE");
+    setTimeout(() => holder.exec("ROLLBACK"), 100);
+    await store.upsertNode("ns", "Entity", "x:y", { id: "x:y", ns: "ns" });
+    holder.close();
+    expect(await store.getNode("ns", "Entity", "x:y")).toMatchObject({ id: "x:y" });
+    await store.close();
+  });
+
+  it("fails fast opening a locked file when busyTimeout is 0", async () => {
+    const path = join(dir, `busy-locked-${process.pid}-${Math.random()}.sqlite`);
+    const ready = new SQLiteStore(path);
+    await ready.initialize();
+    await ready.close();
+    const holder = new sqlite!.DatabaseSync(path);
+    holder.exec("PRAGMA journal_mode = DELETE");
+    holder.exec("BEGIN IMMEDIATE");
+    const started = Date.now();
+    expect(() => new SQLiteStore(path, { busyTimeout: 0 })).toThrow(
+      expect.objectContaining({ code: "store_unreachable" }),
+    );
+    expect(Date.now() - started).toBeLessThan(2000);
+    holder.exec("ROLLBACK");
+    holder.close();
+  });
+
+  it("rejects a busyTimeout that is not a non-negative number of seconds", () => {
+    const cases: Array<[number, string]> = [
+      [-1, "-1"],
+      [-0.5, "-0.5"],
+      [Number.NaN, "nan"],
+      [Number.POSITIVE_INFINITY, "inf"],
+    ];
+    for (const [given, shown] of cases) {
+      expect(() => new SQLiteStore(":memory:", { busyTimeout: given })).toThrow(
+        expect.objectContaining({
+          code: "invalid_setting",
+          field: "busy_timeout",
+          message: `busy_timeout must be a non-negative number of seconds, got ${shown}`,
+        }),
+      );
+    }
+  });
+
+  it("clamps a large busyTimeout to the SQLite maximum", async () => {
+    const path = join(dir, "busy-clamp.sqlite");
+    const store = new SQLiteStore(path, { busyTimeout: 3000000 });
+    await store.initialize();
+    const busyMs = (store as unknown as { busyMs: number }).busyMs;
+    expect(busyMs).toBe(2147483647);
+    const probe = new sqlite!.DatabaseSync(path);
+    probe.exec(`PRAGMA busy_timeout = ${busyMs}`);
+    expect(probe.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 2147483647 });
+    probe.close();
+    await store.close();
+  });
+
+  it("passes the sqlite_busy_timeout setting to the store", async () => {
+    const path = join(dir, "busy-setting.sqlite");
+    const store = buildStore({
+      ...DEFAULT_SETTINGS,
+      store: "sqlite",
+      uri: path,
+      sqlite_busy_timeout: "30",
+    }) as SQLiteStore;
+    expect(store).toBeInstanceOf(SQLiteStore);
+    expect(store.busyTimeout).toBe(30);
+    await store.close();
+    expect(() => checkSettings({ ...DEFAULT_SETTINGS, sqlite_busy_timeout: "-1" })).toThrow(
+      expect.objectContaining({
+        code: "invalid_setting",
+        field: "sqlite_busy_timeout",
+        message: "sqlite_busy_timeout must be a non-negative number of seconds, got '-1'",
+      }),
+    );
   });
 
   it("rewrites changed source counts in batches on replace", async () => {
@@ -775,6 +1069,66 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     spy.mockRestore();
     expect(found.items.map((e) => e.id)).toEqual(["rare:rare-0", "rare:rare-1", "rare:rare-2"]);
     expect(skips).toEqual([]);
+    await g.close();
+  });
+
+  it("reads only the entities near a type for a type filter", async () => {
+    const path = join(dir, `type-seek-${process.pid}-${Math.random()}.sqlite`);
+    const store = new SQLiteStore(path);
+    const g = new SelfGraph(store, { namespace: "sq" });
+    const spelled = [
+      ["Org", "A"],
+      ["Org Team", "B"],
+      ["Org", "C"],
+      ["Straße", "Ann"],
+      ["STRASSE", "Bob"],
+      ["Strasse X", "Cy"],
+    ];
+    await g.insert.facts(
+      {
+        entities: [
+          ...Array.from({ length: 1200 }, (_, i) => ({ type: "Company", name: `C ${i}` })),
+          ...spelled.map(([type, name]) => ({ type: type!, name: name! })),
+        ],
+        relations: [{ from_entity: "company:c-0", type: "OWNS", to_entity: "company:zz-ghost" }],
+      },
+      { placeholders: true },
+    );
+    let read = 0;
+    let calls = 0;
+    const original = SQLiteStore.prototype.matchNodes;
+    const spy = vi.spyOn(SQLiteStore.prototype, "matchNodes").mockImplementation(async function (
+      this: SQLiteStore,
+      ns: string,
+      label: string,
+      options: Parameters<typeof original>[2] = {},
+    ) {
+      const rows = await original.call(this, ns, label, options);
+      read += rows.length;
+      calls++;
+      return rows;
+    });
+    const first = await g.entities.iterate({ type: "org" }).next();
+    expect(first.value?.id).toBe("org:a");
+    expect(read).toBeLessThanOrEqual(DEFAULT_PAGE_LIMIT + 1);
+    calls = 0;
+    const page = await g.entities.list({ type: "company", placeholder: true, limit: 2 });
+    expect(page.items.map((e) => e.id)).toEqual(["company:zz-ghost"]);
+    expect(calls).toBeLessThanOrEqual(20);
+    spy.mockRestore();
+    const pageIds = async (graph: SelfGraph, type: string): Promise<string[]> => {
+      const seen: string[] = [];
+      let cursor: string | null = null;
+      do {
+        const next = await graph.entities.list({ type, limit: 1, cursor });
+        seen.push(...next.items.map((e) => e.id));
+        cursor = next.next_cursor;
+      } while (cursor !== null);
+      return seen;
+    };
+    expect(await pageIds(g, "strasse")).toEqual(["strasse:bob", "straße:ann"]);
+    const s = new SelfGraph(store, { namespace: "sq", schema: { entities: [{ name: "Org", aliases: ["Org Team"] }] } });
+    expect(await pageIds(s, "org")).toEqual(["org-team:b", "org:a", "org:c"]);
     await g.close();
   });
 

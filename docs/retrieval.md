@@ -229,9 +229,10 @@ await graph.retrieve(
 )
 ```
 
-These raise `ValidationError`: an empty `query` (`query cannot be empty`),
-both or neither of `query` and `entity_ids`, a negative `depth`, or a `k`,
-`max_nodes`, or `budget_tokens` below 1.
+`query` and `entity_ids` are mutually exclusive. Supply exactly one.
+Passing both or neither raises `ValidationError`, as does an empty `query`
+(`query cannot be empty`), a negative `depth`, or a `k`, `max_nodes`, or
+`budget_tokens` below 1.
 
 ## Which one do I want: neighbors or retrieve from entity ids?
 
@@ -324,7 +325,17 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
   still checked.
 - A number with `.` or `,` between digits is one term, such as `3.5`, `1,250`,
   or `250,1`, and must appear whole, so `5.3%` fails against a record that says
-  `3.5%`, and so does a lone `3`. A minus sign is not checked.
+  `3.5%`, and so does a lone `3`.
+- A number keeps its sign, currency mark, and percent mark. A `-` or `−` right
+  before a digit or currency mark, and not after a letter or digit, is a sign,
+  so `5-7C`, `2021-03-05`, and `COVID-19` have none. The sign must match the
+  record's, so `-5C` and `5C` fail against each other. A currency mark or `%`
+  in the answer must be in the record, but the answer may leave out the
+  record's mark, so `2.1M` passes against `$2.1M` while `$1.2M` fails against
+  `€1.2M` and `5%` against `5`. `%` matches `percent`, `$` and `US$` match
+  `USD`, `€` matches `EUR`, and `£` matches `GBP`, written right before or
+  after the number; other currency marks match only themselves. A sign written
+  only as a word is not read: `loss of $2.1M` fails against `-$2.1M`.
 - An entity record holds only a name and type. When every cited record is an
   entity record, only the cited one holding the most checked words supports
   the sentence, whatever the citation order, so `Ann is in Acme [1, 2]` citing
@@ -683,6 +694,12 @@ path = await graph.find_path("person:ann", "company:globex")         # how Ann a
 **`neighbors(entity_id, *, depth=1, direction="both", types=None, limit=100, as_of=None, known_at=None)`**
 lists the entities within `depth` hops (1 to 4).
 
+`types` filters the relations the walk follows. For a `Company` connected to
+a `Filing` by `FILED`, use `direction="out", types=["FILED"]` from the
+company. `types=["Filing"]` would look for a relation named `Filing`.
+To select neighbors by entity type, filter the returned entries on
+`entity.type` after the walk has applied `limit`.
+
 | Field | Holds |
 |-------|-------|
 | `start` | The entity the walk started from. |
@@ -881,7 +898,8 @@ for moving a namespace to another store.
   writes them again as it writes the edges.
 - The namespace's write tokens (`WriteGeneration` nodes, which the seed index
   checks) are not exported either; every write stores a new one, and
-  `drop_namespace` deletes them.
+  `drop_namespace` deletes them. The same holds for `SourceCountWitness` nodes
+  (see [evidence](resources.md)); a write that finds none counts again.
 - The stored schema travels as a `GraphSchema` node row. A namespace that
   stores only its schema counts as empty. When the importing graph has a schema,
   passed or stored, it keeps that one and skips the snapshot's; otherwise it

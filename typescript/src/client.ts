@@ -531,7 +531,7 @@ export class SelfGraph {
    * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
    * See also search for ranked hits without context, and neighbors for a filtered walk from one entity.
    *
-   * @param query - Text to seed retrieval, or null to start from `options.entity_ids`.
+   * @param query - Supply exactly one of query and `options.entity_ids`. Pass null for query when using ids.
    * @param options - Traversal, time filters, ranking, context budget, and `context_format`, a named or caller-supplied renderer.
    * @returns Ranked seeds, the collected subgraph, assembled context, and hubs reached.
    */
@@ -627,6 +627,7 @@ export class SelfGraph {
 
   /**
    * List the entities within depth hops of one entity, nearest first, with the relations walked to them.
+   * The types filter takes relation names like FILED, even when the entity it reaches is a Filing.
    * See also retrieve(null, { entity_ids }) for budgeted context; this walks from a known entity with direction and relation filters.
    *
    * @param entityId (string): the entity to start from.

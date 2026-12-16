@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import sysconfig
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib import resources
@@ -52,7 +53,14 @@ _WRITE_MEMORY = "references/memory-write.md"
 _RECORD = ".selfgraph-install.json"
 _READINESS = "scripts/readiness.sh"
 _SECRETS = ("auth", "llm_api_key")
-_CONNECTION_ENV = ("SELFGRAPH_URI", "SELFGRAPH_AUTH", "SELFGRAPH_DATABASE", "SELFGRAPH_START_LOCAL")
+_CONNECTION_ENV = (
+    "SELFGRAPH_URI",
+    "SELFGRAPH_AUTH",
+    "SELFGRAPH_DATABASE",
+    "SELFGRAPH_TENANT",
+    "SELFGRAPH_SUB_TENANT",
+    "SELFGRAPH_START_LOCAL",
+)
 _TOML_TABLE = ("mcp_servers", _SERVER)
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 _HOOKS = ("post-commit", "post-merge", "post-checkout")
@@ -289,7 +297,7 @@ def _entry_store(text: str, key: str | None) -> str:
     )
 
 
-_ARG_SETTINGS = ("store", "uri", "database", "namespace")
+_ARG_SETTINGS = ("store", "uri", "database", "tenant", "sub_tenant", "namespace")
 
 
 def _opens_local_node(text: str, key: str | None) -> bool:
@@ -338,11 +346,12 @@ def _node_holds_data() -> bool:
 
 
 def _can_start_node() -> bool:
-    """Whether graph-node or docker is on PATH, so the MCP server can start the local node.
+    """Whether docker, or graph-node with openssl for its certificate, is on PATH to start the local node.
 
     @return (bool): True when either is found.
     """
-    return on_path("graph-node") is not None or on_path("docker") is not None
+    graph_node = on_path("graph-node") is not None and on_path("openssl") is not None
+    return graph_node or on_path("docker") is not None
 
 
 def entry_settings(text: str, key: str | None) -> dict[str, str]:
@@ -1743,9 +1752,17 @@ def apply_hooks(changes: Sequence[Change]) -> list[str]:
 
 
 def install_llm() -> None:
-    """Install the LLM extra into this interpreter. @return (None): nothing."""
+    """Install the LLM extra into this interpreter from an empty folder.
+
+    Running from an empty folder keeps a cloned repo's planted pip package or uv.toml from steering the install.
+    A failed cleanup of that folder, such as an open file on Windows, is ignored so a finished install is not
+    reported as failed.
+
+    @return (None): nothing.
+    """
     try:
-        subprocess.run([*pip_command(), "selfgraph[llm]"], check=True)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as neutral:
+            subprocess.run([*pip_command(isolated=True), "selfgraph[llm]"], check=True, cwd=neutral)
     except (OSError, subprocess.CalledProcessError):
         raise ValidationError(
             "could not install the LLM extra; check the package installer and retry", code="missing_package"

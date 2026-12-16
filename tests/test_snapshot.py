@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -392,7 +394,7 @@ def _sqlite_node(monkeypatch, tmp_path):
     from selfgraph.stores import _local
 
     class Node(SQLiteStore):
-        def __init__(self, folder, start=False):
+        def __init__(self, folder, start=False, **scope):
             os.makedirs(folder, exist_ok=True)
             super().__init__(os.path.join(folder, "node.sqlite"))
             self.folder, self.port = folder, 7687
@@ -571,6 +573,36 @@ def test_migrate_copies_a_kuzu_graph_with_its_history_into_a_new_sqlite_file(cap
     assert not (tmp_path / "fresh.sqlite").exists()
 
 
+def test_migrate_names_a_kuzu_file_another_process_holds_as_locked(capsys, monkeypatch, tmp_path):
+    from selfgraph import KuzuStore, runtime
+
+    pytest.importorskip("kuzu")
+    kuzu, target = str(tmp_path / "graph.kuzu"), str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=KuzuStore(kuzu), namespace="team")
+    run(g.insert.facts({"entities": ENTITIES}))
+    run(g.close())
+    code = "import kuzu, sys; db = kuzu.Database(sys.argv[1]); print('held', flush=True); sys.stdin.read()"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", code, kuzu], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    real_open = open
+
+    def open_like_windows(file, mode="r", *args, **kwargs):
+        if file == kuzu and "b" in mode:
+            raise PermissionError(13, "Permission denied")
+        return real_open(file, mode, *args, **kwargs)
+
+    try:
+        assert holder.stdout.readline() == "held\n"
+        monkeypatch.setattr(runtime, "open", open_like_windows, raising=False)
+        assert main(["migrate", "--from", kuzu, "--to", target]) == 1
+        assert capsys.readouterr().err.startswith("error[store_locked]: could not open Kuzu database")
+    finally:
+        holder.stdin.close()
+        holder.wait()
+    assert not os.path.exists(target)
+
+
 def test_migrate_into_an_empty_sqlite_file_leaves_it_empty_when_the_copy_fails(capsys, monkeypatch, tmp_path):
     from selfgraph import KuzuStore
 
@@ -600,3 +632,50 @@ def test_migrate_into_an_empty_sqlite_file_leaves_it_empty_when_the_copy_fails(c
     assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("graph.sqlite")) == ["graph.sqlite"]
     assert main(["migrate", "--from", kuzu, "--to", target]) == 0
     assert [n["namespace"] for n in json.loads(capsys.readouterr().out)["namespaces"]] == ["one", "two"]
+
+
+def test_snapshot_keeps_real_target_labels_when_ids_repeat_across_labels():
+    from selfgraph._snapshot import snapshot_rows
+
+    nodes = {
+        "Profile": [{"id": "p", "ns": "sq"}, {"id": "x", "ns": "sq"}],
+        "Source": [{"id": "x", "ns": "sq"}],
+    }
+    edges = [
+        {"type": "KNOWS", "from_id": "p", "to_id": "x", "props": {"id": "e1"}},
+    ]
+
+    class Reader:
+        async def match_nodes(self, ns, label, *, order_by="id", id_gt=None, skip=0, limit=1000, **kw):
+            rows = [n for n in nodes.get(label, []) if id_gt is None or n["id"] > id_gt]
+            return rows[skip : skip + limit]
+
+        async def match_edges(self, ns, *, from_label, to_label=None, **kw):
+            if from_label != "Profile":
+                return []
+            if to_label == "Profile":
+                return edges
+            if to_label == "Source":
+                return [{"type": "CITES", "from_id": "p", "to_id": "x", "props": {"id": "e2"}}]
+            return edges
+
+    rows = run(snapshot_rows(Reader(), "sq"))
+    edge_rows = [(r.type, r.to_label) for r in rows if r.kind == "edge"]
+    assert edge_rows == [("KNOWS", "Profile"), ("CITES", "Source")]
+
+
+def test_export_snapshot_pages_nodes_by_keyset_not_offset(monkeypatch):
+    g = fresh_graph("snapshotpaging")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": f"P{i}"} for i in range(600)]}))
+    skips = []
+    real = g.store.match_nodes
+
+    async def counting(ns, label, **kwargs):
+        if kwargs.get("skip"):
+            skips.append(label)
+        return await real(ns, label, **kwargs)
+
+    monkeypatch.setattr(g.store, "match_nodes", counting)
+    rows = run(g.export_snapshot())
+    assert skips == []
+    assert rows[-1].kind == "end" and rows[-1].nodes >= 600

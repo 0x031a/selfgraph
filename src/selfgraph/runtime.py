@@ -36,10 +36,10 @@ from ._ops import (
 )
 from ._redact import redactor
 from ._serde import EDGE_TYPES, L_TOMBSTONE, LABELS, PREFERENCE_EDGE_TYPES, json_iso
-from ._snapshot import holds_rows
+from ._snapshot import ImportReceipt, holds_rows, migration_receipt
 from ._unicode import casefold
 from .client import SelfGraph
-from .code._files import ignore_rules, outer_rules
+from .code._files import ignore_rules, is_directory, outer_rules
 from .code._ignore import Rule, ignored
 from .code._remote import checked_source, remote_name
 from .errors import (
@@ -96,6 +96,7 @@ from .models import (
 )
 from .protocols import GraphStore
 from .resolution import require_resolver
+from .retrieval import _fold
 from .schema import Schema, as_schema, require_contradiction_mode, require_schema_mode
 from .stores._cypher import parse_auth
 from .tiers import PRESETS, clamp, require_level
@@ -135,11 +136,16 @@ _log = logging.getLogger("selfgraph")
 
 STORES = ("neo4j", "cypher", "memgraph", "hydradb", "falkordb", "postgres", "kuzu", "ladybug", "sqlite")
 _FILE_STORES = ("kuzu", "ladybug", "sqlite")
+_TENANT_SETTINGS = ("tenant", "sub_tenant")
 _IGNORED_BY_STORE = {
-    "kuzu": ("auth", "database"),
-    "ladybug": ("auth", "database"),
-    "sqlite": ("auth", "database"),
-    "postgres": ("auth",),
+    "neo4j": _TENANT_SETTINGS,
+    "cypher": _TENANT_SETTINGS,
+    "memgraph": _TENANT_SETTINGS,
+    "falkordb": _TENANT_SETTINGS,
+    "kuzu": ("auth", "database", "sqlite_busy_timeout", *_TENANT_SETTINGS),
+    "ladybug": ("auth", "database", "sqlite_busy_timeout", *_TENANT_SETTINGS),
+    "sqlite": ("auth", "database", *_TENANT_SETTINGS),
+    "postgres": ("auth", "sqlite_busy_timeout", *_TENANT_SETTINGS),
 }
 _POSTGRES_SCHEMES = ("postgres", "postgresql")
 _FALKOR_SCHEMES = ("redis", "rediss", "falkor", "falkors")
@@ -161,6 +167,8 @@ class GraphSettings:
     uri: str | None = None
     auth: str | tuple[str, str] | None = None
     database: str | None = None
+    tenant: str | None = None
+    sub_tenant: str | None = None
     namespace: str = "default"
     llm_provider: str | None = None
     llm_model: str | None = None
@@ -185,6 +193,7 @@ class GraphSettings:
     tools: str | None = None
     start_local: bool | str | None = None
     redact: bool | str | Sequence[str] | None = None
+    sqlite_busy_timeout: float | str | None = None
 
     def __repr__(self) -> str:
         """Show the settings with the API key, the auth password, and URI credentials masked.
@@ -406,6 +415,21 @@ def _squash(text: str) -> str:
     return casefold(" ".join(text.split()))
 
 
+async def _candidate_names(store: Any, ns: str, literals: list[str]) -> set[str]:
+    """Read only the entity names a name literal could squash-match, through the match-key index.
+
+    @param store (Any): the graph store.
+    @param ns (str): namespace.
+    @param literals (list[str]): the name literals a query compares against.
+    @return (set[str]): the candidate entity names.
+    """
+    lookup = getattr(store, "entities_matching", None)
+    if lookup is None:
+        return {e.name for e in await scan_entities(store, ns)}
+    keys = sorted({f"form:{_fold(' '.join(literal.split()))}" for literal in literals})
+    return {row["name"] for row in await lookup(ns, keys) if row.get("name") is not None}
+
+
 async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
     """Explain likely mistakes in a Cypher query that found nothing; see checked_cypher.
 
@@ -419,18 +443,25 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
     if not (labels or types or literals or etypes):
         return []
     ns = graph.namespace
-    entities = await scan_entities(graph.store, ns)
-    relations = await scan_relations(graph.store, ns, await read_at(graph.store, ns))
+    at = await read_at(graph.store, ns)
+    catalog = getattr(graph.store, "catalog", None)
+    entities = None
+    if catalog is not None and at is None:
+        found_types, found_relations = await catalog(ns)
+        entity_types, stored_types = sorted(found_types), sorted(found_relations)
+    else:
+        entities = await scan_entities(graph.store, ns)
+        relations = await scan_relations(graph.store, ns, at)
+        entity_types = sorted({e.type for e in entities})
+        stored_types = sorted({r.type for r in relations})
     advice = f"match [r:{edge}] and filter on r.etype"
     physical = {*LABELS, *EDGE_TYPES, *PREFERENCE_EDGE_TYPES, *getattr(graph.store, "query_labels", ())}
     type_match = getattr(graph.store, "type_match", None) or ""
     type_label = getattr(graph.store, "type_label", None)
-    entity_types = sorted({e.type for e in entities})
     unlabeled = {
         t for t in entity_types if type_match and t not in physical and not (type_label and type_label.fullmatch(t))
     }
     notes = []
-    stored_types = sorted({r.type for r in relations})
     for kind, used, stored in (
         ("label", labels, entity_types),
         ("relationship type", types, stored_types),
@@ -453,7 +484,7 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
     for name in etypes:
         if name not in physical and name not in stored_types and name not in types:
             notes.append(f"relationship type {name!r} is not stored in namespace {ns!r}; stored: {listed}")
-    names = {e.name for e in entities}
+    names = {e.name for e in entities} if entities is not None else await _candidate_names(graph.store, ns, literals)
     squashed: dict[str, str] = {}
     for name in sorted(names):
         squashed.setdefault(_squash(name), name)
@@ -472,8 +503,9 @@ async def checked_cypher(graph: SelfGraph, query: str, params: Mapping[str, Any]
     case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to
     match that type and filter on r.etype, and on a store that keeps an entity type out of labels, such as Kuzu, a
     note says how to match that type. A note also names each r.etype value in a filter that the namespace never
-    stored. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read
-    every entity and relation, so they run only then.
+    stored. Notes go in the result's warnings, or are appended to the StoreError of a failed query. On a store with
+    a catalog read the type sets come from it, and name literals are looked up through the match-key index, so the
+    checks stay cheap on a large graph.
 
     @param graph (SelfGraph): the open graph.
     @param query (str): the Cypher query.
@@ -807,7 +839,7 @@ def _build_store(settings: GraphSettings) -> GraphStore:
 
         path = settings.uri or _default_store_path(kind)
         _require_store_file(os.path.expanduser(path), read_only)
-        return SQLiteStore(path, read_only=read_only)
+        return SQLiteStore(path, read_only=read_only, busy_timeout=_sqlite_busy_timeout(settings.sqlite_busy_timeout))
     if kind == "hydradb" and not settings.uri:
         return _local_store(settings, read_only)
     if kind in ("neo4j", "cypher", "memgraph"):
@@ -823,7 +855,13 @@ def _build_store(settings: GraphSettings) -> GraphStore:
         return PgHydraDBStore(settings.uri, graph=settings.database, namespace=settings.namespace or "default")
     from .stores.hydradb import HydraDBStore
 
-    return HydraDBStore(settings.uri, auth=settings.auth, database=settings.database)
+    return HydraDBStore(
+        settings.uri,
+        auth=settings.auth,
+        database=settings.database,
+        tenant=settings.tenant,
+        sub_tenant=settings.sub_tenant,
+    )
 
 
 def _local_store(settings: GraphSettings, read_only: bool) -> GraphStore:
@@ -845,7 +883,7 @@ def _local_store(settings: GraphSettings, read_only: bool) -> GraphStore:
             "to copy it into HydraDB, the default store",
             sqlite,
         )
-        return SQLiteStore(sqlite, read_only=read_only)
+        return SQLiteStore(sqlite, read_only=read_only, busy_timeout=_sqlite_busy_timeout(settings.sqlite_busy_timeout))
     if legacy == "kuzu":
         kuzu = _kuzu_file()
         shared = (
@@ -867,7 +905,13 @@ def _local_store(settings: GraphSettings, read_only: bool) -> GraphStore:
         )
     folder = _default_store_path("hydradb")
     _require_store_file(folder, read_only)
-    local = LocalHydraDBStore(folder, database=settings.database, start=_start_local(settings.start_local))
+    local = LocalHydraDBStore(
+        folder,
+        database=settings.database,
+        tenant=settings.tenant,
+        sub_tenant=settings.sub_tenant,
+        start=_start_local(settings.start_local),
+    )
     if not settings.store and not read_only:
         opened = local.initialize
 
@@ -904,8 +948,8 @@ def _is_sqlite(path: str) -> bool:
     try:
         with open(path, "rb") as head:
             return head.read(16) == b"SQLite format 3\x00"
-    except OSError:
-        if os.path.isdir(path):
+    except OSError as error:
+        if isinstance(error, PermissionError) or os.path.isdir(path):
             return False
         raise
 
@@ -1013,7 +1057,7 @@ async def _copy_graph(
     """Copy every namespace of one store, history included, into another that holds none, through snapshots.
 
     @param source (GraphStore | str): the store to read, or a Kuzu file to read in a child process.
-    @param target (GraphStore): the store to write; the namespaces this call wrote are dropped when it fails.
+    @param target (GraphStore): the store to write; only unchanged imported rows are removed on failure.
     @param to (str): the target's path or URI, for the error when it already holds data.
     @param hint (str): how to proceed when the target already holds data.
     @param only (str | None): the one namespace to copy, else every one.
@@ -1038,17 +1082,24 @@ async def _copy_graph(
                 f"cannot migrate into {to!r}: it already holds data in {', '.join(map(repr, sorted(held)))}; {hint}",
                 field="to",
             )
-        copied, written = [], []
+        copied = []
+        written: dict[str, ImportReceipt] = {}
         try:
             for ns in names:
                 rows = await export(ns)
-                written.append(ns)
-                counts = await _in_namespace(target, ns, SelfGraph.import_snapshot, rows)
+                written[ns] = ImportReceipt()
+                token = migration_receipt.set(written[ns])
+                try:
+                    counts = await _in_namespace(target, ns, SelfGraph.import_snapshot, rows)
+                finally:
+                    migration_receipt.reset(token)
                 copied.append({"namespace": ns, **counts.model_dump()})
         except BaseException:
-            for ns in written:
-                with suppress(Exception):
-                    await _in_namespace(target, ns, SelfGraph.drop_namespace)
+            for ns, receipt in written.items():
+                if receipt.nodes:
+                    with suppress(Exception):
+                        async with target.transaction() as tx:
+                            await receipt.undo(tx, ns)
             raise
     return copied
 
@@ -1060,6 +1111,7 @@ async def migrate_graph(
     to_store: str | None = None,
     into: GraphSettings | None = None,
     only: str | None = None,
+    scope: GraphSettings | None = None,
 ) -> dict[str, Any]:
     """Copy every namespace of a Kuzu or SQLite file, history included, into this project's HydraDB node or a new file.
 
@@ -1072,6 +1124,8 @@ async def migrate_graph(
     @param into (GraphSettings | None): the store settings to copy into instead, its namespaces kept apart from the
         target's others; no migrated marker is written.
     @param only (str | None): with into, the one namespace to copy, else every one.
+    @param scope (GraphSettings | None): the settings whose database, tenant, and sub_tenant scope this project's
+        HydraDB node, so the copy lands where later commands read; None for the node's default database.
     @return (dict[str, Any]): the source path, the target path or URI, and the nodes and edges written per namespace.
     """
     from .stores._local import LocalHydraDBStore
@@ -1122,7 +1176,13 @@ async def migrate_graph(
         reader = SQLiteStore(source) if sqlite else KuzuStore(source)
         open_target, sidecars = SQLiteStore, ("", "-wal", "-shm")
     if target is None:
-        local = LocalHydraDBStore(_default_store_path("hydradb"), start=_start_local(start))
+        local = LocalHydraDBStore(
+            _default_store_path("hydradb"),
+            database=scope.database if scope else None,
+            tenant=scope.tenant if scope else None,
+            sub_tenant=scope.sub_tenant if scope else None,
+            start=_start_local(start),
+        )
         to = f"bolt://127.0.0.1:{local.port}"
         copied = await _copy_graph(
             reader,
@@ -1154,6 +1214,7 @@ async def migrate_graph(
 
 
 _LLM_TIMEOUT_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_SQLITE_BUSY_TIMEOUT_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _LLM_CONCURRENCY_NUMBER = re.compile(r"\+?([0-9]+)")
 
 
@@ -1198,6 +1259,30 @@ def _positive_integer(value: int | str | None, field: str) -> int | None:
     if type(text) is not int or not 1 <= text <= MAX_SAFE_INTEGER:
         raise ValidationError(f"{field} must be a positive integer, got {value!r}", code="invalid_setting", field=field)
     return text
+
+
+def _sqlite_busy_timeout(value: float | str | None) -> float:
+    """Parse the SQLite busy timeout setting: seconds as a non-negative number, default 5; 0 waits not at all.
+
+    @param value (float | str | None): the setting, or None for the default.
+    @return (float): the timeout in seconds.
+    """
+    if value is None or value == "":
+        return 5.0
+    text = value.strip() if isinstance(value, str) else value
+    if isinstance(text, bool) or (isinstance(text, str) and not _SQLITE_BUSY_TIMEOUT_NUMBER.fullmatch(text)):
+        text = math.nan
+    try:
+        seconds = float(text)
+    except (TypeError, ValueError, OverflowError):
+        seconds = math.nan
+    if not seconds >= 0 or math.isinf(seconds):
+        raise ValidationError(
+            f"sqlite_busy_timeout must be a non-negative number of seconds, got {value!r}",
+            code="invalid_setting",
+            field="sqlite_busy_timeout",
+        )
+    return seconds
 
 
 def _llm_concurrency(value: int | str | None) -> int:
@@ -1397,6 +1482,10 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
             _falkor_address(settings.uri)
         if kind == "postgres":
             _require_postgres(settings)
+    if kind == "hydradb":
+        from .stores.hydradb import tenant_database
+
+        tenant_database(settings.database, settings.tenant, settings.sub_tenant)
     require_schema_mode(settings.schema_mode or "warn")
     require_level("level", settings.level or "balanced")
     require_level("max_tier", settings.max_tier or "max")
@@ -1407,6 +1496,7 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
     _llm_timeout(settings.llm_timeout)
     _llm_concurrency(settings.llm_concurrency)
     _llm_max_tokens(settings.llm_max_tokens)
+    _sqlite_busy_timeout(settings.sqlite_busy_timeout)
     read_only = _switch(settings.read_only)
     pin_namespace = _pinned_namespace(settings)
     allow_remote_code = _switch(settings.allow_remote_code, "allow_remote_code")
@@ -1606,6 +1696,9 @@ def sync_glob(pattern: str) -> Glob:
     @param pattern (str): the glob, such as notes/?.txt.
     @return (Glob): the glob, for fullmatch.
     """
+    pattern = pattern.replace("\\", "/")
+    while pattern.startswith("./"):
+        pattern = pattern[2:]
     tokens: list[Token] = []
     i = 0
     while i < len(pattern):
@@ -1672,7 +1765,7 @@ def scan_folder(folder: Path, globs: list[Glob]) -> FolderScan:
         rules = [*rules, *found]
         for entry in entries:
             path = prefix + entry.name
-            is_dir = entry.is_dir(follow_symlinks=False)
+            is_dir = is_directory(entry)
             if ignored(rules, at + path, is_dir):
                 masked = masked or _could_sync(entry.name, path, is_dir, globs)
                 continue

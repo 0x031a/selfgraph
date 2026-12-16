@@ -230,6 +230,8 @@ class _ConnectionOptions(TypedDict, total=False):
     uri: str | None
     auth: str | tuple[str, str] | None
     database: str | None
+    tenant: str | None
+    sub_tenant: str | None
     namespace: str
     llm_provider: str | None
     llm_model: str | None
@@ -254,6 +256,7 @@ class _ConnectionOptions(TypedDict, total=False):
     tools: str | None
     start_local: bool | str | None
     redact: bool | str | Sequence[str] | None
+    sqlite_busy_timeout: float | str | None
 
 
 class _GraphOptions(TypedDict, total=False):
@@ -433,6 +436,7 @@ class SelfGraph:
             opted_in = default_llm is not None or any(tasks.get(name, {}).get("enabled") is True for name in PASSES)
             extraction = "llm" if opted_in else preset["extraction"]
         self._extraction = None if extraction is None else tiers.clamp("extraction", extraction, max_tier)
+        self._extraction_logged: set[str] = set()
         self._llm = default_llm
         extracts = self._extraction == "llm" and extractor is None
         self._passes = resolved_passes(tasks, default_llm, llm) if extracts else {}
@@ -849,7 +853,7 @@ class SelfGraph:
         See also search for ranked hits without context, and neighbors for a filtered walk from one entity.
 
         Args:
-            query: the natural-language query to seed from; give this or entity_ids.
+            query: the natural-language query to seed from. Supply exactly one of query and entity_ids.
             entity_ids: the entities to start from instead, each a seed at score 1.0 kept in
                 seeds whatever k is; ids are canonicalized as neighbors does, and a missing one raises NotFoundError.
             strategy: "bfs" or "dfs" traversal order, "ppr" for personalized PageRank ranking, or
@@ -1121,8 +1125,8 @@ class SelfGraph:
             entity_id: the entity to start from.
             depth: the most hops, from 1 to 4.
             direction: "out" for what it points at, "in" for what points at it, or "both".
-            types: follow only relations of these types; with a schema, an alias matches its
-                type. None follows every type.
+            types: relation types to follow (e.g. FILED for Company to Filing). Entity types do not
+                filter the results here. Schema aliases match their relation type. None follows all types.
             limit: the most entities to return, nearest first, then by id.
             as_of: walk the relations valid at this time (naive means UTC), as retrieve
                 does, or None for the current ones.
@@ -1347,7 +1351,7 @@ class SelfGraph:
         reader = await self._reader()
         ns = self.namespace
         evidence: dict[str, list] = {}
-        for row in await _ops._paged(partial(reader.match_nodes, ns, L_EVIDENCE, order_by="id")):
+        for row in [r async for chunk in _ops.scan_nodes(reader, ns, L_EVIDENCE) for r in chunk]:
             evidence.setdefault(row["target_id"], []).append(decode_evidence(row))
         return facts_document(
             await scan_entities(reader, ns),
@@ -1593,7 +1597,7 @@ class SelfGraph:
         if self._extraction != "llm":
             from .extraction.basic import NERExtractor
 
-            return NERExtractor(engine=self._extraction or "spacy")
+            return NERExtractor(engine=self._extraction or "spacy", logged=self._extraction_logged)
         return LLMExtractor(
             self._llm,
             llm_tasks=self._passes,
@@ -1865,8 +1869,8 @@ class SelfGraph:
                 kept = await _ops.held_targets(tx, ns, stale, held) if incomplete and held is not None else set()
                 if kept:
                     await _ops.record_evidence(tx, ns, kept, base_evidence, created_at)
-                retired, notes = (
-                    ([], [])
+                retired, notes, marks = (
+                    ([], [], [])
                     if incomplete and held is None
                     else await _ops.replace_source(
                         tx, ns, source_id, source_version, stale - kept, at, created_at, restates, source_version in had
@@ -1875,6 +1879,8 @@ class SelfGraph:
                 found.extend(notes)
                 if conflicts == "supersede" and caps:
                     relations = await _ops.restore_stated(tx, ns, source_id, retired, relations, caps, created_at)
+                if marks:
+                    await tx.upsert_nodes(ns, L_SOURCE_VERSION, marks)
                 diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
 
             if source_id is not None and source_version is not None:

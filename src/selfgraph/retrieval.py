@@ -11,7 +11,7 @@ from array import array
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
-from functools import lru_cache, partial, wraps
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from . import _ops, _seedscan
@@ -29,6 +29,7 @@ from ._serde import (
     L_TRACE,
     R_HAS_CHUNK,
     _loads,
+    _stored_json,
     decode_entity,
     from_iso,
     preference_edge_type,
@@ -158,6 +159,7 @@ _CLITIC = LazyPattern(
     rf"n(?<=[{WORD_CLASS}]n)['’ʼ]t(?![{WORD_CLASS}])|['’ʼ](?<=[{WORD_CLASS}]['’ʼ])(?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
 )
 _DASHES = str.maketrans(dict.fromkeys(map(chr, (*range(0x2010, 0x2016), 0x2212)), "-"))
+_DIGIT = LazyPattern(f"[{DECIMAL_CLASS}]")
 _DIGIT_GROUP = LazyPattern(rf"(?<![{DECIMAL_CLASS}])[{DECIMAL_CLASS}]+(?:[-/:][{DECIMAL_CLASS}]+)+")
 _ACCENT = re.compile("([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+")
 _CJK = (
@@ -180,6 +182,19 @@ _FIGURE = LazyPattern(
     rf"[{DECIMAL_CLASS}]+(?:[.,][{DECIMAL_CLASS}]+)+"
     rf"(?:(?![{WORD_CLASS}{MARK_CLASS}])|(?={_UNSPACED._source}))"
 )
+_CURRENCY = (
+    r"$\u00a2-\u00a5\u058f\u060b\u07fe\u07ff\u09f2\u09f3\u09fb\u0af1\u0bf9\u0e3f\u17db\u20a0-\u20c0\ua838\ufdfc"
+    r"\ufe69\uff04\uffe0\uffe1\uffe5\uffe6"
+)
+_NUMBER = LazyPattern(
+    rf"(?:(?<![{WORD_CLASS}{MARK_CLASS}])|(?<={_UNSPACED._source}))(?<![{DECIMAL_CLASS}][.,/:])"
+    rf"(-?)((?:(?:us\$|usd|eur|gbp) ?|[{_CURRENCY}])?)"
+    rf"([{DECIMAL_CLASS}]+(?:[-/:][{DECIMAL_CLASS}]+)+|[{DECIMAL_CLASS}]+(?:[.,][{DECIMAL_CLASS}]+)*)"
+    rf"(?:( ?(?:%|percent|usd|eur|gbp)| ?[{_CURRENCY}])(?:(?![{WORD_CLASS}])|(?={_UNSPACED._source})))?"
+)
+_WORD_TAIL = LazyPattern(f"[{WORD_CLASS}{MARK_CLASS}]*")
+_MARK_FOLDS = {"$": "usd", "us$": "usd", "€": "eur", "£": "gbp", "percent": "%"}
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _HIRAGANA = LazyPattern("[\u3041-\u309f]+")
 _HAN_RUN = LazyPattern("[\u3005\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]+")
 _UNSPACED_FILLER = frozenset(
@@ -1438,11 +1453,12 @@ async def _probe_hubs_current(graph: SelfGraph, ns: str, nodes: list[str]) -> se
                 graph.store, ns, from_entity=chunk[0], type=None, to_entity=None, skip=0, limit=HUB_DEGREE
             )
             continue
+        page = HUB_DEGREE * len(chunk)
         rows = await _ops.list_relations(
-            graph.store, ns, from_entity=None, type=None, to_entity=None, skip=0, limit=HUB_DEGREE, from_in=chunk
+            graph.store, ns, from_entity=None, type=None, to_entity=None, skip=0, limit=page, from_in=chunk
         )
         grouped = {n: [rel for rel in rows if rel.from_entity == n] for n in chunk}
-        if len(rows) < HUB_DEGREE:
+        if len(rows) < page:
             out.update(grouped)
             continue
         uncertain = []
@@ -1509,15 +1525,16 @@ async def _probe_incoming_current(
             if len(out[n]) + extra(n, inc) >= HUB_DEGREE:
                 found.add(n)
             continue
+        page = HUB_DEGREE * len(chunk)
         rows = await _ops.list_relations(
-            graph.store, ns, from_entity=None, type=None, to_entity=None, skip=0, limit=HUB_DEGREE, to_in=chunk
+            graph.store, ns, from_entity=None, type=None, to_entity=None, skip=0, limit=page, to_in=chunk
         )
         grouped = {n: [rel for rel in rows if rel.to_entity == n] for n in chunk}
         uncertain = []
         for n in chunk:
             if len(out[n]) + extra(n, grouped[n]) >= HUB_DEGREE:
                 found.add(n)
-            elif len(rows) == HUB_DEGREE:
+            elif len(rows) == page:
                 uncertain.append(n)
         for wave in _waves(uncertain):
             probed = await asyncio.gather(
@@ -1998,7 +2015,7 @@ def _quotable(version: dict | None, as_of: AsOf | None) -> bool:
             or not _ops._known_by(from_iso(r["until"]), as_of.known)
             or from_iso(r["valid_until"]) > as_of.valid
         )
-        for r in _loads(version.get("replacements_json"), [])
+        for r in _stored_json(version, "replacements_json", [], list)
     )
 
 
@@ -2030,6 +2047,7 @@ async def _collect_passages(
     query_tokens: set[str],
     as_of: AsOf | None = None,
     pairs: Sequence[tuple[str, str]] = (),
+    read: tuple[dict[str, list[dict]], dict[str, dict | None]] | None = None,
 ) -> dict[str, str]:
     """Gather the most query-relevant source passages behind the retrieved entities.
 
@@ -2041,9 +2059,13 @@ async def _collect_passages(
     @param as_of (AsOf | None): skip source versions that took effect after its valid time or were written after its
         known time.
     @param pairs (Sequence[tuple[str, str]]): the query's adjacent stem pairs, from _query_pairs, for the phrase bonus.
+    @param read (tuple[dict[str, list[dict]], dict[str, dict | None]] | None): filled with the evidence records read
+        by target and the source versions read by id (None for one not stored), so _evidence_sources and _attach_sources
+        read them once.
     @return (dict[str, str]): passage texts and their chunk ids, most query-relevant first; a version replaced by a
         newer one of its source (insert.text with replace_source) by then is skipped.
     """
+    rows_of, versions_of = read if read is not None else ({}, {})
     far = len(dist) + 1
     terms = _stems(query_tokens)
     ordered = [e for e in sorted(entities, key=lambda e: dist.get(e.id, far)) if not e.placeholder]
@@ -2054,13 +2076,16 @@ async def _collect_passages(
     seen: dict[str, int] = {}
     for batch in _ops._batches([e.id for e in ordered]):
         fetch = partial(graph.store.match_nodes, ns, L_EVIDENCE, any_of={"target_id": batch})
+        rows_of.update((eid, []) for eid in batch)
         skip = 0
         while True:
             rows = await fetch(skip=skip, limit=_PAGE)
             unseen = list(dict.fromkeys(r["source_version"] for r in rows if r["source_version"] not in usable))
             versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, unseen)
+            versions_of.update((sv, versions.get(sv)) for sv in unseen)
             usable.update((sv, _quotable(versions.get(sv), as_of)) for sv in unseen)
             for row in rows:
+                rows_of[row["target_id"]].append(row)
                 target = row["target_id"]
                 pos = seen.get(target, 0)
                 seen[target] = pos + 1
@@ -2364,18 +2389,32 @@ async def _assemble(
     return prompt, selected
 
 
-async def _evidence_sources(graph: SelfGraph, ns: str, ids: list[str], as_of: AsOf | None) -> dict[str, set[str]]:
+async def _evidence_sources(
+    graph: SelfGraph,
+    ns: str,
+    ids: list[str],
+    as_of: AsOf | None,
+    read: tuple[dict[str, list[dict]], dict[str, dict | None]] | None = None,
+) -> dict[str, set[str]]:
     """Map each id to the sources of its evidence quotable at as_of and recorded by its known time.
 
     @param graph (SelfGraph): the open graph to read.
     @param ns (str): the namespace to read.
     @param ids (list[str]): the entity, relation, preference, and decision ids.
     @param as_of (AsOf | None): the point in time read, or None for now.
+    @param read (tuple[dict[str, list[dict]], dict[str, dict | None]] | None): the evidence records and source
+        versions this read already holds (see _collect_passages); only the rest are read.
     @return (dict[str, set[str]]): the source ids of each id that has such evidence.
     """
-    rows = await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", ids) if ids else []
+    rows_of, versions_of = read if read is not None else ({}, {})
+    unread = [i for i in ids if i not in rows_of]
+    rows = [row for i in ids if i in rows_of for row in rows_of[i]]
+    rows += await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", unread) if unread else []
     wanted = _ops._dedup_list(row["source_version"] for row in rows)
-    versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, wanted)
+    versions = {sv: v for sv in wanted if (v := versions_of.get(sv)) is not None}
+    versions.update(
+        await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, [sv for sv in wanted if sv not in versions_of])
+    )
     sources: dict[str, set[str]] = {}
     for row in rows:
         version = versions.get(row["source_version"])
@@ -2387,7 +2426,11 @@ async def _evidence_sources(graph: SelfGraph, ns: str, ids: list[str], as_of: As
 
 
 async def _attach_sources(
-    graph: SelfGraph, ns: str, records: list[ContextRecord], sources: Mapping[str, Collection[str]]
+    graph: SelfGraph,
+    ns: str,
+    records: list[ContextRecord],
+    sources: Mapping[str, Collection[str]],
+    read: tuple[dict[str, list[dict]], dict[str, dict | None]] | None = None,
 ) -> None:
     """Set each record's sources: a passage's source and version, else the sources of its evidence.
 
@@ -2395,10 +2438,16 @@ async def _attach_sources(
     @param ns (str): the namespace to read.
     @param records (list[ContextRecord]): the admitted records, updated in place.
     @param sources (Mapping[str, Collection[str]]): the source ids of each fact with evidence, from _evidence_sources.
+    @param read (tuple[dict[str, list[dict]], dict[str, dict | None]] | None): the source versions this read already
+        holds (see _collect_passages); only the rest are read.
     @return (None): the records carry source_id, source_version, and source_ids.
     """
+    versions_of = read[1] if read is not None else {}
     chunked = _ops._dedup_list(r.id.rpartition(":chunk:")[0] for r in records if r.kind == "passage")
-    versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, chunked)
+    versions = {sv: v for sv in chunked if (v := versions_of.get(sv)) is not None}
+    versions.update(
+        await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, [sv for sv in chunked if sv not in versions_of])
+    )
     for record in records:
         if record.kind == "passage":
             record.source_version = record.id.rpartition(":chunk:")[0]
@@ -2574,7 +2623,8 @@ async def retrieve(
     decisions = [d for d in decisions if d.id in capped]
     shown = {e.id: e for e in entities}
     pairs = _query_pairs(query, _stems(query_tokens)) if query is not None else []
-    passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of, pairs)
+    read: tuple[dict[str, list[dict]], dict[str, dict | None]] = ({}, {})
+    passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of, pairs, read)
     if query is not None:
         namespace_hits = await _passage_hits(graph, ns, query_tokens, _MAX_PASSAGES, as_of, pairs=pairs)
         passages = _fuse_passages(passages, namespace_hits)
@@ -2593,7 +2643,7 @@ async def retrieve(
     order = None if rerank == "off" else partial(_rerank, graph, rerank, topic)
     facts = [x.id for group in (entities, relations, preferences, decisions) for x in group]
     conflicts = await _conflicts(graph, ns, relations, as_of)
-    sources = await _evidence_sources(graph, ns, facts, as_of)
+    sources = await _evidence_sources(graph, ns, facts, as_of, read)
     prompt, records = await _assemble(
         passages,
         entities,
@@ -2610,7 +2660,7 @@ async def retrieve(
         {rid for c in conflicts for rid in c.relations},
         {x.id for group in (relations, preferences, decisions) for x in group if x.id not in sources},
     )
-    await _attach_sources(graph, ns, records, sources)
+    await _attach_sources(graph, ns, records, sources, read)
     subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)
     context, records = fit_context(
         context_format, ContextData(subgraph=subgraph, records=records), prompt, budget_tokens
@@ -2818,16 +2868,23 @@ def _steps(relations: list[Relation], node: str, direction: str, types: frozense
             yield rel, rel.from_entity, "in"
 
 
-async def _endpoint(graph: SelfGraph, ns: str, eid: str) -> Entity:
+async def _endpoint(graph: SelfGraph, ns: str, eid: str, as_of: AsOf | None = None) -> Entity:
     """Read the entity a walk starts or ends at.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to read.
     @param eid (str): the canonical entity id.
-    @return (Entity): the entity; raises NotFoundError when it does not exist.
+    @param as_of (AsOf | None): when explicit, require the entity to be visible at that point in time.
+    @return (Entity): the entity; raises NotFoundError when it does not exist or is not visible at as_of.
     """
     entity = await _ops.get_entity(graph.store, ns, eid)
     if entity is None:
+        raise await _ops.missing_entity(graph.store, ns, eid)
+    if (asked := _ops.explicit(as_of)) is not None and (
+        not _ops._known_by(entity.created_at, asked.known)
+        if asked.window is not None
+        else eid not in await _visible_ids(graph, [entity], asked)
+    ):
         raise await _ops.missing_entity(graph.store, ns, eid)
     return entity
 
@@ -2951,7 +3008,7 @@ async def neighbors(
     @return (NeighborsResult): the start, each entity reached with its distance, the relations walked among them,
         and whether limit cut the list; raises NotFoundError when the start does not exist.
     """
-    start = await _endpoint(graph, graph.namespace, entity_id)
+    start = await _endpoint(graph, graph.namespace, entity_id, as_of)
     entities, dist, walked, _, truncated = await _walk(graph, [start], depth, direction, types, limit, as_of)
     return NeighborsResult(
         start=entities[0],
@@ -3111,8 +3168,8 @@ async def find_path(
         not exist.
     """
     ns = graph.namespace
-    start = await _endpoint(graph, ns, from_id)
-    end = await _endpoint(graph, ns, to_id)
+    start = await _endpoint(graph, ns, from_id, as_of)
+    end = await _endpoint(graph, ns, to_id, as_of)
     steps = await _shortest(graph, ns, start.id, end.id, max_depth, direction, types, as_of)
     known = {start.id: start, end.id: end}
     await _load(graph, ns, known, [eid for _, _, eid in steps or ()])
@@ -3234,6 +3291,23 @@ def _holds(need: Iterable[str], said: Collection[str], text: str) -> bool:
 
 
 def _figure_words(text: str) -> list[str]:
+    """Split text into content runs like _term_words, but keep a number with . or , between digits whole, and a number
+    with a sign, currency mark, or percent mark whole with the rest of the word it starts.
+
+    @param text (str): the question, name, or synonym.
+    @return (list[str]): the content tokens, repeats kept.
+    """
+    words: list[str] = []
+    last = 0
+    for start, end, (sign, mark, _, percent) in _number_spans(text):
+        if start >= last and (sign or mark or percent):
+            words += _unsigned_words(text[last:start])
+            last = _WORD_TAIL.match(text, end).end()
+            words.append(_plain(_fold(text[start:last])))
+    return words + _unsigned_words(text[last:])
+
+
+def _unsigned_words(text: str) -> list[str]:
     """Split text into content runs like _term_words, but keep a number with . or , between digits whole.
 
     @param text (str): the question, name, or synonym.
@@ -3328,7 +3402,7 @@ def _term_parts(term: str, explicit: bool) -> tuple[list[str], bool, str]:
     @return (tuple[list[str], bool, str]): the words, the exact flag, and the folded term.
     """
     folded = _plain(term).strip()
-    runs = _word_runs(_fold(term))
+    runs = _word_runs(_fold(_unmarked(term)))
     words = [_plain(t) for t in runs if not explicit or t not in _STOPWORDS]
     return words, explicit and (len(folded) == 1 or (bool(runs) and not words)), folded
 
@@ -3347,7 +3421,8 @@ def _names_match(entity: Entity, words: list[str], exact: bool, folded: str) -> 
         return any(_plain(n).strip() == folded for n in names)
     figures = _figures(folded)
     groups = _digit_groups(folded)
-    return bool(words) and any(_covers(words, n, False, figures, groups) for n in names)
+    numbers = _numbers(folded)
+    return bool(words) and any(_covers(words, n, False, figures, groups, numbers) for n in names)
 
 
 def _term_keys(words: list[str], exact: bool, folded: str) -> list[str]:
@@ -3418,6 +3493,92 @@ def _date_words(question: str) -> set[str]:
     return {w for w, d in zip(words, dated, strict=True) if d}
 
 
+def _number_spans(text: str) -> list[tuple[int, int, tuple[str, str, str, bool]]]:
+    """Find the numbers of a text with their sign, currency mark, and percent mark.
+
+    A - or minus sign counts only right before a digit or a currency mark and not after a letter or digit. A mark is
+    folded so $ and US$ read as usd, euro as eur, pound as gbp, and percent as %.
+
+    @param text (str): the text.
+    @return (list[tuple[int, int, tuple[str, str, str, bool]]]): each number's start, end, and its sign, currency
+        mark, digits as written, and whether a percent mark follows.
+    """
+    found = []
+    for m in _NUMBER.finditer(text.translate(_DASHES).translate(_ASCII_LOWER)):
+        before, after = m[2].strip(), (m[4] or "").strip()
+        after = _MARK_FOLDS.get(after, after)
+        mark = _MARK_FOLDS.get(before, before) or ("" if after == "%" else after)
+        found.append((m.start(), m.end(), (m[1], mark, m[3], after == "%")))
+    return found
+
+
+def _numbers(text: str) -> list[tuple[str, str, str, bool]]:
+    """List the numbers of a text with their sign and marks; see _number_spans.
+
+    @param text (str): the text.
+    @return (list[tuple[str, str, str, bool]]): each number's sign, currency mark, digits, and percent flag.
+    """
+    return [number for _, _, number in _number_spans(text)]
+
+
+def _unmarked(text: str) -> str:
+    """Blank the currency codes and percent words that numbers carry, so they are not checked as words.
+
+    @param text (str): the text.
+    @return (str): the text with those words replaced by spaces.
+    """
+    for start, end, _ in reversed(_number_spans(text)):
+        text = text[:start] + re.sub("[A-Za-z]", " ", text[start:end]) + text[end:]
+    return text
+
+
+def _on_boundary(text: str, piece: str, figures: bool) -> bool:
+    """Tell whether a piece occurs in text with no digit right before or after it, nor . or , then a digit if figures.
+
+    @param text (str): the text to search.
+    @param piece (str): the digits or digit group, as written.
+    @param figures (bool): also refuse a piece inside a number with . or , between digits.
+    @return (bool): True when some occurrence sits on piece boundaries.
+    """
+
+    def digit(i: int) -> bool:
+        return 0 <= i < len(text) and _DIGIT.match(text, i) is not None
+
+    at = text.find(piece)
+    while at >= 0:
+        end = at + len(piece)
+        if not (
+            digit(at - 1)
+            or digit(end)
+            or (
+                figures
+                and (
+                    (text[at - 1 : at] in (".", ",") and digit(at - 2))
+                    or (text[end : end + 1] in (".", ",") and digit(end + 1))
+                )
+            )
+        ):
+            return True
+        at = text.find(piece, at + 1)
+    return False
+
+
+def _holds_numbers(held: Sequence[tuple[str, str, str, bool]], numbers: Iterable[tuple[str, str, str, bool]]) -> bool:
+    """Tell whether a text's numbers hold every number of a term with the same sign, and its marks when it has them.
+
+    @param held (Sequence[tuple[str, str, str, bool]]): the text's numbers, from _numbers.
+    @param numbers (Iterable[tuple[str, str, str, bool]]): the term's numbers.
+    @return (bool): True when each one is held.
+    """
+    return all(
+        any(
+            s == sign and (not mark or m == mark) and (p or not percent) and _on_boundary(d, digits, figures=True)
+            for s, m, d, p in held
+        )
+        for sign, mark, digits, percent in numbers
+    )
+
+
 def _digit_groups(text: str) -> list[str]:
     """Find the digit groups joined by -, / or : in folded text, such as a date, a time, or a phone number.
 
@@ -3425,16 +3586,6 @@ def _digit_groups(text: str) -> list[str]:
     @return (list[str]): the groups as written, in order.
     """
     return [m[0] for m in _DIGIT_GROUP.finditer(text.translate(_DASHES))]
-
-
-@lru_cache(maxsize=256)
-def _group_search(group: str) -> re.Pattern[str]:
-    """Build the search for a digit group that starts and ends on a piece boundary, so 10:30 is in 10:30-11:30.
-
-    @param group (str): the digit group.
-    @return (re.Pattern[str]): the compiled search.
-    """
-    return re.compile(f"(?<![{DECIMAL_CLASS}]){re.escape(group)}(?![{DECIMAL_CLASS}])")
 
 
 def _holds_groups(text: str, groups: Iterable[str]) -> bool:
@@ -3445,7 +3596,7 @@ def _holds_groups(text: str, groups: Iterable[str]) -> bool:
     @return (bool): True when each one occurs.
     """
     text = text.translate(_DASHES)
-    return all(_group_search(g).search(text) for g in groups)
+    return all(_on_boundary(text, g, figures=False) for g in groups)
 
 
 def _covers(
@@ -3454,15 +3605,18 @@ def _covers(
     substring: bool = True,
     figures: frozenset[str] = frozenset(),
     groups: Sequence[str] = (),
+    numbers: Sequence[tuple[str, str, str, bool]] = (),
 ) -> bool:
     """Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long
-    enough and substring is set, as a substring, and every number with . or , between digits appears whole.
+    enough and substring is set, as a substring, every number with . or , between digits appears whole, and every
+    number has its sign and marks there.
 
     @param words (list[str]): the term's content tokens.
     @param text (str): the name, type, or key to match.
     @param substring (bool): also accept a token found inside a longer word.
     @param figures (frozenset[str]): the term's numbers with . or , between digits.
     @param groups (Sequence[str]): the term's digit groups, each of which the text must also hold as written.
+    @param numbers (Sequence[tuple[str, str, str, bool]]): the term's numbers with their sign and marks.
     @return (bool): True when the text covers the term.
     """
     folded = _plain(text)
@@ -3470,6 +3624,7 @@ def _covers(
     return (
         figures <= _figures(folded)
         and _holds_groups(folded, groups)
+        and _holds_numbers(_numbers(folded), numbers)
         and all(stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words)
     )
 
@@ -3690,6 +3845,7 @@ def answerability(
         status, certified = "entity" if found else "missing", False
         if not found and not exact:
             figures = _figures(_plain(term))
+            numbers = _numbers(_plain(term))
             declared: list[tuple[str, bool]] = []
             stems = _stems(_tokens(question) | _tokens(term))
             need = _stems(g for w in words for g in _grams(w))
@@ -3703,11 +3859,12 @@ def answerability(
                         _holds(need, said[form], form)
                         and figures <= _figures(_plain(form))
                         and _holds_groups(_plain(form), groups)
+                        and _holds_numbers(_numbers(_plain(form)), numbers)
                         if kind == "passage"
-                        else _covers(words, form, True, figures, groups)
+                        else _covers(words, form, True, figures, groups, numbers)
                         and (kind != "relation" or _says(form, phrases, heard))
                         if kind != "type" or form in type_names
-                        else _covers(words, form, False, figures, groups) and spells(form, stems, _tokens)
+                        else _covers(words, form, False, figures, groups, numbers) and spells(form, stems, _tokens)
                     )
                 ]
                 hits = [hit for form in covered for hit in named[form]]

@@ -217,39 +217,45 @@ def _relations_llm(rows):
     )
 
 
-@pytest.mark.parametrize(
-    ("rows", "expected"),
-    [
-        ([{"properties": {"role": None}}], {"team": "Platform"}),
+def test_1556_extracted_null_property_clears_the_stored_key_and_warns_when_it_replaces_a_value():
+    rid = _ids.relation_id("person:jane", "WORKS_AT", "company:acme")
+    folded = [
+        (
+            "rows_folded",
+            f"2 relation rows share id {rid!r} and were stored as one; give each row its own id to keep them apart",
+        )
+    ]
+    cases = [
+        ([{"properties": {"role": None}}], {"team": "Platform"}, []),
         (
             [{"properties": {"role": "a", "office": "London"}}, {"properties": {"role": None}}],
             {"team": "Platform", "office": "London"},
+            folded,
         ),
-        ([{"properties": {"role": None}}, {"properties": {"role": "b"}}], {"team": "Platform", "role": "b"}),
-    ],
-)
-def test_extracted_null_property_clears_the_stored_key(rows, expected):
-    g = fresh_graph("null-props", llm=_relations_llm(rows), resolver="exact")
-    run(
-        g.insert.facts(
-            {
-                "entities": [{"type": "Person", "name": "Jane"}, {"type": "Company", "name": "Acme"}],
-                "relations": [
-                    {
-                        "from_entity": "person:jane",
-                        "type": "WORKS_AT",
-                        "to_entity": "company:acme",
-                        "properties": {"role": "x", "team": "Platform"},
-                    }
-                ],
-            }
+        ([{"properties": {"role": None}}, {"properties": {"role": "b"}}], {"team": "Platform", "role": "b"}, folded),
+    ]
+    for rows, expected, warnings in cases:
+        g = fresh_graph("null-props", llm=_relations_llm(rows), resolver="exact")
+        run(
+            g.insert.facts(
+                {
+                    "entities": [{"type": "Person", "name": "Jane"}, {"type": "Company", "name": "Acme"}],
+                    "relations": [
+                        {
+                            "from_entity": "person:jane",
+                            "type": "WORKS_AT",
+                            "to_entity": "company:acme",
+                            "properties": {"role": "x", "team": "Platform"},
+                        }
+                    ],
+                }
+            )
         )
-    )
-    res = run(g.insert.text("Jane works at Acme.", source_id="null-props"))
-    assert res.warnings == []
-    [rel] = run(g.relations.list()).items
-    assert rel.properties == expected
-    assert rel.revision == 2
+        res = run(g.insert.text("Jane works at Acme.", source_id="null-props"))
+        assert [(w.code, w.message) for w in res.warnings] == warnings
+        [rel] = run(g.relations.list()).items
+        assert rel.properties == expected
+        assert rel.revision == 2
 
 
 def test_extracted_relation_with_a_proto_or_control_property_key_or_non_json_value_is_dropped_with_a_warning():
@@ -343,6 +349,14 @@ def test_insert_text_without_llm_uses_ner_extractor(caplog):
     assert all("pass llm= to SelfGraph" in w.message for w in res.warnings if w.code == "basic_extraction")
 
 
+def test_basic_extraction_is_logged_once_per_graph_but_warned_on_every_insert(caplog):
+    g = fresh_graph("logged-once", extraction="regex")
+    results = [run(g.insert.text(f"Acme acquired Globex in 北京 {i}.")) for i in range(3)]
+    for code in ("basic_extraction", "caseless_script"):
+        assert all(any(w.code == code for w in r.warnings) for r in results)
+        assert len([r for r in caplog.records if r.getMessage().startswith(f"{code}:")]) == 1
+
+
 @pytest.mark.parametrize(
     ("text", "names"),
     [
@@ -421,6 +435,28 @@ def test_regex_extraction_keeps_names_that_differ_by_a_number_or_symbol_apart():
     g = fresh_graph("near-miss", extraction="regex")
     for text, ids in _NEAR_MISS + _SAME_NAME:
         assert [e.id for e in run(g.insert.text(text)).entities] == ids, text
+
+
+_OPENER_CASES = [
+    ("However, Bob Stone left Globex.", ["Bob Stone", "Globex"]),
+    ("In March, Alice Brown joined Acme.", ["Alice Brown", "Acme"]),
+    ("After lunch, Dan Lee called Initech.", ["Dan Lee", "Initech"]),
+    ("Yesterday Evan Hall visited Berlin.", ["Evan Hall", "Berlin"]),
+    ("When Ivy Patel arrived, Jon Sato left.", ["Ivy Patel", "Jon Sato"]),
+    ("Today, Grace Chen works at Hooli.", ["Grace Chen", "Hooli"]),
+    ("Monday: Kim Novak met Leo Silva.", ["Kim Novak", "Leo Silva"]),
+    ("Then June Carter joined NOW. In 2008 Obama won.", ["June Carter", "NOW", "Obama"]),
+]
+
+
+def test_regex_extraction_drops_sentence_openers_and_keeps_the_name_after_them():
+    g = fresh_graph("openers", extraction="regex")
+    for text, names in _OPENER_CASES:
+        res = run(g.insert.text(text))
+        assert [e.name for e in res.entities] == names, text
+    assert [r.from_entity for r in run(g.insert.text("Then Grace Chen used Postgres.")).relations] == [
+        "thing:grace-chen"
+    ]
 
 
 @pytest.mark.parametrize(
