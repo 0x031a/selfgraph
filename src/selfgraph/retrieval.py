@@ -2034,6 +2034,7 @@ async def _collect_passages(
     query_tokens: set[str],
     as_of: AsOf | None = None,
     pairs: Sequence[tuple[str, str]] = (),
+    read: tuple[dict[str, list[dict]], dict[str, dict | None]] | None = None,
 ) -> dict[str, str]:
     """Gather the most query-relevant source passages behind the retrieved entities.
 
@@ -2045,9 +2046,13 @@ async def _collect_passages(
     @param as_of (AsOf | None): skip source versions that took effect after its valid time or were written after its
         known time.
     @param pairs (Sequence[tuple[str, str]]): the query's adjacent stem pairs, from _query_pairs, for the phrase bonus.
+    @param read (tuple[dict[str, list[dict]], dict[str, dict | None]] | None): filled with the evidence records read
+        by target and the source versions read by id (None for one not stored), so _evidence_sources and _attach_sources
+        read them once.
     @return (dict[str, str]): passage texts and their chunk ids, most query-relevant first; a version replaced by a
         newer one of its source (insert.text with replace_source) by then is skipped.
     """
+    rows_of, versions_of = read if read is not None else ({}, {})
     far = len(dist) + 1
     terms = _stems(query_tokens)
     ordered = [e for e in sorted(entities, key=lambda e: dist.get(e.id, far)) if not e.placeholder]
@@ -2058,13 +2063,16 @@ async def _collect_passages(
     seen: dict[str, int] = {}
     for batch in _ops._batches([e.id for e in ordered]):
         fetch = partial(graph.store.match_nodes, ns, L_EVIDENCE, any_of={"target_id": batch})
+        rows_of.update((eid, []) for eid in batch)
         skip = 0
         while True:
             rows = await fetch(skip=skip, limit=_PAGE)
             unseen = list(dict.fromkeys(r["source_version"] for r in rows if r["source_version"] not in usable))
             versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, unseen)
+            versions_of.update((sv, versions.get(sv)) for sv in unseen)
             usable.update((sv, _quotable(versions.get(sv), as_of)) for sv in unseen)
             for row in rows:
+                rows_of[row["target_id"]].append(row)
                 target = row["target_id"]
                 pos = seen.get(target, 0)
                 seen[target] = pos + 1
@@ -2368,18 +2376,32 @@ async def _assemble(
     return prompt, selected
 
 
-async def _evidence_sources(graph: SelfGraph, ns: str, ids: list[str], as_of: AsOf | None) -> dict[str, set[str]]:
+async def _evidence_sources(
+    graph: SelfGraph,
+    ns: str,
+    ids: list[str],
+    as_of: AsOf | None,
+    read: tuple[dict[str, list[dict]], dict[str, dict | None]] | None = None,
+) -> dict[str, set[str]]:
     """Map each id to the sources of its evidence quotable at as_of and recorded by its known time.
 
     @param graph (SelfGraph): the open graph to read.
     @param ns (str): the namespace to read.
     @param ids (list[str]): the entity, relation, preference, and decision ids.
     @param as_of (AsOf | None): the point in time read, or None for now.
+    @param read (tuple[dict[str, list[dict]], dict[str, dict | None]] | None): the evidence records and source
+        versions this read already holds (see _collect_passages); only the rest are read.
     @return (dict[str, set[str]]): the source ids of each id that has such evidence.
     """
-    rows = await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", ids) if ids else []
+    rows_of, versions_of = read if read is not None else ({}, {})
+    unread = [i for i in ids if i not in rows_of]
+    rows = [row for i in ids if i in rows_of for row in rows_of[i]]
+    rows += await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", unread) if unread else []
     wanted = _ops._dedup_list(row["source_version"] for row in rows)
-    versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, wanted)
+    versions = {sv: v for sv in wanted if (v := versions_of.get(sv)) is not None}
+    versions.update(
+        await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, [sv for sv in wanted if sv not in versions_of])
+    )
     sources: dict[str, set[str]] = {}
     for row in rows:
         version = versions.get(row["source_version"])
@@ -2391,7 +2413,11 @@ async def _evidence_sources(graph: SelfGraph, ns: str, ids: list[str], as_of: As
 
 
 async def _attach_sources(
-    graph: SelfGraph, ns: str, records: list[ContextRecord], sources: Mapping[str, Collection[str]]
+    graph: SelfGraph,
+    ns: str,
+    records: list[ContextRecord],
+    sources: Mapping[str, Collection[str]],
+    read: tuple[dict[str, list[dict]], dict[str, dict | None]] | None = None,
 ) -> None:
     """Set each record's sources: a passage's source and version, else the sources of its evidence.
 
@@ -2399,10 +2425,16 @@ async def _attach_sources(
     @param ns (str): the namespace to read.
     @param records (list[ContextRecord]): the admitted records, updated in place.
     @param sources (Mapping[str, Collection[str]]): the source ids of each fact with evidence, from _evidence_sources.
+    @param read (tuple[dict[str, list[dict]], dict[str, dict | None]] | None): the source versions this read already
+        holds (see _collect_passages); only the rest are read.
     @return (None): the records carry source_id, source_version, and source_ids.
     """
+    versions_of = read[1] if read is not None else {}
     chunked = _ops._dedup_list(r.id.rpartition(":chunk:")[0] for r in records if r.kind == "passage")
-    versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, chunked)
+    versions = {sv: v for sv in chunked if (v := versions_of.get(sv)) is not None}
+    versions.update(
+        await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, [sv for sv in chunked if sv not in versions_of])
+    )
     for record in records:
         if record.kind == "passage":
             record.source_version = record.id.rpartition(":chunk:")[0]
@@ -2578,7 +2610,8 @@ async def retrieve(
     decisions = [d for d in decisions if d.id in capped]
     shown = {e.id: e for e in entities}
     pairs = _query_pairs(query, _stems(query_tokens)) if query is not None else []
-    passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of, pairs)
+    read: tuple[dict[str, list[dict]], dict[str, dict | None]] = ({}, {})
+    passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of, pairs, read)
     if query is not None:
         namespace_hits = await _passage_hits(graph, ns, query_tokens, _MAX_PASSAGES, as_of, pairs=pairs)
         passages = _fuse_passages(passages, namespace_hits)
@@ -2597,7 +2630,7 @@ async def retrieve(
     order = None if rerank == "off" else partial(_rerank, graph, rerank, topic)
     facts = [x.id for group in (entities, relations, preferences, decisions) for x in group]
     conflicts = await _conflicts(graph, ns, relations, as_of)
-    sources = await _evidence_sources(graph, ns, facts, as_of)
+    sources = await _evidence_sources(graph, ns, facts, as_of, read)
     prompt, records = await _assemble(
         passages,
         entities,
@@ -2614,7 +2647,7 @@ async def retrieve(
         {rid for c in conflicts for rid in c.relations},
         {x.id for group in (relations, preferences, decisions) for x in group if x.id not in sources},
     )
-    await _attach_sources(graph, ns, records, sources)
+    await _attach_sources(graph, ns, records, sources, read)
     subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)
     context, records = fit_context(
         context_format, ContextData(subgraph=subgraph, records=records), prompt, budget_tokens

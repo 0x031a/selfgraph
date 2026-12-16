@@ -8,7 +8,7 @@ import { main } from "../src/cli.js";
 import { KuzuStore, type LLMClient, SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
 import { storePackage } from "../src/install.js";
 import { sleep } from "../src/internal/time.js";
-import { writeGeneration } from "../src/ops.js";
+import { retiredEntities, writeGeneration } from "../src/ops.js";
 import { DEFAULT_PAGE_LIMIT } from "../src/resources/common.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath } from "../src/runtime.js";
 import { LocalHydraDBStore } from "../src/stores/localHydradb.js";
@@ -161,6 +161,77 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       .map((row) => row.detail)
       .join(" ");
     expect(plan).toContain("INDEX nodes_label");
+    await g.close();
+  });
+
+  it("reads each new evidence record of a named entity once in search and retrieve", async () => {
+    const g = new SelfGraph(new SQLiteStore(join(dir, "hub.sqlite")), { namespace: "hub" });
+    const original = g.store.matchNodes.bind(g.store);
+    const seen: string[] = [];
+    vi.spyOn(g.store, "matchNodes").mockImplementation(async (ns, label, options) => {
+      const found = await original(ns, label, options);
+      if (label === "Evidence") seen.push(...found.map((row) => row.id as string));
+      return found;
+    });
+    const reads = new Map<string, [number, number]>();
+    let written = 0;
+    for (const mentions of [270, 400]) {
+      for (; written < mentions; written++) {
+        await g.insert.facts(
+          {
+            entities: [
+              { type: "Person", name: `P${written}` },
+              { type: "Company", name: "Acme" },
+            ],
+            relations: [{ from_entity: `person:p${written}`, type: "WORKS_AT", to_entity: "company:acme" }],
+          },
+          { source_id: `s${written}` },
+        );
+      }
+      for (const [name, call] of [
+        ["search", () => g.search("Acme", { kinds: ["entity"] })],
+        ["retrieve", () => g.retrieve("Who works at Acme?")],
+      ] as const) {
+        seen.length = 0;
+        await call();
+        reads.set(`${name} ${mentions}`, [seen.length, new Set(seen).size]);
+      }
+    }
+    expect(reads.get("search 400")).toEqual(reads.get("search 270"));
+    const [before, after] = [reads.get("retrieve 270")!, reads.get("retrieve 400")!];
+    expect(after[0] - before[0]).toBe(after[1] - before[1]);
+    expect(after[1]).toBeGreaterThan(before[1]);
+    await g.close();
+  });
+
+  it("reads each evidence record once and stops at a live record when judging entities together", async () => {
+    const g = new SelfGraph(new SQLiteStore(join(dir, "mixed.sqlite")), { namespace: "mixed" });
+    for (let i = 0; i < 300; i++) {
+      await g.insert.facts({ entities: [{ type: "Thing", name: "Old" }] }, { source_id: `old${i}` });
+      await g.sources.retire(`old${i}`);
+      await g.insert.facts({ entities: [{ type: "Thing", name: "Hub" }] }, { source_id: `hub${i}` });
+    }
+    await g.insert.facts(
+      {
+        entities: [
+          { type: "Thing", name: "Live" },
+          { type: "Thing", name: "Kept" },
+        ],
+      },
+      { source_id: "new" },
+    );
+    const original = g.store.matchNodes.bind(g.store);
+    const seen: string[] = [];
+    vi.spyOn(g.store, "matchNodes").mockImplementation(async (ns, label, options) => {
+      const found = await original(ns, label, options);
+      if (label === "Evidence") seen.push(...found.map((row) => row.id as string));
+      return found;
+    });
+    const retired = await retiredEntities(g.store, g.namespace, ["thing:old", "thing:hub", "thing:live", "thing:kept"]);
+    expect([...retired]).toEqual(["thing:old"]);
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen.length).toBeGreaterThanOrEqual(302);
+    expect(seen.length).toBeLessThan(302 + 300);
     await g.close();
   });
 
