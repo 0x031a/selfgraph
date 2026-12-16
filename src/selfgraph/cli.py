@@ -1479,6 +1479,7 @@ def build_parser() -> argparse.ArgumentParser:
             a.to_store,
             a.settings if a.settings.store else None,
             a.only_namespace,
+            a.settings,
         )
     )
     ca = sub.add_parser(

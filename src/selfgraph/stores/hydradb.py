@@ -402,11 +402,26 @@ def _scope_segment(value: str, field: str) -> str:
     @param field (str): the option that holds it, named in the error.
     @return (str): the id as URL-safe base64 without padding.
     """
-    if not value or any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
+    if not value or any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or 0xD800 <= ord(ch) <= 0xDFFF for ch in value):
         raise ValidationError(
-            f"HydraDB {field} must be a nonempty string with no control characters", code="invalid_setting", field=field
+            f"HydraDB {field} must be a nonempty string with no control characters or lone surrogates",
+            code="invalid_setting",
+            field=field,
         )
     return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
+
+
+def tenant_database(database: str | None, tenant: str | None, sub_tenant: str | None) -> str | None:
+    """Check the tenant settings and name the database a HydraDB store connects to, without opening a driver.
+
+    @param database (str | None): the base database; None for "default".
+    @param tenant (str | None): the tenant that scopes it, or None for no scope.
+    @param sub_tenant (str | None): the sub-tenant within the tenant, or None.
+    @return (str | None): the scoped database name with a tenant, else the database as given.
+    """
+    if sub_tenant and not tenant:
+        raise ValidationError("HydraDB sub_tenant needs a tenant", code="invalid_setting", field="sub_tenant")
+    return database if tenant is None else _scoped_database(tenant, sub_tenant, database)
 
 
 def _scoped_database(tenant: str, sub_tenant: str | None = None, base: str | None = None) -> str:
@@ -452,10 +467,7 @@ class HydraDBStore(AutoCommitStore):
         sub_tenant: str | None = None,
         **driver_kwargs: Any,
     ) -> None:
-        if sub_tenant and not tenant:
-            raise ValidationError("HydraDB sub_tenant needs a tenant", code="invalid_setting", field="sub_tenant")
-        if tenant is not None:
-            database = _scoped_database(tenant, sub_tenant, database)
+        database = tenant_database(database, tenant, sub_tenant)
         auth = bolt_auth(auth)
         self._driver = bolt_driver(uri, auth, store=type(self).__name__, **driver_kwargs)
         self._uri = uri

@@ -532,6 +532,8 @@ const HYDRADB_SCOPE_CASES: Array<[string, string | null, string | null]> = [
   ["", null, null],
   ["a\u007fb", null, null],
   ["a", "b\u0000", null],
+  ["a\ud800", null, null],
+  ["a", "\udfff", null],
   ["é".repeat(90), null, null],
 ];
 

@@ -473,6 +473,8 @@ HYDRADB_SCOPE_CASES = [
     ["", None, None],
     ["a\x7fb", None, None],
     ["a", "b\x00", None],
+    ["a\ud800", None, None],
+    ["a", "\udfff", None],
     ["é" * 90, None, None],
 ]
 

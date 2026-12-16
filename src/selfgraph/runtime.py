@@ -1079,6 +1079,7 @@ async def migrate_graph(
     to_store: str | None = None,
     into: GraphSettings | None = None,
     only: str | None = None,
+    scope: GraphSettings | None = None,
 ) -> dict[str, Any]:
     """Copy every namespace of a Kuzu or SQLite file, history included, into this project's HydraDB node or a new file.
 
@@ -1091,6 +1092,8 @@ async def migrate_graph(
     @param into (GraphSettings | None): the store settings to copy into instead, its namespaces kept apart from the
         target's others; no migrated marker is written.
     @param only (str | None): with into, the one namespace to copy, else every one.
+    @param scope (GraphSettings | None): the settings whose database, tenant, and sub_tenant scope this project's
+        HydraDB node, so the copy lands where later commands read; None for the node's default database.
     @return (dict[str, Any]): the source path, the target path or URI, and the nodes and edges written per namespace.
     """
     from .stores._local import LocalHydraDBStore
@@ -1141,7 +1144,13 @@ async def migrate_graph(
         reader = SQLiteStore(source) if sqlite else KuzuStore(source)
         open_target, sidecars = SQLiteStore, ("", "-wal", "-shm")
     if target is None:
-        local = LocalHydraDBStore(_default_store_path("hydradb"), start=_start_local(start))
+        local = LocalHydraDBStore(
+            _default_store_path("hydradb"),
+            database=scope.database if scope else None,
+            tenant=scope.tenant if scope else None,
+            sub_tenant=scope.sub_tenant if scope else None,
+            start=_start_local(start),
+        )
         to = f"bolt://127.0.0.1:{local.port}"
         copied = await _copy_graph(
             reader,
@@ -1416,6 +1425,10 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
             _falkor_address(settings.uri)
         if kind == "postgres":
             _require_postgres(settings)
+    if kind == "hydradb":
+        from .stores.hydradb import tenant_database
+
+        tenant_database(settings.database, settings.tenant, settings.sub_tenant)
     require_schema_mode(settings.schema_mode or "warn")
     require_level("level", settings.level or "balanced")
     require_level("max_tier", settings.max_tier or "max")

@@ -73,19 +73,31 @@ def _run(captured, argv):
     return captured.pop()
 
 
-@pytest.mark.parametrize("key", SETTING_KEYS)
+@pytest.mark.parametrize("key", [key for key in SETTING_KEYS if key not in HYDRADB_ONLY])
 def test_every_graph_setting_is_a_cli_flag_and_a_selfgraph_env_var_for_commands_and_mcp(captured, monkeypatch, key):
     action = _flag(key)
     flag = f"--{key.replace('_', '-')}"
     value = action.choices[0] if action.choices else "1"
     given = [flag] if action.nargs == 0 else [flag, value]
-    store = [] if key == "store" else ["--store", "hydradb" if key in HYDRADB_ONLY else "neo4j"]
+    store = [] if key == "store" else ["--store", "neo4j"]
     commands = [["mcp"]] if key in MCP_ONLY else [["init"], ["mcp"]]
     for command in commands:
         settings = _run(captured, [*store, *command, *given])
         assert getattr(settings, key) == (True if action.nargs == 0 else value), (command, flag)
         monkeypatch.setenv(f"SELFGRAPH_{key.upper()}", value)
         assert getattr(_run(captured, [*store, *command]), key) == value, (command, f"SELFGRAPH_{key.upper()}")
+        monkeypatch.delenv(f"SELFGRAPH_{key.upper()}")
+
+
+@pytest.mark.parametrize("key", sorted(HYDRADB_ONLY))
+def test_hydradb_tenant_settings_are_cli_flags_and_selfgraph_env_vars_for_commands_and_mcp(captured, monkeypatch, key):
+    flag = f"--{key.replace('_', '-')}"
+    scope = [] if key == "tenant" else ["--tenant", "acme"]
+    for command in (["init"], ["mcp"]):
+        settings = _run(captured, ["--store", "hydradb", *scope, *command, flag, "team-1"])
+        assert getattr(settings, key) == "team-1", (command, flag)
+        monkeypatch.setenv(f"SELFGRAPH_{key.upper()}", "team-1")
+        assert getattr(_run(captured, ["--store", "hydradb", *scope, *command]), key) == "team-1", command
         monkeypatch.delenv(f"SELFGRAPH_{key.upper()}")
 
 

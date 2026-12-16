@@ -882,6 +882,7 @@ async function copyGraph(
  * @param toStore (string | undefined): ladybug to copy into a LadybugDB file, else undefined.
  * @param into (GraphSettings | undefined): the store settings to copy into instead, its namespaces kept apart from the target's others; no migrated marker is written.
  * @param only (string | undefined): with into, the one namespace to copy, else every one.
+ * @param scope (GraphSettings | undefined): the settings whose database, tenant, and sub_tenant scope this project's HydraDB node, so the copy lands where later commands read; undefined for the node's default database.
  * @return (Promise<Record<string, unknown>>): the source path, the target path or URI, and the nodes and edges written per namespace.
  */
 async function migrateGraph(
@@ -891,6 +892,7 @@ async function migrateGraph(
   toStore?: string,
   into?: GraphSettings,
   only?: string,
+  scope?: GraphSettings,
 ): Promise<Record<string, unknown>> {
   if (into && (to !== undefined || toStore !== undefined)) {
     const flag = to !== undefined ? "--to" : "--to-store";
@@ -932,7 +934,13 @@ async function migrateGraph(
   const sidecars = ladybug ? ["", ".wal"] : ["", "-wal", "-shm"];
   if (ladybug) to ||= defaultStorePath("ladybug");
   if (!to) {
-    const local = new LocalHydraDBStore(defaultStorePath("hydradb"), null, start);
+    const local = new LocalHydraDBStore(
+      defaultStorePath("hydradb"),
+      scope?.database ?? null,
+      start,
+      scope?.tenant ?? null,
+      scope?.sub_tenant ?? null,
+    );
     const uri = `bolt://127.0.0.1:${local.port}`;
     const copied = await copyGraph(
       reader,
@@ -2266,7 +2274,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       const start = startLocalSetting(settings.start_local);
       const only = cmd.optsWithGlobals().namespace || process.env.SELFGRAPH_NAMESPACE;
       const into = settings.store ? settings : undefined;
-      await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only), started);
+      await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only, settings), started);
     });
   program
     .command("check-answerable <question...>")

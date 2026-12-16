@@ -516,15 +516,36 @@ const MAX_DATABASE_BYTES = 255;
 function scopeSegment(value: string, field: string): string {
   const control = (ch: string): boolean => {
     const code = ch.codePointAt(0) ?? 0;
-    return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+    return code < 0x20 || (code >= 0x7f && code <= 0x9f) || (code >= 0xd800 && code <= 0xdfff);
   };
   if (!value || [...value].some(control)) {
-    throw new ValidationError(`HydraDB ${field} must be a nonempty string with no control characters`, {
-      code: "invalid_setting",
-      field,
-    });
+    throw new ValidationError(
+      `HydraDB ${field} must be a nonempty string with no control characters or lone surrogates`,
+      {
+        code: "invalid_setting",
+        field,
+      },
+    );
   }
   return Buffer.from(value, "utf8").toString("base64url");
+}
+
+/**
+ * Check the tenant settings and name the database a HydraDB store connects to, without opening a driver.
+ *
+ * @param database (string | null | undefined): the base database; null for "default".
+ * @param tenant (string | null | undefined): the tenant that scopes it, or null for no scope.
+ * @param sub_tenant (string | null | undefined): the sub-tenant within the tenant, or null.
+ * @return (string | null | undefined): the scoped database name with a tenant, else the database as given.
+ */
+export function tenantDatabase(
+  database: string | null | undefined,
+  tenant: string | null | undefined,
+  sub_tenant: string | null | undefined,
+): string | null | undefined {
+  if (sub_tenant && !tenant)
+    throw new ValidationError("HydraDB sub_tenant needs a tenant", { code: "invalid_setting", field: "sub_tenant" });
+  return tenant != null ? scopedDatabase(tenant, sub_tenant, database) : database;
 }
 
 /**
@@ -589,9 +610,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   constructor(uri: string, options: HydraDBStoreOptions = {}) {
     super();
     const { auth, database, tenant, sub_tenant, ...config } = options;
-    if (sub_tenant && !tenant)
-      throw new ValidationError("HydraDB sub_tenant needs a tenant", { code: "invalid_setting", field: "sub_tenant" });
-    this.database = tenant != null ? scopedDatabase(tenant, sub_tenant, database) : database || "default";
+    this.database = tenantDatabase(database, tenant, sub_tenant) || "default";
     this.driver = hiddenDriver(this, uri, auth, config);
     this.uri = new SecretStr(uri);
     this.hasAuth = Boolean(auth);

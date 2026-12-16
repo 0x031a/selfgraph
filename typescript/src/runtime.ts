@@ -76,7 +76,7 @@ import { asSchema, type ParsedSchema, requireContradictionMode, requireSchemaMod
 import { parseAuth } from "./stores/bolt.js";
 import { CypherStore, Neo4jStore } from "./stores/cypher.js";
 import { FalkorDBStore } from "./stores/falkordb.js";
-import { HydraDBStore } from "./stores/hydradb.js";
+import { HydraDBStore, tenantDatabase } from "./stores/hydradb.js";
 import { databasePath, KuzuStore, openHere } from "./stores/kuzu.js";
 import { LadybugStore } from "./stores/ladybug.js";
 import { LocalHydraDBStore } from "./stores/localHydradb.js";
@@ -1540,6 +1540,7 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   if (!STORES.includes(kind)) throw unknownStore(settings);
   if (!FILE_STORES.includes(kind) && (settings.uri || kind !== "hydradb")) requireStoreUri(kind, settings.uri);
   if (kind === "postgres") requirePostgres(settings.uri!, settings.database);
+  if (kind === "hydradb") tenantDatabase(settings.database, settings.tenant, settings.sub_tenant);
   requireSchemaMode(settings.schema_mode || "warn");
   requireLevel("level", settings.level || "balanced");
   requireLevel("max_tier", settings.max_tier || "max");

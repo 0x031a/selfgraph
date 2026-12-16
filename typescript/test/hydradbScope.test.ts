@@ -1,7 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { describe, expect, it, vi } from "vitest";
 
 import { HydraDBStore, ValidationError } from "../src/index.js";
-import { buildStore, DEFAULT_SETTINGS, ignoredSettings } from "../src/runtime.js";
+import { buildStore, checkSettings, DEFAULT_SETTINGS, ignoredSettings } from "../src/runtime.js";
+import { SQLiteStore } from "../src/stores/sqlite.js";
+
+const BAD_ID = "must be a nonempty string with no control characters or lone surrogates";
 
 const databaseOf = (store: HydraDBStore): string => (store as unknown as { database: string }).database;
 
@@ -23,13 +30,11 @@ describe("HydraDB tenant scope", () => {
   });
 
   it.each([
-    [{ tenant: "" }, "tenant", "HydraDB tenant must be a nonempty string with no control characters"],
-    [{ tenant: "a\u0085b" }, "tenant", "HydraDB tenant must be a nonempty string with no control characters"],
-    [
-      { tenant: "a", sub_tenant: "b\nc" },
-      "sub_tenant",
-      "HydraDB sub_tenant must be a nonempty string with no control characters",
-    ],
+    [{ tenant: "" }, "tenant", `HydraDB tenant ${BAD_ID}`],
+    [{ tenant: "a\u0085b" }, "tenant", `HydraDB tenant ${BAD_ID}`],
+    [{ tenant: "a", sub_tenant: "b\nc" }, "sub_tenant", `HydraDB sub_tenant ${BAD_ID}`],
+    [{ tenant: "a\ud800" }, "tenant", `HydraDB tenant ${BAD_ID}`],
+    [{ tenant: "a", sub_tenant: "\udfff" }, "sub_tenant", `HydraDB sub_tenant ${BAD_ID}`],
     [{ sub_tenant: "team-1" }, "sub_tenant", "HydraDB sub_tenant needs a tenant"],
     [
       { tenant: "x".repeat(200) },
@@ -63,6 +68,61 @@ describe("HydraDB tenant scope", () => {
     for (const kind of ["neo4j", "cypher", "memgraph", "falkordb", "postgres", "kuzu", "ladybug", "sqlite"]) {
       const settings = { ...DEFAULT_SETTINGS, store: kind, tenant: "acme", sub_tenant: "team-1" };
       expect(ignoredSettings(settings).slice(-2), kind).toEqual(["tenant", "sub_tenant"]);
+    }
+  });
+
+  it.each([
+    ["", null, "tenant"],
+    [null, "team-1", "sub_tenant"],
+    ["a\ud800", null, "tenant"],
+    ["x".repeat(200), null, "tenant"],
+  ])("refuses tenant %o and sub_tenant %o in checkSettings without a store", (tenant, sub_tenant, field) => {
+    for (const settings of [
+      { ...DEFAULT_SETTINGS, store: "hydradb", uri: "bolt://127.0.0.1:1", tenant, sub_tenant },
+      { ...DEFAULT_SETTINGS, tenant, sub_tenant },
+    ]) {
+      let caught: unknown;
+      try {
+        checkSettings(settings);
+      } catch (exc) {
+        caught = exc;
+      }
+      expect(caught).toBeInstanceOf(ValidationError);
+      expect([(caught as ValidationError).code, (caught as ValidationError).field]).toEqual(["invalid_setting", field]);
+    }
+    const neo4j = { ...DEFAULT_SETTINGS, store: "neo4j", uri: "bolt://127.0.0.1:1", tenant, sub_tenant };
+    expect(checkSettings(neo4j).sub_tenant).toBe(sub_tenant);
+  });
+
+  it("migrates by default into the tenant scope later commands read", async () => {
+    const seen: unknown[][] = [];
+    const source = join(mkdtempSync(join(tmpdir(), "sg-migrate-")), "graph.sqlite");
+    const seed = new SQLiteStore(source);
+    await seed.initialize();
+    await seed.close();
+    for (const key of ["STORE", "URI", "DATABASE", "TENANT", "SUB_TENANT"]) vi.stubEnv(`SELFGRAPH_${key}`, undefined);
+    vi.resetModules();
+    vi.doMock("../src/stores/localHydradb.js", () => ({
+      LocalHydraDBStore: class {
+        constructor(_folder: string, ...rest: unknown[]) {
+          seen.push(rest);
+          throw new Error("recorded");
+        }
+      },
+    }));
+    const err = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const fresh = await import("../src/cli.js");
+      const argv = ["--database", "work", "--tenant", "acme", "--sub-tenant", "team-1", "migrate", "--from", source];
+      expect(await fresh.main(argv)).not.toBe(0);
+      expect(seen.map(([database, , tenant, subTenant]) => [database, tenant, subTenant])).toEqual([
+        ["work", "acme", "team-1"],
+      ]);
+    } finally {
+      err.mockRestore();
+      vi.doUnmock("../src/stores/localHydradb.js");
+      vi.unstubAllEnvs();
+      vi.resetModules();
     }
   });
 });
