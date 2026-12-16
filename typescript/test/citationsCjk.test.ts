@@ -96,3 +96,13 @@ it("fails a particle the record lacks even when the rest is held", () => {
   const report = checkCitations("阿克米公司收购了环球公司[1]。阿克米公司的环球公司[1]。", EVIDENCE);
   expect(report.unsupported.map((u) => u.missing)).toEqual([["阿克米公司的环球公司"]]);
 });
+
+it("checks a long unspaced run in bounded time", () => {
+  const text = "阿克米公司在2021年收购了环球公司并且扩展了业务范围".repeat(200).slice(0, 4000);
+  const evidence = [{ n: 1, kind: "passage", id: "p1", text }];
+  const start = performance.now();
+  const held = checkCitations(`${text.slice(2000)}${text.slice(0, 1999)}[1]。`, evidence);
+  const lacking = checkCitations(`${text.slice(0, 3999)}猫[1]。`, evidence);
+  expect(performance.now() - start).toBeLessThan(5000);
+  expect([held.ok, lacking.ok]).toEqual([true, false]);
+});

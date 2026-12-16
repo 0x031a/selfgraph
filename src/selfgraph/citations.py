@@ -23,6 +23,10 @@ from .retrieval import (
     _figure_runs,
     _fold,
     _group_search,
+    _holds_numbers,
+    _number_spans,
+    _numbers,
+    _unmarked,
 )
 from .terms import stem
 
@@ -322,20 +326,23 @@ def _is_common(word: str, first: bool) -> bool:
     return word == word.lower() or (first and word[1:] == word[1:].lower() and folded not in _NAMES)
 
 
-def _terms(sentence: str) -> list[str]:
+def _terms(sentence: str) -> tuple[list[str], list[tuple[str, tuple[str, str, str, bool]]]]:
     """The words of a sentence a citation must support: every word that is not a common word, and every number.
 
+    A currency code or percent word that a number carries is checked with the number, not as a word.
+
     @param sentence (str): the sentence, markers included.
-    @return (list[str]): the distinct terms as written, in order, then each digit group such as a date or a time.
+    @return (tuple[list[str], list[tuple[str, tuple[str, str, str, bool]]]]): the distinct terms as written, in
+        order, then each digit group such as a date or a time; and each number as written with its sign and marks.
     """
     found: dict[str, None] = {}
     text = normalize_text(_MARKERS.sub(" ", sentence))
-    for i, word in enumerate(_figure_runs(_ELISION.sub("", _ENDING.sub("", _SPLIT.sub(" ", text))))):
+    for i, word in enumerate(_figure_runs(_ELISION.sub("", _ENDING.sub("", _SPLIT.sub(" ", _unmarked(text)))))):
         if _DIGIT.search(word) or not _is_common(word, i == 0):
             found.setdefault(word, None)
     for group in _digit_groups(text):
         found.setdefault(group, None)
-    return list(found)
+    return list(found), [(text[start:end], number) for start, end, number in _number_spans(text)]
 
 
 def _whole(stretch: str) -> re.Pattern[str]:
@@ -362,43 +369,64 @@ def _pieces(run: str, texts: Sequence[str]) -> bool:
     if len(run) == 1:
         return any(run in text for text in texts)
     atoms = _ATOM.findall(run)
-    bounded = [None if _UNSPACED.match(atom) else _whole(atom) for atom in atoms]
-    reach = [True] + [False] * len(atoms)
-    for i in range(len(atoms)):
-        if not reach[i]:
+    size = len(atoms)
+    starts = [0]
+    for atom in atoms:
+        starts.append(starts[-1] + len(atom))
+    stops = []
+    for text in texts:
+        stop = [size] * (size + 1)
+        for j in range(size - 1, -1, -1):
+            held = _UNSPACED.match(atoms[j]) or _whole(atoms[j]).search(text)
+            stop[j] = stop[j + 1] if held else j
+        stops.append(stop)
+    cover = [0] * (size + 2)
+    last = [-1] * len(texts)
+    depth = 0
+    for i in range(size):
+        depth += cover[i]
+        if i and not depth:
             continue
-        piece = ""
-        for j in range(i, len(atoms)):
-            piece += atoms[j]
-            if len(piece) >= 2 and any(
-                piece in text and all(b is None or b.search(text) for b in bounded[i : j + 1]) for text in texts
-            ):
-                reach[j + 1] = True
-            elif not any(piece in text for text in texts):
-                break
-    return reach[-1]
+        lo = i if len(atoms[i]) >= 2 else i + 1
+        for t, (text, stop) in enumerate(zip(texts, stops, strict=True)):
+            low, high = max(i - 1, last[t]), stop[i] - 1
+            while low < high:
+                mid = (low + high + 1) // 2
+                if run[starts[i] : starts[mid + 1]] in text:
+                    low = mid
+                else:
+                    high = mid - 1
+            last[t] = low
+            if low >= lo:
+                cover[lo + 1] += 1
+                cover[low + 2] -= 1
+    return depth + cover[size] > 0
 
 
 def _missing(
-    terms: Sequence[tuple[str, str]],
-    pool: Sequence[tuple[bool, set[str], str]],
-) -> list[str]:
-    """List the terms that cited records do not hold: a digit group, a word stem, or an unspaced run's pieces.
+    terms: Sequence[tuple[str, str | tuple[str, str, str, bool]]],
+    pool: Sequence[tuple[bool, set[str], str, list]],
+) -> list[tuple[str, str | tuple[str, str, str, bool]]]:
+    """List the terms that cited records do not hold: a digit group, a word stem, an unspaced run's pieces, or a number.
 
-    @param terms (Sequence[tuple[str, str]]): each term as written, and its folded stem.
-    @param pool (Sequence[tuple[bool, set[str], str]]): each record's (is_entity, stemmed_words, folded_dashed_text).
-    @return (list[str]): the terms not held, in order.
+    @param terms (Sequence[tuple[str, str | tuple[str, str, str, bool]]]): each term as written, and its folded stem
+        or its number with sign and marks.
+    @param pool (Sequence[tuple[bool, set[str], str, list]]): each record's entity flag, stems, folded text and numbers.
+    @return (list[tuple[str, str | tuple[str, str, str, bool]]]): the terms not held with their keys, in order.
     """
     words = set().union(*(record[1] for record in pool))
     texts = [record[2] for record in pool]
-    missing: list[str] = []
-    for term, key in terms:
-        if _digit_groups(term) == [term]:
-            if not any(_group_search(term).search(text) for text in texts):
-                missing.append(term)
-        elif key not in words and not (_UNSPACED.search(key) and _pieces(key, texts)):
-            missing.append(term)
-    return missing
+    return [
+        (term, key)
+        for term, key in terms
+        if not (
+            any(_holds_numbers(record[3], [key]) for record in pool)
+            if isinstance(key, tuple)
+            else any(_group_search(term).search(text) for text in texts)
+            if _digit_groups(term) == [term]
+            else key in words or (_UNSPACED.search(key) and _pieces(key, texts))
+        )
+    ]
 
 
 def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
@@ -437,15 +465,24 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
                 texts[n][0],
                 {stem(word) for word in _figure_runs(_CLITIC.sub("", _ELISION.sub("", _fold(texts[n][1]))))},
                 _fold(texts[n][1]).translate(_DASHES),
+                _numbers(_fold(texts[n][1])),
             )
             for n in cited
             if n in texts
         ]
-        terms = [(term, stem(_fold(term))) for term in _terms(sentence)]
+        words, numbers = _terms(sentence)
+        terms: list[tuple[str, str | tuple[str, str, str, bool]]] = [
+            *((term, stem(_fold(term))) for term in words),
+            *numbers,
+        ]
         pool = (
             [min(records, key=lambda r: len(_missing(terms, [r])))] if all(record[0] for record in records) else records
         )
-        missing = _missing(terms, pool)
+        lacking = _missing(terms, pool)
+        words_missing = [term for term, key in lacking if isinstance(key, str)]
+        missing = list(
+            dict.fromkeys(term for term, key in lacking if isinstance(key, str) or key[2] not in words_missing)
+        )
         if missing:
             unsupported.append(UnsupportedSentence(sentence=sentence, cited=cited, missing=missing))
     return CitationReport(
