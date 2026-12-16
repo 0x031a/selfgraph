@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import pathlib
 import random
@@ -45,34 +46,38 @@ _KEY_SCHEMA = (
     "BEGIN DELETE FROM entity_keys WHERE ns = old.ns AND id = old.id; END",
 )
 _DIRTY = (
-    "INSERT INTO entity_terms_v2_dirty(ns, id) SELECT {0}.ns, {0}.id WHERE NOT EXISTS "
-    "(SELECT 1 FROM entity_terms_v2_dirty WHERE ns = {0}.ns AND id = {0}.id);"
+    "INSERT INTO entity_terms_v3_dirty(ns, id) SELECT {0}.ns, {0}.id WHERE NOT EXISTS "
+    "(SELECT 1 FROM entity_terms_v3_dirty WHERE ns = {0}.ns AND id = {0}.id);"
 )
 _TERMS = (
-    *(f"DROP TABLE IF EXISTS {name}{part}" for name in ("entity_terms", "entity_terms_v2") for part in ("", "_dirty")),
+    *(
+        f"DROP TABLE IF EXISTS {name}{part}"
+        for name in ("entity_terms", "entity_terms_v2", "entity_terms_v3")
+        for part in ("", "_dirty")
+    ),
     *(
         f"DROP TRIGGER IF EXISTS {name}_{event}"
-        for name in ("entity_terms", "entity_terms_v2")
+        for name in ("entity_terms", "entity_terms_v2", "entity_terms_v3")
         for event in ("insert", "update", "delete")
     ),
-    "CREATE TABLE entity_terms_v2(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, key, id)) "
+    "CREATE TABLE entity_terms_v3(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, key, id)) "
     "WITHOUT ROWID",
-    "CREATE INDEX entity_terms_v2_id ON entity_terms_v2(ns, id)",
-    "CREATE TABLE entity_terms_v2_dirty(ns TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, id)) WITHOUT ROWID",
-    f"CREATE TRIGGER entity_terms_v2_insert AFTER INSERT ON nodes WHEN NEW.label = '{L_ENTITY}' "
+    "CREATE INDEX entity_terms_v3_id ON entity_terms_v3(ns, id)",
+    "CREATE TABLE entity_terms_v3_dirty(ns TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, id)) WITHOUT ROWID",
+    f"CREATE TRIGGER entity_terms_v3_insert AFTER INSERT ON nodes WHEN NEW.label = '{L_ENTITY}' "
     f"BEGIN {_DIRTY.format('NEW')} END",
-    f"CREATE TRIGGER entity_terms_v2_update AFTER UPDATE ON nodes WHEN OLD.label = '{L_ENTITY}' OR NEW.label = "
+    f"CREATE TRIGGER entity_terms_v3_update AFTER UPDATE ON nodes WHEN OLD.label = '{L_ENTITY}' OR NEW.label = "
     f"'{L_ENTITY}' BEGIN {_DIRTY.format('OLD')} {_DIRTY.format('NEW')} END",
-    f"CREATE TRIGGER entity_terms_v2_delete AFTER DELETE ON nodes WHEN OLD.label = '{L_ENTITY}' "
+    f"CREATE TRIGGER entity_terms_v3_delete AFTER DELETE ON nodes WHEN OLD.label = '{L_ENTITY}' "
     f"BEGIN {_DIRTY.format('OLD')} END",
 )
 _TERM_NAMES = frozenset(
     {
-        "entity_terms_v2",
-        "entity_terms_v2_dirty",
-        "entity_terms_v2_insert",
-        "entity_terms_v2_update",
-        "entity_terms_v2_delete",
+        "entity_terms_v3",
+        "entity_terms_v3_dirty",
+        "entity_terms_v3_insert",
+        "entity_terms_v3_update",
+        "entity_terms_v3_delete",
     }
 )
 _KEYS_OF = (
@@ -135,7 +140,8 @@ def _where_equals(alias: str, equals: dict | None, where: list[str], params: lis
 
 
 def _nodes_from(indexed: frozenset[str], equals: dict | None, any_of: dict | None) -> str:
-    """The FROM clause of a node read, pinned to the property index of the first indexed key it filters on.
+    """The FROM clause of a node read, pinned to the property index of the first indexed key it filters on,
+    else to the label index unless it filters on ids.
 
     @param indexed (frozenset[str]): the keys whose property index exists in the file.
     @param equals (dict | None): property name to required value.
@@ -145,16 +151,21 @@ def _nodes_from(indexed: frozenset[str], equals: dict | None, any_of: dict | Non
     filtered = {k for k, v in (equals or {}).items() if v is not None and not isinstance(v, dict | list)}
     filtered.update(k for k, v in (any_of or {}).items() if v)
     key = next((k for k in _INDEXED if k in filtered and k in indexed), None)
-    return "nodes n" if key is None else f"nodes n INDEXED BY nodes_{key}"
+    if key is not None:
+        return f"nodes n INDEXED BY nodes_{key}"
+    if "id" in filtered:
+        return "nodes n"
+    return "nodes n INDEXED BY nodes_label"
 
 
-def _while_locked(call: Callable[[], Any]) -> Any:
+def _while_locked(call: Callable[[], Any], timeout_ms: int = _BUSY_MS) -> Any:
     """Run a call, retrying it after a short random pause while the file is locked, until the busy timeout runs out.
 
     @param call (Callable[[], Any]): the work, which may raise a locked error at once instead of waiting.
+    @param timeout_ms (int): how long to keep retrying, in milliseconds.
     @return (Any): its result.
     """
-    deadline = time.monotonic() + _BUSY_MS / 1000
+    deadline = time.monotonic() + timeout_ms / 1000
     while True:
         try:
             return call()
@@ -165,18 +176,39 @@ def _while_locked(call: Callable[[], Any]) -> Any:
         time.sleep(random.uniform(0.001, 0.02))
 
 
-def _connect(path: str, read_only: bool = False) -> sqlite3.Connection:
+def _seconds_text(seconds: float) -> str:
+    """Render a seconds value for error messages: Python's float text without a trailing .0.
+
+    @param seconds (float): the value in seconds.
+    @return (str): its text.
+    """
+    text = repr(seconds)
+    return text[:-2] if text.endswith(".0") else text
+
+
+def _busy_ms(busy_timeout: float) -> int:
+    """Convert the busy_timeout setting in seconds to the milliseconds SQLite takes.
+
+    @param busy_timeout (float): seconds a writer waits for the file lock; 0 waits not at all.
+    @return (int): the timeout in milliseconds.
+    """
+    return 2_147_483_647 if busy_timeout > 2_147_483.647 else int(round(busy_timeout * 1000))
+
+
+def _connect(path: str, read_only: bool = False, busy_ms: int = 5000) -> sqlite3.Connection:
     """Open the store's one connection, on the worker thread that runs all its statements.
 
     @param path (str): the database file, or ":memory:".
     @param read_only (bool): open an existing file read-only, so SQLite refuses every write.
-    @return (sqlite3.Connection): the connection, in WAL mode for a file opened to write.
+    @param busy_ms (int): how long a writer waits for the file lock, in milliseconds.
+    @return (sqlite3.Connection): the connection, in WAL mode with synchronous NORMAL for a file opened to write.
     """
     target = pathlib.Path(path).as_uri() + "?mode=ro" if read_only else path
     conn = sqlite3.connect(target, isolation_level=None, check_same_thread=False, uri=read_only)
-    conn.execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
+    conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
     if path != ":memory:" and not read_only:
-        _while_locked(lambda: conn.execute("PRAGMA journal_mode = WAL"))
+        _while_locked(lambda: conn.execute("PRAGMA journal_mode = WAL"), busy_ms)
+        conn.execute("PRAGMA synchronous = NORMAL")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -202,13 +234,37 @@ class SQLiteStore(AutoCommitStore):
     _worker: ThreadPoolExecutor | None = None
     _conn: Any = None
 
-    def __init__(self, path: str = "selfgraph.sqlite", *, read_only: bool = False) -> None:
+    def __init__(self, path: str = "selfgraph.sqlite", *, read_only: bool = False, busy_timeout: float = 5.0) -> None:
         """Open a SQLite store on a file path, or ":memory:" for a database that lives only in this store.
 
         @param path (str): the database file, created with its folder when missing unless read_only is set.
         @param read_only (bool): open an existing file read-only, so every write raises read_only_store.
+        @param busy_timeout (float): seconds a statement waits for another writer's lock before write_conflict;
+            0 waits not at all.
         @return (None): nothing.
         """
+        given = busy_timeout
+        if isinstance(busy_timeout, bool) or not isinstance(busy_timeout, int | float):
+            raise StoreError(
+                f"busy_timeout must be a non-negative number of seconds, got {given!r}",
+                code="invalid_setting",
+                field="busy_timeout",
+            )
+        try:
+            busy_timeout = float(busy_timeout)
+        except OverflowError:
+            raise StoreError(
+                f"busy_timeout must be a non-negative number of seconds, got {given!r}",
+                code="invalid_setting",
+                field="busy_timeout",
+            ) from None
+        if not math.isfinite(busy_timeout) or busy_timeout < 0:
+            raise StoreError(
+                f"busy_timeout must be a non-negative number of seconds, got {given!r}",
+                code="invalid_setting",
+                field="busy_timeout",
+            )
+        self.busy_timeout = busy_timeout
         if split_scheme(path)[0]:
             raise StoreError(
                 f"SQLiteStore takes a local path, not the server URI {mask_uri(path)!r}; pass a file path for SQLite",
@@ -221,6 +277,7 @@ class SQLiteStore(AutoCommitStore):
         self._indexed: frozenset[str] = frozenset()
         self._keyed = False
         self._termed = False
+        self._vocabulary: tuple[tuple[str, int, int], tuple[list[dict], list[dict]]] | None = None
         self._pool()
         _LIVE.add(self)
 
@@ -235,7 +292,9 @@ class SQLiteStore(AutoCommitStore):
                 if self._conn is None:
                     if self.path != ":memory:" and not self._read_only:
                         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-                    self._conn = worker.submit(_connect, self.path, self._read_only).result()
+                    self._conn = worker.submit(
+                        _connect, self.path, self._read_only, _busy_ms(self.busy_timeout)
+                    ).result()
             except (OSError, sqlite3.Error) as exc:
                 worker.shutdown(wait=False)
                 raise StoreError(f"could not open SQLite database {self.path!r}", code="store_unreachable") from exc
@@ -248,6 +307,7 @@ class SQLiteStore(AutoCommitStore):
         @return (None): nothing.
         """
         self._worker = None
+        self._vocabulary = None
         self.__dict__.pop("_write_lock", None)
         if self.path != ":memory:":
             self._conn = None
@@ -297,7 +357,9 @@ class SQLiteStore(AutoCommitStore):
         except sqlite3.Error as exc:
             if "database is locked" in str(exc):
                 raise TransientError(
-                    f"SQLite database {self.path!r} is locked by another writer", code="write_conflict"
+                    f"SQLite database {self.path!r} is locked by another writer; wait longer with busy_timeout "
+                    f"(currently {_seconds_text(self.busy_timeout)} seconds)",
+                    code="write_conflict",
                 ) from None
             if _READONLY in str(exc):
                 raise StoreError(
@@ -426,9 +488,9 @@ class SQLiteStore(AutoCommitStore):
         """Set up the schema, rechecking it between lock attempts so processes opening a new file at once pass."""
         self._execute("PRAGMA busy_timeout = 0")
         try:
-            names = _while_locked(self._ensure_schema)
+            names = _while_locked(self._ensure_schema, _busy_ms(self.busy_timeout))
         finally:
-            self._execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
+            self._execute(f"PRAGMA busy_timeout = {_busy_ms(self.busy_timeout)}")
         self._indexed = frozenset(key for key in _INDEXED if f"nodes_{key}" in names)
         self._keyed = "nodes_drop_keys" in names
         self._termed = names >= _TERM_NAMES
@@ -451,7 +513,7 @@ class SQLiteStore(AutoCommitStore):
         self._drop_terms(ns, [id])
         names = [props.get("name"), *(props.get("aliases") or [])]
         for key in sorted(answer_keys(n for n in names if isinstance(n, str))):
-            self._execute("INSERT INTO entity_terms_v2(ns, key, id) VALUES (?, ?, ?)", (ns, key, id))
+            self._execute("INSERT INTO entity_terms_v3(ns, key, id) VALUES (?, ?, ?)", (ns, key, id))
 
     def _drop_terms(self, ns: str, ids: list[str]) -> None:
         """Delete some entities' rows from the answer-key table and its table of changed entities.
@@ -460,7 +522,7 @@ class SQLiteStore(AutoCommitStore):
         @param ids (list[str]): entity ids, at most one batch.
         @return (None): nothing.
         """
-        for table in ("entity_terms_v2", "entity_terms_v2_dirty"):
+        for table in ("entity_terms_v3", "entity_terms_v3_dirty"):
             self._execute(f"DELETE FROM {table} WHERE ns = ? AND id IN ({_marks(ids)})", [ns, *ids])
 
     def _refresh_terms(self, ns: str) -> bool:
@@ -469,12 +531,12 @@ class SQLiteStore(AutoCommitStore):
         @param ns (str): namespace.
         @return (bool): False when changed entities remain because the file is read-only or locked.
         """
-        if not self._fetch("SELECT 1 AS x FROM entity_terms_v2_dirty WHERE ns = ? LIMIT 1", (ns,)):
+        if not self._fetch("SELECT 1 AS x FROM entity_terms_v3_dirty WHERE ns = ? LIMIT 1", (ns,)):
             return True
         try:
             with self._atomic():
                 for row in self._fetch(
-                    "SELECT d.id AS id, n.doc AS doc FROM entity_terms_v2_dirty d LEFT JOIN nodes n "
+                    "SELECT d.id AS id, n.doc AS doc FROM entity_terms_v3_dirty d LEFT JOIN nodes n "
                     "ON n.ns = d.ns AND n.id = d.id AND n.label = ? WHERE d.ns = ?",
                     (L_ENTITY, ns),
                 ):
@@ -584,26 +646,87 @@ class SQLiteStore(AutoCommitStore):
             require_keys(props)
         await self._off(self._write_edges, ns, from_label, to_label, rows)
 
+    def _existing_nodes(self, ns: str, label: str, ids: list[str]) -> set[str]:
+        """Return which of the given ids exist as nodes with this label, in batches of one query each.
+
+        @param ns (str): namespace.
+        @param label (str): node label.
+        @param ids (list[str]): candidate node ids.
+        @return (set[str]): the ids that exist.
+        """
+        found: set[str] = set()
+        unique = list(dict.fromkeys(ids))
+        for i in range(0, len(unique), _BATCH):
+            batch = unique[i : i + _BATCH]
+            found.update(
+                r["id"]
+                for r in self._fetch(
+                    f"SELECT id FROM nodes WHERE ns = ? AND label = ? AND id IN ({_marks(batch)})",
+                    [ns, label, *batch],
+                )
+            )
+        return found
+
     def _write_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None:
         with self._atomic():
+            from_ok = self._existing_nodes(ns, from_label, [from_id for _, from_id, _, _ in rows])
+            to_ok = self._existing_nodes(ns, to_label, [to_id for _, _, to_id, _ in rows])
+
+            def version_key(sid: Any, rev: Any, from_id: str, to_id: str) -> tuple[Any, Any, str, str]:
+                """Key one edge version as the edges table stores it, so a text revision matches its integer row."""
+                if isinstance(rev, str) and rev.lstrip("-").isdigit():
+                    rev = int(rev)
+                return (sid, rev, from_id, to_id)
+
+            versioned = {
+                version_key(props.get("id"), props.get("revision"), from_id, to_id)
+                for _, from_id, to_id, props in rows
+                if props.get("id") is not None
+                and props.get("revision") is not None
+                and from_id in from_ok
+                and to_id in to_ok
+            }
+            held: set[tuple[Any, Any, str, str]] = set()
+            pairs = list(versioned)
+            for i in range(0, len(pairs), 200):
+                batch = pairs[i : i + 200]
+                marks = ", ".join("(?, ?, ?, ?)" for _ in batch)
+                held.update(
+                    (r["sid"], r["revision"], r["from_id"], r["to_id"])
+                    for r in self._fetch(
+                        "SELECT sid, revision, from_id, to_id FROM edges "
+                        f"WHERE ns = ? AND (sid, revision, from_id, to_id) IN (VALUES {marks})",
+                        [ns, *(value for pair in batch for value in pair)],
+                    )
+                )
+            updates: list[tuple] = []
+            inserts: list[tuple] = []
+            seen: set[tuple[Any, Any, str, str]] = set()
             for type, from_id, to_id, props in rows:
-                if not self._has(ns, from_label, from_id) or not self._has(ns, to_label, to_id):
+                if from_id not in from_ok or to_id not in to_ok:
                     continue
-                sid, rev, isc, doc = props.get("id"), props.get("revision"), _flag(props.get("is_current")), _jv(props)
-                if (
-                    sid is not None
-                    and rev is not None
-                    and self._execute(
-                        "UPDATE edges SET etype = ?, is_current = ?, doc = ? "
-                        "WHERE ns = ? AND sid = ? AND revision = ? AND from_id = ? AND to_id = ?",
-                        (type, isc, doc, ns, sid, rev, from_id, to_id),
-                    ).rowcount
-                ):
-                    continue
-                self._execute(
+                sid, rev = props.get("id"), props.get("revision")
+                isc, doc = _flag(props.get("is_current")), _jv(props)
+                key = version_key(sid, rev, from_id, to_id)
+                if sid is not None and rev is not None and (key in held or key in seen):
+                    updates.append((type, isc, doc, ns, sid, rev, from_id, to_id))
+                else:
+                    inserts.append((ns, sid, type, from_id, to_id, isc, rev, doc))
+                    if sid is not None and rev is not None:
+                        seen.add(key)
+            if inserts:
+                self._sqlite(
+                    self._conn.executemany,
                     "INSERT INTO edges(ns, sid, etype, from_id, to_id, is_current, revision, doc) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (ns, sid, type, from_id, to_id, isc, rev, doc),
+                    inserts,
+                )
+            if updates:
+                self._sqlite(
+                    self._conn.executemany,
+                    "UPDATE edges SET etype = ?, is_current = ?, doc = ? "
+                    "WHERE ns = ? AND sid = ? AND revision = ? AND from_id = ? AND to_id = ?",
+                    updates,
                 )
 
     async def remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None:
@@ -689,7 +812,7 @@ class SQLiteStore(AutoCommitStore):
             held = f" GROUP BY t.id HAVING count(DISTINCT t.key) = {len(set(batch))}" if every else ""
             sql = (
                 f"{_NODES} FROM nodes n WHERE n.ns = ? AND n.label = ? AND n.id IN "
-                f"(SELECT t.id FROM entity_terms_v2 t WHERE t.ns = ? AND t.key IN ({_marks(batch)}){held})"
+                f"(SELECT t.id FROM entity_terms_v3 t WHERE t.ns = ? AND t.key IN ({_marks(batch)}){held})"
             )
             found += docs(await self._rows(sql, [ns, L_ENTITY, ns, *batch]))
         return found
@@ -701,7 +824,26 @@ class SQLiteStore(AutoCommitStore):
         @return (dict[str, list]): types as [type, placeholder] pairs, relation_types between entities, and the
             property keys of every entity and current relation between entities.
         """
-        nodes = await self._rows(
+        nodes, edges = await self._off(self._vocabulary_rows, ns)
+        return {
+            "types": list(dict.fromkeys((r["type"], r["placeholder"]) for r in nodes)),
+            "relation_types": list(dict.fromkeys(r["type"] for r in edges)),
+            "keys": list(dict.fromkeys(r["key"] for r in (*nodes, *edges) if r["key"] is not None)),
+        }
+
+    def _vocabulary_rows(self, ns: str) -> tuple[list[dict], list[dict]]:
+        """Reuse the last namespace's vocabulary until this or another connection writes.
+
+        @param ns (str): namespace.
+        @return (tuple[list[dict], list[dict]]): the entity and relation vocabulary rows.
+        """
+        key = None
+        if not self._conn.in_transaction:
+            version, changes = self._execute("SELECT data_version, total_changes() FROM pragma_data_version").fetchone()
+            key = ns, version, changes
+            if self._vocabulary is not None and self._vocabulary[0] == key:
+                return self._vocabulary[1]
+        nodes = self._fetch(
             _KEYS_OF.format(
                 "s.type AS type, s.placeholder AS placeholder,",
                 "SELECT json_extract(doc, '$.type') AS type, json_extract(doc, '$.placeholder') AS placeholder, "
@@ -709,7 +851,7 @@ class SQLiteStore(AutoCommitStore):
             ),
             (ns, L_ENTITY),
         )
-        edges = await self._rows(
+        edges = self._fetch(
             _KEYS_OF.format(
                 "s.type AS type,",
                 f"SELECT r.etype AS type, json_extract(r.doc, '$.properties_json') AS p FROM {_JOIN} "
@@ -717,11 +859,10 @@ class SQLiteStore(AutoCommitStore):
             ),
             (ns, L_ENTITY, L_ENTITY),
         )
-        return {
-            "types": list(dict.fromkeys((r["type"], r["placeholder"]) for r in nodes)),
-            "relation_types": list(dict.fromkeys(r["type"] for r in edges)),
-            "keys": list(dict.fromkeys(r["key"] for r in (*nodes, *edges) if r["key"] is not None)),
-        }
+        rows = nodes, edges
+        if key is not None:
+            self._vocabulary = key, rows
+        return rows
 
     async def count_nodes_in_ns(self, ns: str, label: str) -> int:
         """Count nodes of one label in a namespace.

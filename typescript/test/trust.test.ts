@@ -118,11 +118,62 @@ function suite(spec: StoreSpec): void {
     for (const [options, message] of [
       [{ terms: [] }, "terms must be a non-empty list"],
       [{ terms: ["ok", " "] }, "terms must be a non-empty list"],
-      [{ depth: 0 }, "depth must be >= 1"],
+      [{ depth: 0 }, "depth must be between 1 and 4, got 0"],
     ] as const) {
       await expect(g.checkAnswerable("Ann", options)).rejects.toThrow(message);
     }
     await expect(g.checkAnswerable("  ")).rejects.toThrow("question must be a non-empty string");
+  });
+
+  it("keeps a number with a decimal or group separator whole", async () => {
+    const g = open();
+    const none = { entities: [], relations: [] };
+    await g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", {
+      source_id: "ar",
+      facts: none,
+    });
+    for (const [term, missing] of [
+      ["$1.2 billion", []],
+      ["3.5%", []],
+      ["1,250 employees", []],
+      ["$2.1 billion", ["$2.1 billion"]],
+      ["5.3%", ["5.3%"]],
+      ["250,1 employees", ["250,1 employees"]],
+      ["$12 billion", ["$12 billion"]],
+    ] as const) {
+      expect((await g.checkAnswerable("x", { terms: ["Acme", term] })).missing).toEqual(missing);
+    }
+    const named = open();
+    await named.insert.facts({ entities: [{ type: "Product", name: "Windows 3.1" }] });
+    expect((await named.checkAnswerable("x", { terms: ["Windows 3.1"] })).verdict).toBe("answerable");
+    expect((await named.checkAnswerable("x", { terms: ["Windows 1.3"] })).missing).toEqual(["Windows 1.3"]);
+  });
+
+  it("keeps a number whole in a question without terms", async () => {
+    const g = open();
+    const none = { entities: [], relations: [] };
+    await g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", {
+      source_id: "ar",
+      facts: none,
+    });
+    for (const [question, number] of [
+      ["Did Acme have 1,250 employees?", null],
+      ["Acme revenue rose 3.5%?", null],
+      ["Did Acme have 250,1 employees?", "250,1"],
+      ["Acme revenue rose 5.3%?", "5.3"],
+      ["Was Acme revenue $2.1 billion?", "2.1"],
+    ] as const) {
+      const result = await g.checkAnswerable(question);
+      if (number === null) expect(result.verdict, question).toBe("answerable");
+      else {
+        expect(result.verdict, question).not.toBe("answerable");
+        expect(result.missing, question).toContain(number);
+      }
+    }
+    const named = open();
+    await named.insert.facts({ entities: [{ type: "Product", name: "Windows 3.1" }] });
+    expect((await named.checkAnswerable("What is Windows 3.1?")).verdict).toBe("answerable");
+    expect((await named.checkAnswerable("What is Windows 1.3?")).missing).toContain("1.3");
   });
 
   it("quotes a passage only when it names a matched entity", async () => {
@@ -313,7 +364,7 @@ function suite(spec: StoreSpec): void {
     });
     const result = await g.retrieve("Ada", { k: 1, depth: 2 });
     expect(result.hubs).toEqual(["thing:hub"]);
-    expect(result.context.split("\n")).toContain("GRAPH (via hub) | Hub -[HAS]-> Ada");
+    expect(result.context.split("\n")).toContain("GRAPH [unsourced] (via hub) | Hub -[HAS]-> Ada");
     expect(result.subgraph.entities.map((e) => e.id)).toContain("thing:bo");
     const skipped = await g.retrieve("Ada", { k: 1, depth: 2, skip_hubs: true });
     expect(skipped.subgraph.entities.map((e) => e.id).sort()).toEqual(["thing:ada", "thing:hub"]);
@@ -337,8 +388,8 @@ function suite(spec: StoreSpec): void {
       expect(result.warnings.map((w) => w.code)).toEqual(["certified_kept"]);
       expect((await g.relations.get(old.id))!.is_current).toBe(true);
       const context = (await g.retrieve("Ann")).context;
-      expect(context).toContain("GRAPH [certified] [conflict] | Ann -[WORKS_AT]-> Acme");
-      expect(context).toContain("GRAPH [conflict] | Ann -[WORKS_AT]-> Globex");
+      expect(context).toContain("GRAPH [certified] [conflict] [unsourced] | Ann -[WORKS_AT]-> Acme");
+      expect(context).toContain("GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Globex");
       const bumped =
         action === "uncertify"
           ? await g.relations.uncertify(old.id)
@@ -1216,7 +1267,8 @@ describe("agent trust over the CLI and MCP", () => {
     expect(raw.code).toBe(0);
     expect((raw.out as string).trimEnd()).toBe(result.context);
     expect(result.context).not.toContain("\x1b");
-    expect(headers(result.context).every((h) => h === "GRAPH")).toBe(true);
+    expect(headers(result.context)).toContain("GRAPH [unsourced]");
+    expect(headers(result.context).every((h) => h === "GRAPH" || h === "GRAPH [unsourced]")).toBe(true);
     expect(result.subgraph.relations[0]!.properties.quote).toBe(payload);
   });
 
@@ -1236,7 +1288,8 @@ describe("agent trust over the CLI and MCP", () => {
         context: string;
         subgraph: { relations: Array<{ properties: { quote: string } }> };
       };
-      expect(headers(result.context).every((h) => h === "GRAPH")).toBe(true);
+      expect(headers(result.context)).toContain("GRAPH [unsourced]");
+      expect(headers(result.context).every((h) => h === "GRAPH" || h === "GRAPH [unsourced]")).toBe(true);
       expect(result.context).toContain(`\\n${FORGED}`);
       expect(result.subgraph.relations[0]!.properties.quote).toBe(payload);
     } finally {

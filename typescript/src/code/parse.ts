@@ -40,7 +40,7 @@ const NAME = /^[$@]?[A-Za-z_][A-Za-z0-9_$]*$/;
 const PATH = /^[$@]?[A-Za-z_][A-Za-z0-9_$]*(?:(?:\.|->|::|\?\.)[A-Za-z_$#][A-Za-z0-9_$]*)*$/;
 const BASES = ["reference.class", "reference.implementation", "reference.interface"];
 const HTTP = DATA.http;
-const PARAM = /^(?::(\w+)|<(?:\w+:)?(\w+)>)$/;
+const PARAM = /^(?::(\w+)|<(?:\w+:)?(\w+)>|\{(\w+):[^/]+\})$/;
 const VERB_PATH = /^([A-Z]+) +(\/.*)$/s;
 const ORIGIN = /^(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/[^/?#]*/;
 const UNTIL_QUERY = /^[^?#]*/;
@@ -861,9 +861,10 @@ function literal(raw: string): string | null {
 }
 
 /**
- * Read the HTTP methods a route lists, as string literals or RequestMethod names, in a bracketed list or alone.
+ * Read the HTTP methods a route lists, as string literals or method constants, in a bracketed list or alone.
  *
- * @param raw (string): the methods argument as written, such as '["GET", "POST"]' or "RequestMethod.PUT".
+ * @param raw (string): the methods argument as written, such as '["GET", "POST"]', "RequestMethod.PUT", or
+ *   "http.MethodPut".
  * @return (string[] | null): the methods in upper case, or null when one of them is not a literal method.
  */
 function methods(raw: string): string[] | null {
@@ -872,7 +873,8 @@ function methods(raw: string): string[] | null {
   const out: string[] = [];
   for (const item of inner.split(",").map((part) => pyStrip(part))) {
     let value = item ? literal(item) : "";
-    if (value === null && item.startsWith("RequestMethod.")) value = item.slice("RequestMethod.".length);
+    const name = value === null ? HTTP.constants.find((c) => item.startsWith(c)) : undefined;
+    if (name !== undefined) value = item.slice(name.length);
     if (value === null || (value && !HTTP.methods.includes(value.toUpperCase()))) return null;
     if (value && !out.includes(value.toUpperCase())) out.push(value.toUpperCase());
   }
@@ -880,7 +882,7 @@ function methods(raw: string): string[] | null {
 }
 
 /**
- * Write a route path's parameters as "{name}": ":name" and "<name>" or "<converter:name>" segments.
+ * Write a route path's parameters, ":name", "<name>", "<converter:name>", and "{name:pattern}", as "{name}".
  *
  * @param path (string): the route path.
  * @return (string): the path template.
@@ -890,7 +892,7 @@ function template(path: string): string {
     .split("/")
     .map((seg) => {
       const found = PARAM.exec(seg);
-      return found ? `{${found[1] ?? found[2]}}` : seg;
+      return found ? `{${found[1] ?? found[2] ?? found[3]}}` : seg;
     })
     .join("/");
 }
@@ -1089,7 +1091,10 @@ function mountedPrefix(
       .reduce((a, b) => (b[0] > a[0] || (b[0] === a[0] && b[1] < a[1]) ? b : a));
   const here = innermost(at);
   const starts = bindings
-    .filter((b) => ["var", "walrus"].includes(b.kind) && b.name === name && b.span.start < at)
+    .filter((b) => {
+      const bound = b.kind === "import" ? b.name || (b.value.split("#")[1] ?? b.value.split(".")[0]) : b.name;
+      return ["var", "walrus", "loop", "enter", "import"].includes(b.kind) && bound === name && b.span.start < at;
+    })
     .map((b) => b.span.start)
     .filter((begin) => {
       const scope = innermost(begin);
@@ -1104,6 +1109,38 @@ function mountedPrefix(
     return value === "None" ? "" : literal(value);
   }
   return namedChildren(mount[1]).some((a) => a.type === "list_splat" || a.type === "dictionary_splat") ? null : "";
+}
+
+/**
+ * Read the paths of a route or of the class that holds it: the string literal captured under a name, or each
+ * literal of a Java array once, [""] when its Java mapping sets no path, or [null] when a path is not a literal.
+ *
+ * @param text (Text): the file text.
+ * @param caps (Map<string, Node>): the captures of the route or class.
+ * @param name (string): the capture of the literal path, "route.path" or "route.prefix".
+ * @return ((string | null)[]): the paths, [""] for no path or an empty array, or [null] when one is not a literal.
+ */
+function mapped(text: Text, caps: Map<string, Node>, name: string): (string | null)[] {
+  const isComment = (c: Node) => c.type === "line_comment" || c.type === "block_comment";
+  const node = caps.get(name);
+  if (node !== undefined && node.type === "element_value_array_initializer") {
+    const items = namedChildren(node)
+      .filter((c) => !isComment(c))
+      .map((c) => literal(text.node(c)));
+    if (items.includes(null)) return [null];
+    return items.length ? [...new Set(items)] : [""];
+  }
+  if (node !== undefined) return [literal(text.node(node))];
+  const mapping = caps.get("route.mapping");
+  for (const child of mapping !== undefined ? namedChildren(mapping) : []) {
+    if (isComment(child)) continue;
+    if (child.type === "element_value_pair") {
+      if (["value", "path"].includes(text.node(child.childForFieldName("key")!))) return [null];
+      continue;
+    }
+    return mapped(text, new Map([["route.path", child]]), "route.path");
+  }
+  return [""];
 }
 
 /**
@@ -1136,46 +1173,55 @@ function routesOf(
     const receiver = caps.get("route.receiver");
     if (handler === undefined) continue;
     if (!caps.has("route.named") && receiver !== undefined && !receivers.has(text.node(receiver))) continue;
-    let path: string | null = caps.has("route.path") ? literal(text.node(caps.get("route.path")!)) : "";
+    const paths = mapped(text, caps, "route.path");
     const verb = HTTP.verbs[text.node(caps.get("route.verb")!)]!;
-    let listed = caps.has("route.methods") ? methods(text.node(caps.get("route.methods")!)) : [verb];
-    const explicit = VERB_PATH.exec(path ?? "");
-    if (explicit && HTTP.methods.includes(explicit[1]!) && verb === "ANY")
-      [listed, path] = [[explicit[1]!], explicit[2]!];
+    const listed = caps.has("route.methods") ? methods(text.node(caps.get("route.methods")!)) : [verb];
     const held = owners.filter(
       (o) =>
         o.get("route.owner")!.startIndex <= handler.startIndex && handler.startIndex < o.get("route.owner")!.endIndex,
     );
     const router = caps.get("route.router");
-    let prefix = router !== undefined ? mounted(router) : "";
+    let prefixes: (string | null)[] = [router !== undefined ? mounted(router) : ""];
     if (held.length) {
       const owner = held[held.length - 1]!;
-      prefix = owner.has("route.prefix") ? literal(text.node(owner.get("route.prefix")!)) : null;
+      prefixes = mapped(text, owner, "route.prefix");
     }
-    if (held.length || prefix !== "") {
-      if (prefix === null || path === null) continue;
-      path = path ? `${prefix.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}` : prefix;
-    }
-    if (path === null || listed === null) continue;
-    if (HTTP.slash.includes(language) && !path.startsWith("/")) path = `/${path}`;
-    if (!path.startsWith("/")) continue;
     const span = text.span(handler);
     const target = text.node(handler);
     const handled = decls.has(`${span.start}:${span.end}`) || !PATH.test(target) ? "" : target;
     const [line, quote] = lineOf(text, caps.get("route.verb")!);
-    const named = caps.get("route.named") ?? receiver;
-    const paths = held.length > 0 || named === undefined ? [path] : served(text.node(named), path, uses, receivers);
-    for (const full of paths) {
-      for (const method of listed) {
-        out.push({
-          method,
-          path: template(full),
-          handler: handled,
-          at: span.start,
-          span: line,
-          excerpt: quote,
-          id: "",
-        });
+    const seen = new Set<string>();
+    for (const prefix of prefixes) {
+      for (let path of paths) {
+        let methodsHere = listed;
+        const explicit = VERB_PATH.exec(path ?? "");
+        if (explicit && HTTP.methods.includes(explicit[1]!) && verb === "ANY")
+          [methodsHere, path] = [[explicit[1]!], explicit[2]!];
+        if (held.length || prefix !== "") {
+          if (prefix === null || path === null) continue;
+          path = path ? `${prefix.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}` : prefix;
+        }
+        if (path === null || methodsHere === null) continue;
+        if (HTTP.slash.includes(language) && !path.startsWith("/")) path = `/${path}`;
+        if (!path.startsWith("/")) continue;
+        const named = caps.get("route.named") ?? receiver;
+        const fulls = held.length > 0 || named === undefined ? [path] : served(text.node(named), path, uses, receivers);
+        for (const full of fulls) {
+          for (const method of methodsHere) {
+            const key = `${method} ${template(full)}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push({
+              method,
+              path: template(full),
+              handler: handled,
+              at: span.start,
+              span: line,
+              excerpt: quote,
+              id: "",
+            });
+          }
+        }
       }
     }
   }

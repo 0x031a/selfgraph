@@ -12,6 +12,7 @@ for _grammar in ("python", "typescript", "java", "go"):
     pytest.importorskip(f"tree_sitter_{_grammar}")
 
 ENDPOINTS = Path(__file__).parent / "fixtures" / "code-endpoints"
+SPRING = Path(__file__).parent / "fixtures" / "code-spring" / "Mappings.java"
 EXPOSED = {
     "function:py/users.py:user endpoint:get-/users/{user_id} ",
     "function:py/users.py:user endpoint:put-/users/{user_id} ",
@@ -241,6 +242,68 @@ def test_a_literal_prefix_on_the_router_is_part_of_its_routes_paths():
     ]
 
 
+SHADOWED = """from fastapi import APIRouter
+router = APIRouter(prefix="/admin")
+
+
+def looped():
+    for router in [APIRouter()]:
+        @router.get("/loop")
+        def one(): ...
+
+
+def entered():
+    with make() as router:
+        @router.get("/with")
+        def two(): ...
+
+
+def imported():
+    from .api import router
+
+    @router.get("/import")
+    def three(): ...
+
+
+def aliased():
+    from .api import api as router
+
+    @router.get("/alias")
+    def four(): ...
+
+
+def plain():
+    import router
+
+    @router.get("/plain")
+    def five(): ...
+
+
+def dotted():
+    import router.api
+
+    @router.get("/dotted")
+    def six(): ...
+
+
+@router.get("/kept")
+def seven(): ...
+"""
+
+
+def test_a_loop_variable_a_with_target_and_a_local_import_shadow_the_router_prefix():
+    model = parse_file(SourceFile(0, "r.py", "r.py", "python", SHADOWED))
+    assert [(r.method, r.path) for r in model.routes] == [
+        ("GET", "/loop"),
+        ("GET", "/with"),
+        ("GET", "/import"),
+        ("GET", "/alias"),
+        ("GET", "/plain"),
+        ("GET", "/dotted"),
+        ("GET", "/admin/kept"),
+    ]
+
+
 def test_express_routes_accept_static_template_paths_only():
     text = (
         'import express, { Router } from "express";\n'
@@ -274,6 +337,112 @@ def test_express_routes_register_on_any_receiver_the_file_binds_to_an_app_or_rou
         ("DELETE", "/c"),
         ("PATCH", "/d"),
         ("PUT", "/e"),
+    ]
+
+
+def test_path_parameters_written_with_a_pattern_become_slots_that_client_calls_reach():
+    sources = {
+        "Items.java": (
+            "java",
+            '@RestController\nclass Items {\n  @GetMapping("/items/{id:[0-9]+}")\n  String get(String id) { return ""; }\n}\n',
+        ),
+        "main.go": (
+            "go",
+            'package main\n\nfunc main() {\n\tr.HandleFunc("/orders/{id:[0-9]+}", h).Methods("PUT")\n}\n',
+        ),
+        "users.py": (
+            "python",
+            '@app.get("/users/{user_id:int}")\ndef user(user_id: int):\n    return {}\n\n\n'
+            '@app.get("/files/{file_path:path}")\ndef read(file_path: str):\n    return {}\n',
+        ),
+        "client.ts": (
+            "typescript",
+            'export async function load() {\n  await fetch("/items/42");\n'
+            '  await fetch("/orders/7", { method: "PUT" });\n  await fetch("/users/3");\n}\n',
+        ),
+    }
+    models = [parse_file(SourceFile(0, path, path, language, text)) for path, (language, text) in sources.items()]
+    assert sorted(r.path for m in models for r in m.routes) == [
+        "/files/{file_path}",
+        "/items/{id}",
+        "/orders/{id}",
+        "/users/{user_id}",
+    ]
+    project = ProjectModel(["/r"], ["r"], models)
+    assign_ids(project)
+    resolved = resolve(project)
+    client = file_facts(models[-1], resolved)["relations"]
+    assert sorted(r["to_entity"] for r in client if r["type"] == "REQUESTS") == [
+        "endpoint:get-/items/{id}",
+        "endpoint:get-/users/{user_id}",
+        "endpoint:put-/orders/{id}",
+    ]
+
+
+def test_go_routes_read_net_http_method_constants_chained_in_methods():
+    text = (
+        'package main\n\nimport (\n\t"net/http"\n\n\t"github.com/gorilla/mux"\n)\n\n'
+        "func h(w http.ResponseWriter, r *http.Request) {}\n\nfunc main() {\n\tr := mux.NewRouter()\n"
+        '\tr.HandleFunc("/a", h).Methods(http.MethodGet)\n'
+        '\tr.HandleFunc("/b", h).Methods(http.MethodPost, http.MethodPut)\n'
+        '\tr.HandleFunc("/c", h).Methods("DELETE")\n'
+        '\tr.HandleFunc("/d", h).Methods(http.MethodFetch)\n}\n'
+    )
+    model = parse_file(SourceFile(0, "main.go", "main.go", "go", text))
+    assert [(r.method, r.path) for r in model.routes] == [
+        ("GET", "/a"),
+        ("POST", "/b"),
+        ("PUT", "/b"),
+        ("DELETE", "/c"),
+    ]
+
+
+def test_spring_comments_before_a_path_array_keep_their_routes():
+    java = """package demo;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(/* prefix */ {"/api", "/v1"})
+class Api {
+  @GetMapping(/* paths */ {"/a", "/b"})
+  String a() { return ""; }
+  @PostMapping(/* p */ "/c")
+  String c() { return ""; }
+}
+"""
+    model = parse_file(SourceFile(0, "Api.java", "Api.java", "java", java))
+    assert [(r.method, r.path) for r in model.routes] == [
+        ("GET", "/api/a"),
+        ("GET", "/api/b"),
+        ("GET", "/v1/a"),
+        ("GET", "/v1/b"),
+        ("POST", "/api/c"),
+        ("POST", "/v1/c"),
+    ]
+
+
+def test_spring_mappings_with_no_path_or_a_list_of_paths_give_their_routes():
+    text = SPRING.read_text(encoding="utf-8")
+    model = parse_file(SourceFile(0, "Mappings.java", "Mappings.java", "java", text))
+    assert [(r.method, r.path) for r in model.routes] == [
+        ("GET", "/items/{id}"),
+        ("GET", "/api"),
+        ("POST", "/api"),
+        ("PUT", "/api"),
+        ("GET", "/v1/orders/"),
+        ("GET", "/v1/orders/home"),
+        ("GET", "/v2/orders/"),
+        ("GET", "/v2/orders/home"),
+        ("POST", "/v1/orders/a"),
+        ("POST", "/v1/orders/b"),
+        ("POST", "/v2/orders/a"),
+        ("POST", "/v2/orders/b"),
+        ("DELETE", "/v1/orders"),
+        ("DELETE", "/v2/orders"),
+        ("GET", "/shop"),
+        ("GET", "/store"),
+        ("GET", "/cm/a"),
+        ("GET", "/cm/b"),
+        ("POST", "/cm/c"),
     ]
 
 

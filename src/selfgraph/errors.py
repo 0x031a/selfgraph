@@ -3,13 +3,14 @@ from __future__ import annotations
 import errno
 import functools
 import json
+import os
 import re
-import shutil
 import socket
 import sys
 import unicodedata
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote
 
 __all__ = [
     "ErrorCode",
@@ -267,9 +268,9 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "store_not_started": (
         "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the "
-        "message names, if any, then run the start command in the message, or set `start_local` (`--start-local`, "
-        "`SELFGRAPH_START_LOCAL=1`) so SelfGraph starts the node with HydraDB's `graph-node` or Docker from PATH, "
-        "then reconnect. Do not switch the store to `sqlite` unless the user asks."
+        "message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node "
+        "(`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start "
+        "command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks."
     ),
     "store_auth_failed": (
         "The backend credentials are missing or were rejected. Supply valid credentials with `auth`, "
@@ -394,6 +395,10 @@ WARNING_HINTS: dict[str, str] = {
     "placeholder_created": (
         "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under "
         "that id. Insert or create the entity with that id to fill it in."
+    ),
+    "duplicate_name": (
+        "An entity was renamed to a name another entity of the same type already has, so a lookup by that name "
+        "finds both. Merge them with `entities.merge` if they are one entity, or give one of them another name."
     ),
     "rows_folded": (
         "Differing entity or relation rows in one insert share an id, so they were stored as one and later "
@@ -644,12 +649,30 @@ RETYPE_HINT = "use entities.retype to change its type"
 KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
 
 
+def on_path(name: str) -> str | None:
+    """Find an executable in the non-empty PATH entries only.
+
+    shutil.which reads an empty entry, such as a trailing colon, as the working folder, so a cloned repo's own
+    `./docker` would run; this lookup skips those entries, as the TypeScript SDK does.
+
+    @param name (str): the command, such as docker.
+    @return (str | None): the path of the first executable file with that name, or None when no entry holds one.
+    """
+    suffixes = os.environ.get("PATHEXT", ".EXE").split(";") if sys.platform == "win32" else [""]
+    for folder in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        for suffix in suffixes if folder else ():
+            path = os.path.join(folder, name + suffix)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
 def pip_command() -> list[str]:
     """The command that installs packages into this interpreter, through uv when it is on the path.
 
     @return (list[str]): the command, before the package specs.
     """
-    uv = shutil.which("uv")
+    uv = on_path("uv")
     return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
 
 
@@ -896,36 +919,79 @@ def _uri_userinfo(uri: str) -> tuple[int, str]:
     return len(uri) - len(rest), authority[: max(end, 0)]
 
 
-def mask_uri(uri: str) -> str:
-    """Hide the user and password of a URI so a message can show it.
+_URL_WITH_PARAMS = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s\"<>]+")
+_URL = re.compile(
+    r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://"
+    r"(?:(?!(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://)"
+    r"(?:[^\s\"'<>]|'(?![^A-Za-z0-9\s\"'<>]*'[A-Za-z][A-Za-z0-9+.-]*://)(?=[^\s\"<>])))+"
+)
+_PARAM = re.compile(r"[?&#;]([^?&#;=\s'\"]*)=")
+_PARAM_VALUE = re.compile(r"(?:[^&#\s\"']|'(?=[^&#\s\"]))+")
+_SECRET_NAME = re.compile(r"(?:key|token|secret|password|passwd|pwd|signature|sig|auth|credential)s?$")
 
-    @param uri (str): the URI, such as redis://user:pass@host:6379.
-    @return (str): the URI with its userinfo replaced by ***, such as redis://***@host:6379.
+
+def _mask_params(text: str) -> str:
+    """Replace the value of each query or fragment parameter whose decoded name looks like a credential with ***.
+
+    @param text (str): a URI, or text that holds one.
+    @return (str): the text with those values hidden; a parameter name is read after percent-decoding, text is kept.
+    """
+    out: list[str] = []
+    kept = scan = 0
+    while found := _PARAM.search(text, scan):
+        scan = found.end()
+        name = re.sub(r"[^a-z0-9]", "", unquote(found[1]).lower())
+        if not _SECRET_NAME.search(name):
+            continue
+        value = _PARAM_VALUE.match(text, scan)
+        if value:
+            out += [text[kept:scan], "***"]
+            kept = scan = value.end()
+    return "".join(out) + text[kept:]
+
+
+def mask_uri(uri: str) -> str:
+    """Hide the user and password of a URI, and the value of a credential query parameter, so a message can show it.
+
+    @param uri (str): the URI, such as redis://user:pass@host:6379 or https://host/v1?key=abc.
+    @return (str): the URI with its userinfo replaced by ***, such as redis://***@host:6379, and the value of each
+        parameter named like a key, token, secret, password, signature, or auth replaced by ***.
     """
     start, userinfo = _uri_userinfo(uri)
-    return f"{uri[:start]}***{uri[start + len(userinfo) :]}" if userinfo else uri
+    hidden = f"{uri[:start]}***{uri[start + len(userinfo) :]}" if userinfo else uri
+    return _mask_params(hidden)
 
 
 def redact_uri(text: str, uri: str | None) -> str:
-    """Replace the user and password of a URI with *** wherever a message shows them, raw or escaped.
+    """Replace the user, password, and credential query values of a URI with *** wherever a message shows them.
 
     @param text (str): the message, which may quote the URI or repeat a driver's text about it.
     @param uri (str | None): the configured URI.
     @return (str): the message with each raw, repr, or JSON rendering of the whole URI replaced by the same rendering
         of the masked URI, then each such rendering of the userinfo before its separator replaced by ***.
     """
-    if not uri:
-        return text
-    start, userinfo = _uri_userinfo(uri)
-    if not userinfo:
+    if not uri or mask_uri(uri) == uri:
         return text
     masked = mask_uri(uri)
     for render in (repr, lambda s: json.dumps(s, ensure_ascii=False), str):
         text = text.replace(render(uri), render(masked))
-    at = uri[start + len(userinfo)]
-    for form in (userinfo, repr(userinfo)[1:-1], json.dumps(userinfo, ensure_ascii=False)[1:-1]):
-        text = text.replace(f"{form}{at}", f"***{at}")
+    start, userinfo = _uri_userinfo(uri)
+    if userinfo:
+        at = uri[start + len(userinfo)]
+        for form in (userinfo, repr(userinfo)[1:-1], json.dumps(userinfo, ensure_ascii=False)[1:-1]):
+            text = text.replace(f"{form}{at}", f"***{at}")
     return text
+
+
+def redact_urls(text: str) -> str:
+    """Mask the credentials of every URI a message quotes, whether or not the caller knows which URI it configured.
+
+    @param text (str): the message.
+    @return (str): the message with the userinfo and the credential query values of each scheme://... URI replaced
+        by *** (see mask_uri).
+    """
+    text = _URL_WITH_PARAMS.sub(lambda m: mask_uri(m[0]), text)
+    return _URL.sub(lambda m: mask_uri(m[0]), text)
 
 
 def redact_uris(text: str, *uris: str | None) -> str:

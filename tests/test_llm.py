@@ -10,11 +10,11 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from helpers import empty_reply, run
+from helpers import empty_reply, fresh_graph, run
 
 from selfgraph import ExtractionError, LLMConfig, SelfGraph, ValidationError
 from selfgraph._ops import _require_text
-from selfgraph.errors import error_reason, surface_hint
+from selfgraph.errors import error_reason, mask_uri, redact_urls, surface_hint
 from selfgraph.extraction import chunking
 from selfgraph.extraction.chunking import _chunk_by_chars, chunk_text, count_tokens
 from selfgraph.extraction.extractor import LLMExtractor, _EntitiesOut, _EntityOut, _RelationsOut
@@ -120,6 +120,54 @@ def test_summarize_error_masks_a_base_url_the_provider_quotes():
     summary = summarize_error(exc, "https://u:secret@llm.example/v1")
     assert "secret" not in summary and "u:secret@" not in summary
     assert "https://***@llm.example/v1" in summary
+
+
+def test_1571_summarize_error_masks_credentials_without_a_configured_base_url_or_in_the_query():
+    secret = "SENTINEL-SECRET-xyzzy-12345"
+    bare = summarize_error(RuntimeError(f"POST https://svcuser:{secret}@proxy.example/v1/chat failed"))
+    queried = summarize_error(
+        RuntimeError(f"GET https://host.example/v1?key={secret}&model=m failed"),
+        f"https://host.example/v1?key={secret}",
+    )
+    assert bare == "RuntimeError: POST https://***@proxy.example/v1/chat failed"
+    assert queried == "RuntimeError: GET https://host.example/v1?key=***&model=m failed"
+    assert mask_uri(f"https://host.example/v1?api_key={secret}") == "https://host.example/v1?api_key=***"
+    assert mask_uri("https://host.example/v1?author=me&mode=1") == "https://host.example/v1?author=me&mode=1"
+    assert (
+        mask_uri("https://host.example/v1?api%5Fkey=abc&%6Bey=def") == "https://host.example/v1?api%5Fkey=***&%6Bey=***"
+    )
+    assert mask_uri("https://u:pa'ss@host.example/v1?key=ab'cd&m=1") == "https://***@host.example/v1?key=***&m=1"
+    assert mask_uri("https://host.example/v1?auth.token=a&token[]=b&author.name=me") == (
+        "https://host.example/v1?auth.token=***&token[]=***&author.name=me"
+    )
+    quoted = summarize_error(
+        RuntimeError("POST https://u:pa'ss@host.example/v1 failed, 'https://host.example/v1?key=ab'cd'")
+    )
+    assert quoted == "RuntimeError: POST https://***@host.example/v1 failed, 'https://host.example/v1?key=***'"
+    assert mask_uri("https://host/?%6Bey%=x") == "https://host/?%6Bey%=***"
+    assert mask_uri("https://host/?key=abc;secret?more") == "https://host/?key=***"
+    for text in ("https://alice:secret;key=x@host/v1", "https://u:prefix;key=suffix@host/v1"):
+        assert summarize_error(RuntimeError(text)) == "RuntimeError: https://***@host/v1"
+    for separator in ("?", "#"):
+        text = f"https://host/{separator}key=abc://secret"
+        assert summarize_error(RuntimeError(text)) == f"RuntimeError: https://host/{separator}key=***"
+    for separator in (",", ";"):
+        text = f"https://a/x{separator}https://u:pw@h/v1"
+        assert summarize_error(RuntimeError(text)) == f"RuntimeError: https://a/x{separator}https://***@h/v1"
+    started = time.perf_counter()
+    assert redact_urls("a" * 100000) == "a" * 100000
+    assert time.perf_counter() - started < 2
+    adjacent = summarize_error(RuntimeError("'https://one/v1','https://u:secret@two/v1'"))
+    assert adjacent == "RuntimeError: 'https://one/v1','https://***@two/v1'"
+    for separator in ("", ")(", "]", "+"):
+        adjacent = summarize_error(RuntimeError(f"'https://one/v1'{separator}'https://u:secret@two/v1'"))
+        assert adjacent == f"RuntimeError: 'https://one/v1'{separator}'https://***@two/v1'"
+    started = time.perf_counter()
+    mask_uri("https://host/?" + "a=1;" * 40000)
+    assert time.perf_counter() - started < 2
+    started = time.perf_counter()
+    mask_uri("#" + "?!" * 40000)
+    assert time.perf_counter() - started < 2
 
 
 def test_summarize_error_names_the_host_and_reason_of_a_refused_connection():
@@ -863,3 +911,56 @@ def test_a_reply_without_the_pass_list_is_retried_and_fails_extraction(monkeypat
         "extraction failed for the whole input (4 of 4 LLM calls failed); first: entities extraction failed on chunk 0:"
     )
     assert sorted(calls) == sorted(["EntitiesOut", "RelationsOut", "PreferencesOut", "DecisionsOut"] * 2)
+
+
+def test_promoted_preference_keeps_endpoint_type_disambiguation():
+    class LLM:
+        async def generate(self, *, system, user, output):
+            kind = next(iter(output.model_fields))
+            if kind == "entities":
+                return {
+                    kind: [
+                        {"type": "Person", "name": "Sam"},
+                        {"type": "Company", "name": "Sam"},
+                        {"type": "Language", "name": "Python"},
+                        {"type": "Animal", "name": "Python"},
+                        {"type": "Language", "name": "Java"},
+                        {"type": "Coffee", "name": "Java"},
+                    ]
+                }
+            if kind == "relations":
+                return {
+                    kind: [
+                        {"from_name": "Sam", "type": "PREFERS", "to_name": "Python"},
+                        {"from_name": "Sam", "type": "AVOIDS", "to_name": "Java"},
+                    ]
+                }
+            return {kind: []}
+
+    schema = {
+        "entities": [
+            {"name": "Person"},
+            {"name": "Company"},
+            {"name": "Language"},
+            {"name": "Animal"},
+            {"name": "Coffee"},
+        ],
+        "relations": [
+            {"type": "PREFERS", "from": {"types": ["Person"]}, "to": {"types": ["Language"]}},
+            {"type": "AVOIDS", "from": {"types": ["Person"]}, "to": {"types": ["Language"]}},
+        ],
+    }
+    typed = fresh_graph("promoted-pref-types", llm=LLM(), resolver="exact", schema=schema)
+    typed_result = run(typed.insert.text("Sam prefers Python and avoids Java."))
+    assert typed_result.relations == []
+    assert [(p.subject_entity, p.stance, p.key, p.value_entity) for p in typed_result.preferences] == [
+        ("person:sam", "preference", "language", "language:python"),
+        ("person:sam", "disinterest", "language", "language:java"),
+    ]
+    assert typed_result.warnings == []
+
+    untyped = fresh_graph("promoted-pref-untyped", llm=LLM(), resolver="exact")
+    untyped_result = run(untyped.insert.text("Sam prefers Python and avoids Java."))
+    assert untyped_result.relations == []
+    assert untyped_result.preferences == []
+    assert [w.code for w in untyped_result.warnings] == ["extraction_partial_failure"] * 4

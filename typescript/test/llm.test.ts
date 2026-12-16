@@ -6,6 +6,7 @@ import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { loadTokenizer } from "../src/chunking.js";
+import { maskUri, redactUrls } from "../src/errors.js";
 import {
   assembleExtraction,
   EntitiesOut,
@@ -599,6 +600,54 @@ describe("LLM extraction through the AI SDK", () => {
     }
   });
 
+  it("keeps endpoint-type disambiguation when promoting PREFERS and AVOIDS relations", async () => {
+    const llm: LLMClient = {
+      async generate({ output }) {
+        const kind = Object.keys((output as z.ZodObject<z.ZodRawShape>).shape)[0]!;
+        if (kind === "entities")
+          return {
+            entities: [
+              { type: "Person", name: "Sam", aliases: [] },
+              { type: "Company", name: "Sam", aliases: [] },
+              { type: "Language", name: "Python", aliases: [] },
+              { type: "Animal", name: "Python", aliases: [] },
+              { type: "Language", name: "Java", aliases: [] },
+              { type: "Coffee", name: "Java", aliases: [] },
+            ],
+          } as never;
+        if (kind === "relations")
+          return {
+            relations: [
+              { from_name: "Sam", type: "PREFERS", to_name: "Python", event_time: null },
+              { from_name: "Sam", type: "AVOIDS", to_name: "Java", event_time: null },
+            ],
+          } as never;
+        return { [kind]: [] } as never;
+      },
+    };
+    const schema = {
+      entities: [{ name: "Person" }, { name: "Company" }, { name: "Language" }, { name: "Animal" }, { name: "Coffee" }],
+      relations: [
+        { type: "PREFERS", from: { types: ["Person"] }, to: { types: ["Language"] } },
+        { type: "AVOIDS", from: { types: ["Person"] }, to: { types: ["Language"] } },
+      ],
+    };
+    const typed = open({ llm, resolver: "exact", schema });
+    const typedResult = await typed.insert.text("Sam prefers Python and avoids Java.");
+    expect(typedResult.relations).toEqual([]);
+    expect(typedResult.preferences.map((p) => [p.subject_entity, p.stance, p.key, p.value_entity])).toEqual([
+      ["person:sam", "preference", "language", "language:python"],
+      ["person:sam", "disinterest", "language", "language:java"],
+    ]);
+    expect(typedResult.warnings).toEqual([]);
+
+    const untyped = open({ llm, resolver: "exact" });
+    const untypedResult = await untyped.insert.text("Sam prefers Python and avoids Java.");
+    expect(untypedResult.relations).toEqual([]);
+    expect(untypedResult.preferences).toEqual([]);
+    expect(untypedResult.warnings.map((w) => w.code)).toEqual(Array(4).fill("extraction_partial_failure"));
+  });
+
   it.each([false, true])(
     "issue 360 unions aliases from every mention (multiple chunks: %s)",
     async (multipleChunks) => {
@@ -1177,6 +1226,59 @@ describe("LLM extraction through the AI SDK", () => {
     const summary = summarizeError(exc, "https://u:secret@llm.example/v1");
     expect(summary).not.toContain("secret");
     expect(summary).toContain("https://***@llm.example/v1");
+  });
+
+  it("1571 masks credentials without a configured base_url or in the query", () => {
+    const secret = "SENTINEL-SECRET-xyzzy-12345";
+    const bare = summarizeError(new Error(`POST https://svcuser:${secret}@proxy.example/v1/chat failed`));
+    const queried = summarizeError(
+      new Error(`GET https://host.example/v1?key=${secret}&model=m failed`),
+      `https://host.example/v1?key=${secret}`,
+    );
+    expect(bare).toBe("Error: POST https://***@proxy.example/v1/chat failed");
+    expect(queried).toBe("Error: GET https://host.example/v1?key=***&model=m failed");
+    expect(maskUri(`https://host.example/v1?api_key=${secret}`)).toBe("https://host.example/v1?api_key=***");
+    expect(maskUri("https://host.example/v1?author=me&mode=1")).toBe("https://host.example/v1?author=me&mode=1");
+    expect(maskUri("https://host.example/v1?api%5Fkey=abc&%6Bey=def")).toBe(
+      "https://host.example/v1?api%5Fkey=***&%6Bey=***",
+    );
+    expect(maskUri("https://u:pa'ss@host.example/v1?key=ab'cd&m=1")).toBe("https://***@host.example/v1?key=***&m=1");
+    expect(maskUri("https://host.example/v1?auth.token=a&token[]=b&author.name=me")).toBe(
+      "https://host.example/v1?auth.token=***&token[]=***&author.name=me",
+    );
+    const quoted = summarizeError(
+      new Error("POST https://u:pa'ss@host.example/v1 failed, 'https://host.example/v1?key=ab'cd'"),
+    );
+    expect(quoted).toBe("Error: POST https://***@host.example/v1 failed, 'https://host.example/v1?key=***'");
+    expect(maskUri("https://host/?%6Bey%=x")).toBe("https://host/?%6Bey%=***");
+    expect(maskUri("https://host/?key=abc;secret?more")).toBe("https://host/?key=***");
+    for (const input of ["https://alice:secret;key=x@host/v1", "https://u:prefix;key=suffix@host/v1"]) {
+      expect(summarizeError(new Error(input))).toBe("Error: https://***@host/v1");
+    }
+    for (const separator of ["?", "#"]) {
+      const input = `https://host/${separator}key=abc://secret`;
+      expect(summarizeError(new Error(input))).toBe(`Error: https://host/${separator}key=***`);
+    }
+    for (const separator of [",", ";"]) {
+      const input = `https://a/x${separator}https://u:pw@h/v1`;
+      expect(summarizeError(new Error(input))).toBe(`Error: https://a/x${separator}https://***@h/v1`);
+    }
+    const lettersStarted = performance.now();
+    expect(redactUrls("a".repeat(100000))).toBe("a".repeat(100000));
+    expect(performance.now() - lettersStarted).toBeLessThan(2000);
+    const adjacent = summarizeError(new Error("'https://one/v1','https://u:secret@two/v1'"));
+    expect(adjacent).toBe("Error: 'https://one/v1','https://***@two/v1'");
+    for (const separator of ["", ")(", "]", "+"]) {
+      expect(summarizeError(new Error(`'https://one/v1'${separator}'https://u:secret@two/v1'`))).toBe(
+        `Error: 'https://one/v1'${separator}'https://***@two/v1'`,
+      );
+    }
+    const repeatedStarted = performance.now();
+    maskUri(`https://host/?${"a=1;".repeat(40000)}`);
+    expect(performance.now() - repeatedStarted).toBeLessThan(2000);
+    const started = performance.now();
+    maskUri(`#${"?!".repeat(40000)}`);
+    expect(performance.now() - started).toBeLessThan(2000);
   });
 
   it("masks the api key when the config is printed, serialized, or logged", async () => {
