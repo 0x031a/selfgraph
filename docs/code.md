@@ -703,8 +703,9 @@ and must not overlap.
 | `entities` | 200,000 | The run fails before any write. |
 | `relations` | 500,000 | The run fails before any write. |
 
-Hidden files and folders and symbolic links are never read. Dependency and build
-folders (`node_modules`, `vendor`, `dist`, `build`, `coverage`, `venv`, `target`,
+Hidden files and folders, symbolic links, and Windows directory junctions are
+never read. Dependency and build folders (`node_modules`, `vendor`, `dist`,
+`build`, `coverage`, `venv`, `target`,
 `release`, `__pycache__`) are skipped at any depth by default patterns that come
 before every other rule, so a `!` pattern such as `!src/build/` keeps a source
 folder that has one of these names. Paths matched by a `.gitignore` or
