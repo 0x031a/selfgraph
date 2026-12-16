@@ -254,8 +254,10 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       if (this.path !== ":memory:" && !readOnly) mkdirSync(dirname(this.path), { recursive: true });
       this.db = new sqlite.DatabaseSync(this.path, { readOnly });
       this.db.exec(`PRAGMA busy_timeout = ${this.busyMs}`);
-      if (this.path !== ":memory:" && !readOnly)
+      if (this.path !== ":memory:" && !readOnly) {
         whileLocked(() => this.db.exec("PRAGMA journal_mode = WAL"), this.busyMs);
+        this.db.exec("PRAGMA synchronous = NORMAL");
+      }
       this.db.exec("PRAGMA busy_timeout = 0");
     } catch (exc) {
       throw new StoreError(`could not open SQLite database ${pyRepr(this.path)}`, {

@@ -32,6 +32,15 @@ def test_sqlite_store_persists_a_graph_across_reopen(tmp_path):
     run(again.close())
 
 
+def test_sqlite_store_writes_a_file_with_synchronous_normal_in_wal_mode(tmp_path):
+    store = SQLiteStore(str(tmp_path / "graph.sqlite"))
+    g = SelfGraph(store=store, namespace="sq")
+    run(g.initialize())
+    assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+    run(g.close())
+
+
 def test_sqlite_store_rolls_back_a_failed_transaction_and_refuses_cypher():
     store = SQLiteStore(":memory:")
     run(store.initialize())

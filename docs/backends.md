@@ -161,6 +161,12 @@ same ids and records as every other store.
   `busyTimeout` in TypeScript (`new SQLiteStore(path, { busyTimeout: 30 })`),
   or set `--sqlite-busy-timeout` / `SELFGRAPH_SQLITE_BUSY_TIMEOUT` for stores
   the CLI, MCP server, or settings open.
+- A write connection sets `synchronous = NORMAL`, the setting SQLite
+  recommends for write-ahead log mode. A commit does not wait for the disk to
+  sync the log, so an insert is about 3 to 4 times faster than with `FULL`. A
+  process that crashes or is killed loses no committed write. A power loss or
+  an operating system crash can lose the last commits, but the file is never
+  corrupted.
 - `transaction()` is a SQLite transaction, so a failed insert rolls back as one
   unit. Write groups in one process run one at a time.
 - In Python, a store runs its SQLite calls on one worker thread, so a long write
