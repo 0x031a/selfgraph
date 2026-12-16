@@ -412,6 +412,10 @@ applied before the retry runs it again.
 
 A stored node or edge is malformed. Repair the document identified by the message in its namespace before reading it again.
 
+A persisted field that holds JSON (a name ending in `_json`) is never read as empty when it does not parse or
+holds the wrong shape: the error names that field, and a write that would replace it fails before touching the
+record. A missing field still takes its default.
+
 #### `graph_closed`
 
 This graph instance has been closed and cannot be reused. Create a new store and graph instance before making another call.
@@ -586,7 +590,8 @@ need exclusive access to the store.
 ## Warning codes
 
 An insert reports a warning with a code instead of failing. The first paragraph
-of each section is the hint the CLI and MCP server show with the warning.
+of each section is the hint the CLI shows with the warning. The MCP server
+adjusts a hint to the tool profile it serves, as [its page](mcp.md) describes.
 
 #### `unknown_entity_type`
 
@@ -712,6 +717,13 @@ apart, or merge the rows yourself.
 `insert.facts` adds one per shared id. Rows that are exactly equal fold without
 a warning. A relation's derived id comes from its endpoints and type, so two
 stints at one company need their own ids.
+
+`insert.text` adds one per relation id whose extracted rows give it two
+different `event_time` values or two values for one property. The relation
+keeps the last of each. The id uses the schema's names, so rows written with
+a type alias fold with rows that use the type name. Rows that repeat a
+relation, leave out its `event_time`, or add other properties fold without
+one, since nothing is lost.
 
 #### `extraction_partial_failure`
 

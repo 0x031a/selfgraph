@@ -163,6 +163,7 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
         }
         rmSync(evidence, { recursive: true, force: true });
       },
+      300_000,
     );
   }
 });

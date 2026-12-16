@@ -8,13 +8,14 @@ from typing import TypedDict
 from typing_extensions import NotRequired
 
 from ._marks import MARK_CLASS
-from ._unicode import DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS, LazyPattern
+from ._unicode import LETTER_CLASS, WORD_CLASS, LazyPattern
 from .errors import ValidationError
 from .ids import _word_runs, normalize_text, type_name
 from .models import CitationReport, ContextEvidence, RetrievalResult, UnsupportedSentence
 from .retrieval import (
     _CLITIC,
     _DASHES,
+    _DIGIT,
     _FILLER,
     _IRREGULAR,
     _STOPWORDS,
@@ -22,10 +23,10 @@ from .retrieval import (
     _digit_groups,
     _figure_runs,
     _fold,
-    _group_search,
     _holds_numbers,
     _number_spans,
     _numbers,
+    _on_boundary,
     _unmarked,
 )
 from .terms import stem
@@ -42,7 +43,6 @@ _ABBREV = LazyPattern(
     rf"(?:^|[^{WORD_CLASS}.])"
     rf"(?:(?:[A-Z]\.){{2,}}|(?:e\.g|i\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\.D|et\s+al)\.)$"
 )
-_DIGIT = LazyPattern(f"[{DECIMAL_CLASS}]")
 _ENDING = LazyPattern(f"(?i){_CLITIC._source}")
 _SPLIT = LazyPattern(f"(?i){_IRREGULAR._source}")
 _ELISION = LazyPattern(rf"(?i)(?<![{WORD_CLASS}])(?:l|d|s|qu|j|n|c)['’ʼ](?=[{LETTER_CLASS}])")
@@ -422,7 +422,7 @@ def _missing(
         if not (
             any(_holds_numbers(record[3], [key]) for record in pool)
             if isinstance(key, tuple)
-            else any(_group_search(term).search(text) for text in texts)
+            else any(_on_boundary(text, term, figures=False) for text in texts)
             if _digit_groups(term) == [term]
             else key in words or (_UNSPACED.search(key) and _pieces(key, texts))
         )

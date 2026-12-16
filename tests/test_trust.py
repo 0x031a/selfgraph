@@ -1246,6 +1246,24 @@ def test_check_answerable_quotes_a_passage_only_when_it_names_a_matched_entity()
     )
 
 
+def test_readiness_excludes_scheduled_decisions_before_event_time():
+    g = fresh_graph("readiness-scheduled")
+    alice = run(g.entities.create("Alice", "Person"))
+    run(g.decisions.create("Ship now", actor_entity=alice.id, event_time="2020-01-01"))
+    run(g.decisions.create("Use SQLite", actor_entity=alice.id, event_time="2099-01-01"))
+    bob = run(g.entities.create("Bob", "Person"))
+    run(g.decisions.create("Move office", actor_entity=bob.id, event_time="2099-01-01"))
+    report = run(g.readiness())
+    assert report.counts["decisions"] == 1
+    assert [i for i in report.lint if i.code == "orphan_entity"] == []
+    assert sorted(d.title for d in run(g.decisions.list()).items) == ["Move office", "Ship now", "Use SQLite"]
+    assert [d.title for d in run(g.retrieve(entity_ids=[alice.id])).subgraph.decisions] == ["Ship now"]
+    assert sorted(d.title for d in run(g.retrieve(entity_ids=[alice.id], as_of="2099-01-01")).subgraph.decisions) == [
+        "Ship now",
+        "Use SQLite",
+    ]
+
+
 def test_check_answerable_keeps_a_number_with_a_decimal_or_group_separator_whole():
     g = fresh_graph("trust")
     none = {"entities": [], "relations": []}
