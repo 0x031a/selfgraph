@@ -118,3 +118,41 @@ export function subgraphMermaid(graph: Subgraph): string {
     ...edges.map((r) => `    ${names.get(r.from_entity)} -->|"${mermaid(r.type)}"| ${names.get(r.to_entity)}`),
   ].join("\n");
 }
+
+/**
+ * Render a collected subgraph as Graphviz DOT, ordered by record id.
+ *
+ * @param graph (Subgraph): the collected graph.
+ * @return (string): DOT digraph text.
+ */
+export function subgraphDot(graph: Subgraph): string {
+  const entities = [...graph.entities].sort((a, b) => comparePy(a.id, b.id));
+  const names = new Map(entities.map((e, i) => [e.id, `n${i}`]));
+  const edges = [...graph.relations]
+    .filter((r) => names.has(r.from_entity) && names.has(r.to_entity))
+    .sort((a, b) => comparePy(a.id, b.id));
+  return [
+    "digraph {",
+    ...entities.map((e) => `    "${names.get(e.id)}" [label="${dot(e.name)} (${dot(e.type)})"];`),
+    ...edges.map((r) => `    "${names.get(r.from_entity)}" -> "${names.get(r.to_entity)}" [label="${dot(r.type)}"];`),
+    "}",
+  ].join("\n");
+}
+
+/**
+ * Render a graph subgraph as a standalone interactive HTML document.
+ *
+ * @param graph (Subgraph): the collected graph.
+ * @return (string): a self-contained HTML document.
+ */
+export function graphHtml(graph: Subgraph): string {
+  const data = JSON.stringify(graph).replace(/<\//g, "<\\/");
+  return `<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>
+<title>SelfGraph</title><style>body{margin:0;background:#111827;color:#e5e7eb;font:14px system-ui}main{display:grid;grid-template-columns:3fr 1fr;height:100vh}svg{width:100%;height:100%;background:#0b1220}aside{overflow:auto;padding:1rem;border-left:1px solid #374151}line{stroke:#64748b;stroke-width:2}circle{stroke:#fff;stroke-width:2;cursor:pointer}text{fill:#e5e7eb;font-size:12px;pointer-events:none}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>
+<main><svg id=g></svg><aside><h2>SelfGraph</h2><p>Click a node or edge to inspect records.</p><pre id=d></pre></aside></main><script>
+const data=${data},svg=document.querySelector('#g'),detail=document.querySelector('#d'),ns='http://www.w3.org/2000/svg';
+const records=[...data.entities,...data.preferences,...data.decisions],rels=data.relations,pos=new Map(records.map((x,i)=>[x.id,{x:100+(i%6)*145,y:90+Math.floor(i/6)*105}]));
+function el(t,a){const n=document.createElementNS(ns,t);for(const k in a)n.setAttribute(k,a[k]);return n}
+for(const r of rels){const a=pos.get(r.from_entity),b=pos.get(r.to_entity);if(a&&b){const l=el('line',{x1:a.x,y1:a.y,x2:b.x,y2:b.y});l.onclick=()=>detail.textContent=JSON.stringify(r,null,2);svg.append(l)}}
+for(const e of records){const p=pos.get(e.id),c=el('circle',{cx:p.x,cy:p.y,r:30,fill:'#526777'});c.onclick=()=>detail.textContent=JSON.stringify(e,null,2);svg.append(c);const t=el('text',{x:p.x,y:p.y+45,'text-anchor':'middle'});t.textContent=e.name||e.title||e.id;svg.append(t)}</script>`;
+}

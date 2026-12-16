@@ -29,7 +29,15 @@ import { checkRoots, ignoreRules, SKIPPED_RULES } from "./code/files.js";
 import { ignored, parseRules, type Rule } from "./code/ignore.js";
 import { inside, remoteName } from "./code/remote.js";
 import { CONTEXT_FORMATS, type ContextFormat } from "./context.js";
-import { DIAGRAM_FORMATS, type DiagramFormat, neighborsDot, neighborsMermaid } from "./diagram.js";
+import {
+  DIAGRAM_FORMATS,
+  type DiagramFormat,
+  graphHtml,
+  neighborsDot,
+  neighborsMermaid,
+  subgraphDot,
+  subgraphMermaid,
+} from "./diagram.js";
 import { diffTimeline, diffTimelineView } from "./diff.js";
 import {
   internalError,
@@ -2311,6 +2319,35 @@ export function buildParser(): Command<[], GlobalOptions> {
       ),
     );
   const exporter = program.command("export").description("export the graph");
+  for (const format of ["mermaid", "dot"] as const) {
+    exporter
+      .command(`${format} [file]`)
+      .description(`write a namespace or subgraph as ${format}`)
+      .option("--type <type>", "include entities of this type and their depth-hop neighbors")
+      .option("--query <query>", "retrieve a subgraph for this question")
+      .option("--depth <n>", "most hops", intArg("--depth"), 1)
+      .option("--max-nodes <n>", "most nodes", intArg("--max-nodes"), 200)
+      .action((file: string | undefined, o, cmd) =>
+        emit(cmd, async (g) => {
+          const page = o.query ? null : await g.entities.list({ type: o.type, limit: o.maxNodes });
+          const result = await g.retrieve(o.query ?? null, {
+            entity_ids: page?.items.map((entity) => entity.id),
+            depth: o.depth,
+            max_nodes: o.maxNodes,
+          });
+          const text = format === "mermaid" ? subgraphMermaid(result.subgraph) : subgraphDot(result.subgraph);
+          if (file === undefined || file === "-") return new Text(text);
+          try {
+            writeFileSync(file, `${text}\n`, "utf8");
+          } catch (exc) {
+            throw new ValidationError(`cannot write the diagram to ${pyRepr(file)}: ${writeError(exc)}`, {
+              field: "file",
+            });
+          }
+          return { file, entities: result.subgraph.entities.length, relations: result.subgraph.relations.length };
+        }),
+      );
+  }
   exporter
     .command("obsidian <directory>")
     .description("write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
@@ -2332,6 +2369,36 @@ export function buildParser(): Command<[], GlobalOptions> {
           throw new ValidationError(`cannot write the facts to ${pyRepr(file)}: ${writeError(exc)}`, { field: "file" });
         }
         return { file, ...Object.fromEntries(Object.entries(facts).map(([key, items]) => [key, items.length])) };
+      }),
+    );
+  program
+    .command("view")
+    .description("write a self-contained interactive HTML graph view")
+    .option("--out <file>", "output file", "graph.html")
+    .option("--query <query>", "retrieve a subgraph for this question")
+    .option("--entity <id>", "start from this entity id")
+    .option("--depth <n>", "most hops", intArg("--depth"), 2)
+    .option("--max-nodes <n>", "most nodes", intArg("--max-nodes"), 200)
+    .option("--as-of <iso>", `read the graph as of this time (${ISO})`, timeArg("as_of"))
+    .option("--known-at <iso>", `read only what the graph held at this time (${ISO})`, timeArg("known_at"))
+    .action((o, cmd) =>
+      emit(cmd, async (g) => {
+        const page = o.query || o.entity ? null : await g.entities.list({ limit: o.maxNodes });
+        const result = await g.retrieve(o.query ?? null, {
+          entity_ids: o.entity ? [o.entity] : page?.items.map((entity) => entity.id),
+          depth: o.depth,
+          max_nodes: o.maxNodes,
+          as_of: o.asOf,
+          known_at: o.knownAt,
+        });
+        try {
+          writeFileSync(o.out, graphHtml(result.subgraph), "utf8");
+        } catch (exc) {
+          throw new ValidationError(`cannot write the graph view to ${pyRepr(o.out)}: ${writeError(exc)}`, {
+            field: "out",
+          });
+        }
+        return { file: o.out, entities: result.subgraph.entities.length, relations: result.subgraph.relations.length };
       }),
     );
   exporter
