@@ -62,7 +62,7 @@ from ._serde import (
     preference_stance_of,
     to_iso,
 )
-from ._unicode import ALNUM_CLASS, LazyPattern, casefold, lower
+from ._unicode import ALNUM_CLASS, LazyPattern, casefold, lower, unfold
 from .errors import RETYPE_HINT, ConflictError, NotFoundError, StoreError, TransientError, ValidationError
 from .ids import _has_control, _unstorable, type_name
 from .models import (
@@ -130,6 +130,7 @@ DECISION_CLEARABLE = (
 _MAX_ID_BYTES = 1024
 _PAGE = 500
 _BATCH = 1000
+_TYPE_PREFIXES = 64
 _RELATION_ID_BATCH = 256
 _EXISTS_BATCH = 256
 _WRITE_GENERATION_SLOTS = 16
@@ -2044,6 +2045,71 @@ def _require_distinct(kind: str, ids: list[str]) -> None:
         seen.add(oid)
 
 
+def _id_prefixes(types: Iterable[str]) -> list[tuple[str, bool]] | None:
+    """The id prefixes an entity of one of these types can carry, since an entity id starts with its type's id form.
+
+    Ids lowercase the type and the filter folds its case, so a prefix holds every lowercase spelling with the same case
+    folding, such as straße: for strasse:.
+
+    @param types (Iterable[str]): the types, cleaned.
+    @return (list[tuple[str, bool]] | None): each prefix in order, True when it is a type's own id form; None when there
+        are more than _TYPE_PREFIXES.
+    """
+    own = {_ids.slug(t) for t in types}
+    found = set(own)
+    for spelling in own:
+        variants = unfold(casefold(spelling), _TYPE_PREFIXES)
+        found |= variants or set()
+        if variants is None or len(found) > _TYPE_PREFIXES:
+            return None
+    return sorted((f"{p}:", p in own) for p in found)
+
+
+async def _read_prefixes(
+    runner: Any,
+    ns: str,
+    equals: dict[str, Any],
+    prefixes: list[tuple[str, bool]],
+    after: str | None,
+    want: int,
+    keep: Callable[[dict], bool],
+) -> list[dict]:
+    """Read the entities whose id starts with one of some prefixes, in id order, until want of them pass keep.
+
+    Each prefix is read from its first id on and stops at the first id past it. A prefix that is not a type's own id
+    form rarely holds an entity, so its first read asks for one row; each further read asks for at least twice the
+    rows of the last, so a filter that rejects most rows takes few reads.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param equals (dict[str, Any]): the exact property filters.
+    @param prefixes (list[tuple[str, bool]]): the id prefixes in order, each True when it is a type's own id form.
+    @param after (str | None): read only ids after this one.
+    @param want (int): the most entities to return.
+    @param keep (Callable[[dict], bool]): the filter an entity must pass.
+    @return (list[dict]): the entities, in id order.
+    """
+    found: list[dict] = []
+    for prefix, own in prefixes:
+        if len(found) >= want:
+            break
+        if after is not None and after > prefix and not after.startswith(prefix):
+            continue
+        cursor = prefix if after is None else max(after, prefix)
+        size = min(_BATCH, want - len(found)) if own else 1
+        while True:
+            rows = await runner.match_nodes(
+                ns, L_ENTITY, equals=equals, order_by="id", id_gt=cursor, skip=0, limit=size
+            )
+            inside = [row for row in rows if row["id"].startswith(prefix)]
+            found.extend(filter(keep, inside))
+            if len(inside) < size or len(found) >= want:
+                break
+            cursor = inside[-1]["id"]
+            size = min(_BATCH, max(want - len(found), 2 * size))
+    return found
+
+
 async def list_entities(
     runner: Any,
     ns: str,
@@ -2053,14 +2119,16 @@ async def list_entities(
     skip: int,
     limit: int,
     canonical: Callable[[str], str] | None = None,
+    spellings: Callable[[str], list[str]] | None = None,
     after: str | None = None,
     placeholder: bool | None = None,
 ) -> list[Entity]:
     """List entities, optionally filtered by type, exact name, and placeholder mark.
 
     The type filter ignores letter case, as entity ids do, and compares both sides after canonical (the schema's
-    alias canonicalization) when given. Stores match properties exactly, so a type or placeholder filter reads
-    entities in id order and filters them here.
+    alias canonicalization) when given. Stores match properties exactly, so a type filter reads only the ids that
+    start with the id form of a type spelling that can match, and a placeholder filter alone reads entities in id
+    order; both filter what they read here.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -2069,6 +2137,8 @@ async def list_entities(
     @param skip (int): rows to skip.
     @param limit (int): maximum rows.
     @param canonical (Callable[[str], str] | None): maps a type to its schema type name, or None for no schema.
+    @param spellings (Callable[[str], list[str]] | None): maps a type to every type a stored entity can carry and
+        still match it, or None for the type alone.
     @param after (str | None): list only entities whose id sorts after this one, for keyset paging.
     @param placeholder (bool | None): True for placeholders only, False for the rest, None for both.
     @return (list[Entity]): the entities.
@@ -2092,7 +2162,13 @@ async def list_entities(
             return False
         return placeholder is None or bool(row.get("placeholder")) == placeholder
 
-    found: list[dict] = []
+    if type is not None:
+        clean = _clean_text(type)
+        prefixes = _id_prefixes([clean] if spellings is None else spellings(clean))
+        if prefixes is not None:
+            found = await _read_prefixes(runner, ns, equals, prefixes, after, skip + limit, keep)
+            return [decode_entity(r) for r in found[skip : skip + limit]]
+    found = []
     cursor = after
     while len(found) < skip + limit:
         rows = await runner.match_nodes(ns, L_ENTITY, equals=equals, order_by="id", id_gt=cursor, skip=0, limit=_BATCH)
