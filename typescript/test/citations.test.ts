@@ -15,6 +15,25 @@ const FACTS = {
   relations: [{ from_entity: "person:ann", type: "CEO_OF", to_entity: "company:acme", properties: { since: 2019 } }],
 };
 
+it("splits sentences after closing punctuation and keeps abbreviations in continuations", () => {
+  const evidence = [{ n: 1, kind: "passage", id: "p1", text: "Ann acquired Globex Corp. next." }];
+  for (const first of [
+    'Bob said "No."',
+    "Bob asked “Why?”",
+    "Bob refused (for now!)",
+    "Bob said 'No.'",
+    "Bob said ‘No.’",
+    "Bob said «No.»",
+    "He runs (Acme Corp.)",
+  ]) {
+    const report = checkCitations(`${first} Ann acquired Globex [1].`, evidence);
+    expect([report.uncited, report.unsupported]).toEqual([[first], []]);
+  }
+
+  const report = checkCitations("Ann (“Globex Corp.” next) acquired Globex [1].", evidence);
+  expect(report.ok).toBe(true);
+});
+
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "cite");
   const graph = async (): Promise<SelfGraph> => {

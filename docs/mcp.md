@@ -349,8 +349,9 @@ The server sends clients one instructions block: call `check_readiness` once,
 call `check_answerable` with the question and its key terms, say the graph does
 not hold the answer on `not_answerable` (or which terms are missing on
 `partial`), then call `retrieve` and answer only from what it returns, treating
-relations whose SDK-built `GRAPH` header contains `(via hub)` as weak links and
-preferring those whose header contains `[certified]`. It also points to
+relations whose SDK-built `GRAPH` header contains `(via hub)` as weak links,
+preferring those whose header contains `[certified]`, and saying a fact whose
+header contains `[unsourced]` has no evidence and is not yet supported. It also points to
 `neighbors` and `find_path` for walking from an entity id the agent already has,
 to `find_entities` for getting that id from a name or alias, to `retrieve` with
 `entity_ids` for the context around those ids, and to `graph_diff` with
@@ -457,7 +458,7 @@ default 50) and `[cursor]`.
 | `create_relation` | `from_entity`, `type`, `to_entity`, `[id]`, `[properties]`, `[event_time]`, `[contradiction]`, `[evidence]` |
 | `update_relation` | `id`, `[set_properties]`, `[remove_properties]`, `[event_time]`, `[evidence]` |
 | `correct_relation` | `id`, `event_time`, `[revision]` ([correcting a start time](resources.md#correcting-a-start-time)) |
-| `list_relations` | `[from_entity]`, `[type]`, `[to_entity]`, `[include_invalidated]`, `[valid_from]`, `[valid_to]`, `[valid_mode]` ([event-time range](retrieval.md#over-a-range-of-event-time)) |
+| `list_relations` | `[from_entity]`, `[type]`, `[to_entity]`, `[include_invalidated]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]` ([event-time range](retrieval.md#over-a-range-of-event-time)) |
 | `get_relation` | `id`, `[as_of]`, `[known_at]` |
 | `delete_relation`, `relation_evidence`, `uncertify_relation` | `id` |
 | `certify_relation` | `id`, `by` |

@@ -387,7 +387,7 @@ function suite(spec: StoreSpec): void {
     expect(judge.prompts[0]).toContain(`1. Ann -[WORKS_AT]-> Acme ${rendered}\n`);
     const context = (await g.retrieve("Ann")).context;
     for (const company of ["Acme", "Globex"]) {
-      expect(context).toContain(`GRAPH | Ann -[WORKS_AT]-> ${company} ${rendered}`);
+      expect(context).toContain(`GRAPH [unsourced] | Ann -[WORKS_AT]-> ${company} ${rendered}`);
     }
   });
 

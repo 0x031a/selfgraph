@@ -20,7 +20,10 @@ import { typeName } from "./validate.js";
 const WS = `[${PY_WS_CLASS}]`;
 const MARKER = `\\[${WS}*[0-9]+(?:${WS}*,${WS}*[0-9]+)*${WS}*\\]`;
 const MARKERS = new RegExp(MARKER, "gu");
-const SENTENCE_END = new RegExp(`(?<![.!?])[.!?]+(?:${WS}*${MARKER})*(?=${WS}+([^${PY_WS_CLASS}])|$)`, "gu");
+const SENTENCE_END = new RegExp(
+  `(?<![.!?])([.!?]+)["”'’)»]?((?:${WS}*${MARKER})*)(?=${WS}+([^${PY_WS_CLASS}])|$)`,
+  "gu",
+);
 const ABBREV_TAIL = 64;
 const ABBREV = new RegExp(
   `(?:^|[^${WORD_CLASS}.])(?:(?:[A-Z]\\.){2,}|(?:e\\.g|i\\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\\.D|et${WS}+al)\\.)$`,
@@ -98,7 +101,7 @@ function evidenceTexts(evidence: unknown): Map<number, [boolean, string]> {
 }
 
 /**
- * Split an answer into sentences: at line breaks, and after ., !, or ? and any markers that follow it.
+ * Split an answer into sentences: at line breaks, and after ., !, or ? and any closing punctuation or markers.
  *
  * @param answer (string): the answer text.
  * @return (string[]): each sentence, stripped, in order; empty ones included.
@@ -109,10 +112,12 @@ function sentences(answer: string): string[] {
     const line = pyStrip(raw);
     let start = 0;
     for (const end of line.matchAll(SENTENCE_END)) {
-      const stop = end.index + end[0].length;
-      if (end[0] === "." && CONTINUATION.test(end[1] ?? "")) {
-        ABBREV.lastIndex = Math.max(start, stop - ABBREV_TAIL);
-        if (ABBREV.test(line.slice(0, stop))) continue;
+      const [matched, punctuation, markers, following] = end;
+      const stop = end.index + matched.length;
+      if (punctuation === "." && !markers && CONTINUATION.test(following ?? "")) {
+        const periodEnd = end.index + punctuation.length;
+        ABBREV.lastIndex = Math.max(start, periodEnd - ABBREV_TAIL);
+        if (ABBREV.test(line.slice(0, periodEnd))) continue;
       }
       out.push(pyStrip(line.slice(start, stop)));
       start = stop;
