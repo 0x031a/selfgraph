@@ -367,6 +367,8 @@ def test_server_metadata_tools_and_annotations(server):
     assert tools["sync_folder"]["destructiveHint"] is False and tools["sync_folder"]["idempotentHint"] is True
     assert tools["list_namespaces"]["readOnlyHint"] is True
     assert tools["use_namespace"]["destructiveHint"] is False and tools["use_namespace"]["idempotentHint"] is True
+    assert tools["insert_text"]["openWorldHint"] is False
+    assert all(hints["openWorldHint"] is False for hints in tools.values())
     assert "case or spacing" in srv.update_entity.__doc__
 
 

@@ -1768,7 +1768,9 @@ export async function callTool(
   }
 }
 
-type ToolAnnotations = { readOnlyHint: true } | { destructiveHint: boolean; idempotentHint: boolean };
+type ToolAnnotations =
+  | { readOnlyHint: true; openWorldHint: false }
+  | { destructiveHint: boolean; idempotentHint: boolean; openWorldHint: false };
 
 const READ_ONLY = [
   "get_schema",
@@ -1842,20 +1844,21 @@ const IDEMPOTENT = [
 ];
 
 /**
- * The MCP behavior hints for a tool: read-only, destructive, and idempotent.
+ * The MCP behavior hints for a tool: read-only, destructive, idempotent, and closed world.
  *
  * @param name (string): the tool name.
  * @param tools (string): the tool profile, since insert_text can replace a source from the write profile up.
- * @return (ToolAnnotations): readOnlyHint for a read, else destructiveHint and idempotentHint.
+ * @return (ToolAnnotations): openWorldHint false, plus readOnlyHint, or destructiveHint and idempotentHint.
  */
 function toolAnnotations(name: string, tools = "core"): ToolAnnotations {
   if (READ_ONLY.includes(name) || /^(get|list)_/.test(name) || name.endsWith("_versions"))
-    return { readOnlyHint: true };
+    return { readOnlyHint: true, openWorldHint: false };
   const deletes = name.startsWith("delete_");
   const replaces = (name === "insert_text" || name === "upsert_text") && tools !== "core";
   return {
     destructiveHint: deletes || DESTRUCTIVE.includes(name) || replaces,
     idempotentHint: deletes || IDEMPOTENT.includes(name),
+    openWorldHint: false,
   };
 }
 

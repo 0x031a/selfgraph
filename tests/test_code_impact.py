@@ -127,7 +127,7 @@ def test_impact_from_the_sync_client_cli_and_mcp(capsys, tmp_path):
         run(srv.insert_facts(facts()))
         result = run(srv.code_impact("function:c", max_depth=1))
         assert [r["entity"]["id"] for r in result["reached"]] == ["function:a", "function:b"]
-        assert srv._annotations("code_impact") == {"readOnlyHint": True}
+        assert srv._annotations("code_impact") == {"readOnlyHint": True, "openWorldHint": False}
 
 
 CONSTRUCTED = {
