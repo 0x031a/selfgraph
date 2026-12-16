@@ -113,19 +113,20 @@ def test_retrieve_orders_decisions_by_their_nearest_entity_and_caps_those_reache
 
 def test_retrieve_caps_decisions_after_the_as_of_visibility_check():
     g = fresh_graph("decisioncapasof")
-    create_entities(g, "Tool:Postgres", "Person:Jane", "Topic:X")
-    run(g.relations.create("tool:postgres", "USED_BY", "person:jane"))
-    near = []
+    create_entities(g, "Tool:Postgres", "Person:Jane", "Topic:X", "Person:Cy", "Person:Dee")
+    run(g.relations.create("tool:postgres", "USED_BY", "person:jane", event_time=utc(2020)))
+    future = run(g.relations.create("person:cy", "KNOWS", "person:dee", event_time=utc(2030)))
     for i in range(3):
-        near.append(run(g.decisions.create(f"Near {i}", outcome_entity="tool:postgres", event_time=utc(2020))))
+        run(
+            g.decisions.create(
+                f"Near {i}", actor_entity="tool:postgres", steps=[future.id], event_time=utc(2020)
+            )
+        )
     for i in range(2):
         run(g.decisions.create(f"Far {i}", actor_entity="person:jane", outcome_entity="topic:x", event_time=utc(2020)))
-    cut = instant()
-    create_entities(g, "Tool:Late")
-    for decision in near:
-        run(g.decisions.update(decision.id, alternative_entities=["tool:late"]))
+    known = instant()
     for max_nodes in (2, 50):
-        res = run(g.retrieve("Postgres", as_of=utc(2030), known_at=cut, max_nodes=max_nodes))
+        res = run(g.retrieve("Postgres", as_of=utc(2025), known_at=known, max_nodes=max_nodes))
         expected = ["Far 0", "Far 1"]
         assert sorted(d.title for d in res.subgraph.decisions) == expected
 
