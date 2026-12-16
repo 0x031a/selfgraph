@@ -128,6 +128,30 @@ def test_malformed_merge_absorbed_json_is_coded_and_unmerge_keeps_the_document()
     assert _document(g, "EntityMerge", merge.id) == corrupt
 
 
+def test_array_valued_merge_rewrite_is_coded_and_unmerge_keeps_the_graph():
+    g = fresh_graph("bad-merge-rewrite")
+    ada = run(g.entities.create("Ada", "Person"))
+    lovelace = run(g.entities.create("Ada Lovelace", "Person"))
+    bob = run(g.entities.create("Bob", "Person"))
+    run(g.relations.create(lovelace.id, "KNOWS", bob.id))
+    merge = run(g.entities.merge(ada.id, lovelace.id)).merges[0]
+    [entry] = run(
+        g.store.match_nodes(g.namespace, "EntityMergeEntry", equals={"merge_id": merge.id, "kind": "rewrite"})
+    )
+    _corrupt(g, "EntityMergeEntry", entry["id"], "value_json", "[]")
+    before_merge = _document(g, "EntityMerge", merge.id)
+    before_entry = _document(g, "EntityMergeEntry", entry["id"])
+    before_entities = run(g.entities.list(limit=100)).items
+    before_relations = run(g.relations.list(include_invalidated=True, limit=100)).items
+    with pytest.raises(StoreError) as raised:
+        run(g.entities.unmerge(merge.id))
+    _assert_coded(raised, "value_json", entry["id"], g)
+    assert _document(g, "EntityMerge", merge.id) == before_merge
+    assert _document(g, "EntityMergeEntry", entry["id"]) == before_entry
+    assert run(g.entities.list(limit=100)).items == before_entities
+    assert run(g.relations.list(include_invalidated=True, limit=100)).items == before_relations
+
+
 def test_malformed_source_replacements_json_is_coded():
     g = fresh_graph("bad-replacements")
     inserted = run(g.insert.text("Ada met Bob.", source_id="s1"))
@@ -138,6 +162,54 @@ def test_malformed_source_replacements_json_is_coded():
         run(g.retrieve("Ada", as_of=datetime.now(timezone.utc)))
     _assert_coded(raised, "replacements_json", inserted.source_version, g)
     assert _document(g, "SourceVersion", inserted.source_version) == corrupt
+
+
+def test_corrupt_source_removal_does_not_retire_facts_or_versions():
+    g = fresh_graph("bad-source-removal")
+    facts = {
+        "entities": [
+            {"type": "Person", "name": "Ada"},
+            {"type": "Person", "name": "Bob"},
+            {"type": "Tool", "name": "Kuzu"},
+            {"type": "Practice", "name": "Mocks"},
+        ],
+        "relations": [{"from_entity": "person:ada", "type": "KNOWS", "to_entity": "person:bob"}],
+        "preferences": [
+            {
+                "subject_entity": "person:ada",
+                "key": "practice",
+                "value_entity": "practice:mocks",
+                "stance": "disinterest",
+            }
+        ],
+        "decisions": [{"title": "Use Kuzu", "outcome_entity": "tool:kuzu", "status": "active"}],
+    }
+    inserted = run(g.insert.text("Ada knows Bob, avoids mocks, and chooses Kuzu.", source_id="s1", facts=facts))
+    assert inserted.source_version is not None
+    _corrupt(g, "SourceVersion", inserted.source_version, "replacements_json", "[")
+    source_before = _document(g, "SourceVersion", inserted.source_version)
+    relations_before = {r.id: run(g.relations.versions(r.id)) for r in inserted.relations}
+    preferences_before = {p.id: run(g.preferences.versions(p.id)) for p in inserted.preferences}
+    decisions_before = {d.id: run(g.decisions.get(d.id)) for d in inserted.decisions}
+
+    with pytest.raises(StoreError) as raised:
+        run(g.insert.sync({"s1": ""}))
+
+    _assert_coded(raised, "replacements_json", inserted.source_version, g)
+    assert _document(g, "SourceVersion", inserted.source_version) == source_before
+    assert {r.id: run(g.relations.versions(r.id)) for r in inserted.relations} == relations_before
+    assert {p.id: run(g.preferences.versions(p.id)) for p in inserted.preferences} == preferences_before
+    assert {d.id: run(g.decisions.get(d.id)) for d in inserted.decisions} == decisions_before
+
+
+@pytest.mark.parametrize("text", ["[NaN]", "[Infinity]", "[-Infinity]"])
+def test_nonstandard_json_constants_are_coded_as_malformed_stored_data(text):
+    with pytest.raises(StoreError) as raised:
+        _stored_json({"id": "person:ada", "ns": "nonstandard", "history_json": text}, "history_json", [], list)
+    assert raised.value.code == "invalid_stored_data"
+    assert raised.value.field == "history_json"
+    assert "person:ada" in str(raised.value)
+    assert "nonstandard" in str(raised.value)
 
 
 def test_absent_json_fields_still_take_their_defaults():

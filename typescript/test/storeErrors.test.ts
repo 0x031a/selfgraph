@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { type SelfGraph, StoreError, ValidationError } from "../src/index.js";
+import { type FactsInput, type SelfGraph, StoreError, ValidationError } from "../src/index.js";
 import { checkedCypher } from "../src/runtime.js";
 import { decodeEntity } from "../src/serde.js";
 import { forEachStore, freshGraphs } from "./helpers.js";
@@ -130,6 +130,28 @@ await forEachStore("store errors", (spec) => {
     await coded(() => g.entities.unmerge(merge.id), "absorbed_json", merge.id, g);
     expect(await document(g, "EntityMerge", merge.id)).toEqual(before);
   });
+  it("codes an array-valued rewrite and keeps the merge and graph when unmerge fails", async () => {
+    const g = open();
+    const ada = await g.entities.create("Ada", "Person");
+    const lovelace = await g.entities.create("Ada Lovelace", "Person");
+    const bob = await g.entities.create("Bob", "Person");
+    await g.relations.create(lovelace.id, "KNOWS", bob.id);
+    const merge = (await g.entities.merge(ada.id, lovelace.id)).merges[0]!;
+    const [entry] = await g.store.matchNodes(g.namespace, "EntityMergeEntry", {
+      equals: { merge_id: merge.id, kind: "rewrite" },
+    });
+    expect(entry).toBeDefined();
+    await corrupt(g, "EntityMergeEntry", entry!.id as string, "value_json", "[]");
+    const beforeMerge = await document(g, "EntityMerge", merge.id);
+    const beforeEntry = await document(g, "EntityMergeEntry", entry!.id as string);
+    const beforeEntities = await g.entities.list({ limit: 100 });
+    const beforeRelations = await g.relations.list({ include_invalidated: true, limit: 100 });
+    await coded(() => g.entities.unmerge(merge.id), "value_json", entry!.id as string, g);
+    expect(await document(g, "EntityMerge", merge.id)).toEqual(beforeMerge);
+    expect(await document(g, "EntityMergeEntry", entry!.id as string)).toEqual(beforeEntry);
+    expect(await g.entities.list({ limit: 100 })).toEqual(beforeEntities);
+    expect(await g.relations.list({ include_invalidated: true, limit: 100 })).toEqual(beforeRelations);
+  });
   it("codes malformed source replacements_json", async () => {
     const g = open();
     const inserted = await g.insert.text("Ada met Bob.", { source_id: "s1" });
@@ -138,6 +160,39 @@ await forEachStore("store errors", (spec) => {
     const before = await document(g, "SourceVersion", inserted.source_version!);
     await coded(() => g.retrieve("Ada", { as_of: new Date() }), "replacements_json", inserted.source_version!, g);
     expect(await document(g, "SourceVersion", inserted.source_version!)).toEqual(before);
+  });
+  it("does not retire facts when source removal finds corrupt replacement history", async () => {
+    const g = open();
+    const facts: FactsInput = {
+      entities: [
+        { type: "Person", name: "Ada" },
+        { type: "Person", name: "Bob" },
+        { type: "Tool", name: "Kuzu" },
+        { type: "Practice", name: "Mocks" },
+      ],
+      relations: [{ from_entity: "person:ada", type: "KNOWS", to_entity: "person:bob" }],
+      preferences: [
+        {
+          subject_entity: "person:ada",
+          key: "practice",
+          value_entity: "practice:mocks",
+          stance: "disinterest",
+        },
+      ],
+      decisions: [{ title: "Use Kuzu", outcome_entity: "tool:kuzu", status: "active" }],
+    };
+    const inserted = await g.insert.text("Ada knows Bob, avoids mocks, and chooses Kuzu.", { source_id: "s1", facts });
+    expect(inserted.source_version).not.toBeNull();
+    await corrupt(g, "SourceVersion", inserted.source_version!, "replacements_json", "[");
+    const sourceBefore = await document(g, "SourceVersion", inserted.source_version!);
+    const relationsBefore = await Promise.all(inserted.relations.map((r) => g.relations.versions(r.id)));
+    const preferencesBefore = await Promise.all(inserted.preferences.map((p) => g.preferences.versions(p.id)));
+    const decisionsBefore = await Promise.all(inserted.decisions.map((d) => g.decisions.get(d.id)));
+    await coded(() => g.insert.sync({ s1: "" }), "replacements_json", inserted.source_version!, g);
+    expect(await document(g, "SourceVersion", inserted.source_version!)).toEqual(sourceBefore);
+    expect(await Promise.all(inserted.relations.map((r) => g.relations.versions(r.id)))).toEqual(relationsBefore);
+    expect(await Promise.all(inserted.preferences.map((p) => g.preferences.versions(p.id)))).toEqual(preferencesBefore);
+    expect(await Promise.all(inserted.decisions.map((d) => g.decisions.get(d.id)))).toEqual(decisionsBefore);
   });
   it("takes the default for an absent json field", async () => {
     const g = open();

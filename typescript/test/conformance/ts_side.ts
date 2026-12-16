@@ -8255,6 +8255,10 @@ export async function determinism(): Promise<object> {
     storedErrors.push(
       await errorOf(async () => loadsStored({ ...storedProps, history_json: text }, "history_json", [], "array")),
     );
+  for (const text of ["[NaN]", "[Infinity]", "[-Infinity]"])
+    storedErrors.push(
+      await errorOf(async () => loadsStored({ ...storedProps, history_json: text }, "history_json", [], "array")),
+    );
   const storedJson = {
     absent: { external_ids: absent.external_ids, properties: absent.properties },
     valid: { external_ids: decoded.external_ids, properties: decoded.properties },

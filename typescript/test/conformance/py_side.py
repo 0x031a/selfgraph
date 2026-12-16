@@ -7640,6 +7640,8 @@ async def determinism():
             stored_errors.append(await error_of(decode({**stored, "external_ids_json": text})))
         for text in ("5", '{"properties": {}}'):
             stored_errors.append(await error_of(decode_history(text)))
+        for text in ("[NaN]", "[Infinity]", "[-Infinity]"):
+            stored_errors.append(await error_of(decode_history(text)))
         stored_json = {
             "absent": {"external_ids": absent.external_ids, "properties": absent.properties},
             "valid": {"external_ids": decoded.external_ids, "properties": decoded.properties},
