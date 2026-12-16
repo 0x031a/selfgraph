@@ -8179,6 +8179,21 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     if (!(exc instanceof ValidationError)) throw exc;
     corrected_too_late = [exc.code, exc.field, exc.message];
   }
+  const ended: unknown[] = [];
+  const advises = await fixing.relations.create("person:ann", "ADVISES", "company:acme", { event_time: "2020-01-01" });
+  for (const when of ["2020-01-01", "2021-01-01", "2022-01-01"]) {
+    try {
+      const rel = await fixing.relations.end(advises.id, {
+        at: when,
+        evidence: [{ source_id: "doc:end", quote: "q" }],
+      });
+      ended.push([rel.revision, rel.is_current, rel.invalidated_by, jsonIso(rel.invalidated_at!), rel.source_count]);
+    } catch (exc) {
+      if (!(exc instanceof ValidationError)) throw exc;
+      ended.push([exc.code, exc.field ?? null, exc.message]);
+    }
+  }
+  const ended_evidence = (await fixing.relations.evidence(advises.id)).items.map((e) => [e.source_id, e.quote]);
   return {
     warnings,
     versions,
@@ -8199,6 +8214,8 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     certified_history,
     corrected_start,
     corrected_too_late,
+    ended,
+    ended_evidence,
   };
 }
 

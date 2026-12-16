@@ -1052,6 +1052,19 @@ export const TOOLS: Tool[] = [
       g.relations.correct(a.id, { event_time: time(a.event_time, "event_time")!, revision: a.revision ?? null }),
   }),
   tool({
+    name: "end_relation",
+    description:
+      "End a relationship at a time (at, ISO 8601 or relative such as 7d; default now) when it stopped being true and " +
+      "nothing replaced it, such as a role someone left. The current version is retired with invalidated_at set to the " +
+      "end and history kept, so reads as_of or over a range after it no longer return it, and it frees its max_count " +
+      "slot. Inserting it again with a later event_time makes it current again." +
+      EVIDENCE_ARG.replace(" supporting it", " saying it ended; existing evidence is kept") +
+      " Returns the ended version.",
+    input: { id: str, at: optStr, evidence },
+    run: (g, a) =>
+      g.relations.end(a.id, { at: time(a.at, "at"), evidence: (a.evidence ?? null) as EvidenceInput[] | null }),
+  }),
+  tool({
     name: "relation_versions",
     description: "Return every version of a relationship, newest first by default.",
     input: { id: str, newest_first: newestFirst },

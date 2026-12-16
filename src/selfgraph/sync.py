@@ -90,6 +90,7 @@ class _SyncRelations(_SyncResource):
     iterate = _sync_iter(Relations.iterate)
     update = _sync(Relations.update)
     correct = _sync(Relations.correct)
+    end = _sync(Relations.end)
     update_many = _sync(Relations.update_many)
     evidence = _sync(Relations.evidence)
     versions = _sync(Relations.versions)

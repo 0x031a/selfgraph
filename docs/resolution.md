@@ -271,7 +271,8 @@ absorbed id would fold them, so unmerging restores them too.
   kept, with its `source_count` recounted and its decision steps in place.
   Decision steps follow relations the unmerge deletes. A moved decision keeps a step list
   edited after the merge instead of replaying its original steps. A moved relation that a
-  [replaced source](inserting.md#replacing-a-source) retired is written back
+  [replaced source](inserting.md#replacing-a-source) retired, or that
+  [`relations.end`](resources.md#ending-a-relation) ended, is written back
   retired, so an unmerge never brings back a withdrawn fact. One stated by hand
   after its source withdrew it stays current. A relation that
   existed before the merge goes back to the revision it had when only the merge

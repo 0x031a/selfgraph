@@ -883,6 +883,14 @@ describe("built CLI against Kuzu", () => {
     expect(versions.map((v) => v.revision)).toEqual([1, 2]);
     const updated = cli([...ns, "relation", "update", id, "--prop", "v=3", "--remove-prop", "w"]);
     expect(updated.out).toMatchObject({ properties: { v: 3 } });
+    const note = '{"source_id": "doc-2", "quote": "A no longer knows B"}';
+    expect(cli([...ns, "relation", "end", id, "--evidence", note]).out).toMatchObject({
+      is_current: false,
+      invalidated_by: null,
+      source_count: 4,
+    });
+    const endEv = cli([...ns, "relation", "evidence", id]).out as EvidencePage;
+    expect(endEv.items.map((e) => e.quote)).toContain("A no longer knows B");
     const retrieved = cli([...ns, "retrieve", "who", "knows", "B", "--k", "5"]).out as { query: string };
     expect(retrieved.query).toBe("who knows B");
     const context = cli([...ns, "retrieve", "A", "--context-only"]);

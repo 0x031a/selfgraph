@@ -1165,6 +1165,17 @@ async def correct_relation(id: str, event_time: str, revision: PositiveInteger |
     return to_jsonable(await g.relations.correct(id, event_time=event_time, revision=revision))
 
 
+async def end_relation(id: str, at: str | None = None, evidence: list[dict] | None = None) -> dict[str, Any]:
+    """End a relationship at a time (at, ISO 8601 or relative such as 7d; default now) when it stopped being true and
+    nothing replaced it, such as a role someone left. The current version is retired with invalidated_at set to the
+    end and history kept, so reads as_of or over a range after it no longer return it, and it frees its max_count
+    slot. Inserting it again with a later event_time makes it current again. evidence lists records {source_id,
+    chunk_id?, quote?, start_offset?, end_offset?, confidence?} saying it ended; existing evidence is kept. Returns
+    the ended version."""
+    g = await _graph_handle()
+    return to_jsonable(await g.relations.end(id, **present(at=at, evidence=evidence)))
+
+
 async def certify_relation(id: str, by: str) -> dict[str, Any]:
     """Mark a current relation as verified by someone (by). A certified relation is not retired by a supersede
     contradiction or a replaced source, and retrieval lists it first, marked [certified]."""
@@ -1768,6 +1779,7 @@ TOOLS = [
     list_relations,
     update_relation,
     correct_relation,
+    end_relation,
     relation_versions,
     relation_evidence,
     certify_relation,

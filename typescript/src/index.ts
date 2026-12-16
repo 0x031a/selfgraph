@@ -203,6 +203,7 @@ export type {
   DecisionUpdateFields,
   DedupeRelationsOptions,
   DuplicateEntitiesOptions,
+  EndOptions,
   EntityCreateOptions,
   EntityFindOptions,
   EntityListOptions,
