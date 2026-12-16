@@ -476,6 +476,26 @@ def test_a_noop_write_keeps_retired_equal_time_history():
         assert {rid: run(g.relations.versions(rid)) for rid in rids} == before
 
 
+@pytest.mark.parametrize(
+    "companies",
+    list(itertools.permutations(("acme", "globex", "initech"))),
+    ids=lambda companies: "-".join(companies),
+)
+def test_deleting_the_newest_equal_time_relation_restores_the_later_write(companies):
+    g = graph(contradiction="supersede")
+    rids = [ids.relation_id("person:ann", "WORKS_AT", f"company:{company}") for company in companies]
+    for company in companies:
+        insert(g, works_at(company, 2023))
+    assert run(g.relations.delete(rids[2])).restored_relations == 1
+    assert run(collect(g.relations.iterate(from_entity="person:ann"))) == [rids[1]]
+    first = run(g.relations.versions(rids[0]))[0]
+    assert (first.is_current, first.invalidated_by, first.invalidated_at) == (False, rids[1], utc(2023))
+    restored = run(g.relations.versions(rids[1]))[0]
+    assert (restored.revision, restored.is_current, restored.event_time) == (2, True, utc(2023))
+    assert run(g.relations.delete(rids[1])).restored_relations == 1
+    assert run(collect(g.relations.iterate(from_entity="person:ann"))) == [rids[0]]
+
+
 def test_a_supersede_reinsert_enforces_the_cap_on_existing_duplicates():
     g = graph()
     insert(g, works_at("acme"))

@@ -5186,6 +5186,42 @@ async def supersede(graph):
         [v.revision, v.is_current, v.invalidated_by, _serde.json_iso(v.invalidated_at) if v.invalidated_at else None]
         for v in await graph.relations.versions(ids.relation_id("person:dan", "WORKS_AT", "company:hooli"))
     ]
+    tied = SelfGraph(
+        store=graph.store,
+        namespace=graph.namespace + "-tie",
+        schema=SUPERSEDE_SCHEMA,
+        contradiction="supersede",
+    )
+    await tied.initialize()
+    await tied.insert.facts(
+        {
+            "entities": [
+                {"type": "Person", "name": "Tara"},
+                *({"type": "Company", "name": name} for name in ("Globex", "Initech", "Acme")),
+            ]
+        }
+    )
+    tie_order = ("globex", "initech", "acme")
+    tie_ids = [ids.relation_id("person:tara", "WORKS_AT", f"company:{name}") for name in tie_order]
+    for company in tie_order:
+        await tied.insert.facts({"relations": [link("tara", company, 2023)]})
+    tie_deleted = await tied.relations.delete(tie_ids[2])
+    out["delete_tie"] = {
+        "restored": tie_deleted.restored_relations,
+        "current": [r.id for r in (await tied.relations.list()).items],
+        "versions": {
+            rid: [
+                [
+                    v.revision,
+                    v.is_current,
+                    v.invalidated_by,
+                    _serde.json_iso(v.invalidated_at) if v.invalidated_at else None,
+                ]
+                for v in await tied.relations.versions(rid)
+            ]
+            for rid in tie_ids[:2]
+        },
+    }
     await graph.insert.facts(
         {
             "entities": [

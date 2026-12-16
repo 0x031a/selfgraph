@@ -3344,16 +3344,18 @@ class Contradictions:
             for key, _ in _cap_slots(self._caps, rel.type, rel.from_entity, rel.to_entity):
                 self._seat(key, rel.id, (*self.rank(rel), 0))
 
-    def rank(self, version: Relation) -> tuple[datetime, datetime]:
-        """Order a relation by effective time, then a current version by write time, and record when it began.
+    def rank(self, version: Relation, *, restored: bool = False) -> tuple[datetime, datetime]:
+        """Order a relation by effective time, then write time when current or restoring, and record its start.
 
         @param version (Relation): the relation version.
+        @param restored (bool): whether a retired version is being restored as current.
         @return (tuple[datetime, datetime]): the sort key, newer last.
         """
         found = [v for v in self._versions.get(version.id, ()) if v.revision < version.revision] + [version]
         self._versions[version.id] = found
         self._starts[version.id] = _run_start(found)
-        return (effective_time(version), aware(version.created_at) if version.is_current else _NEVER)
+        written = version.is_current or restored
+        return (effective_time(version), aware(version.created_at) if written else _NEVER)
 
     def _fact_windows(
         self,
@@ -3501,6 +3503,7 @@ class Contradictions:
         *,
         certified: bool = False,
         recheck: bool = False,
+        restored: bool = False,
     ) -> list[InsertWarning]:
         """Record a relation becoming current at every constrained endpoint.
 
@@ -3511,6 +3514,7 @@ class Contradictions:
         @param rank (tuple): the relation's rank, from rank.
         @param certified (bool): whether the version becoming current is certified, which spares it in settle.
         @param recheck (bool): check limits even when the relation is already current.
+        @param restored (bool): whether a retired version is being restored, which keeps its stored write time.
         @return (list[InsertWarning]): the warn-mode contradiction warnings.
         """
         if certified:
@@ -3544,7 +3548,7 @@ class Contradictions:
             )
         order = self._order.setdefault(rid, len(self._order) + 1)
         for key, _ in slots:
-            self._seat(key, rid, (*rank, order))
+            self._seat(key, rid, (*rank, 0 if restored else order))
         return warnings
 
     def settle(self) -> tuple[dict[str, tuple[str, datetime]], list[InsertWarning]]:
@@ -3960,7 +3964,9 @@ async def resettle_endpoints(
     if tracker is not None:
         for edge in stale:
             rel = _relation_of(edge)
-            tracker.admit(rel.id, rel.type, rel.from_entity, rel.to_entity, tracker.rank(rel))
+            tracker.admit(
+                rel.id, rel.type, rel.from_entity, rel.to_entity, tracker.rank(rel, restored=True), restored=True
+            )
         ended, _ = tracker.settle()
     until: dict[tuple[str, str, str], datetime] = {}
     for edge in moved if kept else ():

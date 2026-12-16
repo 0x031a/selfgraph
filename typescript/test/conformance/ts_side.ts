@@ -7804,6 +7804,32 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
   const delete_versions = (
     await graph.relations.versions(ids.relationId("person:dan", "WORKS_AT", "company:hooli"))
   ).map((v) => [v.revision, v.is_current, v.invalidated_by, v.invalidated_at ? jsonIso(v.invalidated_at) : null]);
+  const tied = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}-tie`,
+    schema: SUPERSEDE_SCHEMA,
+    contradiction: "supersede",
+  });
+  await tied.initialize();
+  await tied.insert.facts({
+    entities: [
+      { type: "Person", name: "Tara" },
+      ...["Globex", "Initech", "Acme"].map((name) => ({ type: "Company", name })),
+    ],
+  });
+  const tieOrder = ["globex", "initech", "acme"];
+  const tieIds = tieOrder.map((name) => ids.relationId("person:tara", "WORKS_AT", `company:${name}`));
+  for (const company of tieOrder) await tied.insert.facts({ relations: [link("tara", company, 2023)] });
+  const tieDeleted = await tied.relations.delete(tieIds[2]!);
+  const tieVersions: Record<string, unknown> = {};
+  for (const rid of tieIds.slice(0, 2)) {
+    tieVersions[rid] = (await tied.relations.versions(rid)).map((v) => [
+      v.revision,
+      v.is_current,
+      v.invalidated_by,
+      v.invalidated_at ? jsonIso(v.invalidated_at) : null,
+    ]);
+  }
+  const tieCurrent = (await tied.relations.list()).items.map((r) => r.id);
   await graph.insert.facts({
     entities: [
       ...["Frank", "Grace", "Heidi", "Ivan"].map((name) => ({ type: "Person", name })),
@@ -8105,6 +8131,11 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     withdrawn_versions,
     delete_restored: deleted.restored_relations,
     delete_versions,
+    delete_tie: {
+      restored: tieDeleted.restored_relations,
+      current: tieCurrent,
+      versions: tieVersions,
+    },
     subms,
     undated_correction,
     certified_update,
