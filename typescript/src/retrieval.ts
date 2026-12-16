@@ -1369,7 +1369,9 @@ async function visibleAt(
   }
   const visible = new Set<string>();
   const late: string[] = [];
-  for (const entity of entities) {
+  const byId = new Map<string, Entity>();
+  for (const entity of entities) byId.set(entity.id, entity);
+  for (const entity of byId.values()) {
     const stored =
       epochMicros(entity.created_at) <= epochMicros(asOf.valid) && ops.knownBy(entity.created_at, asOf.known);
     if (stored || referenced.has(entity.id)) visible.add(entity.id);
@@ -1391,7 +1393,11 @@ async function visibleAt(
       ) {
         continue;
       }
-      for (const eid of decisionRefs(trace)) if (chunk.includes(eid)) visible.add(eid);
+      for (const eid of [trace.actor_entity, trace.outcome_entity, ...trace.alternative_entities]) {
+        if (!eid) continue;
+        const entity = byId.get(eid);
+        if (entity && chunk.includes(eid) && ops.knownBy(entity.created_at, asOf.known)) visible.add(eid);
+      }
     }
   }
   return visible;

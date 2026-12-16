@@ -164,6 +164,34 @@ def test_decision_steps_need_visible_endpoints():
     assert [d.id for d in run(g.retrieve("Ada", k=1, as_of=utc(2025))).subgraph.decisions] == [decision.id]
 
 
+def test_backdated_decisions_do_not_make_future_step_endpoints_visible():
+    g = fresh_graph("asofdecisionsteps")
+    create_entities(g, "Person:Ada", "Person:Cy", "Person:Dee")
+    future = run(g.relations.create("person:cy", "KNOWS", "person:dee", event_time=utc(2030)))
+    run(g.decisions.create("Choose supplier", actor_entity="person:ada", steps=[future.id], event_time=utc(2020)))
+
+    result = run(g.retrieve("Ada", as_of=utc(2025)))
+    assert {entity.id for entity in result.subgraph.entities} == {"person:ada"}
+    assert run(g.entities.get("person:cy", as_of=utc(2025))) is None
+    assert run(g.entities.get("person:dee", as_of=utc(2025))) is None
+    assert result.subgraph.decisions == []
+
+
+def test_backdated_decision_does_not_expose_entity_created_after_known_at():
+    g = fresh_graph("asofdecisionknown")
+    create_entities(g, "Person:Ada")
+    decision = run(g.decisions.create("Choose supplier", actor_entity="person:ada", event_time=utc(2020)))
+    learned = instant()
+    create_entities(g, "Company:Acme")
+    run(g.decisions.update(decision.id, outcome_entity="company:acme"))
+
+    historical = run(g.retrieve("Ada Acme", as_of=utc(2025), known_at=learned))
+    assert "company:acme" not in {entity.id for entity in historical.subgraph.entities}
+    assert historical.subgraph.decisions == []
+    assert run(g.entities.get("company:acme", as_of=utc(2025), known_at=learned)) is None
+    assert run(g.entities.get("company:acme", as_of=utc(2025), known_at=instant())) is not None
+
+
 def test_preferences_and_decisions_are_read_as_of():
     g = graph()
     rel = run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))

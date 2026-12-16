@@ -1682,7 +1682,8 @@ async def _visible_at(
     referenced = {r for p in preferences for r in (p.subject_entity, p.value_entity, p.about_entity) if r}
     visible: set[str] = set()
     late: list[str] = []
-    for entity in entities:
+    by_id = {entity.id: entity for entity in entities}
+    for entity in by_id.values():
         if (
             entity.created_at <= as_of.valid and _ops._known_by(entity.created_at, as_of.known)
         ) or entity.id in referenced:
@@ -1696,13 +1697,14 @@ async def _visible_at(
         traces = await _ops.get_traces(
             graph.store, ns, sorted(await _ops._traces_naming_entities(graph.store, ns, chunk))
         )
-        visible.update(
-            eid
-            for trace in traces
-            if _ops.effective_time(trace) <= as_of.valid and _ops._known_by(trace.created_at, as_of.known)
-            for eid in _decision_refs(trace)
-            if eid in chunk
-        )
+        chunk_ids = set(chunk)
+        for trace in traces:
+            if _ops.effective_time(trace) > as_of.valid or not _ops._known_by(trace.created_at, as_of.known):
+                continue
+            for eid in (trace.actor_entity, trace.outcome_entity, *trace.alternative_entities):
+                entity = by_id.get(eid) if eid else None
+                if entity is not None and eid in chunk_ids and _ops._known_by(entity.created_at, as_of.known):
+                    visible.add(eid)
     return visible
 
 

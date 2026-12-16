@@ -224,6 +224,41 @@ function suite(spec: StoreSpec): void {
     ).toEqual([]);
   });
 
+  it("does not make future step endpoints visible through a backdated decision", async () => {
+    const g = open();
+    await g.insert.facts({ entities: ["Ada", "Cy", "Dee"].map((name) => ({ type: "Person", name })) });
+    const future = await g.relations.create("person:cy", "KNOWS", "person:dee", { event_time: at(2030) });
+    await g.decisions.create("Choose supplier", {
+      actor_entity: "person:ada",
+      steps: [future.id],
+      event_time: at(2020),
+    });
+
+    const result = await g.retrieve("Ada", { as_of: at(2025) });
+    expect(result.subgraph.entities.map((entity) => entity.id)).toEqual(["person:ada"]);
+    expect(await g.entities.get("person:cy", { as_of: at(2025) })).toBeNull();
+    expect(await g.entities.get("person:dee", { as_of: at(2025) })).toBeNull();
+    expect(result.subgraph.decisions).toEqual([]);
+  });
+
+  it("does not expose an entity added to a backdated decision after known_at", async () => {
+    const g = open();
+    await g.insert.facts({ entities: [{ type: "Person", name: "Ada" }] });
+    const decision = await g.decisions.create("Choose supplier", {
+      actor_entity: "person:ada",
+      event_time: at(2020),
+    });
+    const learned = await instant();
+    await g.insert.facts({ entities: [{ type: "Company", name: "Acme" }] });
+    await g.decisions.update(decision.id, { outcome_entity: "company:acme" });
+
+    const historical = await g.retrieve("Ada Acme", { as_of: at(2025), known_at: learned });
+    expect(historical.subgraph.entities.map((entity) => entity.id)).not.toContain("company:acme");
+    expect(historical.subgraph.decisions).toEqual([]);
+    expect(await g.entities.get("company:acme", { as_of: at(2025), known_at: learned })).toBeNull();
+    expect(await g.entities.get("company:acme", { as_of: at(2025), known_at: await instant() })).not.toBeNull();
+  });
+
   for (const side of ["from", "to"] as const) {
     for (const defaultTime of [false, true]) {
       it(`strict retired historical replay at ${side}, default time ${defaultTime}`, async () => {
