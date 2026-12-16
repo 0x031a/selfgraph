@@ -1251,8 +1251,12 @@ def test_readiness_excludes_scheduled_decisions_before_event_time():
     alice = run(g.entities.create("Alice", "Person"))
     run(g.decisions.create("Ship now", actor_entity=alice.id, event_time="2020-01-01"))
     run(g.decisions.create("Use SQLite", actor_entity=alice.id, event_time="2099-01-01"))
-    assert run(g.readiness()).counts["decisions"] == 1
-    assert sorted(d.title for d in run(g.decisions.list()).items) == ["Ship now", "Use SQLite"]
+    bob = run(g.entities.create("Bob", "Person"))
+    run(g.decisions.create("Move office", actor_entity=bob.id, event_time="2099-01-01"))
+    report = run(g.readiness())
+    assert report.counts["decisions"] == 1
+    assert [i for i in report.lint if i.code == "orphan_entity"] == []
+    assert sorted(d.title for d in run(g.decisions.list()).items) == ["Move office", "Ship now", "Use SQLite"]
     assert [d.title for d in run(g.retrieve(entity_ids=[alice.id])).subgraph.decisions] == ["Ship now"]
     assert sorted(d.title for d in run(g.retrieve(entity_ids=[alice.id], as_of="2099-01-01")).subgraph.decisions) == [
         "Ship now",

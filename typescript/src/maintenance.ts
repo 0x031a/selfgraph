@@ -1339,9 +1339,9 @@ export async function inspect(
   const entities = await scanEntities(runner, ns);
   const relations = await scanRelations(runner, ns, at);
   const preferences = await ops.preferencesAsOf(runner, ns, at);
-  const storedDecisions = await ops.scan((skip, limit) => ops.listTraces(runner, ns, { skip, limit }));
+  const decisions = await ops.scan((skip, limit) => ops.listTraces(runner, ns, { skip, limit }));
   const cutoff = at === null ? now() : at.valid;
-  const decisions = storedDecisions.filter(
+  const inEffect = decisions.filter(
     (d) =>
       epochMicros(ops.effectiveTime(d)) <= epochMicros(cutoff) && (at === null || ops.knownBy(d.created_at, at.known)),
   );
@@ -1353,7 +1353,7 @@ export async function inspect(
     entities: entities.length,
     relations: relations.length,
     preferences: preferences.length,
-    decisions: decisions.length,
+    decisions: inEffect.length,
     sources: sources.filter((row) => live.has(row.source_id)).length,
     entity_types: byType(entities),
     relation_types: byType(relations),

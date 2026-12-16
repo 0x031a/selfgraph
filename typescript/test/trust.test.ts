@@ -619,8 +619,16 @@ function suite(spec: StoreSpec): void {
     const alice = await g.entities.create("Alice", "Person");
     await g.decisions.create("Ship now", { actor_entity: alice.id, event_time: "2020-01-01" });
     await g.decisions.create("Use SQLite", { actor_entity: alice.id, event_time: "2099-01-01" });
-    expect((await g.readiness()).counts.decisions).toBe(1);
-    expect((await g.decisions.list()).items.map((d) => d.title).sort()).toEqual(["Ship now", "Use SQLite"]);
+    const bob = await g.entities.create("Bob", "Person");
+    await g.decisions.create("Move office", { actor_entity: bob.id, event_time: "2099-01-01" });
+    const report = await g.readiness();
+    expect(report.counts.decisions).toBe(1);
+    expect(report.lint.filter((i) => i.code === "orphan_entity")).toEqual([]);
+    expect((await g.decisions.list()).items.map((d) => d.title).sort()).toEqual([
+      "Move office",
+      "Ship now",
+      "Use SQLite",
+    ]);
     expect((await g.retrieve(null, { entity_ids: [alice.id] })).subgraph.decisions.map((d) => d.title)).toEqual([
       "Ship now",
     ]);
