@@ -1349,7 +1349,7 @@ class SelfGraph:
         reader = await self._reader()
         ns = self.namespace
         evidence: dict[str, list] = {}
-        for row in await _ops._paged(partial(reader.match_nodes, ns, L_EVIDENCE, order_by="id")):
+        for row in [r async for chunk in _ops.scan_nodes(reader, ns, L_EVIDENCE) for r in chunk]:
             evidence.setdefault(row["target_id"], []).append(decode_evidence(row))
         return facts_document(
             await scan_entities(reader, ns),
