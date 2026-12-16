@@ -524,7 +524,7 @@ await graph.relations.list(from_entity="person:ann", as_of="2025-06-01")
 |--------|-------------------|
 | Relations and preferences | Among the versions with an effective time at or before T, the highest revision wins. It is valid unless the first invalidation recorded on it, or a later revision, happened at or before T. With no version by T, it is left out. |
 | Preferences (also) | Left out when the subject or value entity no longer exists. |
-| Decisions | The trace's effective time is at or before T, and every entity it names is visible at T. |
+| Decisions | The trace's effective time is at or before T, and every entity it names is visible at T. Its status is the one stored at T, from `status_history`. |
 | Entities | First stored by T, or an endpoint, subject, value, or about entity of a relation or preference version valid at T. |
 | Entity properties | The properties stored at T. A property change takes effect when it is written, so it has no `event_time`. |
 | Passages | Their source version's effective time (the insert's `event_time`, else when it was stored) is at or before T, and no [replacing version](inserting.md#replacing-a-source) took effect by T. |
@@ -616,15 +616,16 @@ With `known_at`, the `as_of` rules apply only to what was written by then:
 | A start time correction | The `event_time` in force at `known_at`, from the version's `corrections`; a correction made later is not applied. |
 | `source_count` | Counts the sources whose evidence was recorded by `known_at`, from a version not [replaced](inserting.md#replacing-a-source) as known then. |
 | Entities and decisions | Their `created_at` is at or before `known_at`. |
+| A decision's status | The status stored at `known_at`, or at `as_of` when that is earlier, from `status_history`. A decision reversed later reads with its earlier status and no `[reversed]` mark. |
 | Entity properties | The properties stored at `known_at`, or at `as_of` when that is earlier. |
 | Passages | Their source version was stored by `known_at`, and a [replacement](inserting.md#replacing-a-source) counts only while it was in force then. A passage reached through an entity also needs the evidence linking it to the entity to be recorded by then. |
 
 `check_answerable` takes `known_at` too. Changes that keep no record are not
-undone: a merge or unmerge, a decay score, a decision update, or an entity's
-changed name, aliases, or external ids read as they are now. A deleted entity or
-relation is gone at every `known_at`, while a relation the delete restored still
-reads as retired before the delete. If B superseded A and B is deleted, a
-`known_at` read from while B was current shows neither.
+undone: a merge or unmerge, a decay score, a decision update other than its
+status, or an entity's changed name, aliases, or external ids read as they are
+now. A deleted entity or relation is gone at every `known_at`, while a relation
+the delete restored still reads as retired before the delete. If B superseded A
+and B is deleted, a `known_at` read from while B was current shows neither.
 
 For an indexed codebase, `retrieve`, `neighbors`, and `code.impact` also take
 `at_commit`, a git commit SHA that sets `known_at` to when the graph held that

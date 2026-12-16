@@ -152,6 +152,7 @@ export {
   type SourceVersion,
   Stance,
   Status,
+  type StatusChange,
   type Subgraph,
   type SyncedSource,
   type SyncResult,

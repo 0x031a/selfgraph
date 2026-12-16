@@ -481,6 +481,10 @@ await graph.decisions.create(
   it keeps, or through its actor, outcome, or an alternative entity it reaches.
   A reversed decision is still collected, and its context line carries the
   `[reversed]` header mark.
+- Each status change, by an update or a [source that stops stating
+  it](inserting.md#replacing-a-source), appends the old status and when the new
+  one was written to `status_history`, oldest first. `as_of` and `known_at`
+  reads before a change show the status it replaced.
 - `status` defaults to `"completed"`.
 - `summary` and `rationale` are free text and may hold tabs and line breaks.
   Any other control character, or an unpaired surrogate, raises

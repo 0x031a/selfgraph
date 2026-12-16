@@ -183,6 +183,13 @@ export interface Correction {
   at: Date;
 }
 
+export interface StatusChange {
+  /** The status the decision had before. */
+  status: Status;
+  /** When the new status was written. */
+  at: Date;
+}
+
 export interface Relation {
   /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
@@ -323,6 +330,8 @@ export interface DecisionTrace {
   created_at: Date;
   /** When the decision was last written. */
   updated_at: Date;
+  /** The statuses the decision had before, oldest first, with when each changed. */
+  status_history: StatusChange[];
 }
 
 export interface InsertWarning {

@@ -893,3 +893,22 @@ def test_correct_refuses_a_start_at_or_after_the_next_revision_or_the_end():
         run(g.relations.correct(acme.id, event_time="2030-01-01"))
     assert [_employers(g, f"{y}-06-01") for y in (2021, 2031)] == [["company:acme"], ["company:globex"]]
     assert not any(v.corrections for v in run(g.relations.versions(acme.id)))
+
+
+def test_a_decision_reads_with_the_status_stored_at_known_at():
+    g = graph()
+    hire = {"decisions": [{"title": "Hire", "actor_entity": "person:ann", "status": "active"}]}
+    [dec] = run(g.insert.facts(hire, source_id="note")).decisions
+    times = [instant()]
+    run(g.sources.retire("note"))
+    times.append(instant())
+    run(g.decisions.update(dec.id, status="completed"))
+    times.append(instant())
+    run(g.decisions.update(dec.id, status="reversed"))
+    assert [c.status for c in run(g.decisions.get(dec.id)).status_history] == ["active", "reversed", "completed"]
+    assert [run(g.decisions.get(dec.id, known_at=t)).status for t in times] == ["active", "reversed", "completed"]
+    assert run(g.decisions.get(dec.id, as_of=times[0])).status == "active"
+    old = run(g.retrieve("Ann Hire", known_at=times[0]))
+    assert [(d.id, d.status) for d in old.subgraph.decisions] == [(dec.id, "active")]
+    assert "[reversed]" not in old.context
+    assert "[reversed]" in run(g.retrieve("Ann Hire", known_at=times[1])).context

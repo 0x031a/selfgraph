@@ -67,6 +67,7 @@ import {
   type SourceInfo,
   Stance,
   Status,
+  type StatusChange,
   type Tombstone,
 } from "./models.js";
 import type {
@@ -2390,6 +2391,7 @@ async function pruneTraceAlternatives(
     event_time: trace.event_time,
     created_at: trace.created_at,
     updated_at: now(),
+    status_history: trace.status_history,
   });
   await runner.upsertNode(ns, L_TRACE, tid, props);
 }
@@ -5524,6 +5526,20 @@ export function knownBy(stamp: Date | null, known: Date | null): boolean {
 }
 
 /**
+ * Show a decision with the status stored at a point in time, undoing the status changes written after it.
+ *
+ * @param trace (DecisionTrace): the decision as stored now.
+ * @param asOf (AsOf): the valid time, and the time the graph knew it by.
+ * @return (DecisionTrace): the decision with the status stored at the earlier of asOf.valid and asOf.known.
+ */
+export function traceAsOf(trace: DecisionTrace, asOf: AsOf): DecisionTrace {
+  const cutoff = asOf.known !== null && asOf.known < asOf.valid ? asOf.known : asOf.valid;
+  const kept = trace.status_history.filter((c) => epochMicros(c.at) <= epochMicros(cutoff));
+  if (kept.length === trace.status_history.length) return trace;
+  return { ...trace, status: trace.status_history[kept.length]!.status, status_history: kept };
+}
+
+/**
  * Show a version with the event time it had at a known time, undoing the corrections written after it.
  *
  * @param version (T): the version.
@@ -7348,7 +7364,10 @@ async function supersedeSource(
     const trace = traces.get(rid);
     if (trace !== undefined) {
       if (trace.status !== "reversed") {
-        await runner.upsertNode(ns, L_TRACE, rid, { ...trace, status: "reversed", updated_at: toIso(known) });
+        const was = { status: trace.status, at: toIso(known) };
+        const history = dumps([...loadsStored<unknown[]>(trace, "status_history_json", [], "array"), was]);
+        const props = { ...trace, status: "reversed", updated_at: toIso(known), status_history_json: history };
+        await runner.upsertNode(ns, L_TRACE, rid, props);
         warnings.push(insertWarning("fact_retired_by_source", `decision ${rid} was marked reversed: ${reason}`));
       }
       continue;
@@ -8376,6 +8395,9 @@ export async function upsertTrace(runner: Runner, ns: string, given: UpsertTrace
   ) {
     return existing;
   }
+  const stamp = args.updated_at ?? args.created_at;
+  const history: StatusChange[] = existing === null ? [] : [...existing.status_history];
+  if (existing !== null && existing.status !== args.status) history.push({ status: existing.status, at: stamp });
   const props = encodeTraceProps({
     ns,
     id: tid,
@@ -8388,7 +8410,8 @@ export async function upsertTrace(runner: Runner, ns: string, given: UpsertTrace
     alternative_entities: alternatives,
     event_time: args.event_time,
     created_at: existing !== null ? existing.created_at : args.created_at,
-    updated_at: args.updated_at ?? args.created_at,
+    updated_at: stamp,
+    status_history: history,
   });
   precheckNodes(runner, ns, L_TRACE, [[tid, props]]);
   const keepSteps =
