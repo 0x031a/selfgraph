@@ -352,6 +352,7 @@ export interface ExtractionSetup {
   resolver_tier: string;
   extraction: string | null;
   redact: Redactor | null;
+  stored?: (names: string[]) => Promise<string[]>;
 }
 
 export interface Provenance {
@@ -483,6 +484,7 @@ export class Insert {
       schema: schema ?? this.graph.schema,
       source_id: sourceId,
       chunking,
+      stored: this.setup.stored ?? null,
     });
   }
 

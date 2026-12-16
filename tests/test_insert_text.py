@@ -28,6 +28,8 @@ from selfgraph.extraction.extractor import (
     LLMExtractor,
     _DecisionsOut,
     _DecOut,
+    _EntitiesOut,
+    _EntityOut,
     _lenient_event_time,
     _PreferencesOut,
     _PrefOut,
@@ -175,6 +177,47 @@ def test_retry_of_a_failed_entities_pass_keeps_what_another_version_of_the_sourc
         ("person:ann", "WORKS_AT", "company:acme"),
         ("thing:ann", "WORKS_AT", "thing:acme"),
     ]
+
+
+_AMENDED_BY = {
+    "entities": [{"name": "Instrument"}, {"name": "Organization"}],
+    "relations": [{"type": "AMENDED_BY", "from": {"types": ["Instrument"]}, "to": {"types": ["Instrument"]}}],
+}
+
+
+@pytest.mark.parametrize("mode", ["warn", "strict"])
+def test_endpoint_the_entity_pass_missed_takes_the_one_type_its_relation_side_allows(mode):
+    llm = extracting_llm([("Instrument", "Safety Rules")], [("Safety Rules", "AMENDED_BY", "First Order")])
+    g = fresh_graph("sole-type", llm=llm, schema=_AMENDED_BY, schema_mode=mode)
+    result = run(g.insert.text("The Safety Rules were amended by the First Order."))
+    assert result.warnings == []
+    assert [(r.from_entity, r.to_entity) for r in run(g.relations.list()).items] == [
+        ("instrument:safety-rules", "instrument:first-order")
+    ]
+
+
+def test_endpoint_named_by_a_listed_alias_or_a_stored_entity_stays_a_thing_and_folds_into_it():
+    targets = ["First Order", "Order Two", "Third Order", "Cafe Order"]
+    llm = extracting_llm([], [("Safety Rules", "AMENDED_BY", target) for target in targets])
+    llm.responses["_EntitiesOut"] = _EntitiesOut(
+        entities=[
+            _EntityOut(type="Instrument", name="Safety Rules"),
+            _EntityOut(type="Instrument", name="Second Order", aliases=["Order Two"]),
+        ]
+    )
+    g = fresh_graph("sole-type-kept", llm=llm, schema=_AMENDED_BY)
+    stored = [{"type": "Organization", "name": name} for name in ["Third Order", "Café Order"]]
+    run(g.insert.facts({"entities": stored}))
+    result = run(g.insert.text("The Safety Rules were amended by three orders."))
+    assert sorted(w.code for w in result.warnings) == ["endpoint_type_violation", "entity_merged", "entity_merged"]
+    assert sorted((r.from_entity, r.to_entity) for r in run(g.relations.list()).items) == [
+        ("instrument:safety-rules", "instrument:cafe-order"),
+        ("instrument:safety-rules", "instrument:first-order"),
+        ("instrument:safety-rules", "instrument:second-order"),
+        ("instrument:safety-rules", "organization:third-order"),
+    ]
+    assert run(g.entities.get("instrument:order-two")) is None
+    assert run(g.entities.get("instrument:third-order")) is None
 
 
 @pytest.mark.parametrize(

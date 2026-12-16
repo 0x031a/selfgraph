@@ -353,6 +353,12 @@ SelfGraph derives every entity ID. Set an explicit `id`, `properties`, or
 
 The relation pass and decision steps use `from_entity`, `type`, and `to_entity`.
 SelfGraph resolves the names to entity IDs. See the [naming glossary](naming.md).
+A name the entity pass did not list becomes an entity of type `Thing`, or of
+the one type the [schema](schema.md) allows on that side of the relation when it
+allows exactly one and no entity listed in the text or stored in the namespace
+has that name or alias, ignoring case. A `Thing` can then fold into such an entity (see
+[resolution](resolution.md#which-entities-are-resolved)). Each unlisted name on
+such a side costs one `entities.find` lookup before the facts are written.
 
 Text longer than one chunk logs `extracting chunk 3/12` at INFO on the
 `selfgraph` logger. The CLI prints these lines on stderr.

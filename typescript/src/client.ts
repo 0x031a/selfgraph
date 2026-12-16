@@ -395,6 +395,7 @@ export class SelfGraph {
       prompts,
       extractor,
       redact,
+      stored: (names) => this.storedNames(names),
     });
     this.content = this.insert;
     this.code = new Code(this.graph, this.insert, redact);
@@ -446,6 +447,24 @@ export class SelfGraph {
   static connect(settings: Partial<GraphSettings> = {}): SelfGraph {
     checkOptions("connect", settings, SETTING_KEYS);
     return buildGraph({ ...DEFAULT_SETTINGS, ...settings });
+  }
+
+  /**
+   * Keep the names a stored entity has as its name or an alias, folded the way a Thing merges into it.
+   *
+   * @param names (string[]): the names to look up.
+   * @return (Promise<string[]>): the names some stored entity matches.
+   */
+  private async storedNames(names: string[]): Promise<string[]> {
+    const found: string[] = [];
+    for (const name of names) {
+      try {
+        if ((await this.entities.find(name, { limit: 1 })).some((m) => m.score === 1)) found.push(name);
+      } catch (error) {
+        if (!(error instanceof ValidationError)) throw error;
+      }
+    }
+    return found;
   }
 
   /**
