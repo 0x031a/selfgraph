@@ -136,10 +136,10 @@ _log = logging.getLogger("selfgraph")
 STORES = ("neo4j", "cypher", "memgraph", "hydradb", "falkordb", "postgres", "kuzu", "ladybug", "sqlite")
 _FILE_STORES = ("kuzu", "ladybug", "sqlite")
 _IGNORED_BY_STORE = {
-    "kuzu": ("auth", "database"),
-    "ladybug": ("auth", "database"),
+    "kuzu": ("auth", "database", "sqlite_busy_timeout"),
+    "ladybug": ("auth", "database", "sqlite_busy_timeout"),
     "sqlite": ("auth", "database"),
-    "postgres": ("auth",),
+    "postgres": ("auth", "sqlite_busy_timeout"),
 }
 _POSTGRES_SCHEMES = ("postgres", "postgresql")
 _FALKOR_SCHEMES = ("redis", "rediss", "falkor", "falkors")
@@ -185,6 +185,7 @@ class GraphSettings:
     tools: str | None = None
     start_local: bool | str | None = None
     redact: bool | str | Sequence[str] | None = None
+    sqlite_busy_timeout: float | str | None = None
 
     def __repr__(self) -> str:
         """Show the settings with the API key, the auth password, and URI credentials masked.
@@ -807,7 +808,7 @@ def _build_store(settings: GraphSettings) -> GraphStore:
 
         path = settings.uri or _default_store_path(kind)
         _require_store_file(os.path.expanduser(path), read_only)
-        return SQLiteStore(path, read_only=read_only)
+        return SQLiteStore(path, read_only=read_only, busy_timeout=_sqlite_busy_timeout(settings.sqlite_busy_timeout))
     if kind == "hydradb" and not settings.uri:
         return _local_store(settings, read_only)
     if kind in ("neo4j", "cypher", "memgraph"):
@@ -845,7 +846,7 @@ def _local_store(settings: GraphSettings, read_only: bool) -> GraphStore:
             "to copy it into HydraDB, the default store",
             sqlite,
         )
-        return SQLiteStore(sqlite, read_only=read_only)
+        return SQLiteStore(sqlite, read_only=read_only, busy_timeout=_sqlite_busy_timeout(settings.sqlite_busy_timeout))
     if legacy == "kuzu":
         kuzu = _kuzu_file()
         shared = (
@@ -1154,6 +1155,7 @@ async def migrate_graph(
 
 
 _LLM_TIMEOUT_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_SQLITE_BUSY_TIMEOUT_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _LLM_CONCURRENCY_NUMBER = re.compile(r"\+?([0-9]+)")
 
 
@@ -1198,6 +1200,30 @@ def _positive_integer(value: int | str | None, field: str) -> int | None:
     if type(text) is not int or not 1 <= text <= MAX_SAFE_INTEGER:
         raise ValidationError(f"{field} must be a positive integer, got {value!r}", code="invalid_setting", field=field)
     return text
+
+
+def _sqlite_busy_timeout(value: float | str | None) -> float:
+    """Parse the SQLite busy timeout setting: seconds as a non-negative number, default 5; 0 waits not at all.
+
+    @param value (float | str | None): the setting, or None for the default.
+    @return (float): the timeout in seconds.
+    """
+    if value is None or value == "":
+        return 5.0
+    text = value.strip() if isinstance(value, str) else value
+    if isinstance(text, bool) or (isinstance(text, str) and not _SQLITE_BUSY_TIMEOUT_NUMBER.fullmatch(text)):
+        text = math.nan
+    try:
+        seconds = float(text)
+    except (TypeError, ValueError, OverflowError):
+        seconds = math.nan
+    if not seconds >= 0 or math.isinf(seconds):
+        raise ValidationError(
+            f"sqlite_busy_timeout must be a non-negative number of seconds, got {value!r}",
+            code="invalid_setting",
+            field="sqlite_busy_timeout",
+        )
+    return seconds
 
 
 def _llm_concurrency(value: int | str | None) -> int:
@@ -1407,6 +1433,7 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
     _llm_timeout(settings.llm_timeout)
     _llm_concurrency(settings.llm_concurrency)
     _llm_max_tokens(settings.llm_max_tokens)
+    _sqlite_busy_timeout(settings.sqlite_busy_timeout)
     read_only = _switch(settings.read_only)
     pin_namespace = _pinned_namespace(settings)
     allow_remote_code = _switch(settings.allow_remote_code, "allow_remote_code")

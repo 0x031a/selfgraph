@@ -250,6 +250,7 @@ type GlobalOptions = {
   color?: string;
   quiet?: true;
   verbose?: number | true;
+  sqliteBusyTimeout?: string;
 };
 
 const collect = (value: string, prev: string[] = []): string[] => [...prev, value];
@@ -505,7 +506,7 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
   const ignored = ignoredSettings(settings);
   const flags = cmd.optsWithGlobals();
   for (const key of ignored) {
-    if (flags[key] !== undefined)
+    if (flags[flag(key) as keyof GlobalOptions] !== undefined)
       process.stderr.write(`warning: --${key} is ignored by store ${resolvedKind(settings)}\n`);
   }
   return { ...settings, ...Object.fromEntries(ignored.map((key) => [key, null])) };
@@ -1944,6 +1945,10 @@ export function buildParser(): Command<[], GlobalOptions> {
       "add warnings, tiers, and timings to text; -vv adds debug logs",
       (_v: string, n: number) => n + 1,
       0,
+    )
+    .option(
+      "--sqlite-busy-timeout <seconds>",
+      "seconds a SQLite statement waits for another writer's lock before write_conflict (default 5; 0 waits not at all)",
     )
     .hook("preAction", (_program, action) => {
       const misspelt = misspeltEnv(settingsOf(action).llm_api_key_env);

@@ -254,6 +254,7 @@ class _ConnectionOptions(TypedDict, total=False):
     tools: str | None
     start_local: bool | str | None
     redact: bool | str | Sequence[str] | None
+    sqlite_busy_timeout: float | str | None
 
 
 class _GraphOptions(TypedDict, total=False):
