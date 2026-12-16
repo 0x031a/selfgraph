@@ -3,7 +3,8 @@ import json
 import pytest
 from helpers import fresh_graph, json_file, kuzu_main, mcp_session, run
 
-from selfgraph import ValidationError
+from selfgraph import Extraction, ValidationError
+from selfgraph import ids as _ids
 
 TEXT = "Ann Lee leads the Payments team at Acme. In March, Bob Diaz joined Payments."
 QUOTE = "Ann Lee leads the Payments team"
@@ -341,3 +342,81 @@ def test_a_relation_created_by_hand_refuses_a_nul_quote_but_keeps_a_control_char
     ok = [{"source_id": "s", "quote": "a\x07b"}]
     kept = run(g.relations.create("person:ann-lee", "LEADS", "team:payments", evidence=ok))
     assert [ev.quote for ev in run(g.relations.evidence(kept.id)).items] == ["a\x07b"]
+
+
+INVENTED = "The heap dump proves a cache leak in module X with 99% certainty."
+
+
+def with_evidence(*evidence):
+    return {**FACTS, "relations": [{**FACTS["relations"][0], "evidence": list(evidence)}]}
+
+
+def located(graph, relation_id):
+    rows = run(graph.relations.evidence(relation_id)).items
+    return sorted(
+        ((ev.source_id, ev.quote, ev.chunk_id, ev.start_offset, ev.end_offset) for ev in rows),
+        key=lambda row: (row[0], row[3] if row[3] is not None else -1),
+    )
+
+
+def test_a_quote_the_text_does_not_hold_is_dropped_with_a_warning_and_the_relation_kept():
+    g = fresh_graph("quote-missing")
+    made_up = {"quote": INVENTED, "start_offset": 5000, "end_offset": 5063}
+    facts = with_evidence(made_up, {**made_up, "source_id": "other"})
+    message = f"quote {INVENTED!r} is not in the text of source 'doc1'; the relation was stored without it"
+    for _ in range(2):
+        result = run(g.insert.text(TEXT, source_id="doc1", facts=facts))
+        assert [(w.code, w.source_id, w.message) for w in result.warnings] == [("quote_not_in_source", "doc1", message)]
+        [relation] = result.relations
+        assert located(g, relation.id) == [
+            ("doc1", None, None, None, None),
+            ("other", INVENTED, None, 5000, 5063),
+        ]
+    given = run(g.insert.facts(with_evidence({"quote": INVENTED}), source_id="doc2"))
+    assert given.warnings == []
+    assert ("doc2", INVENTED, None, None, None) in located(g, given.relations[0].id)
+
+
+@pytest.mark.parametrize(
+    ("text", "quote", "start", "found", "at"),
+    [
+        (TEXT, "ann lee  LEADS\nthe payments TEAM", None, QUOTE, 0),
+        (TEXT, QUOTE, 40, QUOTE, 0),
+        ("Bob Diaz joined Payments. Later, Bob Diaz joined Payments.", "Bob Diaz joined Payments", 30, None, 33),
+        ("Bob Diaz joined Payments. Later, Bob Diaz joined Payments.", "Bob Diaz joined Payments", None, None, 0),
+        ("\U0001f680 Ann Lee leads the Payments team.", QUOTE, None, QUOTE, 2),
+        ("Ann Lee lives on Hauptstraße in Berlin.", "HAUPTSTRASSE", None, "Hauptstraße", 17),
+    ],
+)
+def test_a_quote_the_text_holds_is_stored_in_its_wording_at_its_offsets(text, quote, start, found, at):
+    g = fresh_graph("quote-found")
+    result = run(g.insert.text(text, source_id="doc1", facts=with_evidence({"quote": quote, "start_offset": start})))
+    assert result.warnings == []
+    [(_, stored, chunk, begin, end)] = located(g, result.relations[0].id)
+    assert stored == text[begin:end] == (found or quote)
+    assert (begin, chunk) == (at, _ids.chunk_id(result.source_version, 0))
+
+
+def test_a_quote_takes_the_chunk_that_holds_it_and_none_when_it_spans_two():
+    text = "# Team\nAnn Lee leads Payments.\n\n# Hires\nBob Diaz joined Payments.\n"
+    later, across = "Bob Diaz joined Payments", "Ann Lee leads Payments.\n\n# Hires"
+    g = fresh_graph("quote-chunks")
+    facts = with_evidence({"quote": later}, {"quote": across})
+    result = run(g.insert.text(text, source_id="doc1", facts=facts, chunking="markdown"))
+    assert located(g, result.relations[0].id) == [
+        ("doc1", across, None, 7, 39),
+        ("doc1", later, _ids.chunk_id(result.source_version, 1), 40, 64),
+    ]
+
+
+def test_sync_and_the_mcp_insert_text_tool_report_a_quote_the_text_does_not_hold():
+    class Quoting:
+        async def extract(self, document):
+            return Extraction.model_validate(with_evidence({"source_id": "notes.md", "quote": INVENTED}))
+
+    g = fresh_graph("quote-sync", extractor=Quoting())
+    synced = run(g.insert.sync({"notes.md": TEXT}))
+    assert [(w.code, w.source_id) for w in synced.warnings] == [("quote_not_in_source", "notes.md")]
+    with mcp_session() as server:
+        result = run(server.insert_text(TEXT, source_id="doc1", facts=with_evidence({"quote": INVENTED})))
+        assert [w["code"] for w in result["warnings"]] == ["quote_not_in_source"]

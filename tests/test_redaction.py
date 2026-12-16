@@ -65,9 +65,9 @@ def test_sync_masks_secrets_before_the_llm_the_store_and_history_see_them():
 
 def test_insert_text_masks_the_text_and_the_quotes_of_given_facts():
     g = fresh_graph("redact-text")
-    result = run(g.insert.text(NOTE, source_id="note", facts=FACTS))
+    result = run(g.insert.text(f"{NOTE}\n{QUOTE}.", source_id="note", facts=FACTS))
     assert [w.message for w in result.warnings if w.code == "redacted"] == [
-        "masked 2 secrets and 1 private block before the text was stored or sent to the LLM"
+        "masked 3 secrets and 1 private block before the text was stored or sent to the LLM"
     ]
     assert not leaks(stored(g))
     [ev] = run(g.relations.evidence(result.relations[0].id)).items

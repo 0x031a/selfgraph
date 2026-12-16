@@ -466,6 +466,10 @@ WARNING_HINTS: dict[str, str] = {
         "The message counts the masks; the values are not kept anywhere. If a masked span was not secret, ask the "
         "user whether to insert that text with `redact` off."
     ),
+    "quote_not_in_source": (
+        "An evidence quote was not in the text of the source it cites, so it was dropped and the relation was kept. "
+        "Copy the quote word for word from the text and insert it again."
+    ),
 }
 _MCP_WARNING_HINTS: dict[str, str] = {
     "basic_extraction": (
