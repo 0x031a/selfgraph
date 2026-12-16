@@ -9,6 +9,7 @@ import { KuzuStore, type LLMClient, SelfGraph, SQLiteStore, TransientError } fro
 import { storePackage } from "../src/install.js";
 import { sleep } from "../src/internal/time.js";
 import { writeGeneration } from "../src/ops.js";
+import { DEFAULT_PAGE_LIMIT } from "../src/resources/common.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath } from "../src/runtime.js";
 import { LocalHydraDBStore } from "../src/stores/localHydradb.js";
 import { tempDir } from "./helpers.js";
@@ -949,6 +950,66 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     spy.mockRestore();
     expect(found.items.map((e) => e.id)).toEqual(["rare:rare-0", "rare:rare-1", "rare:rare-2"]);
     expect(skips).toEqual([]);
+    await g.close();
+  });
+
+  it("reads only the entities near a type for a type filter", async () => {
+    const path = join(dir, `type-seek-${process.pid}-${Math.random()}.sqlite`);
+    const store = new SQLiteStore(path);
+    const g = new SelfGraph(store, { namespace: "sq" });
+    const spelled = [
+      ["Org", "A"],
+      ["Org Team", "B"],
+      ["Org", "C"],
+      ["Straße", "Ann"],
+      ["STRASSE", "Bob"],
+      ["Strasse X", "Cy"],
+    ];
+    await g.insert.facts(
+      {
+        entities: [
+          ...Array.from({ length: 1200 }, (_, i) => ({ type: "Company", name: `C ${i}` })),
+          ...spelled.map(([type, name]) => ({ type: type!, name: name! })),
+        ],
+        relations: [{ from_entity: "company:c-0", type: "OWNS", to_entity: "company:zz-ghost" }],
+      },
+      { placeholders: true },
+    );
+    let read = 0;
+    let calls = 0;
+    const original = SQLiteStore.prototype.matchNodes;
+    const spy = vi.spyOn(SQLiteStore.prototype, "matchNodes").mockImplementation(async function (
+      this: SQLiteStore,
+      ns: string,
+      label: string,
+      options: Parameters<typeof original>[2] = {},
+    ) {
+      const rows = await original.call(this, ns, label, options);
+      read += rows.length;
+      calls++;
+      return rows;
+    });
+    const first = await g.entities.iterate({ type: "org" }).next();
+    expect(first.value?.id).toBe("org:a");
+    expect(read).toBeLessThanOrEqual(DEFAULT_PAGE_LIMIT + 1);
+    calls = 0;
+    const page = await g.entities.list({ type: "company", placeholder: true, limit: 2 });
+    expect(page.items.map((e) => e.id)).toEqual(["company:zz-ghost"]);
+    expect(calls).toBeLessThanOrEqual(20);
+    spy.mockRestore();
+    const pageIds = async (graph: SelfGraph, type: string): Promise<string[]> => {
+      const seen: string[] = [];
+      let cursor: string | null = null;
+      do {
+        const next = await graph.entities.list({ type, limit: 1, cursor });
+        seen.push(...next.items.map((e) => e.id));
+        cursor = next.next_cursor;
+      } while (cursor !== null);
+      return seen;
+    };
+    expect(await pageIds(g, "strasse")).toEqual(["strasse:bob", "straße:ann"]);
+    const s = new SelfGraph(store, { namespace: "sq", schema: { entities: [{ name: "Org", aliases: ["Org Team"] }] } });
+    expect(await pageIds(s, "org")).toEqual(["org-team:b", "org:a", "org:c"]);
     await g.close();
   });
 

@@ -130,6 +130,18 @@ const FIGURE = new RegExp(
     `(?:(?![${WORD_CLASS}${MARK_CLASS}])|(?=${UNSPACED.source}))`,
   "gu",
 );
+const CURRENCY =
+  "$\\u{a2}-\\u{a5}\\u{58f}\\u{60b}\\u{7fe}\\u{7ff}\\u{9f2}\\u{9f3}\\u{9fb}\\u{af1}\\u{bf9}\\u{e3f}\\u{17db}\\u{20a0}-\\u{20c0}\\u{a838}\\u{fdfc}" +
+  "\\u{fe69}\\u{ff04}\\u{ffe0}\\u{ffe1}\\u{ffe5}\\u{ffe6}";
+const NUMBER = new RegExp(
+  `(?:(?<![${WORD_CLASS}${MARK_CLASS}])|(?<=${UNSPACED.source}))(?<![${DECIMAL_CLASS}][.,/:])` +
+    `(-?)((?:(?:us\\$|usd|eur|gbp) ?|[${CURRENCY}])?)` +
+    `([${DECIMAL_CLASS}]+(?:[-/:][${DECIMAL_CLASS}]+)+|[${DECIMAL_CLASS}]+(?:[.,][${DECIMAL_CLASS}]+)*)` +
+    `(?:( ?(?:%|percent|usd|eur|gbp)| ?[${CURRENCY}])(?:(?![${WORD_CLASS}])|(?=${UNSPACED.source})))?`,
+  "gu",
+);
+const WORD_TAIL = new RegExp(`[${WORD_CLASS}${MARK_CLASS}]*`, "uy");
+const MARK_FOLDS: Record<string, string> = { $: "usd", us$: "usd", "€": "eur", "£": "gbp", percent: "%" };
 const HIRAGANA = /[\u{3041}-\u{309f}]+/u;
 const ALL_HIRAGANA = /^[\u{3041}-\u{309f}]+$/u;
 const HAN = "\\u{3005}\\u{3400}-\\u{4dbf}\\u{4e00}-\\u{9fff}\\u{f900}-\\u{faff}\\u{20000}-\\u{323af}";
@@ -1749,10 +1761,11 @@ async function probeHubsCurrent(store: GraphPrimitives, ns: string, nodes: strin
       out.set(chunk[0]!, await ops.listRelations(store, ns, { from_entity: chunk[0], skip: 0, limit: HUB_DEGREE }));
       continue;
     }
-    const rows = await ops.listRelations(store, ns, { skip: 0, limit: HUB_DEGREE, from_in: chunk });
+    const page = HUB_DEGREE * chunk.length;
+    const rows = await ops.listRelations(store, ns, { skip: 0, limit: page, from_in: chunk });
     const grouped = new Map<string, Relation[]>(chunk.map((n) => [n, []]));
     for (const rel of rows) grouped.get(rel.from_entity)?.push(rel);
-    if (rows.length < HUB_DEGREE) {
+    if (rows.length < page) {
       for (const [n, rels] of grouped) out.set(n, rels);
       continue;
     }
@@ -1837,13 +1850,14 @@ async function probeIncomingCurrent(
       if (degree(n, inc) >= HUB_DEGREE) found.add(n);
       continue;
     }
-    const rows = await ops.listRelations(store, ns, { skip: 0, limit: HUB_DEGREE, to_in: chunk });
+    const page = HUB_DEGREE * chunk.length;
+    const rows = await ops.listRelations(store, ns, { skip: 0, limit: page, to_in: chunk });
     const grouped = new Map<string, Relation[]>(chunk.map((n) => [n, []]));
     for (const rel of rows) grouped.get(rel.to_entity)?.push(rel);
     const uncertain: string[] = [];
     for (const n of chunk) {
       if (degree(n, grouped.get(n) ?? []) >= HUB_DEGREE) found.add(n);
-      else if (rows.length === HUB_DEGREE) uncertain.push(n);
+      else if (rows.length === page) uncertain.push(n);
     }
     for (const wave of waves(uncertain)) {
       const probed = await Promise.all(
@@ -2103,17 +2117,17 @@ async function decisionsAt(store: GraphPrimitives, ns: string, asOf: ops.AsOf | 
 }
 
 /**
- * Join the words of a decision the context shows: its title and rationale.
+ * Join the words of a decision: its title, summary, and rationale.
  *
  * @param d (DecisionTrace): the decision.
  * @return (string): the text.
  */
 function decisionText(d: DecisionTrace): string {
-  return [d.title, d.rationale].filter((part) => part).join(" ");
+  return [d.title, d.summary, d.rationale].filter((part) => part).join(" ");
 }
 
 /**
- * Add seeds from the preferences whose key, or the decisions whose title or rationale, holds a query stem.
+ * Add seeds from the preferences whose key, or the decisions whose title, summary, or rationale, holds a query stem.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
@@ -2857,7 +2871,7 @@ const RETRIEVE_KEYS = keysOf<RetrieveOptions>({
 });
 
 /**
- * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal, optionally ranked by PageRank. Seeding climbs a ladder: "bm25" scores entities lexically, and every chunk in the namespace by BM25, so a fact held only in passage text is quoted; "synonyms" first adds the name of each schema entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and fuses the two rankings. While fewer than k entities seed, the preferences whose key and the decisions whose title or rationale holds a query stem seed the entities they name, and those decisions are collected (see recordSeeds). With entity_ids, those entities are the seeds at score 1, all of them whatever k is, and their names and aliases rank the passages. With as_of, the graph is read on the valid-time axis: each relation and preference at its version valid then, and an entity when it was stored by then or is an endpoint, subject, value, or about entity of one of those versions. Decisions effective by then are kept unless they name an entity not visible then, and passages come from source versions stored by then. With known_at, only what was written by that time counts: later versions, invalidations, certifications, entities, decisions, and source versions are left out, so the read shows what the graph held then.
+ * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal, optionally ranked by PageRank. Seeding climbs a ladder: "bm25" scores entities lexically, and every chunk in the namespace by BM25, so a fact held only in passage text is quoted; "synonyms" first adds the name of each schema entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and fuses the two rankings. While fewer than k entities seed, the preferences whose key and the decisions whose title, summary, or rationale holds a query stem seed the entities they name, and those decisions are collected (see recordSeeds). With entity_ids, those entities are the seeds at score 1, all of them whatever k is, and their names and aliases rank the passages. With as_of, the graph is read on the valid-time axis: each relation and preference at its version valid then, and an entity when it was stored by then or is an endpoint, subject, value, or about entity of one of those versions. Decisions effective by then are kept unless they name an entity not visible then, and passages come from source versions stored by then. With known_at, only what was written by that time counts: later versions, invalidations, certifications, entities, decisions, and source versions are left out, so the read shows what the graph held then.
  *
  * @param graph (GraphAccess): the graph to read.
  * @param query (string | null): the natural-language query to seed from, or null to seed from options.entity_ids.
@@ -3919,12 +3933,32 @@ export async function findPath(
  * @return (string[]): the content tokens, repeats kept.
  */
 /**
- * Split text into content runs like termWords, but keep a number with . or , between digits whole.
+ * Split text into content runs like termWords, but keep a number with . or , between digits whole, and a number with a sign, currency mark, or percent mark whole with the rest of the word it starts.
  *
  * @param text (string): the question, name, or synonym.
  * @return (string[]): the content tokens, repeats kept.
  */
 function figureWords(text: string): string[] {
+  const words: string[] = [];
+  let last = 0;
+  for (const [start, end, [sign, mark, , percent]] of numberSpans(text)) {
+    if (start >= last && (sign || mark || percent)) {
+      words.push(...unsignedWords(text.slice(last, start)));
+      WORD_TAIL.lastIndex = end;
+      last = end + WORD_TAIL.exec(text)![0].length;
+      words.push(plain(fold(text.slice(start, last))));
+    }
+  }
+  return words.concat(unsignedWords(text.slice(last)));
+}
+
+/**
+ * Split text into content runs like termWords, but keep a number with . or , between digits whole.
+ *
+ * @param text (string): the question, name, or synonym.
+ * @return (string[]): the content tokens, repeats kept.
+ */
+function unsignedWords(text: string): string[] {
   const words: string[] = [];
   let last = 0;
   for (const m of text.matchAll(FIGURE)) {
@@ -4146,7 +4180,7 @@ function graphNames(entities: Iterable<Entity>, forms: Record<string, Map<string
  */
 function termParts(term: string, explicit: boolean): [string[], boolean, string] {
   const folded = pyStrip(plain(term));
-  const runs = wordRuns(fold(term));
+  const runs = wordRuns(fold(unmarked(term)));
   const words = runs.filter((t) => !explicit || !STOPWORDS.has(t)).map(plain);
   return [words, explicit && (cpLen(folded) === 1 || (runs.length > 0 && !words.length)), folded];
 }
@@ -4165,7 +4199,8 @@ function namesMatch(entity: Entity, words: string[], exact: boolean, folded: str
   if (exact) return names.some((n) => pyStrip(plain(n)) === folded);
   const figs = figures(folded);
   const groups = digitGroups(folded);
-  return words.length > 0 && names.some((n) => covers(words, n, false, figs, groups));
+  const wanted = numbers(folded);
+  return words.length > 0 && names.some((n) => covers(words, n, false, figs, groups, wanted));
 }
 
 /**
@@ -4249,6 +4284,87 @@ export const DASHES = /[\u2010-\u2015\u2212]/gu;
 const DIGIT_GROUP = new RegExp(`(?<![${DECIMAL_CLASS}])[${DECIMAL_CLASS}]+(?:[-/:][${DECIMAL_CLASS}]+)+`, "gu");
 const GROUP_SEARCHES = new Map<string, RegExp>();
 
+export type NumberMarks = readonly [sign: string, mark: string, digits: string, percent: boolean];
+
+/**
+ * Find the numbers of a text with their sign, currency mark, and percent mark. A - or minus sign counts only right before a digit or a currency mark and not after a letter or digit. A mark is folded so $ and US$ read as usd, euro as eur, pound as gbp, and percent as %.
+ *
+ * @param text (string): the text.
+ * @return (Array<[number, number, NumberMarks]>): each number's start, end, and its sign, currency mark, digits as written, and whether a percent mark follows.
+ */
+export function numberSpans(text: string): Array<[number, number, NumberMarks]> {
+  const lowered = text.replace(DASHES, "-").replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return [...lowered.matchAll(NUMBER)].map((m) => {
+    const before = m[2]!.trim();
+    const suffix = (m[4] ?? "").trim();
+    const after = MARK_FOLDS[suffix] ?? suffix;
+    const mark = (MARK_FOLDS[before] ?? before) || (after === "%" ? "" : after);
+    return [m.index, m.index + m[0].length, [m[1]!, mark, m[3]!, after === "%"]];
+  });
+}
+
+/**
+ * List the numbers of a text with their sign and marks; see numberSpans.
+ *
+ * @param text (string): the text.
+ * @return (NumberMarks[]): each number's sign, currency mark, digits, and percent flag.
+ */
+export function numbers(text: string): NumberMarks[] {
+  return numberSpans(text).map(([, , number]) => number);
+}
+
+/**
+ * Blank the currency codes and percent words that numbers carry, so they are not checked as words.
+ *
+ * @param text (string): the text.
+ * @return (string): the text with those words replaced by spaces.
+ */
+export function unmarked(text: string): string {
+  for (const [start, end] of numberSpans(text).reverse()) {
+    text = text.slice(0, start) + text.slice(start, end).replace(/[A-Za-z]/g, " ") + text.slice(end);
+  }
+  return text;
+}
+
+const DIGITS_SEARCHES = new Map<string, RegExp>();
+
+/**
+ * Build the search for a number's digits on piece boundaries, not inside a number with . or , between digits.
+ *
+ * @param digits (string): the digits as written.
+ * @return (RegExp): the compiled search.
+ */
+function digitsSearch(digits: string): RegExp {
+  let found = DIGITS_SEARCHES.get(digits);
+  if (!found) {
+    const d = DECIMAL_CLASS;
+    found = new RegExp(
+      `(?<![${d}])(?<![${d}][.,])${digits.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![${d}])(?![.,][${d}])`,
+      "u",
+    );
+    if (DIGITS_SEARCHES.size >= 256) DIGITS_SEARCHES.clear();
+    DIGITS_SEARCHES.set(digits, found);
+  }
+  return found;
+}
+
+/**
+ * Tell whether a text's numbers hold every number of a term with the same sign, and its marks when it has them.
+ *
+ * @param held (readonly NumberMarks[]): the text's numbers, from numbers.
+ * @param wanted (Iterable<NumberMarks>): the term's numbers.
+ * @return (boolean): true when each one is held.
+ */
+export function holdsNumbers(held: readonly NumberMarks[], wanted: Iterable<NumberMarks>): boolean {
+  for (const [sign, mark, digits, percent] of wanted) {
+    const search = digitsSearch(digits);
+    if (!held.some(([s, m, d, p]) => s === sign && (!mark || m === mark) && (p || !percent) && search.test(d))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Find the digit groups joined by -, / or : in folded text, such as a date, a time, or a phone number.
  *
@@ -4288,13 +4404,14 @@ function holdsGroups(text: string, groups: string[]): boolean {
 }
 
 /**
- * Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long enough and substring is set, as a substring.
+ * Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long enough and substring is set, as a substring, every number with . or , between digits appears whole, and every number has its sign and marks there.
  *
  * @param words (string[]): the term's content tokens.
  * @param text (string): the name, type, or key to match.
  * @param substring (boolean): also accept a token found inside a longer word.
  * @param figs (ReadonlySet<string>): the term's numbers with . or , between digits.
  * @param groups (string[]): the term's digit groups, each of which the text must also hold as written.
+ * @param wanted (readonly NumberMarks[]): the term's numbers with their sign and marks.
  * @return (boolean): true when the text covers the term.
  */
 function covers(
@@ -4303,6 +4420,7 @@ function covers(
   substring = true,
   figs: ReadonlySet<string> = NO_FIGURES,
   groups: string[] = [],
+  wanted: readonly NumberMarks[] = [],
 ): boolean {
   const folded = plain(text);
   const stems = new Set(plainRuns(fold(text)).map(stem));
@@ -4310,6 +4428,7 @@ function covers(
   return (
     [...figs].every((f) => written.has(f)) &&
     holdsGroups(folded, groups) &&
+    holdsNumbers(numbers(folded), wanted) &&
     words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0))
   );
 }
@@ -4560,6 +4679,7 @@ export function answerability(
     if (!matched.length && !exact) {
       let declared: Array<readonly [string, boolean]> = [];
       const figs = figures(plain(term));
+      const wanted = numbers(plain(term));
       const stems = stemSet([...tokens(question), ...tokens(term)]);
       const need = stemSet(words.flatMap(grams));
       const heard = [spoken, phrase(term)];
@@ -4567,10 +4687,11 @@ export function answerability(
         kind === "passage"
           ? holds(need, said.get(form)!, form) &&
             [...figs].every((f) => figures(plain(form)).has(f)) &&
-            holdsGroups(plain(form), groups)
+            holdsGroups(plain(form), groups) &&
+            holdsNumbers(numbers(plain(form)), wanted)
           : kind !== "type" || typeNames.has(form)
-            ? covers(words, form, true, figs, groups) && (kind !== "relation" || says(form, phrases, heard))
-            : covers(words, form, false, figs, groups) && spells(form, stems, tokens);
+            ? covers(words, form, true, figs, groups, wanted) && (kind !== "relation" || says(form, phrases, heard))
+            : covers(words, form, false, figs, groups, wanted) && spells(form, stems, tokens);
       for (const [kind, named] of kinds) {
         const covered = words.length ? [...named.keys()].filter((form) => names(kind, form)) : [];
         const hits = covered.flatMap((form) => named.get(form)!);
@@ -4750,7 +4871,7 @@ async function answerKeysOf(store: GraphPrimitives, ns: string, entities: Entity
 }
 
 /**
- * Read the namespace and judge whether it holds what a question asks about; see answerability. A store with a seedCandidates read is judged, when asOf is null, over the entities the question names and those within depth hops of them, and the report has truncated set to true. Any other store is judged, when asOf is null, from what answerReads reads through answerIndex, for the same report as a full read. A term no graph record covers is then looked for in the quotable source passages, as retrieve quotes them, and in the title and rationale of each decision retrieve can show, which counts as a passage with the decision's id.
+ * Read the namespace and judge whether it holds what a question asks about; see answerability. A store with a seedCandidates read is judged, when asOf is null, over the entities the question names and those within depth hops of them, and the report has truncated set to true. Any other store is judged, when asOf is null, from what answerReads reads through answerIndex, for the same report as a full read. A term no graph record covers is then looked for in the quotable source passages, as retrieve quotes them, and in the title, summary, and rationale of each decision retrieve can show, which counts as a passage with the decision's id.
  *
  * @param graph (GraphAccess): the graph, for its schema.
  * @param store (GraphPrimitives): the graph reader.

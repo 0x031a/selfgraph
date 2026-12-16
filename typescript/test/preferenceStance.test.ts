@@ -96,7 +96,9 @@ function suite(spec: StoreSpec) {
       [newer.id, "Soham prefers HydraDB (database, since 2026-12-01)"],
       [older.id, "Soham prefers Neo4j (database, since 2026-11-01)"],
     ]);
-    expect(result.context).toContain("GRAPH [conflict] [unsourced] | Soham prefers HydraDB (database, since 2026-12-01)");
+    expect(result.context).toContain(
+      "GRAPH [conflict] [unsourced] | Soham prefers HydraDB (database, since 2026-12-01)",
+    );
     expect(result.conflicts).toEqual([
       { endpoint: "person:soham", side: "from", type: "PREFERS:database", relations: [newer.id, older.id].sort() },
     ]);
@@ -153,6 +155,13 @@ function suite(spec: StoreSpec) {
     await g.insert.facts({ decisions: [{ title: "Move billing", event_time: "2099-01-01" }] });
     expect((await g.retrieve("what package manager")).reason).toBe("no_seeds_matched");
     expect((await g.checkAnswerable("what about billing")).missing).toContain("billing");
+  });
+
+  it("reads a decision summary when seeding from records and in checkAnswerable", async () => {
+    const g = open();
+    await g.insert.facts({ decisions: [{ title: "Pick a DB", summary: "Postgres runs billing" }] });
+    expect((await g.retrieve("billing")).context).toContain("Decision: Pick a DB");
+    expect((await g.checkAnswerable("billing")).verdict).toBe("answerable");
   });
 
   it("does not mark a value that replaced another as a conflict over a range", async () => {

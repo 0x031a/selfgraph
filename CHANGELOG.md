@@ -45,6 +45,7 @@ under Unreleased here.
 - The schema is stored per namespace and loaded by default (#884).
 - Provider reranking stays off at the default level (#943).
 - Node support matches the dependencies' engines (#822). **TypeScript**
+- `retrieve` marks the current values of a changed preference as `[conflict]` with a `since` date, newest first, and lists them in `conflicts`; the `preference_value_changed` hint says so (#1704).
 
 ### Deprecated
 

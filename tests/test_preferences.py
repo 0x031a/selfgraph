@@ -370,6 +370,13 @@ def test_record_seeds_collect_unlinked_decisions_and_skip_records_not_yet_in_eff
     assert "billing" in run(g.check_answerable("what about billing")).missing
 
 
+def test_record_seeds_and_check_answerable_read_a_decision_summary():
+    g = new_graph()
+    run(g.insert.facts({"decisions": [{"title": "Pick a DB", "summary": "Postgres runs billing"}]}))
+    assert "Decision: Pick a DB" in run(g.retrieve("billing")).context
+    assert run(g.check_answerable("billing")).verdict == "answerable"
+
+
 def test_a_value_that_replaced_another_is_no_conflict_over_a_range():
     g = new_graph()
     create_entities(g, "Person:Soham", "Company:HydraDB", "Company:Neo4j")
