@@ -99,7 +99,9 @@ export async function snapshotRows(reader: GraphPrimitives, ns: string): Promise
       rows.push({ kind: "node", label, props: local(props) });
     }
   }
-  for (const from_label of held) rows.push(...(await labelPairEdges(reader, ns, from_label, held, labelsOf)));
+  for (const from_label of held) {
+    for (const row of await labelPairEdges(reader, ns, from_label, held, labelsOf)) rows.push(row);
+  }
   const count = (kind: string) => rows.filter((row) => row.kind === kind).length;
   return [...rows, { kind: "end", nodes: count("node"), edges: count("edge") }];
 }
@@ -129,7 +131,9 @@ async function labelPairEdges(
     if (!candidates?.size) continue;
     if (candidates.size === 1) {
       const toLabel = [...candidates][0]!;
-      byTo.set(toLabel, [...(byTo.get(toLabel) ?? []), edge]);
+      const bucket = byTo.get(toLabel);
+      if (bucket) bucket.push(edge);
+      else byTo.set(toLabel, [edge]);
     } else {
       for (const label of candidates) refetch.add(label);
     }

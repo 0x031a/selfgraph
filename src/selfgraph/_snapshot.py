@@ -88,8 +88,6 @@ async def snapshot_rows(reader: Any, ns: str) -> list[SnapshotRow]:
             if len(candidates) == 1:
                 by_to.setdefault(next(iter(candidates)), []).append(edge)
             else:
-                # Ids are unique per label only; a shared id's edges keep their real target
-                # label by reading those pairs directly below.
                 refetch.update(candidates)
         for to_label in held:
             pair_edges = (
