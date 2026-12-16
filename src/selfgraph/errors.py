@@ -8,6 +8,7 @@ import re
 import socket
 import sys
 import unicodedata
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote
@@ -709,12 +710,19 @@ class StoreError(SelfGraphError):
     code: ErrorCode = "query_failed"
 
 
-def stored_data_error(props: dict) -> StoreError:
-    """Identify a malformed stored record without exposing its contents."""
+def stored_data_error(props: Mapping[str, Any], field: str = "doc", holds: str | None = None) -> StoreError:
+    """Identify a malformed stored record without exposing its contents.
+
+    @param props (Mapping[str, Any]): the stored record, whose id and namespace the message names.
+    @param field (str): the stored field at fault, or "doc" when the whole document is.
+    @param holds (str | None): the JSON the field should hold, such as "a JSON object", when it is a known field.
+    @return (StoreError): the error, with code invalid_stored_data and the field at fault.
+    """
+    detail = "" if holds is None else f": {field} does not hold {holds}"
     return StoreError(
-        f"stored document {props.get('id')!r} in namespace {props.get('ns')!r} is malformed",
+        f"stored document {props.get('id')!r} in namespace {props.get('ns')!r} is malformed{detail}",
         code="invalid_stored_data",
-        field="doc",
+        field=field,
     )
 
 

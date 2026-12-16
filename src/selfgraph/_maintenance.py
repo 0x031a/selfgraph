@@ -21,7 +21,7 @@ from ._serde import (
     L_TRACE,
     R_CONSIDERED,
     _dumps,
-    _loads,
+    _stored_json,
     aware,
     decode_entity,
     decode_evidence,
@@ -977,7 +977,7 @@ async def _move_merge_rewrites(
     ]
     rows = []
     for row in (await _ops._nodes_by_id(runner, ns, L_MERGE_ENTRY, wanted)).values():
-        value = _dumps(_moved_rewrite(_loads(row["value_json"], {}), ents, ids))
+        value = _dumps(_moved_rewrite(_stored_json(row, "value_json", {}, dict), ents, ids))
         if value != row["value_json"]:
             rows.append((row["id"], {**row, "value_json": value}))
     await _ops._precheck_nodes(runner, ns, L_MERGE_ENTRY, rows)

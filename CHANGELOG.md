@@ -45,6 +45,7 @@ under Unreleased here.
 - The schema is stored per namespace and loaded by default (#884).
 - Provider reranking stays off at the default level (#943).
 - Node support matches the dependencies' engines (#822). **TypeScript**
+- A stored field holding JSON (a name ending in `_json`) that is present but malformed raises `invalid_stored_data` naming that field, where it was decoded as empty or reported as another error (#1677).
 
 ### Deprecated
 

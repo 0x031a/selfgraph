@@ -8,7 +8,7 @@ import { type ContextFormat, type ContextRenderer, fitContext, promptLine, valid
 import { ValidationError } from "./errors.js";
 import { canonicalEntityId, contentHash, embeddingKey, FORMAT, normalizeText, profileId, wordRuns } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
-import { loads } from "./internal/json.js";
+import { loads, loadsStored } from "./internal/json.js";
 import { MARK_CLASS } from "./internal/marks.js";
 import { comparePy, cpLen, NON_ASCII, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, fromIso } from "./internal/time.js";
@@ -2145,7 +2145,7 @@ function quotable(version: Props | undefined, asOf: ops.AsOf | null): boolean {
   }
   if (asOf === null) return version.replaced_at == null;
   const valid = epochMicros(asOf.valid);
-  return !loads<Array<Record<string, string | null>>>(version.replacements_json, []).some(
+  return !loadsStored<Array<Record<string, string | null>>>(version, "replacements_json", [], "array").some(
     (r) =>
       epochMicros(fromIso(r.at)!) <= valid &&
       ops.knownBy(fromIso(r.known_at), asOf.known) &&

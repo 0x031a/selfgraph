@@ -7632,7 +7632,41 @@ async def determinism():
         ]:
             await passages.insert.text(text, source_id=source)
         passage_scores = [hit.score for hit in (await passages.search("chargeCard", kinds=["passage"])).hits]
+        stored = {
+            "id": "person:ada",
+            "ns": "conformance",
+            "type": "Person",
+            "name": "Ada",
+            "created_at": "2024-01-01T00:00:00+00:00",
+            "updated_at": "2024-01-01T00:00:00+00:00",
+        }
+
+        async def decode(props):
+            return _serde.decode_entity(props)
+
+        async def decode_history(text):
+            return _serde._stored_json({**stored, "history_json": text}, "history_json", [], list)
+
+        absent = _serde.decode_entity(stored)
+        decoded = _serde.decode_entity(
+            {**stored, "external_ids_json": '{"orcid": "1"}', "properties_json": '{"2": [true, 1.0]}'}
+        )
+        stored_errors = []
+        for text in ('{"title": "v4"', "[]", "null"):
+            stored_errors.append(await error_of(decode({**stored, "properties_json": text})))
+        for text in ("[]", "5"):
+            stored_errors.append(await error_of(decode({**stored, "external_ids_json": text})))
+        for text in ("5", '{"properties": {}}'):
+            stored_errors.append(await error_of(decode_history(text)))
+        for text in ("[NaN]", "[Infinity]", "[-Infinity]"):
+            stored_errors.append(await error_of(decode_history(text)))
+        stored_json = {
+            "absent": {"external_ids": absent.external_ids, "properties": absent.properties},
+            "valid": {"external_ids": decoded.external_ids, "properties": decoded.properties},
+            "errors": stored_errors,
+        }
         return {
+            "stored_json": stored_json,
             "resource_verbs": [kept, cleared],
             "write_feedback": feedback,
             "result_entities": [item.entity.id for item in items],

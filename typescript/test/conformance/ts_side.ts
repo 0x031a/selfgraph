@@ -94,6 +94,7 @@ import {
 } from "../../src/index.js";
 import { applyChanges, hookBlock, mergeHook, mergeToml, planInstall } from "../../src/install.js";
 import { casefold } from "../../src/internal/casefold.js";
+import { loadsStored } from "../../src/internal/json.js";
 import { setLogger } from "../../src/internal/log.js";
 import { comparePy } from "../../src/internal/py.js";
 import { jsonIso } from "../../src/internal/time.js";
@@ -157,6 +158,7 @@ import {
   toolsSetting,
 } from "../../src/runtime.js";
 import { asSchema, type ParsedSchema, requireSchemaNotOlder, Schema, validateAgainstSchema } from "../../src/schema.js";
+import { decodeEntity } from "../../src/serde.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
@@ -8249,7 +8251,40 @@ export async function determinism(): Promise<object> {
     await passages.insert.text(text, { source_id });
   }
   const passage_scores = (await passages.search("chargeCard", { kinds: ["passage"] })).hits.map((hit) => hit.score);
+  const storedProps = {
+    id: "person:ada",
+    ns: "conformance",
+    type: "Person",
+    name: "Ada",
+    created_at: "2024-01-01T00:00:00+00:00",
+    updated_at: "2024-01-01T00:00:00+00:00",
+  };
+  const absent = decodeEntity(storedProps);
+  const decoded = decodeEntity({
+    ...storedProps,
+    external_ids_json: '{"orcid": "1"}',
+    properties_json: '{"2": [true, 1.0]}',
+  });
+  const storedErrors: unknown[] = [];
+  for (const text of ['{"title": "v4"', "[]", "null"])
+    storedErrors.push(await errorOf(async () => decodeEntity({ ...storedProps, properties_json: text })));
+  for (const text of ["[]", "5"])
+    storedErrors.push(await errorOf(async () => decodeEntity({ ...storedProps, external_ids_json: text })));
+  for (const text of ["5", '{"properties": {}}'])
+    storedErrors.push(
+      await errorOf(async () => loadsStored({ ...storedProps, history_json: text }, "history_json", [], "array")),
+    );
+  for (const text of ["[NaN]", "[Infinity]", "[-Infinity]"])
+    storedErrors.push(
+      await errorOf(async () => loadsStored({ ...storedProps, history_json: text }, "history_json", [], "array")),
+    );
+  const storedJson = {
+    absent: { external_ids: absent.external_ids, properties: absent.properties },
+    valid: { external_ids: decoded.external_ids, properties: decoded.properties },
+    errors: storedErrors,
+  };
   return {
+    stored_json: storedJson,
     resource_verbs: [kept, cleared],
     write_feedback: feedback,
     result_entities: items.map((item) => item.entity!.id),

@@ -1,9 +1,9 @@
 import { z } from "zod";
 
-import { ConflictError, ExtractionError, NotFoundError, needsLlm, ValidationError } from "./errors.js";
+import { ConflictError, ExtractionError, NotFoundError, needsLlm, storedDataError, ValidationError } from "./errors.js";
 import { FALLBACK_TYPE } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
-import { dumps, loads } from "./internal/json.js";
+import { dumps, loads, loadsStored } from "./internal/json.js";
 import { contextPayload } from "./internal/payload.js";
 import { comparePy, cpLen, deepEqual, pyFloatRepr, pyRepr, pySplit, pyStrip } from "./internal/py.js";
 import { epochMicros, fromIso, jsonIso, now, sleep, toIso } from "./internal/time.js";
@@ -2129,20 +2129,24 @@ async function loadEntries(runner: Runner, ns: string, records: readonly Props[]
 function decodeMerge(props: Props, entries: readonly Props[] = []): MergeRecord {
   const listed: Record<string, unknown[]> = { source: [], rewrite: [] };
   for (const row of [...entries].sort((a, b) => Number(a.seq) - Number(b.seq))) {
-    listed[row.kind as string]!.push(loads<unknown>(row.value_json, null));
+    const value = loadsStored<unknown>(row, "value_json", null);
+    if (row.kind === "source" && typeof value !== "string") throw storedDataError(row, "value_json", "a string");
+    if (row.kind === "rewrite" && (value === null || Array.isArray(value) || typeof value !== "object"))
+      throw storedDataError(row, "value_json", "a JSON object");
+    listed[row.kind as string]!.push(value);
   }
   return {
     id: props.id as string,
     survivor_id: props.survivor_id as string,
     absorbed_id: props.absorbed_id as string,
-    absorbed: loads<JsonObject>(props.absorbed_json, {}),
+    absorbed: loadsStored<JsonObject>(props, "absorbed_json", {}, "object"),
     reason: (props.reason as string | null) || "",
     confidence: Number(props.confidence ?? 0) || 0,
     source_id: (props.source_id as string | null | undefined) ?? null,
     source_ids: listed.source as string[],
-    added_aliases: loads<string[]>(props.added_aliases_json, []),
-    added_external_ids: loads<string[]>(props.added_external_ids_json, []),
-    added_properties: loads<string[]>(props.added_properties_json, []),
+    added_aliases: loadsStored<string[]>(props, "added_aliases_json", [], "array"),
+    added_external_ids: loadsStored<string[]>(props, "added_external_ids_json", [], "array"),
+    added_properties: loadsStored<string[]>(props, "added_properties_json", [], "array"),
     rewrites: (listed.rewrite as MergeRewrite[]).map((rw) => ({
       kind: rw.kind,
       id: rw.id,
