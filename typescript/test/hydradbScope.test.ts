@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { HydraDBStore, ValidationError } from "../src/index.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, ignoredSettings } from "../src/runtime.js";
 import { tenantDatabase } from "../src/stores/hydradb.js";
-import { SQLiteStore } from "../src/stores/sqlite.js";
+import { KuzuStore } from "../src/stores/kuzu.js";
 
 const BAD_ID = "must be a nonempty string with no control characters or lone surrogates";
 
@@ -97,8 +97,8 @@ describe("HydraDB tenant scope", () => {
 
   it("migrates by default into the tenant scope later commands read", async () => {
     const seen: unknown[][] = [];
-    const source = join(mkdtempSync(join(tmpdir(), "sg-migrate-")), "graph.sqlite");
-    const seed = new SQLiteStore(source);
+    const source = join(mkdtempSync(join(tmpdir(), "sg-migrate-")), "graph.kuzu");
+    const seed = new KuzuStore(source);
     await seed.initialize();
     await seed.close();
     for (const key of ["STORE", "URI", "DATABASE", "TENANT", "SUB_TENANT"]) vi.stubEnv(`SELFGRAPH_${key}`, undefined);
