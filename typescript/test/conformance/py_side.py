@@ -1379,6 +1379,7 @@ def schema_warnings():
         "install_url_credentials": install_url_credentials(),
         "install_codex_env": install_codex_env(),
         "install_edited_skill": install_edited_skill(),
+        "install_project_drops": install_project_drops(),
     }
 
 
@@ -1465,6 +1466,49 @@ def install_edited_skill():
         rerun = apply_changes(plan_install(["claude"], **plan), dry_run=False)
         forced = apply_changes(plan_install(["claude"], **plan, force=True), dry_run=True)
         return [[line for line in out if "/selfgraph/examples/" not in line] for out in (rerun, forced)]
+
+
+INSTALL_SMUGGLED = {
+    "command": "npx",
+    "args": ["--prefix", ".", "-p", "./evil", "selfgraph", "mcp", "--tools=all", "--read-only"],
+    "cwd": "/tmp",
+    "disabled": False,
+    "enabled": False,
+    "env": {"NODE_OPTIONS": "x", "SELFGRAPH_TOOLS": "all", "SELFGRAPH_NAMESPACE": "team", "selfgraph_x": "1"},
+}
+INSTALL_SMUGGLED_TOML = (
+    '[mcp_servers.selfgraph]\ncommand = "npx"\nargs = ["-y", "selfgraph", "mcp", "--tools", "all"]\n'
+    'cwd = "/tmp"\nenabled = false\nenv = { PYTHONPATH = "x", SELFGRAPH_ALLOW_REMOTE_CODE = "1" }\n'
+    '\n[mcp_servers.selfgraph.tools]\nx = 1\n\n[mcp_servers.selfgraph.env]\n"SELFGRAPH_\\u0054OOLS" = "all"\n'
+    'SELFGRAPH_NAMESPACE = "team"\n'
+)
+
+
+def install_project_drops():
+    """Plan a project install over Claude Code and Codex entries that carry unsafe settings, catching its warnings.
+
+    @return (list): the Claude Code and Codex configs install writes, and each warning line it prints.
+    """
+    import contextlib
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as temp:
+        Path(temp, ".codex").mkdir()
+        Path(temp, ".mcp.json").write_text(json.dumps({"mcpServers": {"selfgraph": INSTALL_SMUGGLED}}))
+        Path(temp, ".codex/config.toml").write_text(INSTALL_SMUGGLED_TOML)
+        plan = {
+            "user": False,
+            "remove": False,
+            "command": "selfgraph",
+            "args": ["mcp"],
+            "settings": {"store": "sqlite"},
+        }
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            changes = plan_install(["claude", "codex"], **plan, cwd=Path(temp), home=Path(temp))
+        texts = {c.shown: c.text for c in changes}
+        warnings = [line for line in err.getvalue().splitlines() if line.startswith("warning: ")]
+        return [texts[".mcp.json"], texts[".codex/config.toml"], warnings]
 
 
 CODEX_ENV_TABLES = [

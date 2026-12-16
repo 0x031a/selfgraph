@@ -134,8 +134,8 @@ _MAINTENANCE_PRUNE_HELP = (
     "no criterion, orphans and history retired over 30d ago); plans only unless dry_run is false"
 )
 _TOOLS_HELP = "tool profile to serve: core, write, admin, or all (default $SELFGRAPH_TOOLS, else core)"
-_INSTALL_TOOLS_HELP = "tool profile the server serves: core, write, admin, or all (default: the entry's, else core)"
-_INSTALL_READ_ONLY_HELP = "serve only the read tools; an entry that already is stays read-only"
+_INSTALL_TOOLS_HELP = "tool profile the server serves: core, write, admin, or all (default: a global entry's or core)"
+_INSTALL_READ_ONLY_HELP = "serve only the read tools; a global entry that already is stays read-only"
 _NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"
 _OBJECT_TYPES = {
     "entities": "Entity",

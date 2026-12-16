@@ -2095,9 +2095,9 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .option(
       "--tools <profile>",
-      "tool profile the server serves: core, write, admin, or all (default: the entry's, else core)",
+      "tool profile the server serves: core, write, admin, or all (default: a global entry's or core)",
     )
-    .option("--read-only", "serve only the read tools; an entry that already is stays read-only")
+    .option("--read-only", "serve only the read tools; a global entry that already is stays read-only")
     .option("--force", "overwrite skill files edited since install wrote them")
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {

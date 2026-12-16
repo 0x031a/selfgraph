@@ -56,6 +56,11 @@ details. Do not delete the Kuzu file before the migration finishes.
   After: `selfgraph --namespace work search acme`.
 - `export obsidian DIR` refuses a non-empty `DIR`. Add `--force` to write into it.
 - `selfgraph sync` exits 1 when any source failed, so a script that ignored failures now stops.
+- `selfgraph install` in a project no longer keeps the entry's `args` (including `--tools` and
+  `--read-only`), `cwd`, `disabled`, `envFile`, or variables other than `SELFGRAPH_*`, and prints a
+  warning for each one it drops. Before: `selfgraph install claude --tools write --read-only`, then
+  `selfgraph install claude` kept `--tools write --read-only`. After: pass the flags on every run, or
+  install with `--global`.
 - `selfgraph llm enable` installs the LLM extra with an isolated installer: an empty working folder, no uv
   configuration files, and uv only from absolute `PATH` entries. Before: an index or credential set in your own
   `uv.toml` applied to that install. After: it does not, so set `UV_INDEX_URL` or install the extra yourself when
