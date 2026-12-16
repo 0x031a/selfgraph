@@ -27,6 +27,7 @@ import {
   pinnedUnicode,
   SUPERSEDE_SCHEMA,
   schemaWarnings,
+  sqliteBusyTimeout,
   sqliteRead,
   sqliteRows,
   sqliteWrite,
@@ -69,6 +70,18 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         { type: "KNOWS", props: { note: "replaced", revision: 2, is_current: false } },
         { type: "LIKES", props: { tags: ["x", { y: 1 }] } },
       ],
+    });
+  });
+
+  it.skipIf(!live.get("sqlite"))("parses sqlite busy timeouts and locks identically in both languages", async () => {
+    const [tsPath, pyPath] = [join(SQLITE_DIR, "busy-ts"), join(SQLITE_DIR, "busy-py")];
+    const result = py("sqlite_busy_timeout", pyPath, "-") as Record<string, unknown>;
+    expect(await sqliteBusyTimeout(tsPath)).toEqual(result);
+    expect(result).toMatchObject({
+      frac: 1.5,
+      big: 1234567,
+      neg: { code: "invalid_setting", field: "busy_timeout" },
+      locked: { code: "write_conflict" },
     });
   });
 
@@ -240,6 +253,8 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
   it("matches sync globs the same in both languages, without backtracking", () => {
     const result = syncGlobs();
     expect(result[5]).toEqual([true, false]);
+    expect(result[6]).toEqual([true, false, false]);
+    expect(result[7]).toEqual([true, true, false]);
     expect(result).toEqual(py("sync_globs", "-", "-"));
   });
 
@@ -294,6 +309,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         [],
         [],
         ["2025"],
+        ["🚀".repeat(500)],
       ]);
       expect(result).toEqual(py("term_folding", "-", "-"));
     },

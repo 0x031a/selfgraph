@@ -241,6 +241,8 @@ HUB_DEGREE = 50
 _MAX_MATCHES = 10
 DIRECTIONS = ("out", "in", "both")
 MAX_DEPTH = 4
+MAX_TERMS = 1000
+MAX_TERM_CHARS = 500
 
 
 def mark_partial() -> None:
@@ -1871,6 +1873,16 @@ def _decision_refs(d: DecisionTrace) -> list[str]:
     return [r for r in (d.actor_entity, d.outcome_entity, *d.alternative_entities, *steps) if r]
 
 
+def _nearest(d: DecisionTrace, dist: dict[str, int]) -> int:
+    """Rank a decision by its nearest named entity.
+
+    @param d (DecisionTrace): the decision trace.
+    @param dist (dict[str, int]): each entity's closeness rank to the query, lower first.
+    @return (int): the lowest rank among the entities it names, or one past the last rank when none was reached.
+    """
+    return min((dist.get(r, len(dist) + 1) for r in _decision_refs(d)), default=len(dist) + 1)
+
+
 async def _collect_decisions(
     graph: SelfGraph,
     ns: str,
@@ -1894,10 +1906,8 @@ async def _collect_decisions(
         _ops._traces_touching_relations(graph.store, ns, sorted(relation_ids)),
         _ops._traces_naming_entities(graph.store, ns, sorted(dist)),
     )
-    far = len(dist) + 1
     traces = sorted(
-        await _ops.get_traces(graph.store, ns, sorted(set(stepped) | named)),
-        key=lambda t: (min((dist.get(r, far) for r in _decision_refs(t)), default=far), t.id),
+        await _ops.get_traces(graph.store, ns, sorted(set(stepped) | named)), key=lambda t: (_nearest(t, dist), t.id)
     )
     visible = [
         t
@@ -2219,6 +2229,7 @@ async def _assemble(
     rerank: Callable[[list[ContextRecord]], Awaitable[list[ContextRecord]]] | None = None,
     seed_ids: Sequence[str] = (),
     conflicted: Collection[str] = (),
+    unsourced: Collection[str] = (),
 ) -> tuple[str, list[ContextRecord]]:
     """Select ordered context records under the prompt token budget.
 
@@ -2236,6 +2247,8 @@ async def _assemble(
     @param rerank (Callable | None): reorders the records before the budget and numbering.
     @param seed_ids (Sequence[str]): the seed entity ids, best first; they break ties between equally close relations.
     @param conflicted (Collection[str]): the relation ids at an endpoint over a schema max_count, to mark.
+    @param unsourced (Collection[str]): the relation, preference, and decision ids with no evidence, to mark and to
+        put after the records they tie with.
     @return (tuple[str, list[ContextRecord]]): the budgeted prompt and its complete records.
     """
     lines: list[str] = []
@@ -2275,10 +2288,10 @@ async def _assemble(
     seed_rank = {eid: i for i, eid in enumerate(seed_ids)}
     unseeded = len(seed_rank)
 
-    def rel_rank(r: Relation) -> tuple[int, int, int, bool, float]:
+    def rel_rank(r: Relation) -> tuple[int, int, int, bool, bool, float]:
         a, b = dist.get(r.from_entity, far), dist.get(r.to_entity, far)
         seed = min(seed_rank.get(r.from_entity, unseeded), seed_rank.get(r.to_entity, unseeded))
-        return min(a, b), max(a, b), seed, r.certified_at is None, -r.created_at.timestamp()
+        return min(a, b), max(a, b), seed, r.certified_at is None, r.id in unsourced, -r.created_at.timestamp()
 
     ordered = sorted(relations, key=rel_rank)
     for r in ordered:
@@ -2291,20 +2304,24 @@ async def _assemble(
             labels.append("certified")
         if r.id in conflicted:
             labels.append("conflict")
+        if r.id in unsourced:
+            labels.append("unsourced")
         if r.from_entity in hubs or r.to_entity in hubs:
             labels.append("via_hub")
         records.append(ContextRecord(kind="relation", id=r.id, text=line, labels=labels))
 
-    for p in sorted(preferences, key=lambda p: dist.get(p.subject_entity, far)):
+    for p in sorted(preferences, key=lambda p: (dist.get(p.subject_entity, far), p.id in unsourced)):
         verb = preference_edge_type(p.stance).lower()
         subject = names.get(p.subject_entity, p.subject_entity)
         value = names.get(p.value_entity, p.value_entity)
         line = f"{subject} {verb} {value} ({p.key})"
         if p.strength is not None:
             line += f" [strength {p.strength}]"
-        records.append(ContextRecord(kind="preference", id=p.id, text=line))
+        records.append(
+            ContextRecord(kind="preference", id=p.id, text=line, labels=["unsourced"] if p.id in unsourced else [])
+        )
 
-    for d in decisions:
+    for d in sorted(decisions, key=lambda d: (_nearest(d, dist), d.id in unsourced)):
         parts = [f"Decision: {d.title}"]
         if d.outcome_entity:
             parts.append(f"outcome {names.get(d.outcome_entity, d.outcome_entity)}")
@@ -2313,6 +2330,8 @@ async def _assemble(
         if d.rationale:
             parts.append(f"rationale {d.rationale}")
         labels = ["reversed"] if d.status == "reversed" else []
+        if d.id in unsourced:
+            labels.append("unsourced")
         records.append(ContextRecord(kind="decision", id=d.id, text="; ".join(parts), labels=labels))
 
     entities = sorted((e for e in entities if not e.placeholder), key=lambda e: dist.get(e.id, far))
@@ -2333,19 +2352,17 @@ async def _assemble(
     return prompt, selected
 
 
-async def _attach_sources(graph: SelfGraph, ns: str, records: list[ContextRecord], as_of: AsOf | None) -> None:
-    """Set each record's sources: a passage's source and version, else the sources of its evidence quotable at as_of.
+async def _evidence_sources(graph: SelfGraph, ns: str, ids: list[str], as_of: AsOf | None) -> dict[str, set[str]]:
+    """Map each id to the sources of its evidence quotable at as_of and recorded by its known time.
 
     @param graph (SelfGraph): the open graph to read.
     @param ns (str): the namespace to read.
-    @param records (list[ContextRecord]): the admitted records, updated in place.
+    @param ids (list[str]): the entity, relation, preference, and decision ids.
     @param as_of (AsOf | None): the point in time read, or None for now.
-    @return (None): the records carry source_id, source_version, and source_ids.
+    @return (dict[str, set[str]]): the source ids of each id that has such evidence.
     """
-    facts = [r.id for r in records if r.kind != "passage"]
-    rows = await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", facts) if facts else []
-    chunked = [r.id.rpartition(":chunk:")[0] for r in records if r.kind == "passage"]
-    wanted = _ops._dedup_list([*chunked, *(row["source_version"] for row in rows)])
+    rows = await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", ids) if ids else []
+    wanted = _ops._dedup_list(row["source_version"] for row in rows)
     versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, wanted)
     sources: dict[str, set[str]] = {}
     for row in rows:
@@ -2354,6 +2371,22 @@ async def _attach_sources(graph: SelfGraph, ns: str, records: list[ContextRecord
             as_of is None or _ops._known_by(from_iso(row.get("created_at")), as_of.known)
         ):
             sources.setdefault(row["target_id"], set()).add(row["source_id"])
+    return sources
+
+
+async def _attach_sources(
+    graph: SelfGraph, ns: str, records: list[ContextRecord], sources: Mapping[str, Collection[str]]
+) -> None:
+    """Set each record's sources: a passage's source and version, else the sources of its evidence.
+
+    @param graph (SelfGraph): the open graph to read.
+    @param ns (str): the namespace to read.
+    @param records (list[ContextRecord]): the admitted records, updated in place.
+    @param sources (Mapping[str, Collection[str]]): the source ids of each fact with evidence, from _evidence_sources.
+    @return (None): the records carry source_id, source_version, and source_ids.
+    """
+    chunked = _ops._dedup_list(r.id.rpartition(":chunk:")[0] for r in records if r.kind == "passage")
+    versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, chunked)
     for record in records:
         if record.kind == "passage":
             record.source_version = record.id.rpartition(":chunk:")[0]
@@ -2546,7 +2579,9 @@ async def retrieve(
     hubs = {h for h in hubs if h in dist}
     marked = hubs - set(seed_ids)
     order = None if rerank == "off" else partial(_rerank, graph, rerank, topic)
+    facts = [x.id for group in (entities, relations, preferences, decisions) for x in group]
     conflicts = await _conflicts(graph, ns, relations, as_of)
+    sources = await _evidence_sources(graph, ns, facts, as_of)
     prompt, records = await _assemble(
         passages,
         entities,
@@ -2561,8 +2596,9 @@ async def retrieve(
         order,
         seed_ids,
         {rid for c in conflicts for rid in c.relations},
+        {x.id for group in (relations, preferences, decisions) for x in group if x.id not in sources},
     )
-    await _attach_sources(graph, ns, records, as_of)
+    await _attach_sources(graph, ns, records, sources)
     subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)
     context, records = fit_context(
         context_format, ContextData(subgraph=subgraph, records=records), prompt, budget_tokens
@@ -3450,8 +3486,15 @@ def _near(start: set[str], adjacency: dict[str, set[str]], hops: int) -> set[str
     seen = set(start)
     level = list(start)
     for _ in range(hops):
-        level = [other for node in level for other in adjacency.get(node, ()) if other not in seen]
-        seen.update(level)
+        if not level:
+            break
+        following = []
+        for node in level:
+            for other in adjacency.get(node, ()):
+                if other not in seen:
+                    seen.add(other)
+                    following.append(other)
+        level = following
     return seen
 
 
@@ -3472,6 +3515,8 @@ def _reaches(
     seen = set(start)
     level = list(start)
     for _ in range(depth):
+        if not level:
+            break
         following = []
         for node in level:
             if node in hubs and node not in start:
@@ -3484,6 +3529,72 @@ def _reaches(
                     following.append(other)
         level = following
     return False
+
+
+def _reach_set(start: set[str], adjacency: dict[str, set[str]], depth: int, hubs: Collection[str]) -> set[str]:
+    """Collect the entities at most depth hops from a set of entities, without passing through a hub.
+
+    @param start (set[str]): the entities to walk from.
+    @param adjacency (dict[str, set[str]]): the undirected neighbours of each entity.
+    @param depth (int): the most hops.
+    @param hubs (Collection[str]): entities the walk may end at but not pass through.
+    @return (set[str]): the start entities and every entity reached.
+    """
+    seen = set(start)
+    level = list(start)
+    for _ in range(depth):
+        if not level:
+            break
+        following = []
+        for node in level:
+            if node in hubs and node not in start:
+                continue
+            for other in adjacency.get(node, ()):
+                if other not in seen:
+                    seen.add(other)
+                    following.append(other)
+        level = following
+    return seen
+
+
+def _term_links(
+    linked: dict[str, set[str]], adjacency: dict[str, set[str]], depth: int, hubs: Collection[str]
+) -> tuple[bool, list[list[str]]]:
+    """Report whether every pair of terms' entities connect within depth hops, and the pairs only a hub joins.
+
+    @param linked (dict[str, set[str]]): each term's matched entities.
+    @param adjacency (dict[str, set[str]]): the undirected neighbours of each entity.
+    @param depth (int): the most hops.
+    @param hubs (Collection[str]): entities a path may end at but not pass through.
+    @return (tuple[bool, list[list[str]]]): whether all pairs join, and the pairs joined only through a hub.
+    """
+    names = list(linked)
+    if len(names) < 2:
+        return True, []
+    free: dict[str, set[str]] = {}
+    guarded: dict[str, set[str]] = {}
+    reached: dict[tuple[frozenset[str], bool], set[str]] = {}
+    for term in names:
+        key = frozenset(linked[term])
+        free_key = (key, False)
+        if free_key not in reached:
+            reached[free_key] = _reach_set(linked[term], adjacency, depth, ())
+        free[term] = reached[free_key]
+        if hubs:
+            guarded_key = (key, True)
+            if guarded_key not in reached:
+                reached[guarded_key] = _reach_set(linked[term], adjacency, depth, hubs)
+            guarded[term] = reached[guarded_key]
+    hub_only: list[list[str]] = []
+    all_joined = True
+    for index, a in enumerate(names):
+        for b in names[index + 1 :]:
+            if linked[b] & free[a]:
+                if hubs and not linked[b] & guarded[a]:
+                    hub_only.append([a, b])
+            else:
+                all_joined = False
+    return all_joined, hub_only
 
 
 def answerability(
@@ -3610,11 +3721,9 @@ def answerability(
         coverage.append(
             TermCoverage(term=term, status=status, matches=sorted(found)[:_MAX_MATCHES], certified=certified)
         )
-    pairs = [(a, b) for i, a in enumerate(linked) for b in list(linked)[i + 1 :]]
-    joined = [(a, b) for a, b in pairs if _reaches(linked[a], linked[b], adjacency, depth, ())]
-    hub_only = [[a, b] for a, b in joined if not _reaches(linked[a], linked[b], adjacency, depth, hubs)]
+    all_joined, hub_only = _term_links(linked, adjacency, depth, hubs)
     missing = [c.term for c in coverage if c.status in ("schema_only", "missing")]
-    connected = len(joined) == len(pairs) and (not quoted or bool(set.intersection(*quoted)))
+    connected = all_joined and (not quoted or bool(set.intersection(*quoted)))
     if len(missing) == len(coverage):
         verdict = "not_answerable"
     elif missing:

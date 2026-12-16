@@ -129,6 +129,7 @@ export interface GraphSettings {
   tools: string | null;
   start_local: boolean | string | null;
   redact?: boolean | string | readonly string[] | null;
+  sqlite_busy_timeout: number | string | null;
 }
 
 export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
@@ -162,19 +163,20 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   tools: null,
   start_local: null,
   redact: null,
+  sqlite_busy_timeout: null,
 });
 
-type IgnorableSetting = "auth" | "database" | "tenant" | "sub_tenant";
+type IgnorableSetting = "auth" | "database" | "sqlite_busy_timeout" | "tenant" | "sub_tenant";
 const TENANT_SETTINGS = ["tenant", "sub_tenant"] as const;
 const IGNORED_BY_STORE: Record<string, ReadonlyArray<IgnorableSetting>> = {
   neo4j: TENANT_SETTINGS,
   cypher: TENANT_SETTINGS,
   memgraph: TENANT_SETTINGS,
   falkordb: TENANT_SETTINGS,
-  kuzu: ["auth", "database", ...TENANT_SETTINGS],
-  ladybug: ["auth", "database", ...TENANT_SETTINGS],
+  kuzu: ["auth", "database", "sqlite_busy_timeout", ...TENANT_SETTINGS],
+  ladybug: ["auth", "database", "sqlite_busy_timeout", ...TENANT_SETTINGS],
   sqlite: ["auth", "database", ...TENANT_SETTINGS],
-  postgres: ["auth", ...TENANT_SETTINGS],
+  postgres: ["auth", "sqlite_busy_timeout", ...TENANT_SETTINGS],
 };
 const FALKOR_SCHEMES = ["redis", "rediss", "falkor", "falkors"];
 const FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkors:// URL";
@@ -317,12 +319,13 @@ const SYNC_TOKENS = new Map<string, readonly Token[]>([
  * @return (Glob): the glob, for test.
  */
 export function globPattern(pattern: string): Glob {
+  let rest = pattern.replaceAll("\\", "/");
+  while (rest.startsWith("./")) rest = rest.slice(2);
   const tokens: Token[] = [];
   let i = 0;
-  while (i < pattern.length) {
+  while (i < rest.length) {
     const part =
-      [...SYNC_TOKENS.keys()].find((key) => pattern.startsWith(key, i)) ??
-      String.fromCodePoint(pattern.codePointAt(i)!);
+      [...SYNC_TOKENS.keys()].find((key) => rest.startsWith(key, i)) ?? String.fromCodePoint(rest.codePointAt(i)!);
     tokens.push(...(SYNC_TOKENS.get(part) ?? [literal(part)]));
     i += part.length;
   }
@@ -1211,7 +1214,7 @@ export function buildStore(settings: GraphSettings): GraphStore {
   if (kind === "sqlite") {
     const path = settings.uri || defaultStorePath(kind);
     requireStoreFile(path, readOnly);
-    return new SQLiteStore(path, { read_only: readOnly });
+    return new SQLiteStore(path, { read_only: readOnly, busyTimeout: sqliteBusyTimeout(settings.sqlite_busy_timeout) });
   }
   if (kind === "hydradb" && !settings.uri) return localStore(settings, readOnly);
   const server = SERVER_STORES[kind];
@@ -1252,7 +1255,10 @@ function localStore(settings: GraphSettings, readOnly: boolean): GraphStore {
       `this project's graph is in the SQLite file ${pyRepr(sqlite)}, so SelfGraph keeps using it; run selfgraph ` +
         "migrate to copy it into HydraDB, the default store",
     );
-    return new SQLiteStore(sqlite, { read_only: readOnly });
+    return new SQLiteStore(sqlite, {
+      read_only: readOnly,
+      busyTimeout: sqliteBusyTimeout(settings.sqlite_busy_timeout),
+    });
   }
   if (legacy === "kuzu") {
     const kuzu = kuzuFile();
@@ -1293,6 +1299,7 @@ function localStore(settings: GraphSettings, readOnly: boolean): GraphStore {
 }
 
 const LLM_TIMEOUT_NUMBER = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+const SQLITE_BUSY_TIMEOUT_NUMBER = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
 
 /**
  * Parse the LLM timeout setting: seconds as a positive number, default 120.
@@ -1308,6 +1315,25 @@ export function llmTimeout(value: number | string | null): number {
     throw new ValidationError(`llm_timeout must be a positive number of seconds, got ${pyRepr(value)}`, {
       code: "invalid_setting",
       field: "llm_timeout",
+    });
+  }
+  return seconds;
+}
+
+/**
+ * Parse the SQLite busy timeout setting: seconds as a non-negative number, default 5; 0 waits not at all.
+ *
+ * @param value (number | string | null): the setting, or null for the default.
+ * @return (number): the timeout in seconds.
+ */
+export function sqliteBusyTimeout(value: number | string | null): number {
+  if (value === null || value === "") return 5;
+  const text = typeof value === "string" ? pyStrip(value) : value;
+  const seconds = typeof text === "string" ? (SQLITE_BUSY_TIMEOUT_NUMBER.test(text) ? Number(text) : Number.NaN) : text;
+  if (!(seconds >= 0) || !Number.isFinite(seconds)) {
+    throw new ValidationError(`sqlite_busy_timeout must be a non-negative number of seconds, got ${pyRepr(value)}`, {
+      code: "invalid_setting",
+      field: "sqlite_busy_timeout",
     });
   }
   return seconds;
@@ -1549,6 +1575,7 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   llmTimeout(settings.llm_timeout);
   llmConcurrency(settings.llm_concurrency);
   llmMaxTokens(settings.llm_max_tokens);
+  sqliteBusyTimeout(settings.sqlite_busy_timeout);
   const read_only = switchSetting(settings.read_only);
   const pin_namespace = pinnedNamespace(settings);
   const allow_remote_code = switchSetting(settings.allow_remote_code, "allow_remote_code");

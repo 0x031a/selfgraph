@@ -1740,6 +1740,8 @@ const SYNC_GLOB_CASES: Array<[string, string[]]> = [
   ["a**/b", ["ab", "ax/y/b", "a/xb"]],
   ["[a].md", ["[a].md", "a.md"]],
   [`${"*a".repeat(10)}.md`, [`${"a".repeat(10)}.md`, `${"a".repeat(39)}c`]],
+  ["./docs/*.md", ["docs/a.md", "./docs/a.md", "docs/x/a.md"]],
+  [".\\docs\\**\\*.md", ["docs/a.md", "docs/x/a.md", "docs\\a.md"]],
 ];
 const CODE_LANGUAGE_NAMES = [
   "a.PY",
@@ -2184,6 +2186,10 @@ const CODE_PARSE_FILES: [string, string][] = [
       'dynamic.get("/hidden", show);\n' +
       `server.use(\`/v\${n}\`, dynamic);\n`,
   ],
+  [
+    "api/shadow.py",
+    'from fastapi import APIRouter\nrouter = APIRouter(prefix="/admin")\n\n\ndef looped():\n    for router in [APIRouter()]:\n        @router.get("/loop")\n        def one(): ...\n\n\ndef entered():\n    with make() as router:\n        @router.get("/with")\n        def two(): ...\n\n\ndef imported():\n    from .api import router\n\n    @router.get("/import")\n    def three(): ...\n\n\ndef aliased():\n    from .api import api as router\n\n    @router.get("/alias")\n    def four(): ...\n\n\ndef plain():\n    import router\n\n    @router.get("/plain")\n    def five(): ...\n\n\ndef dotted():\n    import router.api\n\n    @router.get("/dotted")\n    def six(): ...\n\n\n@router.get("/kept")\ndef seven(): ...\n',
+  ],
   ["lib/bad.cpp", "void A\x01::f() {}\nclass EXPORT_API B { int x; };\nvoid g() {}\n"],
 ];
 
@@ -2473,6 +2479,7 @@ export async function termFolding(): Promise<{
     const answerable = [];
     for (const q of TERM_FOLDING_QUESTIONS) answerable.push(await g.checkAnswerable(q));
     answerable.push(await g.checkAnswerable("x", { terms: ["Ann Lee", "2025"] }));
+    answerable.push(await g.checkAnswerable("x", { terms: ["🚀".repeat(500)] }));
     return {
       tokens: TERM_FOLDING_TEXTS.map(tokenList),
       hits,
@@ -2741,6 +2748,10 @@ const FACTS_TYPE_CASES: unknown[] = [
   { relations: [{ ...JOINED, evidence: [{ source_id: "s", confidence: "0.5" }] }] },
   { preferences: [{ ...LIKES, strength: "0.9" }] },
   { preferences: [{ ...LIKES, strength: false }] },
+  ...[Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY].flatMap((value) => [
+    { relations: [{ ...JOINED, evidence: [{ source_id: "s", confidence: value }] }] },
+    { preferences: [{ ...LIKES, strength: value }] },
+  ]),
   { preferences: [{ ...LIKES, event_time: "20210304T" }] },
   { decisions: [{ title: "t", event_time: 1700000000 }] },
   { decisions: [{ title: "t", event_time: "soon", steps: [] }] },
@@ -2906,6 +2917,56 @@ export async function sqliteRead(path: string): Promise<{ nodes: Props[]; edges:
   const edges = await store.matchEdges("conf", { from_label: "Entity" });
   await store.close();
   return { nodes, edges };
+}
+
+/**
+ * Report busyTimeout parsing and the locked-write message for one SQLite file prefix.
+ *
+ * @param path (string): the file prefix both sides' cases derive their paths from.
+ * @return (Record<string, unknown>): each value's accepted seconds or error fields, and the locked write's error.
+ */
+export async function sqliteBusyTimeout(path: string): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = {};
+  const cases: Array<[string, unknown]> = [
+    ["neg", -1],
+    ["text", "30"],
+    ["inf", Number.POSITIVE_INFINITY],
+    ["frac", 1.5],
+    ["big", 1234567],
+    ["tiny", 0.000001],
+  ];
+  for (const [label, value] of cases) {
+    try {
+      const store = new SQLiteStore(`${path}-${label}.sqlite`, { busyTimeout: value as number });
+      out[label] = store.busyTimeout;
+      await store.close();
+    } catch (exc) {
+      const err = exc as { code?: string; field?: string; message: string };
+      out[label] = { code: err.code, field: err.field, error: err.message };
+    }
+  }
+  const lockedPath = `${path}-locked.sqlite`;
+  const store = new SQLiteStore(lockedPath, { busyTimeout: 0.000001 });
+  await store.initialize();
+  const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+  const holder = new sqlite.DatabaseSync(lockedPath);
+  holder.exec("BEGIN IMMEDIATE");
+  const locked = (await errorOf(() => store.upsertNode("conf", "Entity", "x:y", { id: "x:y", ns: "conf" }))) as Record<
+    string,
+    unknown
+  >;
+  holder.exec("ROLLBACK");
+  holder.close();
+  await store.close();
+  if (typeof locked.error === "string") {
+    locked.error = locked.error
+      .split(lockedPath.replaceAll("\\", "\\\\"))
+      .join("<path>")
+      .split(lockedPath)
+      .join("<path>");
+  }
+  out.locked = locked;
+  return out;
 }
 
 /**
@@ -3282,6 +3343,118 @@ export async function cutDecisionDeletes(
   return out;
 }
 
+interface CutSourceRestoreState {
+  current: string[];
+  globex_current: boolean;
+  doc2_current: boolean;
+}
+
+/**
+ * Run retire or replace_source with a failed write or restore, retry, and read the stored state back.
+ *
+ * @param store (KuzuStore): the store.
+ * @param ns (string): a fresh namespace.
+ * @param mode ("retire" | "replace"): the source operation under test.
+ * @param cut (number | "restore" | null): a write index, "restore" to fail createEdges on the restored edge, or null.
+ * @return (Promise<[number, CutSourceRestoreState]>): the number of store writes the first attempt made, and the state after retry.
+ */
+async function cutSourceRestoreCase(
+  store: KuzuStore,
+  ns: string,
+  mode: "retire" | "replace",
+  cut: number | "restore" | null,
+): Promise<[number, CutSourceRestoreState]> {
+  const schema = {
+    entities: [{ name: "Person" }, { name: "Company" }],
+    relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 } }],
+  };
+  const worksAt = (company: string) => ({
+    entities: [
+      { type: "Person", name: "Ann" },
+      { type: "Company", name: company },
+    ],
+    relations: [{ from_entity: "person:ann", type: "WORKS_AT", to_entity: `company:${company.toLowerCase()}` }],
+  });
+  const graph = new SelfGraph(store, { namespace: ns, schema, contradiction: "supersede" });
+  await graph.initialize();
+  await graph.insert.text("Ann works at Acme.", {
+    source_id: "doc1",
+    event_time: "2020-01-01",
+    facts: worksAt("Acme"),
+  });
+  await graph.insert.text("Ann works at Globex.", {
+    source_id: "doc2",
+    event_time: "2024-01-01",
+    facts: worksAt("Globex"),
+  });
+  const acme = ids.relationId("person:ann", "WORKS_AT", "company:acme");
+  const globex = ids.relationId("person:ann", "WORKS_AT", "company:globex");
+  const act = () =>
+    mode === "retire"
+      ? graph.sources.retire("doc2")
+      : graph.insert.text("Ann moved on.", {
+          source_id: "doc2",
+          replace_source: true,
+          facts: { entities: [], relations: [] },
+        });
+  let writes = 0;
+  if (cut === "restore") {
+    const original = store.createEdges.bind(store);
+    const target = store as unknown as {
+      createEdges?: KuzuStore["createEdges"];
+    };
+    target.createEdges = async (nsArg, fromLabel, toLabel, rows) => {
+      if (rows.some((row) => row[3].id === acme)) throw new Error("connection lost");
+      return original(nsArg, fromLabel, toLabel, rows);
+    };
+    try {
+      await act();
+    } catch (exc) {
+      if (!(exc instanceof Error) || exc.message !== "connection lost") throw exc;
+    } finally {
+      delete target.createEdges;
+    }
+  } else {
+    writes = await cutRun(store, cut, act);
+  }
+  await act();
+  const doc2 = await graph.sources.get("doc2");
+  return [
+    writes,
+    {
+      current: (await graph.relations.list()).items.map((r) => r.to_entity),
+      globex_current: (await graph.relations.get(globex)) !== null,
+      doc2_current: doc2 !== null && doc2.source_version !== null,
+    },
+  ];
+}
+
+/**
+ * Cut sources.retire and replace_source on restore and at every write, retry, and check the restored fact.
+ *
+ * @param path (string): a fresh Kuzu database path.
+ * @return (Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>>): per mode, the clean state, whether failing createEdges on restore recovered, and any failing cuts.
+ */
+export async function cutSourceRestore(
+  path: string,
+): Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>> {
+  const store = new KuzuStore(path);
+  const out: Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }> = {};
+  for (const mode of ["retire", "replace"] as const) {
+    const [writes, whole] = await cutSourceRestoreCase(store, `${mode}-clean`, mode, null);
+    const [, restoreState] = await cutSourceRestoreCase(store, `${mode}-restore`, mode, "restore");
+    const failed_cuts: number[] = [];
+    for (let cut = 0; cut < writes; cut++) {
+      const [, state] = await cutSourceRestoreCase(store, `${mode}-${cut}`, mode, cut);
+      if (!isDeepStrictEqual(state, whole)) failed_cuts.push(cut);
+    }
+    out[mode] = { whole, restore_ok: isDeepStrictEqual(restoreState, whole), failed_cuts };
+  }
+  await store.close();
+  await KuzuStore.closeDatabase(path);
+  return out;
+}
+
 /**
  * Whether two anonymous Kuzu graphs stay apart, then the error a second open of a file with other options raises.
  *
@@ -3354,6 +3527,8 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["retrieve", { query: "x", max_nodes: -1 }],
   ["retrieve", { query: "x", budget_tokens: 0 }],
   ["check_answerable", { question: "x", depth: 0 }],
+  ["check_answerable", { question: "x", depth: 5 }],
+  ["check_answerable", { question: "x", terms: ["🚀".repeat(501)] }],
   ["list_entities", { limit: 1.5 }],
   ["retrieve", { query: "x", k: 9007199254740992 }],
   ["list_entities", { limit: -9007199254740992 }],
@@ -5406,6 +5581,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   }
   out.context_boundary = await contextBoundary(graph);
   out.context_conflicts = await contextConflicts(graph);
+  out.context_unsourced = await contextUnsourced(graph);
   const capped = new SelfGraph(graph.store, {
     namespace: graph.namespace,
     schema: USES_SPEC,
@@ -5788,7 +5964,10 @@ async function contextBoundary(graph: SelfGraph): Promise<unknown> {
   const result = await g.retrieve("Ann Acme", { budget_tokens: 4000 });
   const stored = await g.relations.get(rel.id);
   strictEqual(result.context.includes("SOURCE | Ann ⎡certified⎤"), true);
-  strictEqual(result.context.split("\n").filter((line) => line.startsWith("GRAPH [certified] | ")).length, 1);
+  strictEqual(
+    result.context.split("\n").filter((line) => line.startsWith("GRAPH [certified] [unsourced] | ")).length,
+    1,
+  );
   deepStrictEqual(stored!.properties, props);
   deepStrictEqual(result.subgraph.relations[0]!.properties, props);
   const budgets: string[] = [];
@@ -5833,6 +6012,37 @@ async function contextConflicts(graph: SelfGraph): Promise<unknown> {
   for (const format of ["prompt", "compact", "markdown", "json"] as const) {
     const result = await g.retrieve("Ann", { numbered: true, context_format: format });
     out[format] = [result.context, result.context_records, result.conflicts];
+  }
+  return out;
+}
+
+/**
+ * Compare the unsourced marks and their tie order that retrieve builds for facts with no evidence across SDKs.
+ *
+ * @param graph (SelfGraph): the conformance graph with a shared store.
+ * @return (unknown): each format's context and records.
+ */
+async function contextUnsourced(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_unsourced` });
+  const board = [{ type: "Claim", name: "Leak" }, ...["Heap", "Gc"].map((name) => ({ type: "Observation", name }))];
+  const links = ["heap", "gc"].map((n) => ({
+    from_entity: `observation:${n}`,
+    type: "SUPPORTS",
+    to_entity: "claim:leak",
+  }));
+  await g.insert.facts({
+    entities: board,
+    relations: [{ ...links[0]!, evidence: [{ source_id: "obs", quote: "q" }] }],
+  });
+  await g.insert.facts({
+    relations: [links[1]!],
+    preferences: [{ subject_entity: "observation:gc", key: "cause", value_entity: "claim:leak" }],
+    decisions: [{ title: "Cap", outcome_entity: "claim:leak", status: "reversed" }],
+  });
+  const out: Record<string, unknown> = {};
+  for (const format of ["prompt", "compact", "markdown", "json"] as const) {
+    const result = await g.retrieve("Leak", { numbered: true, context_format: format });
+    out[format] = [result.context, result.context_records];
   }
   return out;
 }
@@ -6139,6 +6349,8 @@ async function citations(graph: SelfGraph): Promise<unknown> {
     "However, Zoë moved to Århus in 2021 [1].",
     "Under it, she teaches 3 classes within Århus [1].",
     "Zoë rides Via to Århus in 2021 [1].",
+    "Bob asked “Why?” Zoë lives in Århus [2].",
+    "U.S. schools expanded (for now.) Zoë lives in Århus [2].",
   ];
   const figures = [
     { n: 1, kind: "passage", id: "p1", text: "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%." },
