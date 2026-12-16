@@ -3261,6 +3261,118 @@ export async function cutDecisionDeletes(
   return out;
 }
 
+interface CutSourceRestoreState {
+  current: string[];
+  globex_current: boolean;
+  doc2_current: boolean;
+}
+
+/**
+ * Run retire or replace_source with a failed write or restore, retry, and read the stored state back.
+ *
+ * @param store (KuzuStore): the store.
+ * @param ns (string): a fresh namespace.
+ * @param mode ("retire" | "replace"): the source operation under test.
+ * @param cut (number | "restore" | null): a write index, "restore" to fail createEdges on the restored edge, or null.
+ * @return (Promise<[number, CutSourceRestoreState]>): the number of store writes the first attempt made, and the state after retry.
+ */
+async function cutSourceRestoreCase(
+  store: KuzuStore,
+  ns: string,
+  mode: "retire" | "replace",
+  cut: number | "restore" | null,
+): Promise<[number, CutSourceRestoreState]> {
+  const schema = {
+    entities: [{ name: "Person" }, { name: "Company" }],
+    relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 } }],
+  };
+  const worksAt = (company: string) => ({
+    entities: [
+      { type: "Person", name: "Ann" },
+      { type: "Company", name: company },
+    ],
+    relations: [{ from_entity: "person:ann", type: "WORKS_AT", to_entity: `company:${company.toLowerCase()}` }],
+  });
+  const graph = new SelfGraph(store, { namespace: ns, schema, contradiction: "supersede" });
+  await graph.initialize();
+  await graph.insert.text("Ann works at Acme.", {
+    source_id: "doc1",
+    event_time: "2020-01-01",
+    facts: worksAt("Acme"),
+  });
+  await graph.insert.text("Ann works at Globex.", {
+    source_id: "doc2",
+    event_time: "2024-01-01",
+    facts: worksAt("Globex"),
+  });
+  const acme = ids.relationId("person:ann", "WORKS_AT", "company:acme");
+  const globex = ids.relationId("person:ann", "WORKS_AT", "company:globex");
+  const act = () =>
+    mode === "retire"
+      ? graph.sources.retire("doc2")
+      : graph.insert.text("Ann moved on.", {
+          source_id: "doc2",
+          replace_source: true,
+          facts: { entities: [], relations: [] },
+        });
+  let writes = 0;
+  if (cut === "restore") {
+    const original = store.createEdges.bind(store);
+    const target = store as unknown as {
+      createEdges?: KuzuStore["createEdges"];
+    };
+    target.createEdges = async (nsArg, fromLabel, toLabel, rows) => {
+      if (rows.some((row) => row[3].id === acme)) throw new Error("connection lost");
+      return original(nsArg, fromLabel, toLabel, rows);
+    };
+    try {
+      await act();
+    } catch (exc) {
+      if (!(exc instanceof Error) || exc.message !== "connection lost") throw exc;
+    } finally {
+      delete target.createEdges;
+    }
+  } else {
+    writes = await cutRun(store, cut, act);
+  }
+  await act();
+  const doc2 = await graph.sources.get("doc2");
+  return [
+    writes,
+    {
+      current: (await graph.relations.list()).items.map((r) => r.to_entity),
+      globex_current: (await graph.relations.get(globex)) !== null,
+      doc2_current: doc2 !== null && doc2.source_version !== null,
+    },
+  ];
+}
+
+/**
+ * Cut sources.retire and replace_source on restore and at every write, retry, and check the restored fact.
+ *
+ * @param path (string): a fresh Kuzu database path.
+ * @return (Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>>): per mode, the clean state, whether failing createEdges on restore recovered, and any failing cuts.
+ */
+export async function cutSourceRestore(
+  path: string,
+): Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>> {
+  const store = new KuzuStore(path);
+  const out: Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }> = {};
+  for (const mode of ["retire", "replace"] as const) {
+    const [writes, whole] = await cutSourceRestoreCase(store, `${mode}-clean`, mode, null);
+    const [, restoreState] = await cutSourceRestoreCase(store, `${mode}-restore`, mode, "restore");
+    const failed_cuts: number[] = [];
+    for (let cut = 0; cut < writes; cut++) {
+      const [, state] = await cutSourceRestoreCase(store, `${mode}-${cut}`, mode, cut);
+      if (!isDeepStrictEqual(state, whole)) failed_cuts.push(cut);
+    }
+    out[mode] = { whole, restore_ok: isDeepStrictEqual(restoreState, whole), failed_cuts };
+  }
+  await store.close();
+  await KuzuStore.closeDatabase(path);
+  return out;
+}
+
 /**
  * Whether two anonymous Kuzu graphs stay apart, then the error a second open of a file with other options raises.
  *

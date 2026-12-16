@@ -51,6 +51,7 @@ export function py(
     | "kuzu_statements"
     | "kuzu_cut_update"
     | "kuzu_cut_delete"
+    | "kuzu_cut_source_restore"
     | "kuzu_values"
     | "kuzu_scheme_errors"
     | "kuzu_params"
