@@ -6,7 +6,7 @@ inputs:
     required: true
   image:
     description: The HydraDB image, the version docs/backends.md names
-    default: ghcr.io/hydra-db/hydradb:0.5.0
+    default: ghcr.io/hydra-db/hydradb:0.6.0@sha256:dad3ed19f3dd4ceb8d2e304a6e2bcc23259faef107aabbfd04c0d93b9caf5ae7
   token:
     description: The development token both test helpers default to
     default: local-dev-auth-token-32-characters-long
