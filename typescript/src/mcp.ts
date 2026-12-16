@@ -1770,7 +1770,7 @@ export async function callTool(
 
 type ToolAnnotations =
   | { readOnlyHint: true; openWorldHint: false }
-  | { destructiveHint: boolean; idempotentHint: boolean; openWorldHint: false };
+  | { destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean };
 
 const READ_ONLY = [
   "get_schema",
@@ -1844,13 +1844,14 @@ const IDEMPOTENT = [
 ];
 
 /**
- * The MCP behavior hints for a tool: read-only, destructive, idempotent, and closed world.
+ * The MCP behavior hints for a tool: read-only, destructive, idempotent, and open world.
  *
  * @param name (string): the tool name.
  * @param tools (string): the tool profile, since insert_text can replace a source from the write profile up.
- * @return (ToolAnnotations): openWorldHint false, plus readOnlyHint, or destructiveHint and idempotentHint.
+ * @param remote (boolean): whether the server allows remote code, so index_code can fetch remote git URLs.
+ * @return (ToolAnnotations): openWorldHint, plus readOnlyHint, or destructiveHint and idempotentHint.
  */
-function toolAnnotations(name: string, tools = "core"): ToolAnnotations {
+function toolAnnotations(name: string, tools = "core", remote = false): ToolAnnotations {
   if (READ_ONLY.includes(name) || /^(get|list)_/.test(name) || name.endsWith("_versions"))
     return { readOnlyHint: true, openWorldHint: false };
   const deletes = name.startsWith("delete_");
@@ -1858,7 +1859,7 @@ function toolAnnotations(name: string, tools = "core"): ToolAnnotations {
   return {
     destructiveHint: deletes || DESTRUCTIVE.includes(name) || replaces,
     idempotentHint: deletes || IDEMPOTENT.includes(name),
-    openWorldHint: false,
+    openWorldHint: remote && name === "index_code",
   };
 }
 
@@ -2044,6 +2045,7 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
   const hinted = new Set<string>();
   const profile = toolsSetting(current.tools);
   const pinned = pinnedNamespace(current);
+  const remote = switchSetting(current.allow_remote_code, "allow_remote_code");
   const tools = servedTools(readOnly, profile, pinned);
   const refuse = (toolName: string) => unknownTool(toolName, readOnly, profile, pinned);
   for (const t of tools) {
@@ -2052,7 +2054,7 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
       {
         description: t.description,
         inputSchema: z.looseObject(t.input),
-        annotations: toolAnnotations(t.name, profile),
+        annotations: toolAnnotations(t.name, profile, remote),
       },
       (args, extra) => respond(t, args, hinted, tools, extra.signal, undefined, profile),
     );
