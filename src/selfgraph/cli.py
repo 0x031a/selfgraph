@@ -1307,6 +1307,13 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
         ),
         ("--quiet", {"action": "store_true", "help": "print only ids, or nothing, on success; keep errors"}),
         ("--verbose", {"action": "count", "help": "add warnings, tiers, and timings to text; -vv adds debug logs"}),
+        (
+            "--sqlite-busy-timeout",
+            {
+                "help": "seconds a SQLite statement waits for another writer's lock before write_conflict "
+                "(default 5; 0 waits not at all)"
+            },
+        ),
     ]
     for flag, options in flags:
         names = (_SHORT_FLAGS[flag], flag) if flag in _SHORT_FLAGS else (flag,)

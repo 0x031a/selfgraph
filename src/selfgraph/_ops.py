@@ -841,18 +841,23 @@ async def _evidence_versions(runner: Any, ns: str, rows: list[dict]) -> dict[str
     return await _nodes_by_id(runner, ns, L_SOURCE_VERSION, versions)
 
 
-async def _live_sources(runner: Any, ns: str, rows: list[dict]) -> dict[str, set[str]]:
+async def _live_sources(
+    runner: Any, ns: str, rows: list[dict], overrides: Mapping[str, dict] | None = None
+) -> dict[str, set[str]]:
     """Group the distinct sources of some evidence records by target, leaving out records from replaced versions.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param rows (list[dict]): evidence records.
+    @param overrides (Mapping[str, dict] | None): unwritten source version rows keyed by id.
     @return (dict[str, set[str]]): each target's sources.
     """
     versions = await _evidence_versions(runner, ns, rows)
+    if overrides:
+        versions = {**versions, **overrides}
     out: dict[str, set[str]] = {}
     for row in rows:
-        if not versions.get(row.get("source_version"), {}).get("replaced_by"):
+        if not versions.get(row.get("source_version") or "", {}).get("replaced_by"):
             out.setdefault(row["target_id"], set()).add(row["source_id"])
     return out
 
@@ -3921,7 +3926,7 @@ async def restore_stated(
 
     if not await _resettle_retired(runner, ns, retired, caps, at, allowed, {r.id for r in written}):
         return written
-    return [rel if rel.is_current else await _newest_relation(runner, ns, rel.id) for rel in written]
+    return [await _newest_relation(runner, ns, rel.id) for rel in written]
 
 
 async def _resettle_retired(
@@ -6020,7 +6025,7 @@ async def replace_source(
     known: datetime,
     restated: bool = False,
     was_current: bool = False,
-) -> tuple[list[str], list[InsertWarning]]:
+) -> tuple[list[str], list[InsertWarning], list[tuple[str, dict]]]:
     """Make one version of a source replace its others: mark them replaced_at and replaced_by, so retrieval stops
     quoting them, and retire the current relations and preferences among some candidates whose every evidence record
     is from one of them, as a newer fact retires one: invalidated_at is set and nothing is deleted. Such a decision
@@ -6042,15 +6047,13 @@ async def replace_source(
         at the insert's effective time even when its evidence is from the version just recorded, as when the text is
         unchanged but what it yields is not.
     @param was_current (bool): the kept version was linked and current before recording it again.
-    @return (tuple[list[str], list[InsertWarning]]): the retired relation ids, and one warning per decision.
+    @return (tuple[list[str], list[InsertWarning], list[tuple[str, dict]]]): the retired relation ids, one warning
+        per decision, and the version marks still to write last.
     """
     stored = None if restated else await runner.get_node(ns, L_SOURCE_VERSION, version)
     if stored is not None and stored.get("replaced_by") is None:
         at = _source_version_start(stored)
-    retired, warnings, _ = await _supersede_source(
-        runner, ns, source_id, version, version, stale, at, known, restated, was_current
-    )
-    return retired, warnings
+    return await _supersede_source(runner, ns, source_id, version, version, stale, at, known, restated, was_current)
 
 
 async def held_targets(runner: Any, ns: str, ids: Iterable[str], names: frozenset[str]) -> set[str]:
@@ -6337,6 +6340,7 @@ async def _restore_stances(
     ids = [edge["props"]["id"] for edge in stale]
     rows, active = await support(ids)
     hand = await _written_by_hand(runner, ns, ids, rows)
+    retired_at = {e["props"]["id"]: from_iso(e["props"].get("invalidated_at")) or at for e in retired}
     restored = [
         (
             edge["type"],
@@ -6345,7 +6349,9 @@ async def _restore_stances(
             {
                 **edge["props"],
                 "revision": _revision(edge) + 1,
-                "event_time": to_iso(max(effective_time(_preference_of(edge)), at)),
+                "event_time": to_iso(
+                    max(effective_time(_preference_of(edge)), retired_at.get(edge["props"].get("invalidated_by"), at))
+                ),
                 "created_at": to_iso(known),
                 "is_current": True,
                 "invalidated_at": None,
@@ -6436,8 +6442,8 @@ async def _supersede_source(
 ) -> tuple[list[str], list[InsertWarning], list[tuple[str, dict]]]:
     """Retire the candidates no current evidence supports, mark every version of the source but one replaced, and
     recount the sources of each candidate, counting the kept version's evidence even when restated, and, when the kept
-    version was replaced before, of each of its targets. A removed source's version marks are returned unwritten, for
-    the caller to write last.
+    version was replaced before, of each of its targets. The version marks are returned unwritten, for the caller to
+    write last.
 
     A relation or preference is retired at the effective time, and a decision is marked reversed. A preference or
     decision written by hand stays, and a preference a retired opposite stance superseded comes back when still stated.
@@ -6453,7 +6459,7 @@ async def _supersede_source(
     @param restated (bool): evidence from this source no longer supports a candidate, whatever its version.
     @param was_current (bool): the kept version was linked and current before recording it again.
     @return (tuple[list[str], list[InsertWarning], list[tuple[str, dict]]]): the retired relation ids, one warning per
-        decision, and the version marks still to write, empty unless keep is None.
+        decision, and the version marks still to write last.
     """
     rows = await _version_nodes(runner, ns, source_id)
     known_at = to_iso(known)
@@ -6493,7 +6499,37 @@ async def _supersede_source(
             warnings.append(InsertWarning(code="fact_retired_by_source", message=message))
             stances.append(edge)
             continue
-        if edge is None or not _is_relation_type(edge["type"]):
+        if edge is None:
+            if rid.lower().startswith(("relation:", "preference:")):
+                newest = await _newest_edge(runner, ns, rid, lambda t: _is_relation_type(t) or _is_preference_type(t))
+                if (
+                    newest is not None
+                    and not newest["props"]["is_current"]
+                    and newest["props"].get("invalidated_by") == by
+                ):
+                    if restated and was_current:
+                        if not _is_relation_type(newest["type"]):
+                            continue
+                        displaced = await retired_by(runner, ns, [newest], {rid})
+                        ids = [rival["props"]["id"] for rival in displaced]
+                        if not ids or not await _stated_elsewhere(runner, ns, source_id, ids):
+                            continue
+                    if _is_preference_type(newest["type"]):
+                        warnings.append(
+                            InsertWarning(
+                                code="fact_retired_by_source", message=f"preference {rid} was retired: {reason}"
+                            )
+                        )
+                        stances.append(newest)
+                    else:
+                        retired.append(rid)
+                        warnings.append(
+                            InsertWarning(
+                                code="fact_retired_by_source", message=f"relation {rid} was retired: {reason}"
+                            )
+                        )
+            continue
+        if not _is_relation_type(edge["type"]):
             continue
         if edge["props"].get("certified_at") is not None:
             message = f"relation {rid} is certified, so it stays current though source {source_id} no longer states it"
@@ -6519,18 +6555,18 @@ async def _supersede_source(
             history.append({"at": to_iso(at), "by": by, "known_at": known_at, "until": None})
             mark = {"replaced_at": to_iso(at), "replaced_by": by, "replacements_json": _dumps(history)}
             marks.append((row["id"], {**row, **mark}))
-    if marks and keep is not None:
-        await runner.upsert_nodes(ns, L_SOURCE_VERSION, marks)
     held = (await _source_support(runner, ns, source_id, keep, candidates))[1] if restated else active
     counts = {rid: len({r["source_id"] for r in support.get(rid, []) if held(r)}) for rid in candidates}
     if any(row["id"] == keep and row.get("replaced_by") is not None for row in rows):
         equals = {"source_id": source_id, "source_version": keep}
         fetch = partial(runner.match_nodes, ns, L_EVIDENCE, equals=equals, order_by="id")
         restored = sorted({row["target_id"] for row in await _paged(fetch, page=_BATCH)} - counts.keys())
-        live = await _live_sources(runner, ns, await _nodes_where(runner, ns, L_EVIDENCE, "target_id", restored))
+        live = await _live_sources(
+            runner, ns, await _nodes_where(runner, ns, L_EVIDENCE, "target_id", restored), dict(marks)
+        )
         counts.update((target, len(live.get(target, ()))) for target in restored)
     await _write_source_counts(runner, ns, counts)
-    return retired, warnings, marks if keep is None else []
+    return retired, warnings, marks
 
 
 async def _ensure_profile(runner: Any, ns: str, subject_id: str, created_at: datetime) -> str:
