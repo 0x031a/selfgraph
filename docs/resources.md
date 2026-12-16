@@ -302,7 +302,13 @@ Page through evidence with `entities.evidence(id, cursor=None, limit=50)` or
   source version, chunk, and quote. Re-inserting a source adds nothing.
 - An entity or relation carries `source_count`, the number of distinct sources
   behind it. A write that adds a source sets it from the stored evidence, so
-  retrying a write that failed partway counts each source once.
+  retrying a write that failed partway counts each source once. When an entity
+  or relation has 16 or more sources, the write reads only its evidence from
+  the new sources and adds to the stored count. A `SourceCountWitness` node
+  records the last count and the evidence it added. When that evidence is
+  missing or the count changed since, the write reads all the evidence and
+  counts again. So an insert that names a much-mentioned entity costs the same
+  as any other insert.
 - Evidence from a [replaced or removed](inserting.md#replacing-a-source) source
   version stays listed but no longer counts in `source_count`, so a source that
   is removed, or replaced by text that no longer states the fact, stops

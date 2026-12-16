@@ -534,12 +534,22 @@ export class LocalHydraDBStore extends HydraDBStore {
    * @param folder (string): the project's HydraDB folder, holding the token and the node's data.
    * @param database (string | null): the database, default "default".
    * @param start (boolean): start a missing node with graph-node or Docker.
+   * @param tenant (string | null): the HydraDB tenant that scopes the database, or null for none.
+   * @param sub_tenant (string | null): the sub-tenant within the tenant, or null for none.
    */
-  constructor(folder: string, database: string | null = null, start = false) {
+  constructor(
+    folder: string,
+    database: string | null = null,
+    start = false,
+    tenant: string | null = null,
+    sub_tenant: string | null = null,
+  ) {
     const port = nodePort(folder);
     super(`bolt://127.0.0.1:${port}`, {
       auth: nodeToken(folder),
       database,
+      tenant,
+      sub_tenant,
       encrypted: "ENCRYPTION_ON",
       trust: "TRUST_CUSTOM_CA_SIGNED_CERTIFICATES",
       trustedCertificates: [nodeCert(folder)],

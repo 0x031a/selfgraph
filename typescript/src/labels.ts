@@ -18,6 +18,7 @@ export const L_SCHEMA = "GraphSchema";
 export const L_EDGE_KEY = "EdgeKey";
 export const L_WRITE_GENERATION = "WriteGeneration";
 export const L_SCHEDULE = "GraphSchedule";
+export const L_SOURCE_COUNT = "SourceCountWitness";
 
 export const R_HAS_PROFILE = "HAS_PROFILE";
 const R_PREFERS = "PREFERS";
@@ -48,6 +49,7 @@ export const LABELS: readonly string[] = [
   L_EDGE_KEY,
   L_WRITE_GENERATION,
   L_SCHEDULE,
+  L_SOURCE_COUNT,
 ];
 
 export const EDGE_TYPES: ReadonlySet<string> = new Set([

@@ -1,7 +1,15 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { errorMessage, maskUri, STORE_KUZU_HINT, StoreError, splitScheme, TransientError } from "../errors.js";
+import {
+  errorMessage,
+  maskUri,
+  STORE_KUZU_HINT,
+  StoreError,
+  splitScheme,
+  storedDataError,
+  TransientError,
+} from "../errors.js";
 import { comparePy, pyFloatRepr, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
 import { L_ENTITY } from "../labels.js";
@@ -530,7 +538,16 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
           [L_ENTITY, ns],
         )) {
           const id = row.id as string;
-          const props = row.doc == null ? {} : (JSON.parse(row.doc as string) as Props);
+          let props: Props;
+          if (row.doc == null) props = {};
+          else {
+            try {
+              props = JSON.parse(row.doc as string) as Props;
+            } catch {
+              throw storedDataError({ id, ns });
+            }
+            if (typeof props !== "object" || props === null) throw storedDataError({ id, ns });
+          }
           if (this.keyed) this.writeKeys(ns, id, props);
           if (row.doc == null) this.dropTerms(ns, [id]);
           else this.writeTerms(ns, id, props);
@@ -819,6 +836,26 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       [ns],
     );
     return rows.map((row) => [String(row.fl), String(row.tl), Number(row.active) === 1, Number(row.n)]);
+  }
+
+  /**
+   * Read the distinct entity types and current relation types of a namespace, in the database.
+   *
+   * @param ns (string): namespace.
+   * @return ([string[], string[]]): the entity types, and the current relation types between entities.
+   */
+  async catalog(ns: string): Promise<[string[], string[]]> {
+    const entities = await this.read(
+      "SELECT DISTINCT CASE WHEN json_valid(doc) THEN json_extract(doc, '$.type') END AS t FROM nodes WHERE ns = ? AND label = ?",
+      [ns, L_ENTITY],
+    );
+    const relations = await this.read(
+      `SELECT DISTINCT r.etype AS t FROM ${JOIN} WHERE r.ns = ? AND a.label = ? AND b.label = ? AND r.is_current = 1`,
+      [ns, L_ENTITY, L_ENTITY],
+    );
+    const values = (rows: Array<Record<string, unknown>>) =>
+      rows.flatMap((r) => (typeof r.t === "string" ? [r.t] : []));
+    return [values(entities), values(relations)];
   }
 
   async countNodesByNs(label: string): Promise<Map<string, number>> {
