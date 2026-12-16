@@ -84,7 +84,9 @@ details. Do not delete the Kuzu file before the migration finishes.
 ## Changed ids
 
 Ids now spell a word-leading dot as `dot`, so `.NET` and `NET` are two entities,
-and entity names fold with NFKC and casefold. An entity whose name has a leading
-dot, or characters that NFKC folds, gets a new id the next time a source names
-it. Find the old and new entity with `maintenance.duplicate_entities` and fold
-them with `entities.merge`.
+spell a minus sign before a number, `%`, and `!` as `minus`, `percent`, and
+`bang`, so `-5` and `5` are two entities, and entity names fold with NFKC and
+casefold. An entity whose name has a leading dot, one of those symbols, or
+characters that NFKC folds, gets a new id the next time a source names it. Find
+the old and new entity with `maintenance.duplicate_entities` and fold them with
+`entities.merge`.

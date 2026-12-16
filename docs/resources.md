@@ -114,7 +114,9 @@ A derived entity id slugs both the type and name:
   so full-width, ligature, and case variants (`Ａｃｍｅ`, `Straße`, `STRASSE`,
   `İstanbul`) share one form;
 - whitespace runs turned into one hyphen;
-- `+` and `#` spelled out as the words `plus` and `sharp`;
+- `+`, `#`, `%`, and `!` spelled out as the words `plus`, `sharp`, `percent`,
+  and `bang`, and a minus sign (`-` or `−`) at the start of a word and before a
+  digit spelled out as `minus`;
 - a single dot that starts a word, before a letter or a digit, spelled out as
   the word `dot`;
 - each run of symbols and emoji kept as a word of its own, except the marks
@@ -132,8 +134,13 @@ gives `language:net`. A dot inside a word is dropped as before, so `ASP.NET`
 gives `language:asp-net` and `Node.js` gives `language:node-js`. A dot after
 another dot, as in `..NET` or `...Then`, is dropped too. The dot rule runs after
 NFKC, so the full-width `．NET` also gives `language:dot-net`, and `…NET`, which
-NFKC turns into `...NET`, gives `language:net`. A name with nothing else left
-keeps its punctuation (`person:!!!`).
+NFKC turns into `...NET`, gives `language:net`. `-5` and `−5` give
+`value:minus-5` and `5` gives `value:5`, `-5°C` gives `temperature:minus-5-°-c`,
+`Churn 50%` gives `metric:churn-50-percent`, `!=` gives `operator:bang-=`, and
+`Yahoo!` gives `company:yahoo-bang`. A hyphen inside a word or between numbers
+is dropped as before, so `COVID-19` gives `thing:covid-19` and `5-10` gives
+`thing:5-10`. A decimal point inside a number is dropped too, so `1.5` and `1-5`
+share an id. A name with nothing else left keeps its punctuation (`person:...`).
 
 **Migration.** A graph written before names were NFKC-normalized and casefolded
 holds `Straße` under `person:straße` and `Bob 😀` under `person:bob`, and keeps
@@ -153,6 +160,12 @@ In the same way, a graph written before a word-leading dot was spelled out holds
 `entities.get(entity_id("Language", ".NET"))` now looks for `language:dot-net`
 and finds nothing, while an insert still lands on the old entity by name in every
 mode but `exact`.
+
+A graph written before a minus sign, `%`, and `!` were spelled out holds `-5°C`
+under `temperature:5-°-c` and `!=` under `operator:=`, and keeps those ids, with
+any name that shared the id, such as `5°C`, stored as an alias. An insert of
+`-5°C` still lands on the old entity by name in every mode but `exact`, while
+`entity_id("Temperature", "-5°C")` now gives `temperature:minus-5-°-c`.
 
 Both SDKs take what counts as a letter, a digit, a symbol, or a combining mark,
 and the lowercase, uppercase, and case-folding mappings, from fixed tables of

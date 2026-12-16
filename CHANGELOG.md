@@ -42,6 +42,7 @@ under Unreleased here.
 - `selfgraph sync` exits 1 when a source failed (#1086) and skips gitignored files (#1042).
 - Reads without `as_of` or `known_at` treat facts whose `event_time` is still to come as scheduled (#1096).
 - Ids spell a word-leading dot as `dot`, so `.NET` and `NET` stay apart (#842), and entity names fold with NFKC and casefold (#902).
+- Ids spell a minus sign before a number, `%`, and `!` as `minus`, `percent`, and `bang`, so `-5°C` and `5°C`, `Churn 50%` and `Churn 50`, and `!=` and `=` stay apart (#1434).
 - The schema is stored per namespace and loaded by default (#884).
 - Provider reranking stays off at the default level (#943).
 - Node support matches the dependencies' engines (#822). **TypeScript**
