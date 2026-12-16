@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
+import * as ids from "../src/ids.js";
 import { type FactsInput, type SelfGraph, ValidationError } from "../src/index.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { DEFAULT_SETTINGS } from "../src/runtime.js";
@@ -41,6 +42,25 @@ const ADYEN: FactsInput = {
 /** List a relation's evidence as tuples. @param g (SelfGraph): the graph. @param id (string): the relation id. @return (Promise<Array<Array<string | null>>>): source id, version, and quote per record. */
 async function evidenceOf(g: SelfGraph, id: string): Promise<Array<Array<string | null>>> {
   return (await g.relations.evidence(id)).items.map((ev) => [ev.source_id, ev.source_version, ev.quote ?? null]);
+}
+
+const INVENTED = "The heap dump proves a cache leak in module X with 99% certainty.";
+
+function withEvidence(...evidence: Array<Record<string, unknown>>): FactsInput {
+  return { ...FACTS, relations: [{ ...FACTS.relations![0]!, evidence }] } as FactsInput;
+}
+
+type Located = [string, string | null, string | null, number | null, number | null];
+
+async function located(g: SelfGraph, id: string): Promise<Located[]> {
+  const rows: Located[] = (await g.relations.evidence(id)).items.map((ev) => [
+    ev.source_id,
+    ev.quote ?? null,
+    ev.chunk_id ?? null,
+    ev.start_offset ?? null,
+    ev.end_offset ?? null,
+  ]);
+  return rows.sort((a, b) => (a[0] === b[0] ? (a[3] ?? -1) - (b[3] ?? -1) : a[0] < b[0] ? -1 : 1));
 }
 
 await forEachStore("insert.text with facts", (spec) => {
@@ -374,6 +394,71 @@ await forEachStore("insert.text with facts", (spec) => {
     });
     expect((await g.relations.evidence(kept.id)).items.map((ev) => ev.quote)).toEqual(["a\x07b"]);
   });
+
+  it("drops a quote the text does not hold with a warning and keeps the relation", async () => {
+    const g = open();
+    const madeUp = { quote: INVENTED, start_offset: 5000, end_offset: 5063 };
+    const facts = withEvidence(madeUp, { ...madeUp, source_id: "other" });
+    const message = `quote '${INVENTED}' is not in the text of source 'doc1'; the relation was stored without it`;
+    for (let i = 0; i < 2; i++) {
+      const result = await g.insert.text(TEXT, { source_id: "doc1", facts });
+      expect(result.warnings.map((w) => [w.code, w.source_id, w.message])).toEqual([
+        ["quote_not_in_source", "doc1", message],
+      ]);
+      expect(result.relations).toHaveLength(1);
+      expect(await located(g, result.relations[0]!.id)).toEqual([
+        ["doc1", null, null, null, null],
+        ["other", INVENTED, null, 5000, 5063],
+      ]);
+    }
+    const given = await g.insert.facts(withEvidence({ quote: INVENTED }), { source_id: "doc2" });
+    expect(given.warnings).toEqual([]);
+    expect(await located(g, given.relations[0]!.id)).toContainEqual(["doc2", INVENTED, null, null, null]);
+  });
+
+  const repeated = "Bob Diaz joined Payments. Later, Bob Diaz joined Payments.";
+  it.each([
+    [TEXT, "ann lee  LEADS\nthe payments TEAM", null, QUOTE, 0],
+    [TEXT, QUOTE, 40, QUOTE, 0],
+    [repeated, "Bob Diaz joined Payments", 30, null, 33],
+    [repeated, "Bob Diaz joined Payments", null, null, 0],
+    ["\u{1F680} Ann Lee leads the Payments team.", QUOTE, null, QUOTE, 2],
+    ["Ann Lee lives on Hauptstra\u00dfe in Berlin.", "HAUPTSTRASSE", null, "Hauptstra\u00dfe", 17],
+  ] as const)(
+    "stores a quote the text holds in its wording at its offsets: %s / %s",
+    async (text, quote, start, found, at) => {
+      const g = open();
+      const result = await g.insert.text(text, {
+        source_id: "doc1",
+        facts: withEvidence({ quote, start_offset: start }),
+      });
+      expect(result.warnings).toEqual([]);
+      const [[, stored, chunk, begin, end]] = (await located(g, result.relations[0]!.id)) as [Located];
+      expect(stored).toBe(found ?? quote);
+      expect(Array.from(text).slice(begin!, end!).join("")).toBe(stored);
+      expect([begin, chunk]).toEqual([at, ids.chunkId(result.source_version!, 0)]);
+    },
+  );
+
+  it("gives a quote the chunk that holds it and none when it spans two", async () => {
+    const g = open();
+    const text = "# Team\nAnn Lee leads Payments.\n\n# Hires\nBob Diaz joined Payments.\n";
+    const later = "Bob Diaz joined Payments";
+    const across = "Ann Lee leads Payments.\n\n# Hires";
+    const facts = withEvidence({ quote: later }, { quote: across });
+    const result = await g.insert.text(text, { source_id: "doc1", facts, chunking: "markdown" });
+    expect(await located(g, result.relations[0]!.id)).toEqual([
+      ["doc1", across, null, 7, 39],
+      ["doc1", later, ids.chunkId(result.source_version!, 1), 40, 64],
+    ]);
+  });
+
+  it("reports a quote the text does not hold from sync", async () => {
+    const quoting = withEvidence({ source_id: "notes.md", quote: INVENTED });
+    const g = open({ extractor: { extract: async () => quoting as never } });
+    const synced = await g.insert.sync({ "notes.md": TEXT });
+    expect(synced.warnings.map((w) => [w.code, w.source_id])).toEqual([["quote_not_in_source", "notes.md"]]);
+  });
 });
 
 it("takes facts with the text through the CLI and MCP", async () => {
@@ -400,6 +485,21 @@ it("takes facts with the text through the CLI and MCP", async () => {
     expect(isError).toBe(false);
     const [relationId] = (result as { relations: string[] }).relations;
     expect(((await callTool("get_relation", { id: relationId })).result as { type: string }).type).toBe("LEADS");
+  } finally {
+    await close();
+  }
+});
+
+it("reports a quote the text does not hold from the MCP insert_text tool", async () => {
+  const uri = tempKuzu("sg-withfacts-quote-");
+  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace: "withfacts-quote" });
+  try {
+    const facts = withEvidence({ quote: INVENTED });
+    const { result, isError } = await callTool("insert_text", { text: TEXT, source_id: "doc1", facts });
+    expect(isError).toBe(false);
+    expect((result as { warnings: Array<{ code: string }> }).warnings.map((w) => w.code)).toEqual([
+      "quote_not_in_source",
+    ]);
   } finally {
     await close();
   }

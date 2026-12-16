@@ -186,6 +186,8 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "A user config file that holds a credential can be read by other users on this machine. Run `chmod 600` on the file the warning names.",
   redacted:
     "Text that looked like a secret, or a `<private>` block, was masked before it was stored or sent to the LLM. The message counts the masks; the values are not kept anywhere. If a masked span was not secret, ask the user whether to insert that text with `redact` off.",
+  quote_not_in_source:
+    "An evidence quote was not in the text of the source it cites, so it was dropped and the relation was kept. Copy the quote word for word from the text and insert it again.",
 };
 const MCP_WARNING_HINTS: Readonly<Record<string, string>> = {
   basic_extraction:
