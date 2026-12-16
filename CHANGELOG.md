@@ -38,6 +38,7 @@ under Unreleased here.
 - CLI flags are never abbreviated (#1243). **Python**
 - An unknown option raises `ValidationError` with code `unknown_key` instead of `TypeError` (#1204). **Python**
 - The MCP `run_cypher` tool rejects `SHOW` statements; `run_cypher` in the Python and TypeScript API still runs them (#1040).
+- `selfgraph install` in a project rebuilds the entry's `command` and `args` and keeps only `enabled` and the `SELFGRAPH_*` variables of an existing entry, without `SELFGRAPH_TOOLS` and `SELFGRAPH_ALLOW_REMOTE_CODE`, printing a warning for each item it drops; pass `--tools` and `--read-only` on each run (#1452).
 - `export obsidian` refuses a non-empty folder unless `--force` is given (#876).
 - `selfgraph sync` exits 1 when a source failed (#1086) and skips gitignored files (#1042).
 - Reads without `as_of` or `known_at` treat facts whose `event_time` is still to come as scheduled (#1096).

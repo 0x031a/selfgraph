@@ -206,8 +206,8 @@ instructions file.
 | `--global` | Write the user-level file instead of the project's. `vscode` has none. |
 | `--dry-run` | Print what would change and write nothing. |
 | `--remove` | Delete the `selfgraph` entry, the Claude Code skill, and the memory block, keeping the rest. A file left with nothing else is deleted, unless it is a symlink. Only the skill files install wrote are deleted, then the skill folder and `.claude/skills/` if left empty. |
-| `--tools PROFILE` | Serve `core`, `write`, `admin`, or `all`. Default: the profile the entry already has, else `core`. |
-| `--read-only` | Serve only the read tools. An entry that already is stays read-only on a rerun. |
+| `--tools PROFILE` | Serve `core`, `write`, `admin`, or `all`. Default: the profile a `--global` entry already has, else `core`. |
+| `--read-only` | Serve only the read tools. A `--global` entry that already is stays read-only on a rerun. |
 | `--force` | Overwrite Claude Code skill files you edited since install wrote them. Without it, a rerun keeps them. |
 
 The connection flags you pass go into the entry's `env` as `SELFGRAPH_*`

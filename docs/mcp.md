@@ -101,15 +101,26 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
 - Other servers and keys in the file are kept, and running it again changes
   nothing. In the Codex TOML file only the `[mcp_servers.selfgraph]` table and
   its subtables are rewritten; comments and the rest of the file stay byte for
-  byte. Keys such as `cwd` and `enabled` are kept, and an `env` written inline
-  (`env = { ... }`) or as dotted keys (`env.NAME = ...`) is kept and moved into
-  the `[mcp_servers.selfgraph.env]` subtable. A file that does not parse is
-  left alone, and the command fails before writing any file.
+  byte. An `env` written inline (`env = { ... }`) or as dotted keys
+  (`env.NAME = ...`) is moved into the `[mcp_servers.selfgraph.env]` subtable.
+  A file that does not parse is left alone, and the command fails before
+  writing any file.
+- A user config (`--global`) keeps the existing entry's other keys, such as
+  `cwd` and `enabled`, and its whole `env`. A project config may come from a
+  cloned repository, so there install rebuilds `command` and `args` and keeps
+  only `enabled` and the `SELFGRAPH_*` variables other than `SELFGRAPH_TOOLS`
+  and `SELFGRAPH_ALLOW_REMOTE_CODE`, written with only capital letters, digits,
+  and underscores (a TOML key with an escape such as `\u0054` is dropped). It
+  drops the rest, such as `cwd`, `disabled`, `envFile`, `NODE_OPTIONS`, npx
+  options, `--prefix`, `--tools`, and `--read-only`, and prints one warning on
+  stderr for each, such as
+  `warning: install drops key 'cwd' from the selfgraph entry in '.mcp.json'`.
 - `--tools PROFILE` (`core`, `write`, `admin`, or `all`) and `--read-only` go
   into the entry's `args` as the same `mcp` flags. A rerun without them keeps
   the ones the entry already has, including ones added by hand; `--tools`
   replaces the profile, and a read-only entry stays read-only until you edit
-  its `args` or `--remove` it.
+  its `args` or `--remove` it. In a project config a rerun keeps neither, so
+  pass `--tools` and `--read-only` again each time.
 - `--dry-run` prints what would change. `--remove` deletes the `selfgraph` entry,
   the skill, and the memory block. It deletes a config file that held nothing
   else and an instructions file left empty. A symlinked file is never deleted;
@@ -167,8 +178,8 @@ When npm fails, install fails with code `missing_package`, names the
 the folder alone.
 
 Over an `npx` entry, install writes this command, keeps the arguments after
-`selfgraph`, such as `--store kuzu`, and drops the `npx` options and `-p`
-packages. The command holds a path under your home folder (and on Windows the
+`selfgraph` in a user config, such as `--store kuzu`, and drops the `npx` options and `-p`
+packages. In a project config it keeps none of those arguments. The command holds a path under your home folder (and on Windows the
 path of Node), so a committed project config works only on your machine; each
 teammate runs install. On Windows, run install again after moving Node. Restart or reload the agent afterwards.
 
