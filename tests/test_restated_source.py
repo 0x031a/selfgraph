@@ -1,3 +1,5 @@
+import inspect
+
 from helpers import fresh_graph, run, utc
 
 from selfgraph import Extraction
@@ -78,3 +80,126 @@ def test_a_restated_source_keeps_what_other_support_keeps_current():
     assert sorted(w.code for w in result.warnings) == ["certified_kept", "fact_retired_by_source"]
     assert [run(g.relations.get(rid)).is_current for rid in (cy, dan, eve)] == [True, True, True]
     assert run(g.relations.versions(fay))[0].invalidated_by == result.source_version
+
+
+def test_replacing_a_source_rewrites_changed_source_counts_in_batches(monkeypatch):
+    g = fresh_graph("restatedbatch")
+    n = 200
+    facts = {
+        "entities": (
+            [{"type": "Person", "name": f"Person {i}"} for i in range(n)]
+            + [{"type": "Company", "name": f"Company {i}"} for i in range(n)]
+        ),
+        "relations": [
+            {"from_entity": f"person:person-{i}", "type": "WORKS_AT", "to_entity": f"company:company-{i}"}
+            for i in range(n)
+        ],
+    }
+    run(g.insert.text("seed", source_id="doc", facts=facts))
+    run(g.insert.text("seed again", source_id="doc2", facts=facts))
+    calls = []
+    edge_reads = []
+    updates = []
+    real = g.store.upsert_nodes
+    real_edge = g.store.get_current_edge
+    real_update = g.store.update_current_edge
+
+    async def counting(*args, **kwargs):
+        calls.append(1)
+        return await real(*args, **kwargs)
+
+    async def counting_edge(ns, rid):
+        frame = inspect.currentframe()
+        while frame is not None:
+            if frame.f_code.co_name == "_write_source_counts":
+                edge_reads.append(rid)
+                break
+            frame = frame.f_back
+        return await real_edge(ns, rid)
+
+    def counting_update(*args, **kwargs):
+        updates.append(1)
+        return real_update(*args, **kwargs)
+
+    monkeypatch.setattr(g.store, "upsert_nodes", counting)
+    monkeypatch.setattr(g.store, "get_current_edge", counting_edge)
+    monkeypatch.setattr(g.store, "update_current_edge", counting_update)
+    half = n // 2
+    facts_v2 = {
+        "entities": facts["entities"][:half] + facts["entities"][n : n + half],
+        "relations": facts["relations"][:half],
+    }
+    run(g.insert.text("seed v2", source_id="doc", facts=facts_v2, replace_source=True))
+    assert len(calls) <= 25
+    assert edge_reads == []
+    assert updates == []
+    assert run(g.entities.get("person:person-150")).source_count == 1
+    assert run(g.entities.get("person:person-50")).source_count == 2
+    dropped = run(g.relations.list(from_entity="person:person-150", type="WORKS_AT")).items[0]
+    kept = run(g.relations.list(from_entity="person:person-50", type="WORKS_AT")).items[0]
+    assert dropped.source_count == 1
+    assert kept.source_count == 2
+
+
+def test_1605_a_fact_a_source_states_again_comes_back_over_another_sources_rival():
+    schema = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
+    g = fresh_graph("restated-return", schema=schema, contradiction="supersede")
+    entities = [{"type": "Person", "name": "Ann"}, *({"type": "Company", "name": n} for n in ("Globex", "Initech"))]
+
+    def facts(company, stance, weight):
+        return {
+            "entities": entities,
+            "relations": [
+                {
+                    "from_entity": "person:ann",
+                    "type": "WORKS_AT",
+                    "to_entity": f"company:{company}",
+                    "properties": {} if weight is None else {"weight": weight},
+                }
+            ],
+            "preferences": [
+                {
+                    "subject_entity": "person:ann",
+                    "stance": stance,
+                    "key": "vendor",
+                    "value_entity": "company:globex",
+                    "strength": weight,
+                }
+            ],
+        }
+
+    seen = []
+    for source, text, stated in (
+        ("hr", "list", facts("globex", "disinterest", 0.5)),
+        ("note", "v1", facts("initech", "preference", None)),
+        ("note", "v2", facts("globex", "disinterest", 0.9)),
+        ("note", "v3", facts("initech", "preference", None)),
+        ("log", "entry", facts("globex", "disinterest", None)),
+    ):
+        run(g.insert.text(text, source_id=source, facts=stated, replace_source=True))
+        [relation] = run(g.relations.list()).items
+        [preference] = run(g.preferences.list()).items
+        seen.append((relation.to_entity, preference.stance))
+    globex, initech = ("company:globex", "disinterest"), ("company:initech", "preference")
+    assert seen == [globex, initech, globex, initech, initech]
+
+
+def test_1605_a_returned_fact_starts_again_when_its_stored_start_is_too_early():
+    schema = {"relations": [{"type": "CALLS", "from": {"max_count": 1}}]}
+    cases = {
+        "other:bob note:cy note: note:bob note:cy third:cy note:bob": ["thing:bob"],
+        "note:bob@2020 note:cy third:cy note:bob": ["thing:bob"],
+        "note:bob@2020 note:cy note:bob": ["thing:bob"],
+        "note:bob note:cy late:bob": ["thing:cy"],
+    }
+    seen = {}
+    for steps in cases:
+        g = fresh_graph("restated-start", schema=schema, contradiction="supersede")
+        for i, step in enumerate(steps.split()):
+            source, _, rest = step.partition(":")
+            name, _, year = rest.partition("@")
+            facts = _facts(*([("ann", "CALLS", name)] if name else []))
+            when = utc(int(year)) if year else None
+            run(g.insert.text(f"text {i}", source_id=source, facts=facts, event_time=when, replace_source=True))
+        seen[steps] = [r.to_entity for r in run(g.relations.list()).items]
+    assert seen == cases

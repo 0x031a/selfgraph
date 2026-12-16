@@ -33,7 +33,7 @@ uv tool install "selfgraph[mcp]"   # or: pipx install "selfgraph[mcp]"
 selfgraph install                  # or name agents: selfgraph install claude cursor codex
 ```
 
-The graph lives in a local HydraDB node per project; set `SELFGRAPH_START_LOCAL=1` and SelfGraph starts it with HydraDB's `graph-node` or Docker. Upgrading from 0.3? See [Upgrading from 0.3](#upgrading-from-03).
+The graph lives in a local HydraDB node per project, which SelfGraph starts with HydraDB's `graph-node` or Docker (without either, install picks embedded SQLite). Upgrading from 0.3? See [Upgrading from 0.3](#upgrading-from-03).
 
 When it ends with `Restart or reload the agent to pick up the change.`, restart the agent. Install adds the MCP server and a short block that tells the agent when to recall and what to save. See [MCP quick setup](https://github.com/hydra-db/selfgraph/blob/main/docs/mcp.md#quick-setup).
 
@@ -226,7 +226,7 @@ await graph.retrieve("which employers")  # seeds Company entities through the sy
 
 ## Backends
 
-HydraDB requires version 0.5.0 or later. See [Run HydraDB locally](docs/quickstart.md#run-hydradb-locally).
+HydraDB requires version 0.6.0 or later. See [Run HydraDB locally](docs/quickstart.md#run-hydradb-locally).
 
 ```python
 from selfgraph import CypherStore, FalkorDBStore, HydraDBStore, KuzuStore, Neo4jStore, SQLiteStore

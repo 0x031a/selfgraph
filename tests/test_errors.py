@@ -304,8 +304,8 @@ def _hydradb_server(monkeypatch, agent):
 
 
 def test_unsupported_hydradb_version_reaches_api_cli_and_mcp(monkeypatch, capsys):
-    _hydradb_server(monkeypatch, "Neo4j/5.26.0 compatible - SlateDBGraph/0.4.0")
-    message = "HydraDB 0.4.0 is unsupported; SelfGraph requires HydraDB 0.5.0 or newer"
+    _hydradb_server(monkeypatch, "Neo4j/5.26.0 compatible - SlateDBGraph/0.5.0")
+    message = "HydraDB 0.5.0 is unsupported; SelfGraph requires HydraDB 0.6.0 or newer"
     code = "unsupported_store_version"
     with pytest.raises(StoreError, match=re.escape(message)) as caught:
         run(SelfGraph.from_env().initialize())
@@ -331,12 +331,12 @@ def test_unsupported_hydradb_version_reaches_api_cli_and_mcp(monkeypatch, capsys
 def test_hydradb_quickstart_python_snippet(monkeypatch, capsys):
     quickstart = (ROOT / "docs" / "quickstart.md").read_text().split("## Run HydraDB locally")[1]
     snippet = quickstart.split("```python\n")[1].split("```")[0]
-    for version in ("0.5.0", "0.10.0", "0.5.0+build", "unknown"):
+    for version in ("0.6.0", "0.10.0", "0.6.0+build", "unknown"):
         _hydradb_server(monkeypatch, f"Neo4j/5.26.0 compatible - SlateDBGraph/{version}")
         exec(compile(snippet, "docs/quickstart.md", "exec"), {})
         assert capsys.readouterr().out == "Connected to HydraDB\n"
-    _hydradb_server(monkeypatch, "Neo4j/5.26.0 compatible - SlateDBGraph/0.5.0-rc.1")
-    with pytest.raises(StoreError, match="0.5.0-rc.1"):
+    _hydradb_server(monkeypatch, "Neo4j/5.26.0 compatible - SlateDBGraph/0.6.0-rc.1")
+    with pytest.raises(StoreError, match="0.6.0-rc.1"):
         exec(compile(snippet, "docs/quickstart.md", "exec"), {})
 
 
@@ -350,7 +350,7 @@ def test_every_code_is_documented_and_its_hint_is_the_first_paragraph_of_its_sec
 @skip_without_cypher
 def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     with monkeypatch.context() as hydra:
-        _hydradb_server(hydra, "Neo4j/5.26.0 compatible - SlateDBGraph/0.4.0")
+        _hydradb_server(hydra, "Neo4j/5.26.0 compatible - SlateDBGraph/0.5.0")
         unsupported = _code(SelfGraph.from_env().initialize)
     g = new_graph(namespace=unique_ns("codes"))
     two_rows = rows_cypher(g, 2)
@@ -851,5 +851,5 @@ def test_the_install_command_outside_a_tool_installs_into_the_running_interprete
 
     monkeypatch.setattr(sys, "prefix", str(tmp_path))
     monkeypatch.setattr(sys, "executable", "/venv/bin/python")
-    monkeypatch.setattr("shutil.which", lambda name: uv if name == "uv" else None)
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda name: uv if name == "uv" else None)
     assert install_command("kuzu") == expected

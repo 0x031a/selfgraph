@@ -211,7 +211,7 @@ def test_check_answerable_reads_the_graph_now_and_as_of():
     for kwargs, message in (
         ({"terms": []}, "terms must be a non-empty list"),
         ({"terms": ["ok", " "]}, "terms must be a non-empty list"),
-        ({"depth": 0}, "depth must be >= 1"),
+        ({"depth": 0}, "depth must be between 1 and 4, got 0"),
     ):
         with pytest.raises(ValidationError, match=message):
             run(g.check_answerable("Ann", **kwargs))
@@ -258,7 +258,7 @@ def test_retrieve_lists_hubs_marks_lines_through_them_and_can_skip_them():
     )
     result = run(g.retrieve("Ada", k=1, depth=2))
     assert result.hubs == ["thing:hub"]
-    assert "GRAPH (via hub) | Hub -[HAS]-> Ada" in result.context.splitlines()
+    assert "GRAPH [unsourced] (via hub) | Hub -[HAS]-> Ada" in result.context.splitlines()
     assert "thing:bo" in {e.id for e in result.subgraph.entities}
     skipped = run(g.retrieve("Ada", k=1, depth=2, skip_hubs=True))
     assert {e.id for e in skipped.subgraph.entities} == {"thing:ada", "thing:hub"}
@@ -343,8 +343,8 @@ def test_certified_relations_survive_supersede_and_lead_retrieval():
         assert [w.code for w in result.warnings] == ["certified_kept"]
         assert run(g.relations.get(old.id)).is_current
         context = run(g.retrieve("Ann")).context
-        assert "GRAPH [certified] [conflict] | Ann -[WORKS_AT]-> Acme" in context
-        assert "GRAPH [conflict] | Ann -[WORKS_AT]-> Globex" in context
+        assert "GRAPH [certified] [conflict] [unsourced] | Ann -[WORKS_AT]-> Acme" in context
+        assert "GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Globex" in context
         bumped = run(
             g.relations.uncertify(old.id)
             if action == "uncertify"
@@ -1162,6 +1162,21 @@ def test_uncertifying_settles_certification_surplus(mode, side, caplog):
         assert "schema warning [contradiction]" in caplog.text
 
 
+def test_uncertify_in_warn_mode_names_only_the_other_relation_it_contradicts():
+    g = employment_graph("uncertify-warn", contradiction="warn")
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))
+    run(g.relations.certify(acme.id, by="reviewer"))
+    globex = run(g.relations.create("person:ann", "WORKS_AT", "company:globex"))
+    result = run(g.relations.uncertify(acme.id))
+    assert [(w.code, w.message) for w in result.warnings] == [
+        (
+            "contradiction",
+            f"relation {acme.id} contradicts current WORKS_AT relation(s) {globex.id} "
+            "at from entity person:ann (max_count 1)",
+        )
+    ]
+
+
 @pytest.mark.skipif(not KUZU, reason="Kuzu auto-commit settlement recovery")
 def test_uncertify_retry_finishes_failed_settlement(monkeypatch):
     g = employment_graph("uncertify-retry", contradiction="supersede")
@@ -1229,3 +1244,74 @@ def test_check_answerable_quotes_a_passage_only_when_it_names_a_matched_entity()
         "answerable",
         [("smith", "entity"), ("live", "passage")],
     )
+
+
+def test_check_answerable_keeps_a_number_with_a_decimal_or_group_separator_whole():
+    g = fresh_graph("trust")
+    none = {"entities": [], "relations": []}
+    run(g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", source_id="ar", facts=none))
+    for term, missing in (
+        ("$1.2 billion", []),
+        ("3.5%", []),
+        ("1,250 employees", []),
+        ("$2.1 billion", ["$2.1 billion"]),
+        ("5.3%", ["5.3%"]),
+        ("250,1 employees", ["250,1 employees"]),
+        ("$12 billion", ["$12 billion"]),
+    ):
+        assert run(g.check_answerable("x", terms=["Acme", term])).missing == missing, term
+    named = fresh_graph("trust")
+    run(named.insert.facts({"entities": [{"type": "Product", "name": "Windows 3.1"}]}))
+    assert run(named.check_answerable("x", terms=["Windows 3.1"])).verdict == "answerable"
+    assert run(named.check_answerable("x", terms=["Windows 1.3"])).missing == ["Windows 1.3"]
+
+
+def test_check_answerable_checks_the_sign_currency_and_percent_mark_of_a_number():
+    g = fresh_graph("trust")
+    run(
+        g.insert.text(
+            "Acme revenue was 1.2 million in 2021 at a rate of 5.",
+            source_id="d1",
+            facts={"entities": [{"name": "Acme", "type": "Company"}]},
+        )
+    )
+    for term, missing in (
+        ("1.2 million", []),
+        ("-1.2 million", ["-1.2 million"]),
+        ("$1.2 million", ["$1.2 million"]),
+        ("5%", ["5%"]),
+    ):
+        assert run(g.check_answerable("What was Acme's revenue?", terms=["Acme", term])).missing == missing, term
+    marked = fresh_graph("trust")
+    none = {"entities": [], "relations": []}
+    run(marked.insert.text("The low was -5C and revenue was $1.2 million at 5% growth.", source_id="m", facts=none))
+    for question, missing in (
+        ("Was the low -5C?", []),
+        ("Was revenue $1.2 million?", []),
+        ("Was revenue €1.2 million?", ["€1.2"]),
+        ("Was growth 5 percent?", []),
+        ("Was the low -$5?", ["-$5"]),
+    ):
+        assert run(marked.check_answerable(question)).missing == missing, question
+
+
+def test_check_answerable_keeps_a_number_whole_in_a_question_without_terms():
+    g = fresh_graph("trust")
+    none = {"entities": [], "relations": []}
+    run(g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", source_id="ar", facts=none))
+    for question, number in (
+        ("Did Acme have 1,250 employees?", None),
+        ("Acme revenue rose 3.5%?", None),
+        ("Did Acme have 250,1 employees?", "250,1"),
+        ("Acme revenue rose 5.3%?", "5.3%"),
+        ("Was Acme revenue $2.1 billion?", "$2.1"),
+    ):
+        result = run(g.check_answerable(question))
+        if number is None:
+            assert result.verdict == "answerable", question
+        else:
+            assert result.verdict != "answerable" and number in result.missing, (question, result.missing)
+    named = fresh_graph("trust")
+    run(named.insert.facts({"entities": [{"type": "Product", "name": "Windows 3.1"}]}))
+    assert run(named.check_answerable("What is Windows 3.1?")).verdict == "answerable"
+    assert "1.3" in run(named.check_answerable("What is Windows 1.3?")).missing

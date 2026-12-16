@@ -1,5 +1,6 @@
 import { ValidationError } from "../errors.js";
 import { canonicalEntityId, entityId } from "../ids.js";
+import { pyRepr } from "../internal/py.js";
 import { upcoming } from "../internal/time.js";
 import { retypeEntity } from "../maintenance.js";
 import type {
@@ -14,10 +15,11 @@ import type {
   RetypeResult,
   UnmergeResult,
 } from "../models.js";
+import { insertWarning } from "../models.js";
 import * as ops from "../ops.js";
 import { findEntities, listMerges, mergeEntities, unmerge } from "../resolution.js";
 import { entityAt } from "../retrieval.js";
-import { aliasRefs, canonicalEntityRef, canonicalEntityType } from "../schema.js";
+import { aliasRefs, canonicalEntityRef, canonicalEntityType, entityTypeSpellings } from "../schema.js";
 import {
   checkOptions,
   keysOf,
@@ -127,6 +129,7 @@ export class Entities extends Resource {
           name: options.name,
           ...window,
           canonical,
+          spellings: (type: string): string[] => entityTypeSpellings(type, schema),
           placeholder: options.placeholder,
         }),
     );
@@ -282,7 +285,12 @@ export class Entities extends Resource {
     await this.graph.ensureReady();
     const given = this.canonicalType(fields);
     const types = this.schemaTypes();
-    return this.graph.write((tx, ns) => ops.updateEntity(tx, ns, id, given, this.graph.schemaCheck, [], types));
+    const renamed = new Map<string, string>();
+    const entity = await this.graph.write((tx, ns) =>
+      ops.updateEntity(tx, ns, id, given, this.graph.schemaCheck, [], types, renamed),
+    );
+    await this.warnDuplicateNames([entity], renamed);
+    return entity;
   }
 
   /**
@@ -303,7 +311,47 @@ export class Entities extends Resource {
     });
     if (!pairs.length) return [];
     const types = this.schemaTypes();
-    return this.graph.write((tx, ns) => ops.updateEntities(tx, ns, pairs, this.graph.schemaCheck, [], types));
+    const renamed = new Map<string, string>();
+    const entities = await this.graph.write((tx, ns) =>
+      ops.updateEntities(tx, ns, pairs, this.graph.schemaCheck, [], types, renamed),
+    );
+    await this.warnDuplicateNames(entities, renamed);
+    return entities;
+  }
+
+  /**
+   * Add a duplicate_name warning to each renamed entity whose new name another entity of its type has.
+   *
+   * @param entities (Entity[]): the updated entities, given warnings in place.
+   * @param renamed (ReadonlyMap<string, string>): the new name of each renamed entity, by id.
+   * @return (void): nothing.
+   */
+  private async warnDuplicateNames(entities: Entity[], renamed: ReadonlyMap<string, string>): Promise<void> {
+    if (!renamed.size) return;
+    const schema = this.graph.schema;
+    for (const entity of entities) {
+      if (!renamed.has(entity.id)) continue;
+      const matches = await this.graph.read((store, ns) =>
+        findEntities(store, ns, entity.name, {
+          type: entity.type,
+          fuzzy: false,
+          limit: Number.POSITIVE_INFINITY,
+          canonical: (type) => canonicalEntityType(type, schema),
+        }),
+      );
+      const own = entityId(entity.type, entity.name);
+      const others = matches
+        .filter((m) => m.entity.id !== entity.id && entityId(m.entity.type, m.entity.name) === own)
+        .map((m) => m.entity.id);
+      if (others.length) {
+        entity.warnings.push(
+          insertWarning(
+            "duplicate_name",
+            `entity ${pyRepr(entity.id)} was renamed to ${pyRepr(entity.name)}, the name of ${pyRepr(others[0]!)} of the same type; a lookup by that name finds both`,
+          ),
+        );
+      }
+    }
   }
 
   /**

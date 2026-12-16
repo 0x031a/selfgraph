@@ -147,9 +147,9 @@ print(result.source_diff)  # kept, added, and retired relation ids
   revision, under `contradiction="supersede"` too. There, a relation the new
   text states that a retired relation had displaced at a `max_count` endpoint
   comes back as well, so text that goes from A to B and back to A ends with A
-  current. So does one another source still states, or one stated by hand or
-  with no evidence, as after [deleting](schema.md#contradictions) the relation
-  that displaced it. A source that `sync` or the code index removes settles its
+  current, even when another source still states B. So does one another source
+  still states, or one stated by hand or with no evidence, as after
+  [deleting](schema.md#contradictions) the relation that displaced it. A source that `sync` or the code index removes settles its
   endpoints the same way. Unlike a deleted relation, the retired one stays in
   history, so the one that comes back starts where the last retired one at
   that endpoint ended, and `as_of` never reads two values at a `max_count`
@@ -549,7 +549,11 @@ pass. `result.warnings` says which ran (`ner_extraction` or `basic_extraction`).
   letter, then the numbers after it, so `Apollo 13` and `Apollo 17`, and `C++`,
   `C#`, and `C`, stay separate entities. It finds no names in scripts without
   capital letters (Chinese, Japanese, Arabic, Hindi, and others) and adds a
-  `caseless_script` warning when the text holds one.
+  `caseless_script` warning when the text holds one. A capitalised opener such
+  as `However`, `Today`, `In`, or `Then` is dropped from the start of a run, so
+  `Yesterday Evan Hall` stores `Evan Hall`, and a weekday, a month, or a
+  pronoun on its own is not a name (`June Carter` still is). Any other
+  capitalised word that starts a sentence is still stored as a name.
 
 Both can link the wrong pair. Use an LLM when the graph matters, or extract the
 facts yourself and pass them with the text, as [facts with their text](#facts-with-their-text)
@@ -571,7 +575,7 @@ history:
   `shpca_`, `shppa_`, `shpss_`, `dapi`, `gsk_`, `lin_api_`, `lin_oauth_`), a
   JSON Web Token (`eyJ...` in three dotted parts), a Telegram bot token
   (`123456789:AA...`, also inside an `api.telegram.org/bot...` URL), a PEM
-  private key block, a `Bearer` token, an `Authorization: Basic` credential,
+  or PGP private key block, a `Bearer` token, an `Authorization: Basic` credential,
   the secret path of a Slack (`hooks.slack.com/services/`) or Discord
   (`discord.com/api/webhooks/`) webhook URL, and the password of a URI such
   as `postgres://user:pass@host` (up to the last `@` before the host) become
