@@ -2755,6 +2755,7 @@ MCP_ARGUMENT_CASES = [
     ["list_entities", {"limit": -9007199254740992}],
     ["insert_facts", {"facts": {}, "resolver": "bogus"}],
     ["insert_text", {"text": "x", "resolver": "bogus"}],
+    ["insert_text", {"text": "x", "restate": "no"}],
     ["sync_folder", {"directory": "x", "remove_missing": "yes"}],
     ["sync_folder", {"directory": "x", "globs": "*.md"}],
 ]

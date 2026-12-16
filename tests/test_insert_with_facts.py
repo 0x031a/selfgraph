@@ -94,6 +94,37 @@ def test_replace_source_back_to_an_older_text_retires_what_the_facts_no_longer_s
     assert {rid: run(g.relations.get(rid)).source_count for rid in (x, w)} == {x: 1, w: 1}
 
 
+def works_at(*names):
+    people = [{"type": "Person", "name": n} for n in names]
+    relations = [{"from_entity": f"person:{n.lower()}", "type": "WORKS_AT", "to_entity": "company:acme"} for n in names]
+    return {"entities": [{"type": "Company", "name": "Acme"}, *people], "relations": relations}
+
+
+def test_a_version_written_over_several_calls_keeps_every_part_with_restate_off():
+    g = fresh_graph("replace-parts")
+    first = run(g.insert.text("v1", source_id="doc", facts=works_at("Ann", "Bob", "Cy", "Dee", "Eve", "Fay")))
+    fay = next(r.id for r in first.relations if r.from_entity == "person:fay")
+    run(g.insert.text("v2", source_id="doc", facts=works_at("Ann", "Bob")))
+    run(g.insert.text("v2", source_id="doc", facts=works_at("Cy", "Dee")))
+    last = run(g.insert.text("v2", source_id="doc", replace_source=True, restate=False, facts=works_at("Eve")))
+    assert last.source_diff.retired == [fay]
+    current = sorted(r.from_entity for r in run(g.relations.list()).items)
+    assert current == ["person:ann", "person:bob", "person:cy", "person:dee", "person:eve"]
+    assert {len(run(g.relations.versions(r.id))) for r in first.relations} == {1}
+
+
+@pytest.mark.parametrize("extra", [{"facts": FACTS}, {"replace_source": True}])
+def test_restate_off_needs_replace_source_and_facts(extra):
+    g = fresh_graph("restate-guard")
+    with pytest.raises(ValidationError) as caught:
+        run(g.insert.text(TEXT, source_id="doc1", restate=False, **extra))
+    assert (caught.value.code, caught.value.field) == ("invalid_argument", "restate")
+    assert str(caught.value) == (
+        "restate needs replace_source and facts: it finishes a version written over several insert.text calls"
+    )
+    assert run(g.entities.list()).items == []
+
+
 MEMORY = {
     "entities": [
         {"type": "Person", "name": "Ann Lee"},
@@ -266,6 +297,12 @@ def test_cli_and_mcp_take_facts_with_the_text(tmp_path, capsys):
         result = run(server.insert_text(TEXT, source_id="doc1", facts=FACTS))
         [relation_id] = result["relations"]
         assert run(server.get_relation(relation_id))["type"] == "LEADS"
+        with pytest.raises(ValidationError) as caught:
+            run(server.insert_text(TEXT, source_id="doc1", facts=FACTS, restate=False))
+        assert (caught.value.field, str(caught.value)) == (
+            "restate",
+            "restate needs replace_source and facts: it finishes a version written over several insert.text calls",
+        )
 
 
 def test_a_source_that_drops_a_hand_written_preference_or_decision_leaves_it_current():

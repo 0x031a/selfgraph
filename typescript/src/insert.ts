@@ -109,6 +109,8 @@ export interface InsertTextOptions {
   redact?: Redact | null;
   /** Extract the text again even when source_id already holds it with the same event_time, metadata, and extraction settings. */
   force?: boolean;
+  /** False on the last call of a version whose facts are written over several calls with the same text, so replace_source retires only what older versions stated and keeps what the earlier calls wrote; needs replace_source and facts. */
+  restate?: boolean;
 }
 
 export interface InsertFactsOptions {
@@ -148,6 +150,7 @@ const TEXT_KEYS = keysOf<InsertTextOptions>({
   facts: true,
   redact: true,
   force: true,
+  restate: true,
 });
 
 export interface SyncOptions {
@@ -844,10 +847,18 @@ export class Insert {
     requireBool("replace_source", replaceSource);
     const force = options.force ?? false;
     requireBool("force", force);
+    const restate = options.restate ?? true;
+    requireBool("restate", restate);
     const chunking = options.chunking ?? "tokens";
     requireChunking(chunking);
     if (replaceSource && options.source_id == null) {
       throw new ValidationError("replace_source needs a source_id: it replaces that source's earlier versions");
+    }
+    if (!restate && (!replaceSource || options.facts == null)) {
+      throw new ValidationError(
+        "restate needs replace_source and facts: it finishes a version written over several insert.text calls",
+        { field: "restate" },
+      );
     }
     requireJsonMapping("metadata", options.metadata);
     if (options.resolver != null) this.resolverFor(options.resolver);
@@ -886,7 +897,7 @@ export class Insert {
           default_event_time: eventTime,
           warnings: redactedWarning(secrets + found, hidden + held),
           replace_source: replaceSource,
-          restated: replaceSource,
+          restated: replaceSource && restate,
           chunking,
         },
         activeSchema,

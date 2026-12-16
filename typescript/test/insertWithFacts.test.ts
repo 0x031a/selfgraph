@@ -153,6 +153,57 @@ await forEachStore("insert.text with facts", (spec) => {
     expect([(await g.relations.get(x!))!.source_count, (await g.relations.get(w))!.source_count]).toEqual([1, 1]);
   });
 
+  it("keeps every part of a version written over several calls with restate off", async () => {
+    const g = open();
+    const worksAt = (...names: string[]): FactsInput => ({
+      entities: [{ type: "Company", name: "Acme" }, ...names.map((n) => ({ type: "Person", name: n }))],
+      relations: names.map((n) => ({
+        from_entity: `person:${n.toLowerCase()}`,
+        type: "WORKS_AT",
+        to_entity: "company:acme",
+      })),
+    });
+    const first = await g.insert.text("v1", {
+      source_id: "doc",
+      facts: worksAt("Ann", "Bob", "Cy", "Dee", "Eve", "Fay"),
+    });
+    const fay = first.relations.find((r) => r.from_entity === "person:fay")!.id;
+    await g.insert.text("v2", { source_id: "doc", facts: worksAt("Ann", "Bob") });
+    await g.insert.text("v2", { source_id: "doc", facts: worksAt("Cy", "Dee") });
+    const last = await g.insert.text("v2", {
+      source_id: "doc",
+      replace_source: true,
+      restate: false,
+      facts: worksAt("Eve"),
+    });
+    expect(last.source_diff!.retired).toEqual([fay]);
+    expect((await g.relations.list()).items.map((r) => r.from_entity).sort()).toEqual([
+      "person:ann",
+      "person:bob",
+      "person:cy",
+      "person:dee",
+      "person:eve",
+    ]);
+    const counts = await Promise.all(first.relations.map(async (r) => (await g.relations.versions(r.id)).length));
+    expect(new Set(counts)).toEqual(new Set([1]));
+  });
+
+  it.each([{ facts: FACTS }, { replace_source: true }])("rejects restate off with only %o", async (extra) => {
+    const g = open();
+    const error = await g.insert
+      .text(TEXT, { source_id: "doc1", restate: false, ...extra })
+      .catch((exc: unknown) => exc);
+    expect(error).toBeInstanceOf(ValidationError);
+    expect([(error as ValidationError).code, (error as ValidationError).field]).toEqual([
+      "invalid_argument",
+      "restate",
+    ]);
+    expect((error as ValidationError).message).toBe(
+      "restate needs replace_source and facts: it finishes a version written over several insert.text calls",
+    );
+    expect((await g.entities.list()).items).toEqual([]);
+  });
+
   it("retires preferences and reverses decisions only older versions stated on replace_source", async () => {
     const g = open();
     const first = await g.insert.text("Ann avoids mocks. Use Stripe.", { source_id: "note", facts: MEMORY });
@@ -400,6 +451,11 @@ it("takes facts with the text through the CLI and MCP", async () => {
     expect(isError).toBe(false);
     const [relationId] = (result as { relations: string[] }).relations;
     expect(((await callTool("get_relation", { id: relationId })).result as { type: string }).type).toBe("LEADS");
+    const refused = await callTool("insert_text", { text: TEXT, source_id: "doc1", facts: FACTS, restate: false });
+    expect([refused.isError, (refused.result as { error: string }).error]).toEqual([
+      true,
+      "restate needs replace_source and facts: it finishes a version written over several insert.text calls",
+    ]);
   } finally {
     await close();
   }
