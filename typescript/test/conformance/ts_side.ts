@@ -4383,6 +4383,12 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
       graph.preferences.create("person:jane-doe", "database", "database:hydradb", { stance: "meh" as never }),
     ),
     pref_list_stance: await errorOf(() => graph.preferences.list({ stance: "meh" as never })),
+    extract_checks: [
+      await errorOf(() => graph.insert.extract(123 as never, { bogus: 1 } as never)),
+      await errorOf(() => graph.insert.extract(123 as never, { redact: "bad" as never })),
+      await errorOf(() => graph.insert.extract("x\0", { chunking: "bad" as never })),
+      await errorOf(() => graph.insert.extract(" ", { chunking: "bad" as never })),
+    ],
     dec_create_status: await errorOf(() => graph.decisions.create("Bad status", { status: "weird" as never })),
     dec_list_status: await errorOf(() => graph.decisions.list({ status: "weird" as never })),
     dec_update_status: await errorOf(() => graph.decisions.update(dec, { status: "weird" as never })),

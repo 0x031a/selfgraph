@@ -25,6 +25,7 @@ under Unreleased here.
 - Embedding seed vectors are stored in the graph and reused (#894).
 - `diff` reports deletes, prunes, dedupes, and retired preferences (#879, #1177).
 - Inserted text has secrets and private blocks redacted (#1193).
+- `insert.extract` runs the graph's extraction on a text and writes nothing, so its facts can be stored later with `insert.text(facts=...)` (#1655).
 - `make dev`, `make test`, `make test-store`, and `make ci`, a store contract suite (`selfgraph.testing` and `@hydradb/selfgraph/testing`), and guides for adding a store or a code index language.
 
 ### Changed

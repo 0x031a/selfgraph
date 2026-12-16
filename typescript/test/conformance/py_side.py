@@ -3552,6 +3552,12 @@ async def choice_errors(graph):
             graph.preferences.create("person:jane-doe", "database", "database:hydradb", stance="meh")
         ),
         "pref_list_stance": await error_of(graph.preferences.list(stance="meh")),
+        "extract_checks": [
+            await error_of(graph.insert.extract(123, bogus=1)),
+            await error_of(graph.insert.extract(123, redact="bad")),
+            await error_of(graph.insert.extract("x\0", chunking="bad")),
+            await error_of(graph.insert.extract(" ", chunking="bad")),
+        ],
         "dec_create_status": await error_of(graph.decisions.create("Bad status", status="weird")),
         "dec_list_status": await error_of(graph.decisions.list(status="weird")),
         "dec_update_status": await error_of(graph.decisions.update(dec, status="weird")),

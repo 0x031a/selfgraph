@@ -111,6 +111,30 @@ export interface InsertTextOptions {
   force?: boolean;
 }
 
+export interface InsertExtractOptions {
+  /** The source the text will be stored under; defaults to text:<digest of the text>, as in insert.text. */
+  source_id?: string | null;
+  /** Domain guidance for this extraction. Defaults to the graph guidance. */
+  instructions?: ExtractionInstructions | null;
+  /** Template overrides for this extraction. Defaults to the graph templates. */
+  prompts?: ExtractionPrompts | null;
+  /** Schema for this extraction. Defaults to the graph schema. */
+  schema?: Schema | ParsedSchema | null;
+  /** Split by token count or by heading, as insert.text will store it. */
+  chunking?: Chunking;
+  /** Mask private blocks and secrets in the text before extraction, as insert.text takes it. */
+  redact?: Redact | null;
+}
+
+const EXTRACT_KEYS = keysOf<InsertExtractOptions>({
+  source_id: true,
+  instructions: true,
+  prompts: true,
+  schema: true,
+  chunking: true,
+  redact: true,
+});
+
 export interface InsertFactsOptions {
   source_id?: string | null;
   event_time?: DateTimeInput | null;
@@ -727,11 +751,11 @@ export class Insert {
   async llmFacts(text: string, sourceId: string): Promise<[ParsedExtraction, InsertWarning[]] | null> {
     const extractor = this.extractorFor(null, null, null, sourceId, "tokens");
     if (!(extractor instanceof LLMExtractor)) return null;
-    const facts = await this.extract(extractor, { text, media_type: "text/plain", metadata: {} });
+    const facts = await this.runExtractor(extractor, { text, media_type: "text/plain", metadata: {} });
     return [facts, extractor.popWarnings()];
   }
 
-  private async extract(extractor: Extractor, document: ParsedDocument): Promise<ParsedExtraction> {
+  private async runExtractor(extractor: Extractor, document: ParsedDocument): Promise<ParsedExtraction> {
     let raw: Extraction;
     try {
       raw = await extractor.extract(document);
@@ -740,6 +764,44 @@ export class Insert {
       throw new ExtractionError(`extraction failed: ${errorMessage(exc)}`, { cause: exc });
     }
     return parseOrThrow(Extraction, raw, "facts from extractor");
+  }
+
+  /**
+   * Extract the facts of a text as insert.text would, with the graph's extraction settings, and write nothing.
+   *
+   * Pass the result with the same text, source_id, and chunking to insert.text as facts to store it, so the LLM calls
+   * can run in parallel while one writer stores the results. A failed chunk is logged at WARNING and its facts are
+   * missing; a failure of every call raises ExtractionError.
+   *
+   * @param text - Text to extract facts from.
+   * @param options - The source id the text will be stored under, extraction and schema overrides, chunking, and redaction.
+   * @returns The extracted entities, relations, preferences, and decisions.
+   */
+  async extract(text: string, options: InsertExtractOptions = {}): Promise<ParsedExtraction> {
+    checkOptions("insert.extract", options, EXTRACT_KEYS);
+    const rules = this.rules(options.redact);
+    if (typeof text !== "string") throw new ValidationError(`text must be a string, got ${typeName(text)}`);
+    if (isUnstorable(text)) {
+      throw new ValidationError("text cannot contain NUL or unpaired surrogate characters");
+    }
+    requireOptionalText("source_id", options.source_id);
+    const chunking = options.chunking ?? "tokens";
+    requireChunking(chunking);
+    let normalized = ids.normalizeSourceText(text);
+    if (!pyStrip(normalized)) throw new ValidationError("text cannot be empty or whitespace");
+    if (rules !== null) [normalized] = rules.mask(normalized);
+    const sourceId = options.source_id ?? `text:${ids.contentHash(utf8(normalized))}`;
+    await this.graph.ensureReady();
+    const extractor = this.extractorFor(
+      asInput(ExtractionInstructions, options.instructions, "instructions"),
+      asInput(ExtractionPrompts, options.prompts, "prompts"),
+      asSchema(options.schema),
+      sourceId,
+      chunking,
+    );
+    const facts = await this.runExtractor(extractor, { text: normalized, media_type: "text/plain", metadata: {} });
+    extractor.popWarnings?.();
+    return masked(facts, rules)[0];
   }
 
   /**
@@ -920,7 +982,7 @@ export class Insert {
         return unchanged(sourceId, version, replaceSource ? await this.kept(sourceId) : null);
     }
     const document: ParsedDocument = { text, media_type: "text/plain", metadata: { ...(options.metadata ?? {}) } };
-    const [facts, found, held] = masked(await this.extract(extractor, document), rules);
+    const [facts, found, held] = masked(await this.runExtractor(extractor, document), rules);
     const warnings: InsertWarning[] = [
       ...(extractor.popWarnings?.() ?? []),
       ...redactedWarning(secrets + found, hidden + held),
