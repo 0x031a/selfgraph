@@ -32,6 +32,15 @@ def test_sqlite_store_persists_a_graph_across_reopen(tmp_path):
     run(again.close())
 
 
+def test_sqlite_store_writes_a_file_with_synchronous_normal_in_wal_mode(tmp_path):
+    store = SQLiteStore(str(tmp_path / "graph.sqlite"))
+    g = SelfGraph(store=store, namespace="sq")
+    run(g.initialize())
+    assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+    run(g.close())
+
+
 def test_sqlite_store_rolls_back_a_failed_transaction_and_refuses_cypher():
     store = SQLiteStore(":memory:")
     run(store.initialize())
@@ -98,6 +107,42 @@ def test_sqlite_write_waits_for_another_writer_once_and_names_the_file(tmp_path)
     release.join()
     holder.close()
     assert run(g.entities.get("t:a")).name == "A"
+    run(g.close())
+
+
+def test_sqlite_relation_inserts_batch_their_endpoint_probes(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    n = 1000
+    run(
+        g.insert.facts(
+            {
+                "entities": (
+                    [{"type": "Person", "name": f"Person {i}"} for i in range(n)]
+                    + [{"type": "Company", "name": f"Company {i}"} for i in range(n)]
+                )
+            }
+        )
+    )
+    statements = []
+    g.store._conn.set_trace_callback(statements.append)
+    run(
+        g.insert.facts(
+            {
+                "relations": [
+                    {
+                        "from_entity": f"person:person-{i}",
+                        "type": "WORKS_AT",
+                        "to_entity": f"company:company-{i}",
+                    }
+                    for i in range(n)
+                ]
+            }
+        )
+    )
+    g.store._conn.set_trace_callback(None)
+    assert len(statements) < 2500
+    assert len(run(g.relations.list(limit=1000)).items) == n
     run(g.close())
 
 

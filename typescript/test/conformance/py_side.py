@@ -7171,6 +7171,17 @@ async def hydradb_versions():
     return fields
 
 
+def local_node() -> list:
+    """The port, Docker start command, and certificate path of a project's local node, for folders that need quoting.
+
+    @return (list): one [port, command, cert] entry per folder.
+    """
+    from selfgraph.stores._local import node_cert, node_port, start_command
+
+    folders = ("/home/u/.selfgraph/projects/app-0123456789ab.hydradb", '/home/u/it\'s "x"/ünï-0123456789ab.hydradb')
+    return [[node_port(folder), start_command(folder, node_port(folder)), node_cert(folder)] for folder in folders]
+
+
 def exit_codes() -> list:
     """The code the CLI would exit with for each error code, so both SDKs compare one table.
 
@@ -7693,6 +7704,9 @@ async def main():
         return
     if cmd == "exit_codes":
         json.dump(exit_codes(), sys.stdout)
+        return
+    if cmd == "local_node":
+        json.dump(local_node(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "cli_usage_errors":
         json.dump(cli_usage_errors(), sys.stdout)

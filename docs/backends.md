@@ -161,6 +161,12 @@ same ids and records as every other store.
   `busyTimeout` in TypeScript (`new SQLiteStore(path, { busyTimeout: 30 })`),
   or set `--sqlite-busy-timeout` / `SELFGRAPH_SQLITE_BUSY_TIMEOUT` for stores
   the CLI, MCP server, or settings open.
+- A write connection sets `synchronous = NORMAL`, the setting SQLite
+  recommends for write-ahead log mode. A commit does not wait for the disk to
+  sync the log, so an insert is about 3 to 4 times faster than with `FULL`. A
+  process that crashes or is killed loses no committed write. A power loss or
+  an operating system crash can lose the last commits, but the file is never
+  corrupted.
 - `transaction()` is a SQLite transaction, so a failed insert rolls back as one
   unit. Write groups in one process run one at a time.
 - In Python, a store runs its SQLite calls on one worker thread, so a long write
@@ -208,8 +214,18 @@ node:
 
 - Its folder is the project's default store path with a `.hydradb` extension
   ([below](#from-settings)). It holds `auth-token`, the node's data in `store/`
-  and `cache/`, and `node.log`. SelfGraph writes a random 64-character token
+  and `cache/`, `tls/`, and `node.log`. SelfGraph writes a random 64-character token
   there, readable only by you, the first time it opens the store.
+- The node serves Bolt over TLS with a certificate that belongs to the project.
+  Its key and certificate are in `tls/`, which only you can read. The node's
+  container makes them with `openssl` the first time it starts. With
+  `graph-node`, SelfGraph makes them with `openssl` from `PATH`. Both SDKs trust
+  only that certificate. Any local user can open the port first, so SelfGraph
+  sends the token only to a server that proves it holds the project's key. Any
+  other server on the port gets no Bolt message, and SelfGraph raises
+  [`store_not_started`](errors.md#store_not_started). A node that an earlier
+  SelfGraph started without TLS does not prove the key: stop it once
+  (`docker stop selfgraph-hydradb-<port>`), and SelfGraph starts it again with TLS.
 - Its Bolt port is `127.0.0.1:<port>`, with the port from 21000 to 29999 taken
   from the SHA-256 of the folder path, so separate projects use separate nodes
   and separate graphs.

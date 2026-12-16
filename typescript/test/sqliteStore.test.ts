@@ -514,6 +514,14 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await again.close();
   });
 
+  it("writes a file with synchronous NORMAL in WAL mode", async () => {
+    const store = new SQLiteStore(join(dir, "graph.sqlite"));
+    const db = (store as unknown as { db: { prepare(sql: string): { get(): Record<string, unknown> } } }).db;
+    expect(db.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
+    expect(db.prepare("PRAGMA synchronous").get()).toEqual({ synchronous: 1 });
+    await store.close();
+  });
+
   it("reads many edge ids at once like one read per id", async () => {
     let seed = 7;
     const pick = (n: number) => {
@@ -678,6 +686,72 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     });
     holder.exec("ROLLBACK");
     holder.close();
+    await g.close();
+  });
+
+  it("reads scheduled preferences in batches, not one query each", async () => {
+    const path = join(dir, `sched-batch-${process.pid}-${Math.random()}.sqlite`);
+    const calls: string[] = [];
+    const original = SQLiteStore.prototype.listEdgeVersions;
+    const spy = vi.spyOn(SQLiteStore.prototype, "listEdgeVersions").mockImplementation(async function (
+      this: SQLiteStore,
+      ns: string,
+      eid: string,
+    ) {
+      calls.push(eid);
+      return original.call(this, ns, eid);
+    });
+    const store = new SQLiteStore(path);
+    const g = new SelfGraph(store, { namespace: "sq" });
+    const ahead = new Date(Date.now() + 30 * 86_400_000);
+    await g.entities.create("Ann", "Person");
+    for (let i = 0; i < 20; i++) {
+      await g.entities.create(`Drink${i}`, "Drink");
+      await g.preferences.create("person:ann", `drink${i}`, `drink:drink${i}`, {
+        stance: "disinterest",
+        event_time: ahead,
+      });
+    }
+    calls.length = 0;
+    const got = await g.preferences.list("person:ann");
+    spy.mockRestore();
+    expect(got.items).toEqual([]);
+    expect(calls).toEqual([]);
+    await g.close();
+  });
+
+  it("batches endpoint probes when inserting relations", async () => {
+    const path = join(dir, `edge-batch-${process.pid}-${Math.random()}.sqlite`);
+    const store = new SQLiteStore(path);
+    const g = new SelfGraph(store, { namespace: "sq" });
+    const n = 1000;
+    await g.insert.facts({
+      entities: [
+        ...Array.from({ length: n }, (_, i) => ({ type: "Person", name: `Person ${i}` })),
+        ...Array.from({ length: n }, (_, i) => ({ type: "Company", name: `Company ${i}` })),
+      ],
+    });
+    const prepares: string[] = [];
+    const sqliteMod = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+    const originalPrepare = sqliteMod.DatabaseSync.prototype.prepare;
+    const spy = vi.spyOn(sqliteMod.DatabaseSync.prototype, "prepare").mockImplementation(function (
+      this: InstanceType<typeof sqliteMod.DatabaseSync>,
+      sql: string,
+      ...rest: unknown[]
+    ) {
+      prepares.push(sql);
+      return (originalPrepare as (...args: unknown[]) => ReturnType<typeof originalPrepare>).call(this, sql, ...rest);
+    });
+    await g.insert.facts({
+      relations: Array.from({ length: n }, (_, i) => ({
+        from_entity: `person:person-${i}`,
+        type: "WORKS_AT",
+        to_entity: `company:company-${i}`,
+      })),
+    });
+    spy.mockRestore();
+    expect(prepares.length, `prepares=${prepares.length}`).toBeLessThan(3000);
+    expect((await g.relations.list({ limit: 1000 })).items).toHaveLength(n);
     await g.close();
   });
 

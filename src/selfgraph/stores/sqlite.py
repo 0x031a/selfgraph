@@ -201,13 +201,14 @@ def _connect(path: str, read_only: bool = False, busy_ms: int = 5000) -> sqlite3
     @param path (str): the database file, or ":memory:".
     @param read_only (bool): open an existing file read-only, so SQLite refuses every write.
     @param busy_ms (int): how long a writer waits for the file lock, in milliseconds.
-    @return (sqlite3.Connection): the connection, in WAL mode for a file opened to write.
+    @return (sqlite3.Connection): the connection, in WAL mode with synchronous NORMAL for a file opened to write.
     """
     target = pathlib.Path(path).as_uri() + "?mode=ro" if read_only else path
     conn = sqlite3.connect(target, isolation_level=None, check_same_thread=False, uri=read_only)
     conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
     if path != ":memory:" and not read_only:
         _while_locked(lambda: conn.execute("PRAGMA journal_mode = WAL"), busy_ms)
+        conn.execute("PRAGMA synchronous = NORMAL")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -645,26 +646,87 @@ class SQLiteStore(AutoCommitStore):
             require_keys(props)
         await self._off(self._write_edges, ns, from_label, to_label, rows)
 
+    def _existing_nodes(self, ns: str, label: str, ids: list[str]) -> set[str]:
+        """Return which of the given ids exist as nodes with this label, in batches of one query each.
+
+        @param ns (str): namespace.
+        @param label (str): node label.
+        @param ids (list[str]): candidate node ids.
+        @return (set[str]): the ids that exist.
+        """
+        found: set[str] = set()
+        unique = list(dict.fromkeys(ids))
+        for i in range(0, len(unique), _BATCH):
+            batch = unique[i : i + _BATCH]
+            found.update(
+                r["id"]
+                for r in self._fetch(
+                    f"SELECT id FROM nodes WHERE ns = ? AND label = ? AND id IN ({_marks(batch)})",
+                    [ns, label, *batch],
+                )
+            )
+        return found
+
     def _write_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None:
         with self._atomic():
+            from_ok = self._existing_nodes(ns, from_label, [from_id for _, from_id, _, _ in rows])
+            to_ok = self._existing_nodes(ns, to_label, [to_id for _, _, to_id, _ in rows])
+
+            def version_key(sid: Any, rev: Any, from_id: str, to_id: str) -> tuple[Any, Any, str, str]:
+                """Key one edge version as the edges table stores it, so a text revision matches its integer row."""
+                if isinstance(rev, str) and rev.lstrip("-").isdigit():
+                    rev = int(rev)
+                return (sid, rev, from_id, to_id)
+
+            versioned = {
+                version_key(props.get("id"), props.get("revision"), from_id, to_id)
+                for _, from_id, to_id, props in rows
+                if props.get("id") is not None
+                and props.get("revision") is not None
+                and from_id in from_ok
+                and to_id in to_ok
+            }
+            held: set[tuple[Any, Any, str, str]] = set()
+            pairs = list(versioned)
+            for i in range(0, len(pairs), 200):
+                batch = pairs[i : i + 200]
+                marks = ", ".join("(?, ?, ?, ?)" for _ in batch)
+                held.update(
+                    (r["sid"], r["revision"], r["from_id"], r["to_id"])
+                    for r in self._fetch(
+                        "SELECT sid, revision, from_id, to_id FROM edges "
+                        f"WHERE ns = ? AND (sid, revision, from_id, to_id) IN (VALUES {marks})",
+                        [ns, *(value for pair in batch for value in pair)],
+                    )
+                )
+            updates: list[tuple] = []
+            inserts: list[tuple] = []
+            seen: set[tuple[Any, Any, str, str]] = set()
             for type, from_id, to_id, props in rows:
-                if not self._has(ns, from_label, from_id) or not self._has(ns, to_label, to_id):
+                if from_id not in from_ok or to_id not in to_ok:
                     continue
-                sid, rev, isc, doc = props.get("id"), props.get("revision"), _flag(props.get("is_current")), _jv(props)
-                if (
-                    sid is not None
-                    and rev is not None
-                    and self._execute(
-                        "UPDATE edges SET etype = ?, is_current = ?, doc = ? "
-                        "WHERE ns = ? AND sid = ? AND revision = ? AND from_id = ? AND to_id = ?",
-                        (type, isc, doc, ns, sid, rev, from_id, to_id),
-                    ).rowcount
-                ):
-                    continue
-                self._execute(
+                sid, rev = props.get("id"), props.get("revision")
+                isc, doc = _flag(props.get("is_current")), _jv(props)
+                key = version_key(sid, rev, from_id, to_id)
+                if sid is not None and rev is not None and (key in held or key in seen):
+                    updates.append((type, isc, doc, ns, sid, rev, from_id, to_id))
+                else:
+                    inserts.append((ns, sid, type, from_id, to_id, isc, rev, doc))
+                    if sid is not None and rev is not None:
+                        seen.add(key)
+            if inserts:
+                self._sqlite(
+                    self._conn.executemany,
                     "INSERT INTO edges(ns, sid, etype, from_id, to_id, is_current, revision, doc) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (ns, sid, type, from_id, to_id, isc, rev, doc),
+                    inserts,
+                )
+            if updates:
+                self._sqlite(
+                    self._conn.executemany,
+                    "UPDATE edges SET etype = ?, is_current = ?, doc = ? "
+                    "WHERE ns = ? AND sid = ? AND revision = ? AND from_id = ? AND to_id = ?",
+                    updates,
                 )
 
     async def remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None:
