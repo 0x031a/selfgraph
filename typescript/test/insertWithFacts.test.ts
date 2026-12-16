@@ -2,7 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
-import { type FactsInput, type SelfGraph, ValidationError } from "../src/index.js";
+import { type FactsInput, type LLMClient, type SelfGraph, ValidationError } from "../src/index.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { DEFAULT_SETTINGS } from "../src/runtime.js";
 import { forEachStore, freshGraphs, tempDir, tempKuzu } from "./helpers.js";
@@ -43,6 +43,32 @@ async function evidenceOf(g: SelfGraph, id: string): Promise<Array<Array<string 
   return (await g.relations.evidence(id)).items.map((ev) => [ev.source_id, ev.source_version, ev.quote ?? null]);
 }
 
+/** A fake LLM that lists Ann Lee and Payments and Ann Lee LEADS Payments. @return (LLMClient & { calls: number }): the client, counting its calls. */
+function leadsLlm(): LLMClient & { calls: number } {
+  const llm = {
+    calls: 0,
+    async generate({ output }: Parameters<LLMClient["generate"]>[0]) {
+      llm.calls += 1;
+      const fields = (output as unknown as { shape: Record<string, unknown> }).shape;
+      if ("entities" in fields) {
+        return {
+          entities: [
+            { type: "Person", name: "Ann Lee", aliases: [] },
+            { type: "Team", name: "Payments", aliases: [] },
+          ],
+        } as never;
+      }
+      if ("relations" in fields) {
+        return {
+          relations: [{ from_name: "Ann Lee", type: "LEADS", to_name: "Payments", properties: {}, event_time: null }],
+        } as never;
+      }
+      return ("preferences" in fields ? { preferences: [] } : { decisions: [] }) as never;
+    },
+  };
+  return llm;
+}
+
 await forEachStore("insert.text with facts", (spec) => {
   const open = freshGraphs(spec, "withfacts");
 
@@ -58,6 +84,24 @@ await forEachStore("insert.text with facts", (spec) => {
       first.source_version,
       "unchanged",
     ]);
+  });
+
+  it("1655 extract writes nothing and its facts store as insert.text would", async () => {
+    const llm = leadsLlm();
+    const g = open({ llm, extraction: "llm" });
+    const facts = await g.insert.extract(TEXT, { source_id: "doc1" });
+    expect(facts.entities.map((e) => [e.type, e.name])).toEqual([
+      ["Person", "Ann Lee"],
+      ["Team", "Payments"],
+    ]);
+    expect([(await g.entities.list()).items, (await g.sources.list()).items]).toEqual([[], []]);
+    const calls = llm.calls;
+    const stored = await g.insert.text(TEXT, { source_id: "doc1", facts: JSON.parse(JSON.stringify(facts)) });
+    expect(llm.calls).toBe(calls);
+    const direct = open({ llm, extraction: "llm" });
+    const extracted = await direct.insert.text(TEXT, { source_id: "doc1" });
+    expect(stored.relations.map((r) => r.id)).toEqual(extracted.relations.map((r) => r.id));
+    expect(await evidenceOf(g, stored.relations[0]!.id)).toEqual(await evidenceOf(direct, extracted.relations[0]!.id));
   });
 
   it("stores the source without extracting", async () => {

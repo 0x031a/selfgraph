@@ -716,6 +716,43 @@ raises `invalid_argument` on the `facts` field. The CLI takes `insert text TEXT
 Relation evidence that names no `source_id` cites the call's `source_id`, in
 `insert.text` and `insert.facts`, so `{"quote": "..."}` is enough.
 
+### Extracting without writing
+
+`insert.extract` runs the graph's extraction, with its LLM, prompts,
+instructions, and schema, on one text and writes nothing. It returns the facts
+`insert.text` would have stored, which you can cache as JSON and pass back
+with `facts`. This lets many texts be extracted at once while one writer stores
+them:
+
+```python
+import asyncio
+
+docs = {"note-1": "Jane Doe works at Acme.", "note-2": "Bob Diaz works at Globex."}
+facts = await asyncio.gather(*(graph.insert.extract(text, source_id=sid) for sid, text in docs.items()))
+for (sid, text), found in zip(docs.items(), facts):
+    await graph.insert.text(text, source_id=sid, facts=found)
+```
+
+```typescript
+const docs: Array<[string, string]> = [
+  ["note-1", "Jane Doe works at Acme."],
+  ["note-2", "Bob Diaz works at Globex."],
+];
+const facts = await Promise.all(docs.map(([sid, text]) => graph.insert.extract(text, { source_id: sid })));
+for (const [i, [sid, text]] of docs.entries()) {
+  await graph.insert.text(text, { source_id: sid, facts: facts[i] });
+}
+```
+
+`insert.extract` takes `source_id`, `instructions`, `prompts`, `schema`,
+`chunking`, and `redact`, as `insert.text` does. Pass the same text,
+`source_id`, and `chunking` to `insert.text`, since extracted evidence cites the
+chunks of that source version. A failed chunk is logged at WARNING and its
+facts are missing, and a failure of every call raises `ExtractionError`, as in
+[When extraction fails](#when-extraction-fails). Stored this way, the version
+records no extraction settings, so a later `insert.text` of the same text
+without `facts` extracts it again.
+
 ### References to entities not yet inserted
 
 Every entity a relation, preference, or decision names must be in the facts or

@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from helpers import fresh_graph, json_file, kuzu_main, mcp_session, run
+from helpers import extracting_llm, fresh_graph, json_file, kuzu_main, mcp_session, run
 
 from selfgraph import ValidationError
 
@@ -29,6 +29,21 @@ def test_text_with_facts_stores_the_source_without_extracting():
     retrieved = run(g.retrieve("who leads payments", numbered=True))
     assert retrieved.context.splitlines()[0] == f"SOURCE #1 | {TEXT}"
     assert [record.kind for record in retrieved.evidence][0] == "passage"
+
+
+def test_extract_writes_nothing_and_its_facts_store_as_insert_text_would():
+    llm = extracting_llm([("Person", "Ann Lee"), ("Team", "Payments")], [("Ann Lee", "LEADS", "Payments")])
+    g = fresh_graph("extract-only", llm=llm)
+    facts = run(g.insert.extract(TEXT, source_id="doc1"))
+    assert [(e.type, e.name) for e in facts.entities] == [("Person", "Ann Lee"), ("Team", "Payments")]
+    assert run(g.entities.list()).items == [] and run(g.sources.list()).items == []
+    calls = len(llm.calls)
+    stored = run(g.insert.text(TEXT, source_id="doc1", facts=json.loads(facts.model_dump_json())))
+    assert len(llm.calls) == calls
+    direct = fresh_graph("extract-direct", llm=llm)
+    extracted = run(direct.insert.text(TEXT, source_id="doc1"))
+    assert [r.id for r in stored.relations] == [r.id for r in extracted.relations]
+    assert evidence_of(g, stored.relations[0].id) == evidence_of(direct, extracted.relations[0].id)
 
 
 def test_facts_evidence_takes_the_call_source_id_unless_it_names_one():

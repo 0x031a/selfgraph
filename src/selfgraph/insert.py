@@ -536,6 +536,69 @@ class Insert:
         synced.append(SyncedSource(source_id=source_id, status="removed", source_diff=SourceDiff(retired=retired)))
         warnings.extend(w.model_copy(update={"source_id": source_id}) for w in notes)
 
+    async def extract(
+        self,
+        text: str,
+        *,
+        source_id: str | None = None,
+        instructions: ExtractionInstructions | Mapping[str, Any] | None = None,
+        prompts: ExtractionPrompts | Mapping[str, Any] | None = None,
+        schema: Schema | Mapping[str, Any] | None = None,
+        chunking: Chunking = "tokens",
+        redact: Redact | None = None,
+        **options: Unpack[_NoOptions],
+    ) -> Extraction:
+        """Extract the facts of a text as insert.text would, with the graph's extraction settings, and write nothing.
+
+        Pass the result with the same text, source_id, and chunking to insert.text as facts to store it, so the LLM
+        calls can run in parallel while one writer stores the results. A failed chunk is logged at WARNING and its facts
+        are missing; a failure of every call raises ExtractionError.
+
+        Args:
+            text: the text.
+            source_id: the source the text will be stored under; without one it is text:<digest of the text>, as in
+                insert.text. Extracted evidence cites its chunks.
+            instructions: Domain guidance for extraction, defaulting to the graph's guidance.
+            prompts: Extraction template overrides, defaulting to the graph's templates.
+            schema: The schema for this call, defaulting to the graph's schema.
+            chunking: "tokens", or "markdown" to split on headings, as insert.text will store it.
+            redact: masks private blocks and secrets in the text before extraction, as insert.text takes it.
+
+        Returns:
+            the extracted entities, relations, preferences, and decisions.
+        """
+        check_options(
+            "insert.extract", options, ["source_id", "instructions", "prompts", "schema", "chunking", "redact"]
+        )
+        rules = self._rules(redact)
+        if not isinstance(text, str):
+            raise ValidationError(f"text must be a string, got {type_name(text)}")
+        if _unstorable(text):
+            raise ValidationError("text cannot contain NUL or unpaired surrogate characters")
+        _require_optional_text("source_id", source_id)
+        require_chunking(chunking)
+        text = normalize_source_text(text)
+        if not text.strip():
+            raise ValidationError("text cannot be empty or whitespace")
+        if rules is not None:
+            text = rules.mask(text)[0]
+        if source_id is None:
+            source_id = f"text:{content_hash(text.encode('utf-8'))}"
+        await self._c._ensure_ready()
+        extractor = self._c._build_extractor(
+            as_input(ExtractionInstructions, instructions, "instructions"),
+            as_input(ExtractionPrompts, prompts, "prompts"),
+            schema=as_schema(schema),
+            source_id=source_id,
+            chunking=chunking,
+        )
+        document = ParsedDocument(text=text, media_type="text/plain", metadata={})
+        facts = await self._extract(extractor, document)
+        drain = getattr(extractor, "pop_warnings", None)
+        if callable(drain):
+            drain()
+        return _masked(facts, rules)[0]
+
     @traced_method("selfgraph.insert.facts", insert_attributes)
     async def facts(
         self,
