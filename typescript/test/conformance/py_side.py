@@ -2871,6 +2871,36 @@ async def failed_sync(graph):
     }
 
 
+async def failed_entities_retry(graph):
+    """Insert a text whose entities call fails, then insert it again once the call works, as the TypeScript side does.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (list): each insert's warning codes and the current relations' endpoints after it.
+    """
+
+    class LLM:
+        fail = True
+
+        async def generate(self, *, system, user, output):
+            if self.fail and "entities" in output.model_fields:
+                raise RuntimeError("entities call down")
+            fields = {
+                "entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}],
+                "relations": [{"from_name": "Ann", "type": "WORKS_AT", "to_name": "Acme"}],
+            }
+            return output.model_validate({name: fields.get(name, []) for name in output.model_fields})
+
+    llm = LLM()
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_retry", llm=llm)
+    out = []
+    for _ in range(2):
+        result = await g.insert.text("Ann works at Acme.", source_id="doc")
+        current = sorted([r.from_entity, r.to_entity] for r in (await g.relations.list()).items)
+        out.append([[w.code for w in result.warnings], current])
+        llm.fail = False
+    return out
+
+
 async def sources_retire(graph):
     """List two sources written as facts, retire one, and read it again, as the TypeScript side does.
 
@@ -4024,6 +4054,7 @@ async def write(graph):
     out["mcp_insert_reply"] = mcp_insert_reply()
     out["synced_folder"] = await synced_folder(graph)
     out["failed_sync"] = await failed_sync(graph)
+    out["failed_entities_retry"] = await failed_entities_retry(graph)
     out["line_ending_sync"] = await line_ending_sync(graph)
     out["sources_retire"] = await sources_retire(graph)
     out["unmerged_by_hand"] = await unmerged_by_hand(graph)

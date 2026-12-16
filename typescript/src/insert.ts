@@ -346,7 +346,7 @@ export interface Provenance {
  *
  * @param tx (GraphPrimitives): the active write runner.
  * @param ns (string): the namespace.
- * @param args (object): source, version, prior targets, relations, stated ids, flags, caps, and timestamps.
+ * @param args (object): source, version, whether it replaces the other versions, prior targets, relations, stated ids, flags, caps, and timestamps.
  * @return (Promise<[Relation[], SourceDiff, InsertWarning[]]>): the updated relations, source diff, and warnings.
  */
 async function finishSourceReplacement(
@@ -355,6 +355,7 @@ async function finishSourceReplacement(
   args: {
     source_id: string;
     source_version: string;
+    replace: boolean;
     prior: ReadonlySet<string>;
     relations: Relation[];
     stated: ReadonlySet<string>;
@@ -393,7 +394,7 @@ async function finishSourceReplacement(
     args.conflicts === "supersede" && args.caps?.size
       ? await ops.restoreStated(tx, ns, args.source_id, retired, args.relations, args.caps, args.created_at)
       : args.relations;
-  if (marks.length) await tx.upsertNodes(ns, L_SOURCE_VERSION, marks);
+  if (args.replace && marks.length) await tx.upsertNodes(ns, L_SOURCE_VERSION, marks);
   const sorted = (keep: (id: string) => boolean) => [...produced].filter(keep).sort(comparePy);
   return [
     relations,
@@ -556,14 +557,15 @@ export class Insert {
       let baseEvidence: Evidence[] = [];
       const had = source.source_id === null ? [] : await ops.currentVersions(tx, ns, source.source_id);
 
-      const restates =
-        source.restated === true &&
-        source.source_id !== null &&
-        (await tx.getNode(
-          ns,
-          L_SOURCE_VERSION,
-          ids.sourceVersionId(source.source_id, ids.contentHash(utf8(source.parsed_text))),
-        )) !== null;
+      const before =
+        source.source_id === null
+          ? null
+          : await tx.getNode(
+              ns,
+              L_SOURCE_VERSION,
+              ids.sourceVersionId(source.source_id, ids.contentHash(utf8(source.parsed_text))),
+            );
+      const restates = source.restated === true && before !== null;
       const incomplete = source.warnings.some((w) => w.code === "extraction_partial_failure" && w.chunk_id !== null);
       if (source.source_id !== null) {
         [sourceVersion, baseEvidence] = await recordSource(tx, ns, {
@@ -657,12 +659,18 @@ export class Insert {
           ? []
           : await saveMerges(tx, ns, resolution, source.source_id, sourceVersion, baseEvidence, createdAt);
       let diff: SourceDiff | null = null;
-      if (source.replace_source && source.source_id !== null && sourceVersion !== null) {
+      const completes =
+        !incomplete &&
+        Boolean(before?.incomplete) &&
+        (source.replace_source === true || (sourceVersion !== null && had.includes(sourceVersion)));
+      if ((source.replace_source || completes) && source.source_id !== null && sourceVersion !== null) {
         let notes: InsertWarning[];
-        [relations, diff, notes] = await finishSourceReplacement(tx, ns, {
+        let restatedDiff: SourceDiff;
+        [relations, restatedDiff, notes] = await finishSourceReplacement(tx, ns, {
           source_id: source.source_id,
           source_version: sourceVersion,
-          prior,
+          replace: source.replace_source === true,
+          prior: source.replace_source ? prior : await ops.sourceTargets(tx, ns, source.source_id, sourceVersion),
           relations,
           stated,
           base_evidence: baseEvidence,
@@ -670,11 +678,12 @@ export class Insert {
           created_at: createdAt,
           incomplete,
           held: source.held ?? null,
-          restates,
+          restates: restates || completes,
           was_current: had.includes(sourceVersion),
           conflicts,
           caps,
         });
+        if (source.replace_source) diff = restatedDiff;
         found.push(...notes);
       }
       if (source.source_id !== null && sourceVersion !== null) {

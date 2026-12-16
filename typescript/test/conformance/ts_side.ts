@@ -3919,6 +3919,43 @@ async function failedSync(graph: SelfGraph): Promise<object> {
 }
 
 /**
+ * Insert a text whose entities call fails, then insert it again once the call works, as the Python side does.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown[]>): each insert's warning codes and the current relations' endpoints after it.
+ */
+async function failedEntitiesRetry(graph: SelfGraph): Promise<unknown[]> {
+  let fail = true;
+  const g = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}_retry`,
+    llm: {
+      async generate({ output }) {
+        const fields = (output as unknown as { shape: Record<string, unknown> }).shape;
+        if (fail && "entities" in fields) throw new Error("entities call down");
+        const reply = {
+          entities: [
+            { type: "Person", name: "Ann", aliases: [] },
+            { type: "Company", name: "Acme", aliases: [] },
+          ],
+          relations: [{ from_name: "Ann", type: "WORKS_AT", to_name: "Acme", properties: {}, event_time: null }],
+        };
+        return Object.fromEntries(
+          Object.keys(fields).map((name) => [name, reply[name as keyof typeof reply] ?? []]),
+        ) as never;
+      },
+    },
+  });
+  const out: unknown[] = [];
+  for (let i = 0; i < 2; i++) {
+    const result = await g.insert.text("Ann works at Acme.", { source_id: "doc" });
+    const current = (await g.relations.list()).items.map((r) => [r.from_entity, r.to_entity]).sort();
+    out.push([result.warnings.map((w) => w.code), current]);
+    fail = false;
+  }
+  return out;
+}
+
+/**
  * List two sources written as facts, retire one, and read it again, as the Python side does.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
@@ -4915,6 +4952,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.mcp_insert_reply = mcpInsertReply();
   out.synced_folder = await syncedFolder(graph);
   out.failed_sync = await failedSync(graph);
+  out.failed_entities_retry = await failedEntitiesRetry(graph);
   out.line_ending_sync = await lineEndingSync(graph);
   out.sources_retire = await sourcesRetire(graph);
   out.unmerged_by_hand = await unmergedByHand(graph);

@@ -100,6 +100,13 @@ version keeps the `event_time` and metadata it was first stored with, so later
 inserts with the new values extract again too. Text given with `facts` is always
 written.
 
+A retry of a version left incomplete by a failed chunk is a restatement of that
+version, with or without `replace_source`: once no chunk fails, what only the
+failed attempt produced and the retry does not produce again is retired with a
+[`fact_retired_by_source`](errors.md#fact_retired_by_source) warning, such as a
+relation between the `Thing` stand-ins a failed entities call left. Facts
+another version of the source or another source states stay current.
+
 ### Replacing a source
 
 Sources are content-addressed. Inserting changed text under the same
