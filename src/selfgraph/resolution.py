@@ -30,12 +30,9 @@ from ._serde import (
     PREFERENCE_EDGE_TYPES,
     R_CONSIDERED,
     _dumps,
-<<<<<<< HEAD
-    _stored_json,
-=======
     _loads,
     _parse_iso,
->>>>>>> main
+    _stored_json,
     decode_entity,
     decode_evidence,
     from_iso,

@@ -5849,15 +5849,9 @@ export async function entitiesAsOf(runner: Runner, ns: string, entities: Entity[
     L_ENTITY,
     entities.map((e) => e.id),
   );
-<<<<<<< HEAD
-  const out = entities.map((e) => {
-    const history = loadsStored<PropertyVersion[]>(stored.get(e.id) ?? {}, "history_json", [], "array");
-    const held = history.find((h) => fromIso(h.until)! > cutoff);
-    return held === undefined ? e : { ...e, properties: held.properties };
-  });
-=======
-  const out = entities.map((e) => entityAt(e, loads<PropertyVersion[]>(stored.get(e.id)?.history_json, []), asOf));
->>>>>>> main
+  const out = entities.map((e) =>
+    entityAt(e, loadsStored<PropertyVersion[]>(stored.get(e.id) ?? {}, "history_json", [], "array"), asOf),
+  );
   return withKnownSources(runner, ns, out, asOf.known);
 }
 
@@ -6569,7 +6563,10 @@ export async function replaceSource(
 ): Promise<[string[], InsertWarning[], NodeRow[]]> {
   const stored = restated ? null : await runner.getNode(ns, L_SOURCE_VERSION, version);
   if (stored !== null && (stored.replaced_by ?? null) === null) {
-    at = sourceVersionStart(stored);
+    at = sourceVersionStart(
+      stored,
+      loadsStored<Array<Record<string, string | null>>>(stored, "replacements_json", [], "array"),
+    );
   }
   return supersedeSource(runner, ns, sourceId, version, version, stale, at, known, restated, wasCurrent);
 }
@@ -6962,12 +6959,12 @@ async function restoreStances(
 /**
  * Read the effective start of a source version's most recent activation.
  * @param row (Props): the stored source version.
+ * @param history (Array<Record<string, string | null>>): its decoded replacements_json.
  * @return (Date): its most recent restore time or its first effective time.
  */
-function sourceVersionStart(row: Props): Date {
-  const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+function sourceVersionStart(row: Props, history: Array<Record<string, string | null>>): Date {
   let following: Record<string, string | null> | undefined;
-  for (const replacement of history.reverse()) {
+  for (const replacement of [...history].reverse()) {
     const restored = fromIso(replacement.valid_until);
     const shortened =
       restored !== null &&
@@ -6987,11 +6984,22 @@ function sourceVersionStart(row: Props): Date {
  * @param keep (string): the version being added or restored.
  * @param at (Date): when the version takes effect.
  * @param known (Date): when the graph learned about the write.
+ * @param histories (Map<string, Array<Record<string, string | null>>>): each version's decoded replacements_json, by id.
  * @return (NodeRow[] | null): the changed rows, or null for a write at the end of the timeline.
  */
-function sourceBackfillMarks(rows: Props[], keep: string, at: Date, known: Date): NodeRow[] | null {
+function sourceBackfillMarks(
+  rows: Props[],
+  keep: string,
+  at: Date,
+  known: Date,
+  histories: Map<string, Array<Record<string, string | null>>>,
+): NodeRow[] | null {
   const atMicros = epochMicros(at);
-  const starts = rows.map((row) => ({ row, id: idOf(row), start: sourceVersionStart(row) }));
+  const starts = rows.map((row) => ({
+    row,
+    id: idOf(row),
+    start: sourceVersionStart(row, histories.get(idOf(row))!),
+  }));
   const later = starts
     .filter(({ id, start }) => id !== keep && epochMicros(start) > atMicros)
     .sort((a, b) => epochMicros(a.start) - epochMicros(b.start) || comparePy(a.id, b.id))[0];
@@ -7005,7 +7013,7 @@ function sourceBackfillMarks(rows: Props[], keep: string, at: Date, known: Date)
     const successor = id === keep ? later.id : keep;
     if (end !== null && epochMicros(end) === epochMicros(boundary) && row.replaced_by === successor) continue;
     const newEnd = toIso(boundary);
-    const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+    const history = histories.get(id)!;
     if (end !== null) {
       history.at(-1)!.until = knownAt;
       history.at(-1)!.valid_until = id === keep ? toIso(at) : (row.replaced_at as string);
@@ -7050,8 +7058,15 @@ async function supersedeSource(
   wasCurrent = false,
 ): Promise<[string[], InsertWarning[], NodeRow[]]> {
   const rows = await versionNodes(runner, ns, sourceId);
+  const histories = new Map(
+    rows.map(
+      (row) =>
+        [idOf(row), loadsStored<Array<Record<string, string | null>>>(row, "replacements_json", [], "array")] as const,
+    ),
+  );
   const knownAt = toIso(known);
-  const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known);
+  const historicalMarks =
+    keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known, histories);
   const candidates = [...new Set(stale)].sort(comparePy);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
@@ -7132,7 +7147,7 @@ async function supersedeSource(
   const marks = historicalMarks ?? [];
   for (const row of historicalMarks === null ? rows : []) {
     const replacedBy = row.replaced_by ?? null;
-    const history = loadsStored<Array<Record<string, string | null>>>(row, "replacements_json", [], "array");
+    const history = histories.get(row.id as string)!;
     if (row.id === keep && replacedBy !== null) {
       history.at(-1)!.until = knownAt;
       history.at(-1)!.valid_until = toIso(at);

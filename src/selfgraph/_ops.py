@@ -5417,15 +5417,7 @@ async def entities_as_of(runner: Any, ns: str, entities: list[Entity], as_of: As
     if not entities:
         return entities
     stored = await _nodes_by_id(runner, ns, L_ENTITY, [e.id for e in entities])
-<<<<<<< HEAD
-    out = []
-    for e in entities:
-        history = _stored_json(stored.get(e.id) or {}, "history_json", [], list)
-        held = next((h["properties"] for h in history if from_iso(h["until"]) > cutoff), None)
-        out.append(e if held is None else e.model_copy(update={"properties": held}))
-=======
-    out = [entity_at(e, _loads((stored.get(e.id) or {}).get("history_json"), []), as_of) for e in entities]
->>>>>>> main
+    out = [entity_at(e, _stored_json(stored.get(e.id) or {}, "history_json", [], list), as_of) for e in entities]
     return await with_known_sources(runner, ns, out, as_of.known)
 
 
@@ -6066,7 +6058,7 @@ async def replace_source(
     """
     stored = None if restated else await runner.get_node(ns, L_SOURCE_VERSION, version)
     if stored is not None and stored.get("replaced_by") is None:
-        at = _source_version_start(stored)
+        at = _source_version_start(stored, _stored_json(stored, "replacements_json", [], list))
     return await _supersede_source(runner, ns, source_id, version, version, stale, at, known, restated, was_current)
 
 
@@ -6382,13 +6374,13 @@ async def _restore_stances(
         await runner.create_edges(ns, L_PROFILE, L_ENTITY, restored)
 
 
-def _source_version_start(row: dict) -> datetime:
+def _source_version_start(row: dict, history: list[dict[str, Any]]) -> datetime:
     """Read the effective start of a source version's most recent activation.
 
     @param row (dict): the stored source version.
+    @param history (list[dict[str, Any]]): its decoded replacements_json.
     @return (datetime): its most recent restore time or its first effective time.
     """
-    history = _loads(row.get("replacements_json"), [])
     following = None
     for replacement in reversed(history):
         restored = from_iso(replacement.get("valid_until"))
@@ -6405,16 +6397,19 @@ def _source_version_start(row: dict) -> datetime:
     return _parse_iso(row.get("event_time") or row["created_at"])
 
 
-def _source_backfill_marks(rows: list[dict], keep: str, at: datetime, known: datetime) -> list[tuple[str, dict]] | None:
+def _source_backfill_marks(
+    rows: list[dict], keep: str, at: datetime, known: datetime, histories: Mapping[str, list[dict[str, Any]]]
+) -> list[tuple[str, dict]] | None:
     """Close a backfilled source version at the next version's effective start.
 
     @param rows (list[dict]): every stored version of the source.
     @param keep (str): the version being added or restored.
     @param at (datetime): when the version takes effect.
     @param known (datetime): when the graph learned about the write.
+    @param histories (Mapping[str, list[dict[str, Any]]]): each version's decoded replacements_json, by id.
     @return (list[tuple[str, dict]] | None): the changed rows, or None for a write at the end of the timeline.
     """
-    starts = [(_source_version_start(row), row["id"], row) for row in rows]
+    starts = [(_source_version_start(row, histories[row["id"]]), row["id"], row) for row in rows]
     later = min(((start, sid) for start, sid, _ in starts if sid != keep and start > at), default=None)
     if later is None:
         return None
@@ -6431,7 +6426,7 @@ def _source_backfill_marks(rows: list[dict], keep: str, at: datetime, known: dat
         if end == boundary and row.get("replaced_by") == successor:
             continue
         new_end = to_iso(boundary)
-        history = _loads(row.get("replacements_json"), [])
+        history = histories[sid]
         if end is not None:
             history[-1]["until"] = known_at
             history[-1]["valid_until"] = to_iso(at) if sid == keep else row["replaced_at"]
@@ -6476,8 +6471,9 @@ async def _supersede_source(
         decision, and the version marks still to write last.
     """
     rows = await _version_nodes(runner, ns, source_id)
+    histories = {row["id"]: _stored_json(row, "replacements_json", [], list) for row in rows}
     known_at = to_iso(known)
-    historical_marks = None if keep is None or was_current else _source_backfill_marks(rows, keep, at, known)
+    historical_marks = None if keep is None or was_current else _source_backfill_marks(rows, keep, at, known, histories)
 
     candidates = sorted(set(stale))
     support, active = await _source_support(runner, ns, source_id, keep, candidates, restated)
@@ -6556,17 +6552,9 @@ async def _supersede_source(
     await _restore_stances(
         runner, ns, stances, partial(_source_support, runner, ns, source_id, keep, restated=restated), at, known
     )
-<<<<<<< HEAD
-    known_at = to_iso(known)
-    marks = []
-    rows = await _version_nodes(runner, ns, source_id)
-    for row in rows:
-        history = _stored_json(row, "replacements_json", [], list)
-=======
     marks = historical_marks or []
     for row in rows if historical_marks is None else []:
-        history = _loads(row.get("replacements_json"), [])
->>>>>>> main
+        history = histories[row["id"]]
         if row["id"] == keep and row.get("replaced_by") is not None:
             history[-1]["until"] = known_at
             history[-1]["valid_until"] = to_iso(at)

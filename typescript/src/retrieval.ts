@@ -8,12 +8,8 @@ import { type ContextFormat, type ContextRenderer, fitContext, promptLine, valid
 import { ValidationError } from "./errors.js";
 import { canonicalEntityId, contentHash, embeddingKey, FORMAT, normalizeText, profileId, wordRuns } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
-<<<<<<< HEAD
-import { loadsStored } from "./internal/json.js";
-=======
-import { loads } from "./internal/json.js";
+import { loads, loadsStored } from "./internal/json.js";
 import { MARK_CLASS } from "./internal/marks.js";
->>>>>>> main
 import { comparePy, cpLen, NON_ASCII, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, fromIso } from "./internal/time.js";
 import { DECIMAL_CLASS, WORD_CLASS } from "./internal/unicode.js";

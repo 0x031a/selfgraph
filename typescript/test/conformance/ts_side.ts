@@ -156,12 +156,8 @@ import {
   TOOL_PROFILES,
   toolsSetting,
 } from "../../src/runtime.js";
-<<<<<<< HEAD
-import { asSchema, Schema, validateAgainstSchema } from "../../src/schema.js";
-import { decodeEntity } from "../../src/serde.js";
-=======
 import { asSchema, type ParsedSchema, requireSchemaNotOlder, Schema, validateAgainstSchema } from "../../src/schema.js";
->>>>>>> main
+import { decodeEntity } from "../../src/serde.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
