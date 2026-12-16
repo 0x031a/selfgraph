@@ -366,6 +366,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       ["uncertain", []],
       ["partial", ["back"]],
       ["not_answerable", ["backups", "run"]],
+      ["answerable", []],
     ]);
     expect(result).toEqual(py("answerable_passages", "-", "-"));
   });

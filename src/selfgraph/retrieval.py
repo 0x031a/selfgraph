@@ -253,6 +253,7 @@ _CASE_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[
 KINDS = ("entity", "passage")
 HUB_DEGREE = 50
 _MAX_MATCHES = 10
+_DECISION_TERMS = frozenset({"decide", "decided", "decision"})
 DIRECTIONS = ("out", "in", "both")
 MAX_DEPTH = 4
 MAX_TERMS = 1000
@@ -3860,6 +3861,7 @@ def answerability(
     depth: int,
     passages: Mapping[str, str] | None = None,
     types: tuple[Collection[str], Collection[str]] | None = None,
+    has_decisions: bool = False,
 ) -> AnswerabilityReport:
     """Judge whether a graph holds what a question asks about, by lexical matching only.
 
@@ -3877,6 +3879,7 @@ def answerability(
     @param types (tuple[Collection[str], Collection[str]] | None): every stored entity type, placeholders left out,
         and every current relation type, or None to take them from entities and relations; given them, entities
         need only hold every entity a term can match, and relations every one within depth - 1 hops of those.
+    @param has_decisions (bool): whether the namespace has a decision visible at the requested time.
     @return (AnswerabilityReport): the coverage of each term, the connectivity, and the verdict.
     """
     entities = [e for e in entities if not e.placeholder]
@@ -3937,6 +3940,9 @@ def answerability(
             need = _stems(g for w in words for g in _grams(w))
             heard = (spoken, _phrase(term))
             for kind, named in kinds:
+                if kind == "passage" and has_decisions and len(words) == 1 and stem(words[0]) in _DECISION_TERMS:
+                    status, found = "type", {"Decision"}
+                    break
                 covered = [
                     form
                     for form in named
@@ -4183,6 +4189,17 @@ async def check_answerable(
         if asked is not None:
             decisions = await _visible_decisions(graph, ns, {}, decisions, asked, preferences)
         passages.update((_decision_text(d), d.id) for d in decisions)
-        report = answerability(question, terms, entities, relations, keys, graph.schema, depth, passages, types)
+        report = answerability(
+            question,
+            terms,
+            entities,
+            relations,
+            keys,
+            graph.schema,
+            depth,
+            passages,
+            types,
+            has_decisions=bool(decisions),
+        )
     report.truncated = seeded
     return report

@@ -358,6 +358,25 @@ def test_retrieve_seeds_from_decision_text_and_preference_keys_written_as_facts(
     assert "billing" not in report.missing and report.verdict != "not_answerable"
 
 
+def test_check_answerable_matches_decision_terms_only_for_visible_decisions():
+    g = new_graph()
+    question = "What did we decide about billing?"
+    run(g.decisions.create("Use Postgres for billing", event_time="2099-01-01"))
+    assert run(g.check_answerable(question)).missing == ["decide", "billing"]
+    assert run(g.check_answerable(question, as_of="2099-01-01")).verdict == "answerable"
+
+    current = run(g.decisions.create("Pick a database", rationale="Postgres runs billing reliably"))
+    for text in (question, "What is the billing decision?", "What was decided about billing?"):
+        report = run(g.check_answerable(text))
+        assert (report.verdict, report.missing) == ("answerable", [])
+        assert [t.matches for t in report.terms if t.status == "type"] == [["Decision"]]
+    terms = ["DECIDED", "decisions", "indecision", "shipping decision"]
+    assert run(g.check_answerable("x", terms=terms)).missing == ["indecision", "shipping decision"]
+    assert run(g.check_answerable("What did we decide about shipping?")).missing == ["shipping"]
+    run(g.decisions.delete(current.id))
+    assert run(g.check_answerable(question)).missing == ["decide", "billing"]
+
+
 def test_record_seeds_collect_unlinked_decisions_and_skip_records_not_yet_in_effect():
     g = new_graph()
     create_entities(g, "Person:Ana", "Tool:bun")

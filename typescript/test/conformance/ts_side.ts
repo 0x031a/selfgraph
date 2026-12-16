@@ -2548,6 +2548,8 @@ export async function answerablePassages(): Promise<unknown> {
     reports.push(await g.checkAnswerable("x", { terms: ["backup run", "back"] }));
     await g.insert.text("Restores are tested weekly.", { source_id: "ops", facts: none, replace_source: true });
     reports.push(await g.checkAnswerable("When do backups run?"));
+    await g.decisions.create("Use Postgres for billing");
+    reports.push(await g.checkAnswerable("What did we decide about billing?"));
     return toJsonable(reports);
   } finally {
     await g.close();

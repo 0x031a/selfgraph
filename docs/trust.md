@@ -121,6 +121,11 @@ matches only `TREATS`, and with `chief executive` on `LEADS`, "Who is the execut
 of Ford?" does not match `LEADS`. When some term matches an entity, a relation type covers a term only
 when a walk of at most `depth` hops from a matched entity crosses a relation of
 that type, so "Where does Smith live?" stays `partial` when only Tim has a `LIVES_IN`.
+When the namespace has a decision visible at the time of the query, the words
+`decide`, `decided`, and `decision` also match the type `Decision`. For example,
+in "What did we decide about billing?", the decision title "Use Postgres for
+billing" covers `billing` and the record's type covers `decide`.
+
 A term that no entity, type, definition, relation type, or key covers is then
 looked for in the source passages `retrieve` can quote (the current version of
 each source, or the one in effect at `as_of`). A passage covers the term when it

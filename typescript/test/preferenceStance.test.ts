@@ -144,6 +144,26 @@ function suite(spec: StoreSpec) {
     expect(report.verdict).not.toBe("not_answerable");
   });
 
+  it("matches decision terms only for visible decisions in checkAnswerable", async () => {
+    const g = open();
+    const question = "What did we decide about billing?";
+    await g.decisions.create("Use Postgres for billing", { event_time: "2099-01-01" });
+    expect((await g.checkAnswerable(question)).missing).toEqual(["decide", "billing"]);
+    expect((await g.checkAnswerable(question, { as_of: "2099-01-01" })).verdict).toBe("answerable");
+
+    const current = await g.decisions.create("Pick a database", { rationale: "Postgres runs billing reliably" });
+    for (const text of [question, "What is the billing decision?", "What was decided about billing?"]) {
+      const report = await g.checkAnswerable(text);
+      expect([report.verdict, report.missing]).toEqual(["answerable", []]);
+      expect(report.terms.filter((t) => t.status === "type").map((t) => t.matches)).toEqual([["Decision"]]);
+    }
+    const terms = ["DECIDED", "decisions", "indecision", "shipping decision"];
+    expect((await g.checkAnswerable("x", { terms })).missing).toEqual(["indecision", "shipping decision"]);
+    expect((await g.checkAnswerable("What did we decide about shipping?")).missing).toEqual(["shipping"]);
+    await g.decisions.delete(current.id);
+    expect((await g.checkAnswerable(question)).missing).toEqual(["decide", "billing"]);
+  });
+
   it("collects unlinked decisions and skips records not yet in effect when seeding from records", async () => {
     const g = open();
     await g.entities.create("Ana", "Person");
