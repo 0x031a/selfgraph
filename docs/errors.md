@@ -577,7 +577,7 @@ port, or a non-Bolt URI such as `http://` fails there.
 | No token | `HydraDB needs a token: pass auth=TOKEN to HydraDBStore (or set SELFGRAPH_AUTH)` | `pass --auth TOKEN (or SELFGRAPH_AUTH)` |
 | Protocol mismatch, or a missing database reported by Neo4j or Memgraph | adds `if this is Neo4j or Memgraph, pass store="neo4j" (or store="memgraph")` | adds `pass --store neo4j (or memgraph)` |
 | Missing database on HydraDB | `database 'foo' not found` | `database 'foo' not found` |
-| HydraDB version below 0.5.0 | `unsupported_store_version` names the server version and minimum | Same message and upgrade hint |
+| HydraDB version below 0.6.0 | `unsupported_store_version` names the server version and minimum | Same message and upgrade hint |
 
 **Neo4j and Memgraph.** `initialize()` lists the existing constraints first and
 skips the constraint DDL when they are all in place. Concurrent CLI calls do not

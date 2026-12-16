@@ -2753,7 +2753,7 @@ export function localNode(): Array<[number, string[], string]> {
 
 export async function hydradbVersions(): Promise<Array<object | string>> {
   const fields = [];
-  for (const version of ["0.4.0", "0.5.0-rc.1", "0.5.0", "0.10.0", "unknown"]) {
+  for (const version of ["0.5.0", "0.6.0-rc.1", "0.6.0", "0.10.0", "unknown"]) {
     const agent = `Neo4j/5.26.0 compatible - SlateDBGraph/${version}`;
     const summary = { server: { agent }, counters: { updates: () => ({}) } };
     const result = Object.assign(Promise.resolve({ summary, records: [] }), { keys: async () => [] });
@@ -4730,6 +4730,13 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
       source_id: "near-miss",
     }),
   );
+  const openers = new SelfGraph(graph.store, { namespace: `${graph.namespace}_openers`, extraction: "regex" });
+  out.opener_text = toJsonable(
+    await openers.insert.text(
+      "Yesterday Evan Hall visited Berlin. However, Bob Stone left. In March, Ann met June Carter.",
+      { source_id: "openers" },
+    ),
+  );
   const worksAt = ids.relationId("person:jane-doe", "WORKS_AT", "company:acme");
   out.rel_update = toJsonable(
     await graph.relations.update(worksAt, {
@@ -6342,6 +6349,9 @@ async function citations(graph: SelfGraph): Promise<unknown> {
     "Sales rose 5.3% to $2.1 billion [1].",
     "Sales had 250,1 staff and fell -0.4. [1]",
     "Sales rose 3. [1]",
+    "Sales rose 3.5 percent to US$1.2 billion and fell −0.4% [1].",
+    "Sales rose -3.5% to €1.2 billion and fell 0.4 [1].",
+    "Sales rose 3.5 to 1.2 billion USD [1].",
   ];
   return toJsonable({
     numbered: [first, later].map((r) => [r.context, r.evidence]),

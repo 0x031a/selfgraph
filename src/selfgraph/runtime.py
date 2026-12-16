@@ -39,7 +39,7 @@ from ._serde import EDGE_TYPES, L_TOMBSTONE, LABELS, PREFERENCE_EDGE_TYPES, json
 from ._snapshot import ImportReceipt, holds_rows, migration_receipt
 from ._unicode import casefold
 from .client import SelfGraph
-from .code._files import ignore_rules, outer_rules
+from .code._files import ignore_rules, is_directory, outer_rules
 from .code._ignore import Rule, ignored
 from .code._remote import checked_source, remote_name
 from .errors import (
@@ -1709,7 +1709,7 @@ def scan_folder(folder: Path, globs: list[Glob]) -> FolderScan:
         rules = [*rules, *found]
         for entry in entries:
             path = prefix + entry.name
-            is_dir = entry.is_dir(follow_symlinks=False)
+            is_dir = is_directory(entry)
             if ignored(rules, at + path, is_dir):
                 masked = masked or _could_sync(entry.name, path, is_dir, globs)
                 continue

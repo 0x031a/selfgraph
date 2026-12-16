@@ -3,7 +3,7 @@ import { randomBytes, randomInt } from "node:crypto";
 
 import { ConflictError, NotFoundError, RETYPE_HINT, StoreError, TransientError, ValidationError } from "./errors.js";
 import * as ids from "./ids.js";
-import { casefold } from "./internal/casefold.js";
+import { casefold, unfold } from "./internal/casefold.js";
 import { warnSchema } from "./internal/execution.js";
 import { dumps, loads } from "./internal/json.js";
 import { comparePy, deepEqual, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
@@ -519,6 +519,7 @@ export function aliasList(name: string, items: readonly string[]): string[] {
 
 export const PAGE = 500;
 const BATCH = 1000;
+const TYPE_PREFIXES = 64;
 const LIVE_SLACK = 16;
 const LIVE_PAGE = 256;
 const RELATION_ID_BATCH = 256;
@@ -1909,15 +1910,82 @@ function requireDistinct(kind: string, given: readonly string[]): void {
 }
 
 /**
- * List entities, optionally filtered by type, exact name, and placeholder mark.
+ * The id prefixes an entity of one of these types can carry, since an entity id starts with its type's id form.
  *
- * The type filter ignores letter case, as entity ids do, and compares both sides after canonical (the schema's
- * alias canonicalization) when given. Stores match properties exactly, so a type or placeholder filter reads
- * entities in id order and filters them here.
+ * Ids lowercase the type and the filter folds its case, so a prefix holds every lowercase spelling with the same case
+ * folding, such as straße: for strasse:.
+ *
+ * @param types (readonly string[]): the types, cleaned.
+ * @return (Array<[string, boolean]> | null): each prefix in order, true when it is a type's own id form; null when
+ * there are more than TYPE_PREFIXES.
+ */
+function idPrefixes(types: readonly string[]): Array<[string, boolean]> | null {
+  const own = new Set(types.map((type) => ids.slug(type)));
+  const found = new Set(own);
+  for (const spelling of own) {
+    const variants = unfold(casefold(spelling), TYPE_PREFIXES);
+    for (const variant of variants ?? []) found.add(variant);
+    if (variants === null || found.size > TYPE_PREFIXES) return null;
+  }
+  return [...found]
+    .map((prefix): [string, boolean] => [`${prefix}:`, own.has(prefix)])
+    .sort(([a], [b]) => comparePy(a, b));
+}
+
+/**
+ * Read the entities whose id starts with one of some prefixes, in id order, until want of them pass keep.
+ *
+ * Each prefix is read from its first id on and stops at the first id past it. A prefix that is not a type's own id
+ * form rarely holds an entity, so its first read asks for one row; each further read asks for at least twice the rows
+ * of the last, so a filter that rejects most rows takes few reads.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param args ({ type?: string | null; name?: string | null; skip: number; limit: number; canonical?: (type: string) => string; after?: string | null; placeholder?: boolean | null }): the type filter, exact name filter, page, schema type canonicalizer, the id to list after for keyset paging, and true for placeholders only or false for the rest.
+ * @param equals (Props): the exact property filters.
+ * @param prefixes (Array<[string, boolean]>): the id prefixes in order, each true when it is a type's own id form.
+ * @param after (string | null | undefined): read only ids after this one.
+ * @param want (number): the most entities to return.
+ * @param keep ((row: Props) => boolean): the filter an entity must pass.
+ * @return (Props[]): the entities, in id order.
+ */
+async function readPrefixes(
+  runner: Runner,
+  ns: string,
+  equals: Props,
+  prefixes: Array<[string, boolean]>,
+  after: string | null | undefined,
+  want: number,
+  keep: (row: Props) => boolean,
+): Promise<Props[]> {
+  const found: Props[] = [];
+  for (const [prefix, own] of prefixes) {
+    if (found.length >= want) break;
+    if (after != null && comparePy(after, prefix) > 0 && !after.startsWith(prefix)) continue;
+    let cursor = after != null && comparePy(after, prefix) > 0 ? after : prefix;
+    let size = own ? Math.min(BATCH, want - found.length) : 1;
+    for (;;) {
+      const rows = await runner.matchNodes(ns, L_ENTITY, { equals, skip: 0, limit: size, id_gt: cursor });
+      const inside = rows.filter((row) => (row.id as string).startsWith(prefix));
+      found.push(...inside.filter(keep));
+      if (inside.length < size || found.length >= want) break;
+      cursor = inside[inside.length - 1]!.id as string;
+      size = Math.min(BATCH, Math.max(want - found.length, 2 * size));
+    }
+  }
+  return found;
+}
+
+/**
+ * List entities, optionally filtered by type, exact name, and placeholder mark.
+ *
+ * The type filter ignores letter case, as entity ids do, and compares both sides after canonical (the schema's
+ * alias canonicalization) when given. Stores match properties exactly, so a type filter reads only the ids that
+ * start with the id form of a type spelling that can match, and a placeholder filter alone reads entities in id
+ * order; both filter what they read here.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param args ({ type?: string | null; name?: string | null; skip: number; limit: number; canonical?: (type: string) => string; spellings?: (type: string) => string[]; after?: string | null; placeholder?: boolean | null }): the type filter, exact name filter, page, schema type canonicalizer, every type a stored entity can carry and still match the filter, the id to list after for keyset paging, and true for placeholders only or false for the rest.
  * @return (Entity[]): the entities.
  */
 export async function listEntities(
@@ -1929,6 +1997,7 @@ export async function listEntities(
     skip: number;
     limit: number;
     canonical?: (type: string) => string;
+    spellings?: (type: string) => string[];
     after?: string | null;
     placeholder?: boolean | null;
   },
@@ -1949,16 +2018,25 @@ export async function listEntities(
   const keep = (row: Props): boolean =>
     (wanted === null || key(row.type as string) === wanted) &&
     (placeholder === null || Boolean(row.placeholder) === placeholder);
+  const want = args.skip + args.limit;
+  if (args.type != null) {
+    const clean = cleanText(args.type);
+    const prefixes = idPrefixes(args.spellings ? args.spellings(clean) : [clean]);
+    if (prefixes !== null) {
+      const found = await readPrefixes(runner, ns, equals, prefixes, args.after, want, keep);
+      return found.slice(args.skip, want).map(decodeEntity);
+    }
+  }
   const found: Props[] = [];
   let cursor: string | null | undefined = args.after;
-  while (found.length < args.skip + args.limit) {
+  while (found.length < want) {
     const rows = await runner.matchNodes(ns, L_ENTITY, { equals, skip: 0, limit: BATCH, id_gt: cursor });
     if (!rows.length) break;
     cursor = rows[rows.length - 1]!.id as string;
     found.push(...rows.filter(keep));
     if (rows.length < BATCH) break;
   }
-  return found.slice(args.skip, args.skip + args.limit).map(decodeEntity);
+  return found.slice(args.skip, want).map(decodeEntity);
 }
 
 /**
@@ -2133,7 +2211,10 @@ async function tracesWithAlternatives(
 }
 
 /**
- * Drop considered alternatives from a decision trace without deleting the trace.
+ * Drop considered alternatives from a kept trace in one node write, leaving its links to the entity delete.
+ *
+ * The considered links stay until the entities are deleted with them, so a delete cut off after this write and
+ * retried still finds the trace by those links and sees nothing left to drop.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -2146,12 +2227,26 @@ async function pruneTraceAlternatives(
   tid: string,
   eids: ReadonlySet<string>,
 ): Promise<void> {
+  await runner.lockNode(ns, L_TRACE, tid);
   const trace = await getTrace(runner, ns, tid);
   if (trace === null) return;
   const remaining = trace.alternative_entities.filter((a) => !eids.has(a));
-  if (!deepEqual(remaining, trace.alternative_entities)) {
-    await updateTrace(runner, ns, tid, { alternative_entities: remaining });
-  }
+  if (deepEqual(remaining, trace.alternative_entities)) return;
+  const props = encodeTraceProps({
+    ns,
+    id: tid,
+    title: trace.title,
+    actor_entity: trace.actor_entity,
+    summary: trace.summary,
+    rationale: trace.rationale,
+    status: trace.status,
+    outcome_entity: trace.outcome_entity,
+    alternative_entities: remaining,
+    event_time: trace.event_time,
+    created_at: trace.created_at,
+    updated_at: now(),
+  });
+  await runner.upsertNode(ns, L_TRACE, tid, props);
 }
 
 /**
