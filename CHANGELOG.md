@@ -44,6 +44,7 @@ under Unreleased here.
 - The schema is stored per namespace and loaded by default (#884).
 - Provider reranking stays off at the default level (#943).
 - Node support matches the dependencies' engines (#822). **TypeScript**
+- `SourceCountWitness` is a reserved label, so it cannot be used as an entity type (#1707).
 
 ### Deprecated
 

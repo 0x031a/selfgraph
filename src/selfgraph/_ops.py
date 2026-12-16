@@ -1135,7 +1135,7 @@ async def _plan_evidence(
     marks = [
         (_witness_id(t), {"id": _witness_id(t), "ns": ns, "target_id": t, "count": n, "evidence": added[t]})
         for t, n in counts.items()
-        if n >= _WITNESS_FROM and len(added[t]) <= _WITNESS_EVIDENCE
+        if n >= _WITNESS_FROM and len(added[t]) <= _WITNESS_EVIDENCE and t not in new_targets
     ]
     for batch in _batches(marks):
         await runner.upsert_nodes(ns, L_SOURCE_COUNT, batch)

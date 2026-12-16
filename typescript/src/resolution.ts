@@ -3114,6 +3114,8 @@ async function partRetired(
     }
     out.taken = (await storedVersions(runner, ns, rw.kind, out.stayId)).length > 0;
   }
+  if ("source_count" in props)
+    await ops.dropWitnesses(runner, ns, [...new Set([rw.id, rw.original.id as string, out.stayId])]);
   return out;
 }
 
@@ -3468,6 +3470,7 @@ function splitEvidence(rows: Props[], statement: string, mergeId: string, earlie
  * @return (Promise<void>): nothing.
  */
 async function leaveEvidence(runner: Runner, ns: string, relationId: string, split: Split): Promise<void> {
+  await ops.dropWitnesses(runner, ns, [relationId]);
   const edge = await runner.getCurrentEdge(ns, relationId);
   if (edge !== null && edge.props.source_count !== split.sources.size) {
     await runner.updateCurrentEdge(ns, relationId, { source_count: split.sources.size });
@@ -3506,6 +3509,7 @@ async function writeSplit(runner: Runner, ns: string, split: Split): Promise<voi
  * @return (Promise<void>): nothing.
  */
 async function leaveEntityEvidence(runner: Runner, ns: string, entityId: string, split: Split): Promise<void> {
+  await ops.dropWitnesses(runner, ns, [entityId]);
   const props = await runner.getNode(ns, L_ENTITY, entityId);
   if (props !== null && props.source_count !== split.sources.size) {
     await runner.upsertNodes(ns, L_ENTITY, [[entityId, { ...props, source_count: split.sources.size }]], {
@@ -3972,6 +3976,8 @@ export async function unmerge(
     };
   }
   const madeAt = held !== null ? at : rec.created_at;
+  const restoring = rec.rewrites.filter((rw) => rw.kind === "relation").map((rw) => rw.original.id as string);
+  await ops.dropWitnesses(runner, ns, [absorbedId, ...restoring]);
   const [entity] = await ops.upsertEntities(
     runner,
     ns,

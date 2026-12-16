@@ -870,7 +870,7 @@ function witnessId(target: string): string {
  * @param targets (readonly string[]): the entity and relation ids.
  * @return (Promise<void>): nothing.
  */
-async function dropWitnesses(runner: Runner, ns: string, targets: readonly string[]): Promise<void> {
+export async function dropWitnesses(runner: Runner, ns: string, targets: readonly string[]): Promise<void> {
   for (const batch of batches(targets.map(witnessId))) await runner.deleteNodes(ns, L_SOURCE_COUNT, batch);
 }
 
@@ -1019,7 +1019,7 @@ async function planEvidence(
     }
   }
   const marks: NodeRow[] = [...counts]
-    .filter(([t, n]) => n >= WITNESS_FROM && added.get(t)!.length <= WITNESS_EVIDENCE)
+    .filter(([t, n]) => n >= WITNESS_FROM && added.get(t)!.length <= WITNESS_EVIDENCE && !newTargets.has(t))
     .map(([t, n]) => [witnessId(t), { id: witnessId(t), ns, target_id: t, count: n, evidence: added.get(t)! }]);
   for (const batch of batches(marks)) await runner.upsertNodes(ns, L_SOURCE_COUNT, batch);
   return [records, counts];

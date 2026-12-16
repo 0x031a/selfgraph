@@ -374,3 +374,32 @@ def test_a_write_that_adds_many_evidence_records_stores_no_witness_and_the_next_
     run(g.insert.facts(FACTS, source_id="later"))
     assert run(g.relations.get(REL)).source_count == 21
     assert _witness_count(g, REL) == 21
+
+
+def _company(name):
+    return {"entities": [{"type": "Company", "name": name}]}
+
+
+def test_an_unmerge_of_a_widely_stated_entity_leaves_the_next_insert_counting_only_live_sources():
+    g = fresh_graph("ev")
+    for i in range(17):
+        run(g.insert.facts(_company("Globex"), source_id=f"g{i}"))
+    run(g.insert.facts(_company("Acme"), source_id="a"))
+    run(g.entities.merge("company:acme", "company:globex"))
+    run(g.sources.retire("g3"))
+    run(g.entities.unmerge(run(g.entities.merges("company:acme")).items[0].id))
+    run(g.insert.facts(_company("Globex"), source_id="g100"))
+    assert run(g.entities.get("company:globex")).source_count == 17
+
+
+def test_an_unmerge_leaves_the_next_insert_naming_a_widely_stated_survivor_counting_only_live_sources():
+    g = fresh_graph("ev")
+    for i in range(17):
+        run(g.insert.facts(_company("Acme"), source_id=f"a{i}"))
+    run(g.insert.facts(_company("Globex"), source_id="g"))
+    run(g.entities.merge("company:acme", "company:globex"))
+    run(g.sources.retire("a3"))
+    run(g.insert.facts(_company("Acme"), source_id="a100"))
+    run(g.entities.unmerge(run(g.entities.merges("company:acme")).items[0].id))
+    run(g.insert.facts(_company("Acme"), source_id="a101"))
+    assert run(g.entities.get("company:acme")).source_count == 18
