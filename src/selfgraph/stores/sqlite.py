@@ -16,7 +16,7 @@ from functools import partial
 from typing import Any
 
 from .._serde import L_ENTITY
-from ..errors import StoreError, TransientError, mask_uri, split_scheme
+from ..errors import StoreError, TransientError, mask_uri, split_scheme, stored_data_error
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult, JsonValue
 from ..retrieval import answer_keys
@@ -489,7 +489,15 @@ class SQLiteStore(AutoCommitStore):
                     "ON n.ns = d.ns AND n.id = d.id AND n.label = ? WHERE d.ns = ?",
                     (L_ENTITY, ns),
                 ):
-                    props = {} if row["doc"] is None else json.loads(row["doc"])
+                    if row["doc"] is None:
+                        props = {}
+                    else:
+                        try:
+                            props = json.loads(row["doc"])
+                        except json.JSONDecodeError:
+                            raise stored_data_error({"id": row["id"], "ns": ns}) from None
+                        if not isinstance(props, dict):
+                            raise stored_data_error({"id": row["id"], "ns": ns})
                     if self._keyed:
                         self._write_keys(ns, row["id"], props)
                     if row["doc"] is None:

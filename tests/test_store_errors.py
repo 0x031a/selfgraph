@@ -1,9 +1,10 @@
 import json
+import sqlite3
 
 import pytest
-from helpers import HYDRADB, KUZU, fresh_graph, run
+from helpers import HYDRADB, KUZU, EmbeddedStore, fresh_graph, run
 
-from selfgraph import KuzuStore, SelfGraph, StoreError, ValidationError
+from selfgraph import SelfGraph, SQLiteStore, StoreError, ValidationError
 from selfgraph.runtime import checked_cypher
 
 
@@ -41,11 +42,11 @@ def test_malformed_stored_document_is_coded(doc, edge):
 @pytest.mark.skipif(not KUZU, reason="read-only Kuzu stores use Kuzu's generic tables")
 def test_read_only_kuzu_entities_matching_keeps_stale_key_rows(tmp_path):
     path = str(tmp_path / "graph.kuzu")
-    g = SelfGraph(store=KuzuStore(path), namespace="sq")
+    g = SelfGraph(store=EmbeddedStore(path), namespace="sq")
     run(g.entities.create("Ann", "Person"))
     run(g.run_cypher("MATCH (n:N) WHERE n.ns = $ns AND n.id = $id DELETE n", {"ns": "sq", "id": "person:ann"}))
     run(g.close())
-    store = KuzuStore(path, read_only=True)
+    store = EmbeddedStore(path, read_only=True)
     run(store.initialize())
     assert run(store.entities_matching("sq", ["form:ann"])) == []
     assert run(store._run("MATCH (k:K) RETURN count(*) AS n")).rows[0]["n"] >= 1
@@ -54,6 +55,23 @@ def test_read_only_kuzu_entities_matching_keeps_stale_key_rows(tmp_path):
         run(checked_cypher(ro, "MATCH (p:Persn {name: 'ann'}) RETURN p", None))
     assert "Persn" in str(raised.value) and "refuses writes" not in str(raised.value)
     run(store.close())
+
+
+def test_sqlite_notes_name_lookup_codes_a_malformed_doc(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    run(g.initialize())
+    run(g.entities.create("Ada", "Person"))
+    raw = sqlite3.connect(path)
+    raw.execute("DROP INDEX IF EXISTS nodes_source_id")
+    raw.execute("DROP INDEX IF EXISTS nodes_target_id")
+    raw.execute("UPDATE nodes SET doc = '{' WHERE id = 'person:ada'")
+    raw.commit()
+    raw.close()
+    with pytest.raises(StoreError) as raised:
+        run(checked_cypher(g, "MATCH (p:Persn {name: 'ann'}) RETURN p", None))
+    assert raised.value.code == "invalid_stored_data" and raised.value.field == "doc"
+    run(g.close())
 
 
 @pytest.mark.skipif(not (KUZU or HYDRADB), reason="regression backends")

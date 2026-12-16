@@ -1,7 +1,15 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { errorMessage, maskUri, STORE_KUZU_HINT, StoreError, splitScheme, TransientError } from "../errors.js";
+import {
+  errorMessage,
+  maskUri,
+  STORE_KUZU_HINT,
+  StoreError,
+  splitScheme,
+  storedDataError,
+  TransientError,
+} from "../errors.js";
 import { comparePy, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
 import { L_ENTITY } from "../labels.js";
@@ -499,7 +507,16 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
           [L_ENTITY, ns],
         )) {
           const id = row.id as string;
-          const props = row.doc == null ? {} : (JSON.parse(row.doc as string) as Props);
+          let props: Props;
+          if (row.doc == null) props = {};
+          else {
+            try {
+              props = JSON.parse(row.doc as string) as Props;
+            } catch {
+              throw storedDataError({ id, ns });
+            }
+            if (typeof props !== "object" || props === null) throw storedDataError({ id, ns });
+          }
           if (this.keyed) this.writeKeys(ns, id, props);
           if (row.doc == null) this.dropTerms(ns, [id]);
           else this.writeTerms(ns, id, props);
