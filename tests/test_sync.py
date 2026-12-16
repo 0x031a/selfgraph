@@ -170,23 +170,30 @@ def test_a_restore_stopped_after_its_version_marks_leaves_the_next_insert_counti
     run(g.insert.sync({"a.md": ""}))
     run(g.insert.sync({"new.md": "ann KNOWS bob"}))
     assert run(g.entities.get("thing:ann")).source_count == 18
-    real = _ops._write_source_counts
+    real = g.store.upsert_nodes
 
-    async def stop(*args, **kwargs):
-        """Stop the restore before it writes counts, as a dropped connection does, once.
+    async def stop(ns, label, rows, *args, **kwargs):
+        """Stop the restore right after it writes its version marks, as a dropped connection does, once.
 
-        @param args (Any): the call's arguments.
+        @param ns (str): the namespace.
+        @param label (str): the node label.
+        @param rows (list[tuple[str, dict]]): the nodes to write.
+        @param args (Any): the call's other arguments.
         @param kwargs (Any): the call's options.
-        @return (None): nothing; always raises.
+        @return (Any): what the store returns, unless the write restores a version, which raises.
         """
-        monkeypatch.setattr(_ops, "_write_source_counts", real)
-        raise RuntimeError("connection lost")
+        result = await real(ns, label, rows, *args, **kwargs)
+        if label == "SourceVersion" and any(props.get("replaced_by", "") is None for _, props in rows):
+            monkeypatch.setattr(g.store, "upsert_nodes", real)
+            raise RuntimeError("connection lost")
+        return result
 
-    monkeypatch.setattr(_ops, "_write_source_counts", stop)
+    monkeypatch.setattr(g.store, "upsert_nodes", stop)
     try:
         run(g.insert.sync({"a.md": "ann KNOWS bob"}))
     except RuntimeError:
         pass
+    monkeypatch.setattr(g.store, "upsert_nodes", real)
     run(g.insert.sync({"other.md": "ann KNOWS bob"}))
     assert run(g.entities.get("thing:ann")).source_count == 20
     witness = run(g.store.match_nodes(g.namespace, "SourceCountWitness", equals={"target_id": "thing:ann"}))

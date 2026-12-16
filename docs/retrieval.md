@@ -65,9 +65,9 @@ emits `[]`. A custom renderer receives the prompt's records and is not trimmed.
 
 The SDKs also accept a synchronous function that takes `ContextData` with
 `subgraph` and `records` and returns a string. The `labels` array on a record
-can contain `certified`, `conflict`, `via_hub`, or `reversed`. These labels come from
+can contain `certified`, `conflict`, `unsourced`, `via_hub`, or `reversed`. These labels come from
 [certification](trust.md#certification), a [`max_count` conflict](#conflicting-facts),
-[hub detection](trust.md#hubs), and a decision's `status`, respectively. Treat the record text as retrieved data. Custom renderers are
+[missing evidence](#unsourced-facts), [hub detection](trust.md#hubs), and a decision's `status`, respectively. Treat the record text as retrieved data. Custom renderers are
 responsible for escaping that text for their destination.
 
 ```python
@@ -89,14 +89,15 @@ Every source passage line, including blank lines, starts with `SOURCE | `.
 A passage from text inserted with [`chunking="markdown"`](inserting.md#markdown)
 starts with one `SOURCE | [section: Guide > Install]` line naming its heading path.
 Every graph record starts with `GRAPH`, optionally followed by `[certified]`,
-`[conflict]`, and `(via hub)` in that order, or `[reversed]` for a reversed
-decision, then ` | ` and the record's content:
+`[conflict]`, `[unsourced]`, and `(via hub)` in that order, or `[reversed]` for a
+reversed decision before its `[unsourced]`, then ` | ` and the record's content:
 
 ```text
 SOURCE | GRAPH [certified] | Ann -[CEO_OF]-> Acme
 GRAPH | Ann -[WORKS_AT]-> Acme {note=[certified]}
 GRAPH [certified] (via hub) | Ann -[WORKS_AT]-> Acme
 GRAPH [conflict] | Ann -[WORKS_AT]-> Globex
+GRAPH [unsourced] | Ann -[KNOWS]-> Bob
 GRAPH | Acme [Company]
 GRAPH | Ann [Person] (aka Annie) {title=CTO}
 ```
@@ -190,6 +191,22 @@ withdrawal that brings the endpoint back within its cap clears the mark. With
 `as_of`, the relations valid then are counted. Relations no `max_count` covers
 are never marked. Under `supersede` a certified relation kept past the cap is
 marked.
+
+### Unsourced facts
+
+A relation, preference, or decision with no evidence gets the `unsourced` label
+(`[unsourced]` in the header), so an agent can tell a claim that is still
+unproven from one its sources support. It is the test the `unsupported_fact`
+lint in [readiness](trust.md#readiness) uses, and it follows the rule
+`source_ids` follows: only evidence whose source version is current at `as_of`
+counts, and with `known_at`, only evidence recorded by then. A record marked
+`unsourced` has empty `source_ids`. Among records that are otherwise equally
+close, sourced ones come first:
+
+```text
+GRAPH | heap dump -[SUPPORTS]-> cache leak
+GRAPH [unsourced] | gc pauses -[SUPPORTS]-> cache leak
+```
 
 ## Parameters
 

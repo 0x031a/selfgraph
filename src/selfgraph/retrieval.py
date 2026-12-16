@@ -1873,6 +1873,16 @@ def _decision_refs(d: DecisionTrace) -> list[str]:
     return [r for r in (d.actor_entity, d.outcome_entity, *d.alternative_entities, *steps) if r]
 
 
+def _nearest(d: DecisionTrace, dist: dict[str, int]) -> int:
+    """Rank a decision by its nearest named entity.
+
+    @param d (DecisionTrace): the decision trace.
+    @param dist (dict[str, int]): each entity's closeness rank to the query, lower first.
+    @return (int): the lowest rank among the entities it names, or one past the last rank when none was reached.
+    """
+    return min((dist.get(r, len(dist) + 1) for r in _decision_refs(d)), default=len(dist) + 1)
+
+
 async def _collect_decisions(
     graph: SelfGraph,
     ns: str,
@@ -1896,10 +1906,8 @@ async def _collect_decisions(
         _ops._traces_touching_relations(graph.store, ns, sorted(relation_ids)),
         _ops._traces_naming_entities(graph.store, ns, sorted(dist)),
     )
-    far = len(dist) + 1
     traces = sorted(
-        await _ops.get_traces(graph.store, ns, sorted(set(stepped) | named)),
-        key=lambda t: (min((dist.get(r, far) for r in _decision_refs(t)), default=far), t.id),
+        await _ops.get_traces(graph.store, ns, sorted(set(stepped) | named)), key=lambda t: (_nearest(t, dist), t.id)
     )
     visible = [
         t
@@ -2221,6 +2229,7 @@ async def _assemble(
     rerank: Callable[[list[ContextRecord]], Awaitable[list[ContextRecord]]] | None = None,
     seed_ids: Sequence[str] = (),
     conflicted: Collection[str] = (),
+    unsourced: Collection[str] = (),
 ) -> tuple[str, list[ContextRecord]]:
     """Select ordered context records under the prompt token budget.
 
@@ -2238,6 +2247,8 @@ async def _assemble(
     @param rerank (Callable | None): reorders the records before the budget and numbering.
     @param seed_ids (Sequence[str]): the seed entity ids, best first; they break ties between equally close relations.
     @param conflicted (Collection[str]): the relation ids at an endpoint over a schema max_count, to mark.
+    @param unsourced (Collection[str]): the relation, preference, and decision ids with no evidence, to mark and to
+        put after the records they tie with.
     @return (tuple[str, list[ContextRecord]]): the budgeted prompt and its complete records.
     """
     lines: list[str] = []
@@ -2277,10 +2288,10 @@ async def _assemble(
     seed_rank = {eid: i for i, eid in enumerate(seed_ids)}
     unseeded = len(seed_rank)
 
-    def rel_rank(r: Relation) -> tuple[int, int, int, bool, float]:
+    def rel_rank(r: Relation) -> tuple[int, int, int, bool, bool, float]:
         a, b = dist.get(r.from_entity, far), dist.get(r.to_entity, far)
         seed = min(seed_rank.get(r.from_entity, unseeded), seed_rank.get(r.to_entity, unseeded))
-        return min(a, b), max(a, b), seed, r.certified_at is None, -r.created_at.timestamp()
+        return min(a, b), max(a, b), seed, r.certified_at is None, r.id in unsourced, -r.created_at.timestamp()
 
     ordered = sorted(relations, key=rel_rank)
     for r in ordered:
@@ -2293,20 +2304,24 @@ async def _assemble(
             labels.append("certified")
         if r.id in conflicted:
             labels.append("conflict")
+        if r.id in unsourced:
+            labels.append("unsourced")
         if r.from_entity in hubs or r.to_entity in hubs:
             labels.append("via_hub")
         records.append(ContextRecord(kind="relation", id=r.id, text=line, labels=labels))
 
-    for p in sorted(preferences, key=lambda p: dist.get(p.subject_entity, far)):
+    for p in sorted(preferences, key=lambda p: (dist.get(p.subject_entity, far), p.id in unsourced)):
         verb = preference_edge_type(p.stance).lower()
         subject = names.get(p.subject_entity, p.subject_entity)
         value = names.get(p.value_entity, p.value_entity)
         line = f"{subject} {verb} {value} ({p.key})"
         if p.strength is not None:
             line += f" [strength {p.strength}]"
-        records.append(ContextRecord(kind="preference", id=p.id, text=line))
+        records.append(
+            ContextRecord(kind="preference", id=p.id, text=line, labels=["unsourced"] if p.id in unsourced else [])
+        )
 
-    for d in decisions:
+    for d in sorted(decisions, key=lambda d: (_nearest(d, dist), d.id in unsourced)):
         parts = [f"Decision: {d.title}"]
         if d.outcome_entity:
             parts.append(f"outcome {names.get(d.outcome_entity, d.outcome_entity)}")
@@ -2315,6 +2330,8 @@ async def _assemble(
         if d.rationale:
             parts.append(f"rationale {d.rationale}")
         labels = ["reversed"] if d.status == "reversed" else []
+        if d.id in unsourced:
+            labels.append("unsourced")
         records.append(ContextRecord(kind="decision", id=d.id, text="; ".join(parts), labels=labels))
 
     entities = sorted((e for e in entities if not e.placeholder), key=lambda e: dist.get(e.id, far))
@@ -2335,19 +2352,17 @@ async def _assemble(
     return prompt, selected
 
 
-async def _attach_sources(graph: SelfGraph, ns: str, records: list[ContextRecord], as_of: AsOf | None) -> None:
-    """Set each record's sources: a passage's source and version, else the sources of its evidence quotable at as_of.
+async def _evidence_sources(graph: SelfGraph, ns: str, ids: list[str], as_of: AsOf | None) -> dict[str, set[str]]:
+    """Map each id to the sources of its evidence quotable at as_of and recorded by its known time.
 
     @param graph (SelfGraph): the open graph to read.
     @param ns (str): the namespace to read.
-    @param records (list[ContextRecord]): the admitted records, updated in place.
+    @param ids (list[str]): the entity, relation, preference, and decision ids.
     @param as_of (AsOf | None): the point in time read, or None for now.
-    @return (None): the records carry source_id, source_version, and source_ids.
+    @return (dict[str, set[str]]): the source ids of each id that has such evidence.
     """
-    facts = [r.id for r in records if r.kind != "passage"]
-    rows = await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", facts) if facts else []
-    chunked = [r.id.rpartition(":chunk:")[0] for r in records if r.kind == "passage"]
-    wanted = _ops._dedup_list([*chunked, *(row["source_version"] for row in rows)])
+    rows = await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", ids) if ids else []
+    wanted = _ops._dedup_list(row["source_version"] for row in rows)
     versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, wanted)
     sources: dict[str, set[str]] = {}
     for row in rows:
@@ -2356,6 +2371,22 @@ async def _attach_sources(graph: SelfGraph, ns: str, records: list[ContextRecord
             as_of is None or _ops._known_by(from_iso(row.get("created_at")), as_of.known)
         ):
             sources.setdefault(row["target_id"], set()).add(row["source_id"])
+    return sources
+
+
+async def _attach_sources(
+    graph: SelfGraph, ns: str, records: list[ContextRecord], sources: Mapping[str, Collection[str]]
+) -> None:
+    """Set each record's sources: a passage's source and version, else the sources of its evidence.
+
+    @param graph (SelfGraph): the open graph to read.
+    @param ns (str): the namespace to read.
+    @param records (list[ContextRecord]): the admitted records, updated in place.
+    @param sources (Mapping[str, Collection[str]]): the source ids of each fact with evidence, from _evidence_sources.
+    @return (None): the records carry source_id, source_version, and source_ids.
+    """
+    chunked = _ops._dedup_list(r.id.rpartition(":chunk:")[0] for r in records if r.kind == "passage")
+    versions = await _ops._nodes_by_id(graph.store, ns, L_SOURCE_VERSION, chunked)
     for record in records:
         if record.kind == "passage":
             record.source_version = record.id.rpartition(":chunk:")[0]
@@ -2548,7 +2579,9 @@ async def retrieve(
     hubs = {h for h in hubs if h in dist}
     marked = hubs - set(seed_ids)
     order = None if rerank == "off" else partial(_rerank, graph, rerank, topic)
+    facts = [x.id for group in (entities, relations, preferences, decisions) for x in group]
     conflicts = await _conflicts(graph, ns, relations, as_of)
+    sources = await _evidence_sources(graph, ns, facts, as_of)
     prompt, records = await _assemble(
         passages,
         entities,
@@ -2563,8 +2596,9 @@ async def retrieve(
         order,
         seed_ids,
         {rid for c in conflicts for rid in c.relations},
+        {x.id for group in (relations, preferences, decisions) for x in group if x.id not in sources},
     )
-    await _attach_sources(graph, ns, records, as_of)
+    await _attach_sources(graph, ns, records, sources)
     subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)
     context, records = fit_context(
         context_format, ContextData(subgraph=subgraph, records=records), prompt, budget_tokens
