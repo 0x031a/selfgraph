@@ -6519,14 +6519,25 @@ const versionsOf = (runner: Runner, ns: string, sourceId: string): Promise<Props
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param sourceId (string): the source id.
+ * @param only (string | null): a version of the source, to list only the targets no other unreplaced version supports.
  * @return (Set<string>): the evidence target ids.
  */
-export async function sourceTargets(runner: Runner, ns: string, sourceId: string): Promise<Set<string>> {
+export async function sourceTargets(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  only: string | null = null,
+): Promise<Set<string>> {
   const versions = await versionsOf(runner, ns, sourceId);
   const replaced = new Set(versions.filter((row) => (row.replaced_by ?? null) !== null).map((row) => row.id as string));
-  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const listed = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const rows = listed.filter((row) => !replaced.has(row.source_version as string));
+  if (only === null) return new Set(rows.map((row) => row.target_id as string));
+  const others = new Set(rows.filter((row) => row.source_version !== only).map((row) => row.target_id as string));
   return new Set(
-    rows.filter((row) => !replaced.has(row.source_version as string)).map((row) => row.target_id as string),
+    rows
+      .filter((row) => row.source_version === only && !others.has(row.target_id as string))
+      .map((row) => row.target_id as string),
   );
 }
 

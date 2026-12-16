@@ -138,6 +138,45 @@ def test_replace_source_preserves_facts_when_one_chunk_call_fails():
     assert {r.id for r in run(g.relations.list()).items} == {r.id for r in complete.relations}
 
 
+@pytest.mark.parametrize("replace_source", [False, True])
+def test_retry_of_a_failed_entities_pass_retires_the_thing_relation_it_left(replace_source):
+    llm = extracting_llm([("Person", "Ann"), ("Company", "Acme")], [("Ann", "WORKS_AT", "Acme")])
+    entities = llm.responses["_EntitiesOut"]
+    llm.responses["_EntitiesOut"] = RuntimeError("entities pass down")
+    g = fresh_graph(f"retry-thing-{replace_source}", llm=llm)
+    first = run(g.insert.text("Ann works at Acme.", source_id="doc", replace_source=replace_source))
+    assert [w.code for w in first.warnings] == ["extraction_partial_failure"]
+    assert [(r.from_entity, r.to_entity) for r in run(g.relations.list()).items] == [("thing:ann", "thing:acme")]
+    llm.responses["_EntitiesOut"] = entities
+    second = run(g.insert.text("Ann works at Acme.", source_id="doc", replace_source=replace_source))
+    assert [w.code for w in second.warnings] == ["fact_retired_by_source"]
+    assert [(r.from_entity, r.to_entity) for r in run(g.relations.list()).items] == [("person:ann", "company:acme")]
+
+
+def test_retry_of_a_failed_entities_pass_keeps_what_another_version_of_the_source_states():
+    llm = extracting_llm(
+        [("Person", "Ann"), ("Company", "Acme"), ("Person", "Bo")],
+        [("Ann", "WORKS_AT", "Acme"), ("Ann", "KNOWS", "Bo")],
+    )
+    entities = llm.responses["_EntitiesOut"]
+    llm.responses["_EntitiesOut"] = RuntimeError("entities pass down")
+    g = fresh_graph("retry-thing-append", llm=llm)
+    facts = {
+        "entities": [{"type": "Thing", "name": "Ann"}, {"type": "Thing", "name": "Acme"}],
+        "relations": [{"from_entity": "thing:ann", "type": "WORKS_AT", "to_entity": "thing:acme"}],
+    }
+    run(g.insert.text("Ann was at Acme.", source_id="doc", facts=facts))
+    run(g.insert.text("Ann works at Acme and knows Bo.", source_id="doc"))
+    llm.responses["_EntitiesOut"] = entities
+    second = run(g.insert.text("Ann works at Acme and knows Bo.", source_id="doc"))
+    assert [w.code for w in second.warnings] == ["fact_retired_by_source"]
+    assert sorted((r.from_entity, r.type, r.to_entity) for r in run(g.relations.list()).items) == [
+        ("person:ann", "KNOWS", "person:bo"),
+        ("person:ann", "WORKS_AT", "company:acme"),
+        ("thing:ann", "WORKS_AT", "thing:acme"),
+    ]
+
+
 @pytest.mark.parametrize(
     ("dates", "expected"),
     [

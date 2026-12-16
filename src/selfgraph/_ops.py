@@ -6057,17 +6057,22 @@ async def _versions(runner: Any, ns: str, source_id: str) -> list[dict]:
     return await runner.child_nodes(ns, L_SOURCE, _ids.source_node_id(source_id), R_HAS_VERSION, L_SOURCE_VERSION)
 
 
-async def source_targets(runner: Any, ns: str, source_id: str) -> set[str]:
+async def source_targets(runner: Any, ns: str, source_id: str, only: str | None = None) -> set[str]:
     """List the entities and relations that have evidence from any unreplaced version of a source.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param source_id (str): the source id.
+    @param only (str | None): a version of the source, to list only the targets no other unreplaced version supports.
     @return (set[str]): the evidence target ids.
     """
     replaced = {row["id"] for row in await _versions(runner, ns, source_id) if row.get("replaced_by") is not None}
     fetch = partial(runner.match_nodes, ns, L_EVIDENCE, equals={"source_id": source_id}, order_by="id")
-    return {row["target_id"] for row in await _paged(fetch, page=_BATCH) if row.get("source_version") not in replaced}
+    rows = [row for row in await _paged(fetch, page=_BATCH) if row.get("source_version") not in replaced]
+    if only is None:
+        return {row["target_id"] for row in rows}
+    others = {row["target_id"] for row in rows if row.get("source_version") != only}
+    return {row["target_id"] for row in rows if row.get("source_version") == only} - others
 
 
 async def returned_targets(
