@@ -2909,6 +2909,36 @@
  ],
  "source_version_id": "sv:14f0f9279680f2fcb6760808",
  "source_node_id": "source:notes",
+ "source_text_versions": [
+  [
+   "a\nb\n",
+   "sv:c2bfa4dd30582de99c2fcb3a"
+  ],
+  [
+   "a\r\nb\r\n",
+   "sv:c2bfa4dd30582de99c2fcb3a"
+  ],
+  [
+   "a\rb\r",
+   "sv:c2bfa4dd30582de99c2fcb3a"
+  ],
+  [
+   "\ufeffa\r\nb\n",
+   "sv:c2bfa4dd30582de99c2fcb3a"
+  ],
+  [
+   "\ufeff\ufeffa\n\r\n",
+   "sv:324de499cb195124015c0827"
+  ],
+  [
+   "a\u2028b\u0085c\r\r\n",
+   "sv:2f6bd6e5acfdfd00f1c1cb97"
+  ],
+  [
+   "\ufeff",
+   "sv:ed24b804163790fd0233be3b"
+  ]
+ ],
  "bad_strings": {
   "tab\there": [
    {
@@ -4551,8 +4581,10 @@
    "\u0930\u0939\u0924\u0940",
    "\u0930\u0940\u092e\u093e",
    "\u0939\u0948",
-   "\u0e01\u0e31\u0e19",
-   "\u0e01\u0e34\u0e19"
+   "\u0e01\u0e31",
+   "\u0e01\u0e34",
+   "\u0e31\u0e19",
+   "\u0e34\u0e19"
   ],
   "\uff26\uff55\uff4c\uff4c": [
    "\uff46\uff55\uff4c\uff4c"
@@ -9884,6 +9916,31 @@
     true
    ],
    [
+    "Henry VII",
+    "Henry VIII",
+    true
+   ],
+   [
+    "Louis XV",
+    "Louis XVI",
+    true
+   ],
+   [
+    "Pope Pius XI",
+    "Pope Pius XII",
+    true
+   ],
+   [
+    "Henry V",
+    "Henry VI",
+    true
+   ],
+   [
+    "Henry VIII",
+    "henry viii",
+    false
+   ],
+   [
     "C",
     "C++",
     true
@@ -10044,6 +10101,31 @@
     "John Smith Sr",
     "John Smith IV",
     true
+   ],
+   [
+    "Henry VII",
+    "Henry VIII",
+    true
+   ],
+   [
+    "Louis XV",
+    "Louis XVI",
+    true
+   ],
+   [
+    "Pope Pius XI",
+    "Pope Pius XII",
+    true
+   ],
+   [
+    "Henry V",
+    "Henry VI",
+    true
+   ],
+   [
+    "Henry VIII",
+    "henry viii",
+    false
    ],
    [
     "C",

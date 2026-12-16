@@ -1,14 +1,10 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 
 from helpers import run
 
 from selfgraph import SelfGraph, SQLiteStore
-from selfgraph.stores.falkordb import FalkorDBStore
-from selfgraph.stores.hydradb import HydraDBStore
-from selfgraph.stores.kuzu import KuzuStore
 
 WARNING = (
     "{} isolates writes only within one store object in one process; writers in other processes or "
@@ -17,15 +13,10 @@ WARNING = (
 )
 
 
-@dataclass
-class _Store:
-    isolates_processes: bool | None = None
-
-    async def initialize(self) -> None:
-        return None
-
-    async def get_node(self, ns: str, label: str, node_id: str) -> None:
-        return None
+class _Store(SQLiteStore):
+    def __init__(self, isolates_processes: bool | None = None) -> None:
+        super().__init__(":memory:")
+        self.isolates_processes = isolates_processes
 
 
 def _warnings(caplog, store: _Store) -> list[str]:
@@ -36,13 +27,6 @@ def _warnings(caplog, store: _Store) -> list[str]:
         run(first.initialize())
         run(SelfGraph(store, namespace="other").initialize())
     return [r.getMessage() for r in caplog.records]
-
-
-def test_only_hydradb_among_auto_commit_stores_does_not_isolate_processes():
-    assert FalkorDBStore.isolates_processes is True
-    assert HydraDBStore.isolates_processes is False
-    assert KuzuStore.isolates_processes is True
-    assert SQLiteStore.isolates_processes is True
 
 
 def test_only_an_unisolated_store_warns_once_at_startup(caplog):

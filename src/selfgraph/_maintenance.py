@@ -17,6 +17,7 @@ from ._serde import (
     L_PROFILE,
     L_SOURCE,
     L_SOURCE_VERSION,
+    L_STEP,
     L_TRACE,
     R_CONSIDERED,
     _dumps,
@@ -70,6 +71,18 @@ def latest(timestamps: Iterable[datetime | None]) -> datetime:
     @return (datetime): the latest one, compared as UTC.
     """
     return max((aware(t) for t in timestamps if t is not None), key=epoch_ms)
+
+
+def fresh_relevance(item: Entity | Relation) -> float | None:
+    """The stored relevance of an entity or relation version, or None when it was written after decay scored it.
+
+    @param item (Entity | Relation): the entity or relation version.
+    @return (float | None): the relevance, or None when unscored or stale.
+    """
+    written = item.updated_at if isinstance(item, Entity) else item.created_at
+    if item.relevance_at is None or epoch_ms(written) > epoch_ms(item.relevance_at):
+        return None
+    return item.relevance
 
 
 def relevance_score(timestamps: Iterable[datetime | None], now: datetime, half_life_days: float, signal: int) -> float:
@@ -129,18 +142,23 @@ async def scan_live_merges(runner: Any, ns: str) -> list[dict]:
     return [row for row in rows if row.get("reverted_at") is None]
 
 
-async def scan_relations(runner: Any, ns: str) -> list[Relation]:
+async def scan_relations(runner: Any, ns: str, at: _ops.AsOf | None = None) -> list[Relation]:
     """Read the current version of every relation in the namespace, in one store read when the store has iter_edges.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
+    @param at (AsOf | None): read the versions valid at this time (see read_at) instead of the current ones.
     @return (list[Relation]): the current relations in id order.
     """
+    asked = _ops.explicit(at)
+    if asked is not None:
+        return await _ops.relations_as_of(runner, ns, asked)
     stream = getattr(runner, "iter_edges", None)
     if stream is None:
-        return await _ops._paged(partial(_ops.list_relations, runner, ns, from_entity=None, type=None, to_entity=None))
+        fetch = partial(_ops.list_relations, runner, ns, from_entity=None, type=None, to_entity=None)
+        return _ops.with_scheduled(await _ops._paged(fetch), at, Relation)
     pages = stream(ns, from_label=L_ENTITY, to_label=L_ENTITY, current_only=True)
-    return [_ops._relation_of(edge) async for edges in pages for edge in edges]
+    return _ops.with_scheduled([_ops._relation_of(edge) async for edges in pages for edge in edges], at, Relation)
 
 
 async def write_entity_relevance(runner: Any, ns: str, scores: dict[str, float], at: datetime) -> int:
@@ -157,7 +175,7 @@ async def write_entity_relevance(runner: Any, ns: str, scores: dict[str, float],
     by_type: dict[str, list[tuple[str, dict]]] = {}
     for eid, props in (await _ops._nodes_by_id(runner, ns, L_ENTITY, list(scores))).items():
         e = decode_entity(props)
-        fields = e.model_dump(exclude={"relevance", "relevance_at", "warnings"})
+        fields = e.model_dump(exclude={"relevance", "relevance_at", "warnings", "outcome"})
         encoded = encode_entity_props(ns=ns, **fields, relevance=scores[eid], relevance_at=at) | _ops.property_history(
             props
         )
@@ -201,6 +219,7 @@ class PruneBatch(NamedTuple):
     relation_ids: list[str]
     certified: list[str]
     merge_ids: list[str]
+    decision_steps: list[str]
 
 
 async def _current_touching(runner: Any, ns: str, eids: list[str]) -> dict[str, Relation]:
@@ -233,6 +252,19 @@ async def versions_touching(runner: Any, ns: str, eids: list[str]) -> list[Relat
         for edge in await _ops._edges_into(runner, ns, L_ENTITY, L_ENTITY, side, eids)
         if _ops._is_relation_type(edge["type"])
     ]
+
+
+async def scheduled_stance_entities(runner: Any, ns: str, at: datetime) -> set[str]:
+    """List the subject, value, and about entities of each preference version that takes effect or ends after a time.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param at (datetime): the time.
+    @return (set[str]): the entity ids.
+    """
+    scheduled = await _ops.scheduled_versions(runner, ns, at) or {}
+    stances = [p for group in scheduled.values() for p in group if isinstance(p, Preference) and _ops.pending(p, at)]
+    return {eid for p in stances for eid in (p.subject_entity, p.value_entity, p.about_entity) if eid}
 
 
 def taken_by(versions: list[Relation], doomed: Iterable[str]) -> set[str]:
@@ -298,7 +330,7 @@ async def prune_entities(
         if row.get("reverted_at") is None
     }
     counts = await _ops.delete_entities(runner, ns, doomed, caps, "prune")
-    return PruneBatch(counts, doomed, taken, sorted(r.id for r in certified), sorted(merges))
+    return PruneBatch(counts, doomed, taken, sorted(r.id for r in certified), sorted(merges), [])
 
 
 async def _unreferenced(runner: Any, ns: str, eids: list[str]) -> list[str]:
@@ -334,8 +366,9 @@ async def referenced_entities(runner: Any, ns: str, relations: list[Relation]) -
 def retired_versions(edges: list[dict], before: datetime) -> list[dict]:
     """Pick the versions of one relation that left the graph before a time.
 
-    A relation whose newest version a contradiction retired before the time loses every version. Otherwise each
-    older version goes when the version after it was written before the time, so the newest one always stays.
+    A relation whose newest version a contradiction retired, with the retirement written and in effect, before the
+    time loses every version. Otherwise each older version goes when the version after it was written and took effect
+    before the time, so the newest one always stays and a scheduled version never removes the one it displaces.
 
     @param edges (list[dict]): every version of the relation.
     @param before (datetime): the cutoff.
@@ -343,12 +376,15 @@ def retired_versions(edges: list[dict], before: datetime) -> list[dict]:
     """
     edges = sorted(edges, key=_ops._revision)
     newest = _ops._relation_of(edges[-1])
-    ended = newest.invalidated_known_at or newest.invalidated_at
+    ended = (newest.invalidated_known_at, newest.invalidated_at)
     cutoff = epoch_ms(before)
-    if not newest.is_current and ended is not None and epoch_ms(ended) < cutoff:
+    if not newest.is_current and any(ended) and epoch_ms(latest(ended)) < cutoff:
         return edges
+    later = [_ops._relation_of(new) for new in edges[1:]]
     return [
-        old for old, new in zip(edges, edges[1:], strict=False) if epoch_ms(_ops._relation_of(new).created_at) < cutoff
+        old
+        for old, new in zip(edges, later, strict=False)
+        if epoch_ms(latest((new.created_at, new.event_time))) < cutoff
     ]
 
 
@@ -380,6 +416,17 @@ def plan_history(
     return whole, certified, keep
 
 
+async def stepped_relations(runner: Any, ns: str, rids: list[str]) -> set[str]:
+    """Find which of some relations a decision uses as a step, so a prune keeps them and deletes no decision.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rids (list[str]): relation ids.
+    @return (set[str]): the ids among them that some decision step points at.
+    """
+    return {step["relation_id"] for step in await _ops._nodes_where(runner, ns, L_STEP, "relation_id", rids)}
+
+
 async def scan_history(runner: Any, ns: str) -> dict[str, list[dict]]:
     """Read every version of every relation in the namespace, a page at a time.
 
@@ -405,8 +452,9 @@ async def compact_history(
 ) -> tuple[PruneBatch, dict[str, int]]:
     """Remove the versions of some relations retired before a time, rereading them under their source entities' locks.
 
-    A relation deleted whole goes through the normal delete. A trimmed relation loses only the versions it drops, so
-    a run cut off part way never touches a version it keeps, and running it again finishes the rest.
+    A relation deleted whole goes through the normal delete, unless a decision now uses it as a step. A trimmed
+    relation loses only the versions it drops, so a run cut off part way never touches a version it keeps, and running
+    it again finishes the rest.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -414,13 +462,15 @@ async def compact_history(
     @param before (datetime): the cutoff.
     @param include_certified (bool): also delete a retired relation that is certified.
     @param caps (Mapping[str, RelationCap]): the schema's max_count limits, to settle endpoints after deletes.
-    @return (tuple[PruneBatch, dict[str, int]]): the delete counts, the relations deleted whole, and the certified
-        ones kept, then each trimmed relation with how many versions it lost.
+    @return (tuple[PruneBatch, dict[str, int]]): the delete counts, the relations deleted whole, the certified ones
+        kept, and the ones kept as decision steps, then each trimmed relation with how many versions it lost.
     """
     found = await _ops._relation_versions(runner, ns, rids)
     await _ops._lock_nodes(runner, ns, L_ENTITY, sorted({e["from_id"] for edges in found.values() for e in edges}))
     versions = await _ops._relation_versions(runner, ns, rids)
     whole, certified, keep = plan_history(versions, before, include_certified)
+    steps = await stepped_relations(runner, ns, whole)
+    whole = [rid for rid in whole if rid not in steps]
     counts = await _ops.delete_relations(runner, ns, whole, caps)
     trimmed: dict[str, int] = {}
     for rid, edges in keep.items():
@@ -428,7 +478,7 @@ async def compact_history(
         doomed = sorted({_ops._revision(e) for e in versions[rid]} - kept)
         trimmed[rid] = await runner.delete_edges(ns, rid, doomed)
         counts["deleted_relation_versions"] += trimmed[rid]
-    return PruneBatch(counts, [], whole, certified, []), trimmed
+    return PruneBatch(counts, [], whole, certified, [], sorted(steps)), trimmed
 
 
 async def prune_relations(
@@ -441,8 +491,8 @@ async def prune_relations(
 ) -> PruneBatch:
     """Delete the relations a prune planned, after reading each again under its source entity's lock.
 
-    A relation that is gone, no longer current, no longer matches, or is now certified (unless include_certified)
-    is kept.
+    A relation that is gone, no longer current, no longer matches, is now certified (unless include_certified), or
+    that a decision now uses as a step is kept.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -450,7 +500,8 @@ async def prune_relations(
     @param still_matches (Callable[[Relation], bool]): the prune criteria, applied to the relation as stored now.
     @param include_certified (bool): also delete certified relations.
     @param caps (Mapping[str, RelationCap]): the schema's max_count limits, to settle endpoints after deletes.
-    @return (PruneBatch): the delete counts, the relations deleted, and the certified relations kept.
+    @return (PruneBatch): the delete counts, the relations deleted, the certified relations kept, and the ones kept as
+        decision steps.
     """
     doomed: list[str] = []
     certified: list[str] = []
@@ -466,8 +517,10 @@ async def prune_relations(
             certified.append(rid)
             continue
         doomed.append(rid)
+    steps = await stepped_relations(runner, ns, doomed)
+    doomed = [rid for rid in doomed if rid not in steps]
     counts = await _ops.delete_relations(runner, ns, doomed, caps, "prune")
-    return PruneBatch(counts, [], doomed, certified, [])
+    return PruneBatch(counts, [], doomed, certified, [], sorted(steps))
 
 
 def add_counts(total: dict[str, Any], counts: dict[str, Any]) -> None:
@@ -555,9 +608,16 @@ async def merge_relations(
         evidence=evidence,
     )
     gone = [
-        {"props": {"id": rel.id}, "type": rel.type, "from_id": rel.from_entity, "to_id": rel.to_entity} for rel in found
+        {
+            "props": {"id": rel.id, "created_at": to_iso(rel.created_at)},
+            "type": rel.type,
+            "from_id": rel.from_entity,
+            "to_id": rel.to_entity,
+        }
+        for rel in found
     ]
     found = [rel.id for rel in found]
+    await _ops.bury(runner, ns, "dedupe", [], gone)
     tids = await _ops._traces_touching_relations(runner, ns, found)
     await _ops._repoint_steps(runner, ns, tids, dict.fromkeys(found, survivor))
     versions_lost: dict[str, int] = {}
@@ -566,7 +626,6 @@ async def merge_relations(
         counts["deleted_relation_versions"] += versions_lost[rid]
         await _ops._delete_evidence(runner, ns, rid)
     await _ops.repoint_retired(runner, ns, gone, dict.fromkeys(found, survivor))
-    await _ops.bury(runner, ns, "dedupe", [], gone)
     group = DedupeGroup(
         from_entity=ends[0],
         type=ends[1],
@@ -577,6 +636,20 @@ async def merge_relations(
         versions_lost=versions_lost,
     )
     return counts, False, group
+
+
+def evidence_at(row: dict[str, Any], target: str) -> tuple[str, dict[str, Any]]:
+    """A stored evidence row as it reads on another target, under the id derived there.
+
+    @param row (dict[str, Any]): the stored row.
+    @param target (str): the target it moves to.
+    @return (tuple[str, dict[str, Any]]): the new id and the row to write.
+    """
+    ev = decode_evidence(row)
+    evid = _ids.evidence_id(
+        target, ev.source_id, ev.source_version, ev.chunk_id, ev.quote, ev.start_offset, ev.end_offset
+    )
+    return evid, {**row, "id": evid, "target_id": target}
 
 
 async def _move_evidence(runner: Any, ns: str, moved: Mapping[str, str]) -> None:
@@ -590,11 +663,7 @@ async def _move_evidence(runner: Any, ns: str, moved: Mapping[str, str]) -> None
     rows = await _ops._nodes_where(runner, ns, L_EVIDENCE, "target_id", [k for k, v in moved.items() if k != v])
     fresh = []
     for row in rows:
-        ev, target = decode_evidence(row), moved[row["target_id"]]
-        evid = _ids.evidence_id(
-            target, ev.source_id, ev.source_version, ev.chunk_id, ev.quote, ev.start_offset, ev.end_offset
-        )
-        fresh.append((evid, {**row, "id": evid, "target_id": target}))
+        fresh.append(evidence_at(row, moved[row["target_id"]]))
     await runner.upsert_nodes(ns, L_EVIDENCE, fresh)
     await runner.delete_nodes(ns, L_EVIDENCE, [row["id"] for row in rows])
 
@@ -635,7 +704,12 @@ def _moved_rows(
 
 
 async def move_relations(
-    runner: Any, ns: str, edges: list[dict], ends: Mapping[str, str], rtype: str | None = None
+    runner: Any,
+    ns: str,
+    edges: list[dict],
+    ends: Mapping[str, str],
+    rtype: str | None = None,
+    ids: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Write every version of some relations onto new endpoints or a new type, keeping their history and evidence.
 
@@ -647,11 +721,13 @@ async def move_relations(
     @param edges (list[dict]): every version of the relations that move.
     @param ends (Mapping[str, str]): each entity id that changes to its new id.
     @param rtype (str | None): the new relation type, or None to keep each one's type.
+    @param ids (Mapping[str, str] | None): each relation id to the id it takes, or None to derive them as _relation_ids.
     @return (dict[str, str]): each moved relation id to its new id.
     """
-    moved = _relation_ids(edges, ends, rtype)
+    moved = dict(ids) if ids is not None else _relation_ids(edges, ends, rtype)
     rows = _moved_rows(edges, ends, rtype, moved)
     await _ops._precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
+    await _ops.schedule(runner, ns, [props for *_, props in rows])
     await runner.create_edges(ns, L_ENTITY, L_ENTITY, rows)
     await _ops.repoint_retired(runner, ns, edges, moved)
     await _move_evidence(runner, ns, moved)
@@ -699,12 +775,15 @@ async def retype_entity(
         subject = EntityInput.model_construct(id=nid, type=new, name=entity.name, properties=entity.properties)
         await schema_check(runner, Extraction(entities=[subject]))
     moved = await _retype(runner, ns, [entity], entity.type, new, True)
-    return RetypeResult(
+    result = RetypeResult(
         entity=await _ops.get_entity(runner, ns, nid),
         old_id=eid,
         old_type=entity.type,
         **moved.model_dump(include={"relations", "preferences", "decisions"}),
     )
+    changed = (result.entity.id, result.entity.type) != (eid, entity.type)
+    result.entity.outcome = "updated" if changed else "unchanged"
+    return result
 
 
 async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: str, apply: bool) -> RenameTypeResult:
@@ -776,7 +855,9 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
     rows = [
         (
             swap(e.id),
-            encode_entity_props(ns=ns, **{**e.model_dump(exclude={"warnings"}), "id": swap(e.id), "type": new})
+            encode_entity_props(
+                ns=ns, **{**e.model_dump(exclude={"warnings", "outcome"}), "id": swap(e.id), "type": new}
+            )
             | _ops.property_history(stored.get(e.id)),
         )
         for e in entities
@@ -800,6 +881,7 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
         pids[p["id"]] = _ids.preference_id(subject, stance, p["key"], value) if derived else p["id"]
         props = {**p, "id": pids[p["id"]], "subject_entity": subject, "about_entity": swap(p.get("about_entity"))}
         rows.append((e["type"], _ids.profile_id(subject), value, props))
+    await _ops.schedule(runner, ns, [props for *_, props in rows])
     await runner.create_edges(ns, L_PROFILE, L_ENTITY, rows)
     dids = await _move_traces(runner, ns, tids, swap, rids)
     merges = await _ops._nodes_where(runner, ns, L_MERGE, "survivor_id", eids)
@@ -807,6 +889,10 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
     await _move_merge_rewrites(runner, ns, moved, {"relation": rids, "preference": pids, "decision": dids})
     for did in sorted(d for d in tids if dids.get(d) != d):
         await _ops._delete_moved_trace(runner, ns, did, touching.get(did, ()))
+    await _ops.clear_pending_tombstones(runner, ns, "entity", {e.id: e.created_at for e in entities if e.id in moved})
+    await _ops.clear_pending_tombstones(
+        runner, ns, "relation", {rid: at for rid, at in _ops._first_created(edges).items() if rids.get(rid) != rid}
+    )
     for eid in eids:
         for rtype in sorted({e["type"] for e in edges}):
             await runner.delete_edges_touching_by_type(ns, L_ENTITY, eid, rtype)
@@ -910,6 +996,8 @@ async def rename_relation_type(runner: Any, ns: str, old: str, new: str, apply: 
     @return (RenameTypeResult): what moves, and the new ids already stored; raises ConflictError on apply when any is.
     """
     rtype = normalize_rel_type(old)
+    if rtype == new:
+        return RenameTypeResult(dry_run=not apply, old=rtype, new=new)
     fetch = partial(runner.match_edges, ns, from_label=L_ENTITY, to_label=L_ENTITY, type=rtype)
     edges = await _ops._paged(fetch, page=_ops._BATCH)
     await _ops._lock_nodes(runner, ns, L_ENTITY, sorted({e["from_id"] for e in edges}) if apply else [])
@@ -925,6 +1013,9 @@ async def rename_relation_type(runner: Any, ns: str, old: str, new: str, apply: 
     if conflicts:
         raise ConflictError("Relation", conflicts[0])
     await _ops._repoint_steps(runner, ns, tids, await move_relations(runner, ns, edges, {}, new))
+    await _ops.clear_pending_tombstones(
+        runner, ns, "relation", {rid: at for rid, at in _ops._first_created(edges).items() if rid in changed}
+    )
     for source in sorted({e["from_id"] for e in edges}):
         await runner.delete_edges_touching_by_type(ns, L_ENTITY, source, rtype)
     return result
@@ -1045,11 +1136,10 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
         preferences, decisions, and sources with a version not replaced, entities and current relations by type, and the
         lint issues.
     """
+    at = await _ops.read_at(runner, ns)
     entities = await scan_entities(runner, ns)
-    relations = await scan_relations(runner, ns)
-    preferences = await _ops._paged(
-        partial(_ops.list_preferences, runner, ns, subject_entity=None, key=None, stance=None)
-    )
+    relations = await scan_relations(runner, ns, at)
+    preferences = await _ops.preferences_as_of(runner, ns, at)
     decisions = await _ops._paged(partial(_ops.list_traces, runner, ns, actor_entity=None, status=None))
     sources = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE, order_by="id"))
     versions = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE_VERSION, order_by="id"))
@@ -1148,7 +1238,7 @@ async def migrate_attributes(
         )
         befores.append(EntityInput.model_construct(id=entity.id, type=entity.type, name=entity.name, properties=props))
         if apply:
-            fields = entity.model_dump(exclude={"warnings"})
+            fields = entity.model_dump(exclude={"warnings", "outcome"})
             fields["properties"] = properties
             fields["updated_at"] = _ops.now()
             encoded = encode_entity_props(ns=ns, **fields) | _ops.property_history(

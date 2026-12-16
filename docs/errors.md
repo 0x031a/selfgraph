@@ -78,6 +78,11 @@ An argument, input field, or option has an invalid value. Use the message and `f
 A time takes an ISO 8601 value such as `2024-01-02T03:04:05Z`, `2024-01-02`,
 `2024-01`, or `2024` within years 1 to 9999, and the message says so when a time is at fault.
 
+`correct` on a relation or preference raises it with `field="event_time"` when
+the new start is at or after the next revision's start or the version's own
+end, such as `relation ID revision 1 cannot start at T; it must start before
+T2, when revision 2 starts`. Pick a time before that limit.
+
 Remote code fetch or ref failures, including missing git, use `invalid_argument`
 with `field="roots"`. Install git and check the repository, ref, and git access.
 The error omits the URL and git output so credentials are not exposed.
@@ -87,6 +92,8 @@ also raises `invalid_argument` with `field="roots"`, before any fetch.
 #### `unknown_key`
 
 The call does not accept the key or option named in the message. Rename it to the `did you mean` suggestion when present; otherwise check the accepted keys for that call. Preserve the intended value.
+
+Every public method of the graph and its resources that takes arguments raises it for an option it does not take, so a misspelled keyword argument in Python is this error rather than a bare `TypeError`. The message names the method as TypeScript does, such as `unknown option 'kind' for search` or `unknown option 'valid_from' for entities.get`.
 
 #### `credential_in_project`
 
@@ -121,6 +128,15 @@ A relation over its `max_count` is a [contradiction](schema.md#contradictions).
 When the newer fact replaces the older one, contradiction mode `supersede`
 retires the older relation instead of failing.
 
+#### `schema_outdated`
+
+A newer schema version is stored in the namespace, and this graph's older schema would replace it, so the write was refused. Open the graph with the stored schema or a newer version of it, or without a schema to use the stored one. Ask the user before lowering the stored schema's version.
+
+A write stores the graph's schema in its namespace. When both versions are
+dotted numbers, such as `"2"` or `"1.4.0"`, a schema with a lower `version`
+than the stored one never replaces it, and the write raises instead. See
+[Schema versions](schema.md#schema-versions).
+
 #### `missing_package`
 
 An optional package is not installed. Run the install command in the message, or
@@ -138,6 +154,7 @@ message, or ask the user to.
 kuzu older than 0.11.3 with this code. The message names the version it found.
 A pre-release of 0.11.3 or later passes, and so does a version string that the
 check cannot read.
+`LadybugStore` does the same for a ladybug package older than 0.23.1.
 
 #### `read_only_query`
 
@@ -163,12 +180,29 @@ Leave the argument out, or ask the user to restart the server with the
 `--tools` profile the message names or `SELFGRAPH_TOOLS`.
 
 `insert_text` and `insert_facts` (and their `upsert_` aliases) raise it before
-any write. `replace_source` needs the `write` profile or larger. Below the
+any write. `replace_source` needs the `write` profile or larger, and so does a
+`contradiction` of `supersede` or `llm` stronger than the server's, or a
+`schema` with a `max_count` while the contradiction mode in effect is
+`supersede` or `llm`, since each can retire relations other writers stated. Below the
 `admin` profile, `schema_mode` cannot be looser than the server's (`off` below
 `warn` below `strict`), `schema` is refused when the server has a schema, and
 a relation in `facts` cannot list `certifications`. A stricter `schema_mode`,
 or a `schema` on a server without one, is allowed. The SDK and CLI are not
 affected.
+
+#### `tool_not_served`
+
+This MCP server leaves the tool out on purpose: it is read-only, or it keeps
+every session in one namespace. Do not retry the call under another name; use
+the tools it lists, or ask the user to restart the server with the flag the
+message names.
+
+A [read-only](mcp.md#read-only-mode) server raises it with `field="read_only"`
+for a tool that writes, and a [pinned](mcp.md#pinning-the-namespace) one with
+`field="pin_namespace"` for `use_namespace` and `run_cypher`. When the tool also
+needs a larger `--tools` profile, the message names that profile next to the
+flag. A tool that only a larger `--tools` profile serves stays
+`invalid_argument` with `field="tools"`.
 
 #### `cypher_query_limit`
 
@@ -216,8 +250,10 @@ nothing that time, logs the failure, and runs again on time. See
 
 The requested object id was not found in the active namespace. Check the id and namespace in the message; use the `did you mean` id when present, or list objects in that namespace to find the correct id. Do not create a placeholder to bypass the error.
 
-For an entity id, the message suggests a close existing id of the same type,
-such as `did you mean 'person:ada'?`. To stay cheap, the lookup reads at most
+For an entity id, the message names the namespace and suggests a close
+existing id of the same type, such as `did you mean 'person:ada'?`. Reads give
+the same message as `entity get`: `neighbors`, `find_path` (`path` in
+the CLI), and `retrieve` with `entity_ids`. To stay cheap, the lookup reads at most
 500 ids from each of three places: ids that share all but the last two
 characters of the missing id, ids that share the name's first character, and
 the type's first ids. It suggests the closest id among those, so in a large
@@ -266,6 +302,13 @@ preference. Create it again only when the facts say it holds again.
 
 The merge was already reverted. There is nothing left to undo.
 
+#### `merge_order`
+
+A later merge moved what this merge wrote. Unmerge the later merge named in the
+message first, then this one.
+
+See [merge records and unmerge](resolution.md#merge-records-and-unmerge).
+
 #### `invalid_cursor`
 
 The cursor is malformed or does not match this listing. Restart the listing without a cursor, then pass its returned `next_cursor` unchanged with the same filters.
@@ -295,7 +338,8 @@ The provider does not know the model. Check the model name and the provider.
 #### `invalid_llm_output`
 
 The model, or a custom LLM client, returned output that does not match the
-pass's schema. Use another model, or fix the client.
+pass's schema, or a reply cut off at `max_tokens`. Raise `max_tokens`, use
+another model, or fix the client.
 
 #### `invalid_prompt_template`
 
@@ -312,6 +356,11 @@ result raises `invalid_argument` with field `rows` and message
 
 The backend rejected a query. The message keeps the engine's reason. Check any
 Cypher you passed yourself.
+
+On Neo4j and Memgraph a write that breaks a uniqueness constraint you added,
+such as one on `name`, raises this code at once with the engine's message. Only
+a clash on SelfGraph's own `(id, ns)` key is a race between writers, which the
+SDK retries and reports as `write_conflict` if it keeps failing.
 
 #### `inexact_value`
 
@@ -332,11 +381,17 @@ A concurrent write conflicted and the SDK's own retries ran out. Run the same
 call again: ids are deterministic and inserts are upserts, so a retry does not
 duplicate anything.
 
-On SQLite the message names the locked file. The store waits up to 5 seconds
-for the other writer and the SDK does not retry on top of that wait.
-On FalkorDB the message names the graph whose write lease another writer
-holds. The store waits up to 5 seconds per try and the SDK retries, as
-[Concurrency](backends.md#concurrency) describes.
+On SQLite the message names the locked file and the busy timeout setting.
+The store waits up to that timeout (5 seconds by default, set with
+`busy_timeout` / `busyTimeout`, `--sqlite-busy-timeout`, or
+`SELFGRAPH_SQLITE_BUSY_TIMEOUT`) for the other writer and the SDK does not
+retry on top of that wait.
+On FalkorDB the message names the graph, and on HydraDB the database, whose
+write lease another writer holds. The store waits up to 5 seconds per try and
+the SDK retries, as [Concurrency](backends.md#concurrency) describes. On HydraDB
+it is also raised when a write stalled for longer than its 10 second lease, so
+another writer may have taken it over; the write stops before its next write
+statement and the SDK retries it.
 
 #### `store_busy`
 
@@ -367,7 +422,7 @@ This graph instance has been closed and cannot be reused. Create a new store and
 
 #### `store_closed`
 
-This store instance has been closed, possibly by closing its graph. Create a new store for the new graph; do not reuse the closed store.
+This store instance has been closed because the last SelfGraph using it closed or close() was called on the store. Open a new store for the next graph; do not reuse the closed store.
 
 #### `store_unreachable`
 
@@ -379,9 +434,15 @@ Another process has the embedded database open. Stop the process holding that da
 
 #### `store_migration_required`
 
-An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now SQLite. Run `selfgraph migrate` to copy the graph into SQLite with its history, or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.
+An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.
 
-No store is set, this project's default SQLite file does not exist, and its default Kuzu file does. SelfGraph refuses to start an empty SQLite graph beside it ([switching from Kuzu](backends.md#switching-from-kuzu)).
+No store is set, this project has no default SQLite file and has not been migrated, and its default Kuzu file exists, or with none `~/.selfgraph/default.kuzu` exists and the project has no local node folder yet. In the shared-file case the message also names `--store hydradb` to start this project empty. SelfGraph refuses to start an empty HydraDB graph beside it ([switching from Kuzu or SQLite](backends.md#switching-from-kuzu-or-sqlite)).
+
+#### `store_not_started`
+
+No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node (`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks.
+
+No store is set (or the store is `hydradb` with no URI) and nothing answers on this project's local node port. With `start_local` off SelfGraph only looks for the node; with it on (the default), SelfGraph found neither `graph-node` nor `docker` on PATH, a docker command failed or passed its time limit (the message holds Docker's error), or the node it started did not answer within 60 seconds. Two projects can map to the same port: when the node on the port rejects this project's token, the message says another node or Bolt service holds the port and names the container SelfGraph would have started there. A server on the port that does not prove it holds this project's TLS certificate gets the same kind of message, and SelfGraph does not send it the token. A node that answers but fails every write with an internal error most often has a write lease left by a node that stopped without a clean shutdown (`node.log` names the cause): the message names the `docker stop` command, and the next call deletes the lease and starts the node again. The message holds the Docker command that starts the node with this project's data and token ([the local node](backends.md#the-local-hydradb-node)). `readiness` reports it as unreachable with this message.
 
 #### `store_auth_failed`
 
@@ -401,7 +462,7 @@ The server does not match the configured store backend. Check which engine is ru
 
 #### `read_only_store`
 
-This store is read-only, so it refuses every write. A Postgres store reads tables the application owns: change the rows through the application. A Kuzu database opens read-only when `read_only` is set or another process holds it: stop that process, then open the store again to write.
+This store is read-only, so it refuses every write. A Postgres store reads tables the application owns: change the rows through the application. A Kuzu or SQLite database opens read-only when `read_only` is set, and a Kuzu one also when another process holds it: drop `read_only` or stop that process, then open the store again to write.
 
 #### `unsupported_read`
 
@@ -439,7 +500,8 @@ name a value's type as JSON does (`string`, `number`, `boolean`, `null`, `array`
 | Malformed list cursor ([paging](resources.md#listing-and-iterating)) | `invalid cursor '...'` |
 | Evidence `confidence` outside 0 to 1 (a preference `strength` reports the same way) | `evidence confidence must be between 0 and 1, got 1.5` |
 | A property or external id key named `__proto__` | `property and external id keys cannot be '__proto__'` |
-| A value JSON cannot hold, such as an infinite float | `value is not JSON-serializable: Out of range float values are not JSON compliant` |
+| A NaN or infinite number | `<field> cannot hold NaN or Infinity; use a finite number or a string` |
+| Any other value JSON cannot hold, such as an instance of a class `Foo` | `<field> cannot hold Foo values; use plain JSON` |
 | A time outside years 1 to 9999 | `<field> is outside the representable datetime range` |
 
 ### LLM and prompts
@@ -473,7 +535,8 @@ message names the variable its provider package reads, such as
 | Situation | Message |
 |-----------|---------|
 | Using a closed graph | `StoreError: this SelfGraph is closed; create a new SelfGraph to keep using the store` |
-| Passing a closed store to a new graph (closing a graph closes its store) | `StoreError: this store is closed; create a new store for each SelfGraph` |
+| A write still running 30 seconds after `close()` started | `StoreError: this SelfGraph was closed while a write was running and the write did not finish; run it again on a new SelfGraph` |
+| Passing a closed store to a new graph (closing the last open graph on a store closes it) | `StoreError: this store is closed because its last SelfGraph closed or close() was called on it; open a new store` |
 
 ### Wording by surface
 
@@ -489,8 +552,10 @@ Hints name the setting for the surface you use:
 
 MCP names the tool where the library names a call that has one.
 
-A missing optional package names an install command that works in every shell,
-such as `pip install "selfgraph[falkordb]"`. Times in messages are UTC with a `Z`
+A missing optional package names an install command that works in every shell.
+In Python the command installs into the running interpreter, such as
+`/path/to/venv/bin/python -m pip install "selfgraph[falkordb]"`, or goes through
+`uv tool` or `pipx` when one of them installed SelfGraph. Times in messages are UTC with a `Z`
 suffix, as in JSON output.
 
 ## Connections
@@ -631,6 +696,17 @@ With `placeholders`, a reference named an entity the graph did not hold, so a
 placeholder was stored under that id. Insert or create the entity with that id
 to fill it in.
 
+#### `duplicate_name`
+
+An entity was renamed to a name another entity of the same type already has,
+so a lookup by that name finds both. Merge them with `entities.merge` if they
+are one entity, or give one of them another name.
+
+`entities.update` and `entities.update_many` add one per renamed entity. The
+rename is written either way, and the old name stays as an alias. A name the
+other entity holds only as an alias does not count, so two entities that swap
+names give no warning.
+
 #### `rows_folded`
 
 Differing entity or relation rows in one insert share an id, so they were
@@ -646,6 +722,8 @@ stints at one company need their own ids.
 Some extraction calls or items failed, and the rest was inserted. The message
 names the failure, the source, and the chunk. Insert that chunk again once the
 cause is fixed.
+
+A failed extraction call is also logged at WARNING on the `selfgraph` logger.
 
 #### `dropped_reserved_relation`
 
@@ -679,15 +757,21 @@ still extracted.
 
 #### `source_skipped`
 
-`sync` skipped a directory or file that cannot be read, or a file that is not
-valid UTF-8 or holds a NUL character, and left its sources as they are. Fix its
-permissions or save the file as UTF-8 text, or narrow `--glob` to leave a file
-out.
+`sync` skipped a directory or file that cannot be read, a file that is not
+valid UTF-8 or holds a NUL character, or a directory or file whose name is not
+valid UTF-8 or holds a control character, and left its sources as they are. Fix
+its permissions, save the file as UTF-8 text, or rename it, or narrow `--glob`
+to leave a file out.
 
 A directory that cannot be read is skipped with every file under it, and
 `--remove-missing` retires nothing in that run. So is a synced folder that a
-git or `.selfgraphignore` rule above it ignores; stop ignoring it, or sync a
-folder git does not ignore.
+git or `.selfgraphignore` rule above it ignores, or whose files those rules all
+exclude; stop ignoring it, or sync a folder git does not ignore.
+
+A name that is not valid UTF-8 or holds a control character, such as a line
+break, cannot be a source id. The warning shows it with each undecodable byte as
+U+FFFD and each control character escaped, as in `notes/new\nline.md`, and the
+rest of the folder still syncs.
 
 The MCP `sync_folder` tool also skips a linked file that leads outside the
 server's working directory.
@@ -698,7 +782,44 @@ server's working directory.
 `remove_missing` retired nothing in that call. The message names the source and
 the failure. Sync again once the cause is fixed.
 
-The source gets the status `failed`, and the sources after it still run.
+The source gets the status `failed`, and the sources after it still run. An
+LLM error that every source would hit (`llm_auth_failed`,
+`llm_model_not_found`, `missing_package`) is raised instead, once, and stops
+the sync.
+
+#### `folder_conflict`
+
+`remove_missing` retired nothing, because the folder's sources were synced from
+another directory with the same name that still exists, and two folders with the
+same name share their source ids. Sync one of them into its own namespace, or
+rename it. If you copied the folder rather than moved it, delete or rename the
+old copy first.
+
+The message names the folder, the directory its sources were synced from, and
+the directory this sync read. Only `insert.sync` calls that pass `path`, such as
+[`selfgraph sync`](cli.md#sync) and the MCP `sync_folder` tool, check this.
+
+#### `extraction_settings_changed`
+
+`insert.sync` extracted sources whose text had not changed again, because they
+were last extracted with other extraction settings, and what the new extraction
+no longer yields was retired. Sync a graph with the same settings everywhere:
+pin `extraction` on every host, to `regex` when Python and TypeScript share it,
+since spaCy runs only in Python. After a change you made on purpose, this shows
+once.
+
+One warning covers the whole sync. The message counts the sources and names the
+tier this sync runs, and the tier they were last extracted with when it was
+`regex`, `spacy`, or `custom` under the same chunking.
+
+#### `source_unchanged`
+
+`insert.text` made no extraction and no writes, because a current, complete
+version of its `source_id` already holds this exact text, with the same
+`event_time` and metadata, extracted with the same extraction settings. Pass
+`force` to extract it again.
+
+The message names the source and the stored version id.
 
 #### `grammar_missing`
 
@@ -719,6 +840,17 @@ change the mode of a file that already exists. Install checks the selfgraph
 entry as it writes it, so a credential kept from an earlier install also gives
 the warning. On Windows, file modes do not apply and install gives no such
 warning.
+
+#### `redacted`
+
+Text that looked like a secret, or a `<private>` block, was masked before it
+was stored or sent to the LLM. The message counts the masks; the values are not
+kept anywhere. If a masked span was not secret, ask the user whether to insert
+that text with `redact` off.
+
+`insert.text`, `insert.sync`, and `insert.facts` give it once per insert, with
+the count of secrets and private blocks masked in the text and in relation
+evidence quotes. See [Redacting secrets](inserting.md#redacting-secrets).
 
 ## Warnings and logging
 

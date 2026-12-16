@@ -1,4 +1,5 @@
 const validatePrDescription = require("./pr-description.cjs");
+const { breakingChanges } = validatePrDescription;
 
 const OVERRIDE = "gate-override";
 const GATE_START = new Date("2026-10-08T11:57:53Z");
@@ -84,7 +85,7 @@ module.exports = async ({ github, context, core }) => {
   }
   if (!hasApproved && !isMaintainer) {
     const why = notAssigned
-      ? `Issue #${notAssigned} is approved, but you are not assigned to it. Comment \`/take\` on the issue to be assigned. Then reopen this PR.`
+      ? `Issue #${notAssigned} is approved, but you are not assigned to it. Ask on the issue and a maintainer will \`/assign\` you. Then reopen this PR.`
       : `This PR has no linked **approved** issue. Open an issue, get it discussed and \`/approved\` by a maintainer, then link it here with \`Closes #N\`. Closing for now; reopen once linked.`;
     await reply(
       `${why} (Fastest help: the #pr-discussion channel on Discord.)\n\nMaintainers: reopen this PR to override the gate (it gets the \`${OVERRIDE}\` label).`,
@@ -95,6 +96,15 @@ module.exports = async ({ github, context, core }) => {
   }
   if (!isMaintainer) {
     problems.push(...validatePrDescription(body));
+  }
+  const breaking = breakingChanges(body);
+  if (breaking && !/^none\.?$/i.test(breaking)) {
+    const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: number, per_page: 100 });
+    if (!files.some((file) => file.filename === "CHANGELOG.md")) {
+      problems.push(
+        "This PR lists breaking changes. Describe them in CHANGELOG.md under Unreleased, in the Changed or Removed section.",
+      );
+    }
   }
   if (!/##\s*AI assistance/i.test(body)) {
     problems.push(

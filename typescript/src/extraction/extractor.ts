@@ -276,6 +276,17 @@ export function lenientTime(value: string | null | undefined): Date | null {
 }
 
 /**
+ * Log each extraction_partial_failure warning, so the CLI need not print it again.
+ *
+ * @param warnings (InsertWarning[]): the extraction's warnings.
+ */
+export function logPartialFailures(warnings: InsertWarning[]): void {
+  for (const warning of warnings) {
+    if (warning.code === "extraction_partial_failure") log(`${warning.code}: ${warning.message}`);
+  }
+}
+
+/**
  * Resolve raw extracted names to deterministic ids and assemble deduplicated facts.
  *
  * @param rawEntities (RawEntity[]): the extracted entities.
@@ -507,6 +518,7 @@ export function assembleExtraction(
   };
 
   const promoted: RawPreference[] = [];
+  const promotedEnds: Array<[string, string]> = [];
   for (const rel of tagged(rawRelations)) {
     const fromId = resolve(rel.from_name, endpointTypes(rel.type, "from"));
     const toId = resolve(rel.to_name, endpointTypes(rel.type, "to"));
@@ -525,6 +537,7 @@ export function assembleExtraction(
               value_name: rel.to_name,
               evidence: rel.evidence ?? null,
             });
+            promotedEnds.push([fromId, toId]);
           } else {
             addRelation(fromId, rel.type, toId, rel.properties, lenientTime(rel.event_time), rel.evidence);
           }
@@ -546,8 +559,10 @@ export function assembleExtraction(
   for (const pref of tagged([...rawPreferences, ...promoted])) {
     index++;
     const mark = journal.length;
-    const subjectId = resolve(pref.subject_name);
-    const valueId = resolve(pref.value_name);
+    const isPromoted = index >= rawPreferences.length;
+    const [subjectId, valueId]: [string | null, string | null] = isPromoted
+      ? promotedEnds[index - rawPreferences.length]!
+      : [resolve(pref.subject_name), resolve(pref.value_name)];
     if (!(subjectId && valueId)) {
       rollback(mark);
       hold([
@@ -557,7 +572,7 @@ export function assembleExtraction(
       continue;
     }
     const triple = JSON.stringify([subjectId, pref.stance, valueId]);
-    if (index >= rawPreferences.length && stated.has(triple)) continue;
+    if (isPromoted && stated.has(triple)) continue;
     let pid = "";
     const valid = admitted(warnings, "preference", () => {
       validateStrength(pref.strength);
@@ -587,13 +602,14 @@ export function assembleExtraction(
     const actorId = resolve(dec.actor_name);
     let tid = "";
     const valid = admitted(warnings, "decision", () => {
-      requireOptionalText("decision summary", dec.summary);
-      requireOptionalText("decision rationale", dec.rationale);
+      requireOptionalText("decision summary", dec.summary, true);
+      requireOptionalText("decision rationale", dec.rationale, true);
       tid = ids.decisionId(actorId, dec.title);
     });
     if (!valid) {
       rollback(mark);
-      lost.push(dec.actor_name == null ? [] : [dec.actor_name]);
+      const ends = [dec.actor_name, dec.outcome_name, ...(dec.steps ?? []).flatMap((s) => [s.from_name, s.to_name])];
+      lost.push(ends.filter((name): name is string => name != null));
       continue;
     }
     const stepIds: string[] = [];
@@ -691,7 +707,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
     super();
     checkOptions("LLMExtractor", options, OPTION_KEYS);
     this.llm = typeof llm === "string" ? resolveLlm(llm) : llm;
-    this.models = extractionTasks(checkLlmTasks(options.llm_tasks), this.llm);
+    this.models = extractionTasks(checkLlmTasks(options.llm_tasks), this.llm, llm);
     this.options = {
       prompts: parseOrThrow(ExtractionPrompts.nullish(), options.prompts, "prompts"),
       instructions: parseOrThrow(ExtractionInstructions.nullish(), options.instructions, "instructions"),
@@ -877,6 +893,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
           `first: ${this.warnings[0]!.message}`,
       );
     }
+    logPartialFailures(this.warnings);
     return facts;
   }
 }

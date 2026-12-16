@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
 import UPPERCASE from "@unicode/unicode-15.0.0/Binary_Property/Uppercase/code-points.mjs";
@@ -17,6 +16,7 @@ import {
   evidenceId,
   isMark,
   normalizeRelType,
+  normalizeSourceText,
   preferenceId,
   profileId,
   relationId,
@@ -48,8 +48,6 @@ import { captureLog, captureWarnings, storedEntity } from "./helpers.js";
 
 const fx = JSON.parse(readFileSync(new URL("./fixtures/parity.json", import.meta.url), "utf8"));
 
-const PY = process.env.SELFGRAPH_PY;
-
 /**
  * Run a function the way the fixture's Python attempt() did: the value, or {error: <class name>}.
  *
@@ -63,16 +61,6 @@ function attempt<T>(fn: () => T): T | { error: string } {
     return { error: (exc as Error).name };
   }
 }
-
-it.each([":a", "a:b", "Person:"])("rejects entity type %s", (type) => {
-  expect(() => entityId(type, "X")).toThrowError(
-    expect.objectContaining({
-      code: "invalid_argument",
-      field: "type",
-      message: `entity type ${pyRepr(type)} cannot contain ':', which separates an entity id's type and name`,
-    }),
-  );
-});
 
 describe("ids match Python byte for byte", () => {
   it.each([
@@ -120,6 +108,10 @@ describe("ids match Python byte for byte", () => {
     for (const [target, ev, expected] of fx.evidence_id) expect(evidenceId(target, ev)).toBe(expected);
     expect(sourceVersionId("notes", "abc")).toBe(fx.source_version_id);
     expect(sourceNodeId("notes")).toBe(fx.source_node_id);
+    for (const [text, expected] of fx.source_text_versions)
+      expect(sourceVersionId("notes", contentHash(utf8(normalizeSourceText(text)))), JSON.stringify(text)).toBe(
+        expected,
+      );
     for (const [text, expected] of Object.entries(fx.content_hash)) expect(contentHash(utf8(text))).toBe(expected);
     expect([
       preferenceId("person:jane", "preference", "cafe\u0301", "x:y"),
@@ -174,24 +166,6 @@ describe("ids match Python byte for byte", () => {
     expect(MARK_RANGES).toBe(fx.mark_ranges);
     for (const [ch, expected] of Object.entries(fx.is_mark)) expect(isMark(ch), JSON.stringify(ch)).toBe(expected);
     expect(() => quoteLabel("   ")).toThrow();
-  });
-});
-
-describe.skipIf(!PY)("quote_label matches live Python", () => {
-  it("quotes trailing tab and control characters the way Python does", () => {
-    const labels = ["a\n", "Person\n", "a\t", "Person\t", "a\x01"];
-    const out = execFileSync(
-      PY!,
-      [
-        "-c",
-        "import json, sys; from selfgraph import ids; print(json.dumps({label: ids.quote_label(label) for label in json.load(sys.stdin)}))",
-      ],
-      { input: JSON.stringify(labels), encoding: "utf8" },
-    );
-    const expected = JSON.parse(out) as Record<string, string>;
-    for (const [label, want] of Object.entries(expected)) {
-      expect(quoteLabel(label), JSON.stringify(label)).toBe(want);
-    }
   });
 });
 

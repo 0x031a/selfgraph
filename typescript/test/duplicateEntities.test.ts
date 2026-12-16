@@ -29,7 +29,7 @@ const FACTS = {
     { type: "Company", name: "Initrode", external_ids: { crm: "7" } },
     { type: "Product", name: "Initech" },
     { type: "Place", name: "New York", aliases: ["NYC"] },
-    { type: "Place", name: "Big Apple", aliases: ["nyc"] },
+    { type: "Place", name: "Big Apple", aliases: ["Nyc"] },
     { type: "Project", name: "Project 12" },
     { type: "Project", name: "Project 13" },
   ],
@@ -163,6 +163,32 @@ function suite(spec: StoreSpec) {
     expect(await groups(g, { limit: 1 })).toEqual([[INITECH, "external_id", 1]]);
     expect(await groups(g, { type: "PERSON", threshold: 1 })).toEqual([[ADA, "external_id", 1]]);
     expect(await groups(g, { threshold: 0.5, type: "project" })).toEqual([]);
+  });
+
+  it("keeps names ending in different capitals apart", async () => {
+    const g = open({ resolver: "exact" });
+    const teams: EntityInput[] = [
+      ..."ABCDE".split("").map((c) => ({ type: "Team", name: `Team${c}` })),
+      { type: "Team", name: "Team B" },
+      { type: "Team", name: "Server 1" },
+      { type: "Team", name: "Server 2" },
+      { type: "Team", name: "Lovelace" },
+      { type: "Team", name: "Lovelase" },
+      { type: "Team", name: "Widget" },
+      { type: "Team", name: "Widgets" },
+      { id: "team:acme-dot", type: "Team", name: "Acme Corp." },
+      { type: "Team", name: "Acme Corp" },
+      { id: "team:initech-caps", type: "Team", name: "INITECH" },
+      { type: "Team", name: "Initech" },
+    ];
+    await g.insert.facts({ entities: teams });
+    expect(await groups(g)).toEqual([
+      [["team:acme-corp", "team:acme-dot"], "similarity", 1],
+      [["team:widget", "team:widgets"], "similarity", 0.9714],
+      [["team:team-b", "team:teamb"], "similarity", 0.9667],
+      [["team:initech", "team:initech-caps"], "alias", 0.95],
+      [["team:lovelace", "team:lovelase"], "similarity", 0.95],
+    ]);
   });
 
   it("refuses a similarity pass over max_comparisons", async () => {

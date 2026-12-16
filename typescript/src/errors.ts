@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { version } from "../package.json";
+import { moduleUrl } from "./internal/optional.js";
 import { pyRepr } from "./internal/py.js";
 
 export const HINTS = {
@@ -21,6 +22,8 @@ export const HINTS = {
     "Strict schema mode, exporting the schema, or suggesting what it lacks needs a schema. Pass one: the `schema` option, `--schema`, or a schema stored in the namespace. Do not switch to schema mode `warn` unless the user asks.",
   schema_violation:
     "The write contains facts that do not match the strict schema. Correct the types, properties, endpoints, or relation counts identified in the message and retry the write. Ask the user before changing the schema or its mode.",
+  schema_outdated:
+    "A newer schema version is stored in the namespace, and this graph's older schema would replace it, so the write was refused. Open the graph with the stored schema or a newer version of it, or without a schema to use the stored one. Ask the user before lowering the stored schema's version.",
   immutable_identity:
     "The change touches a field that is part of the object's id: an entity's type, a relation's endpoints and type, or a preference's subject, stance, key, and value. Create a new object instead of updating this one.",
   external_id_conflict:
@@ -34,6 +37,8 @@ export const HINTS = {
   preference_invalidated:
     "The preference was superseded by its opposite stance. Act on the current preference. Create it again only when the facts say it holds again.",
   merge_reverted: "The merge was already reverted. There is nothing left to undo.",
+  merge_order:
+    "A later merge moved what this merge wrote. Unmerge the later merge named in the message first, then this one.",
   invalid_cursor:
     "The cursor is malformed or does not match this listing. Restart the listing without a cursor, then pass its returned `next_cursor` unchanged with the same filters.",
   invalid_resolver_decision:
@@ -44,6 +49,8 @@ export const HINTS = {
     "This MCP server does not fetch remote git URLs. Index a directory inside the server's working directory instead, or ask the user to restart the server with `--allow-remote-code` or `SELFGRAPH_ALLOW_REMOTE_CODE=1`.",
   profile_required:
     "This MCP server's tool profile does not allow the argument named by `field`. Leave the argument out, or ask the user to restart the server with the `--tools` profile the message names or `SELFGRAPH_TOOLS`.",
+  tool_not_served:
+    "This MCP server leaves the tool out on purpose: it is read-only, or it keeps every session in one namespace. Do not retry the call under another name; use the tools it lists, or ask the user to restart the server with the flag the message names.",
   cypher_query_limit: "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
   cypher_run_limit:
     "The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap or the server's own result cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it again. Ask the user before you raise `timeout` or `max_rows`.",
@@ -63,7 +70,7 @@ export const HINTS = {
     "The LLM provider got no API key, or rejected it. Pass `api_key` in the LLM config, or set `SELFGRAPH_LLM_API_KEY` or the provider's own variable. Do not write the key into source code.",
   llm_model_not_found: "The provider does not know the model. Check the model name and the provider.",
   invalid_llm_output:
-    "The model, or a custom LLM client, returned output that does not match the pass's schema. Use another model, or fix the client.",
+    "The model, or a custom LLM client, returned output that does not match the pass's schema, or a reply cut off at `max_tokens`. Raise `max_tokens`, use another model, or fix the client.",
   invalid_prompt_template:
     "A prompt template is malformed. Keep `{text}` in the user template and use no placeholder other than `{text}` and `{instructions}`.",
   query_failed:
@@ -75,13 +82,15 @@ export const HINTS = {
   graph_closed:
     "This graph instance has been closed and cannot be reused. Create a new store and graph instance before making another call.",
   store_closed:
-    "This store instance has been closed, possibly by closing its graph. Create a new store for the new graph; do not reuse the closed store.",
+    "This store instance has been closed because the last SelfGraph using it closed or close() was called on the store. Open a new store for the next graph; do not reuse the closed store.",
   store_unreachable:
     "The connection to the backend failed. Check the host, port, and reason in the message, verify the server is running and reachable from this process, and correct the address or network access before retrying.",
   store_locked:
     "Another process has the embedded database open. Stop the process holding that database, or use a different database path, then open the store again. Do not delete database files to release the lock.",
   store_migration_required:
-    "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now SQLite. Run `selfgraph migrate` to copy the graph into SQLite with its history, or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.",
+    "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.",
+  store_not_started:
+    "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node (`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks.",
   store_auth_failed:
     "The backend credentials are missing or were rejected. Supply valid credentials with `auth`, `--auth`, or `SELFGRAPH_AUTH`, then reconnect. Keep credentials out of source code and error reports.",
   unsupported_store_version: "Upgrade HydraDB to at least the version named in the error, then reconnect.",
@@ -90,7 +99,7 @@ export const HINTS = {
   wrong_engine:
     "The server does not match the configured store backend. Check which engine is running at the configured host and port, then correct the `store` setting or server address before reconnecting.",
   read_only_store:
-    "This store is read-only, so it refuses every write. A Postgres store reads tables the application owns: change the rows through the application. A Kuzu database opens read-only when `read_only` is set or another process holds it: stop that process, then open the store again to write.",
+    "This store is read-only, so it refuses every write. A Postgres store reads tables the application owns: change the rows through the application. A Kuzu or SQLite database opens read-only when `read_only` is set, and a Kuzu one also when another process holds it: drop `read_only` or stop that process, then open the store again to write.",
   unsupported_read:
     "This store has no Cypher engine, or reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher.",
   graph_unavailable:
@@ -145,6 +154,8 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "A replaced source no longer states a relation, preference, or decision, so it was retired, or marked reversed for a decision. Nothing to fix if the source changed on purpose.",
   placeholder_created:
     "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under that id. Insert or create the entity with that id to fill it in.",
+  duplicate_name:
+    "An entity was renamed to a name another entity of the same type already has, so a lookup by that name finds both. Merge them with `entities.merge` if they are one entity, or give one of them another name.",
   rows_folded:
     "Differing entity or relation rows in one insert share an id, so they were stored as one and later properties won. Give each row its own `id` to keep them apart, or merge the rows yourself.",
   extraction_partial_failure:
@@ -160,13 +171,21 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
   caseless_script:
     "The built-in regex extractor finds names by their capital letters, so it skipped text in a script without them, such as Chinese, Japanese, Arabic, or Hindi. Configure an LLM to extract names from that text.",
   source_skipped:
-    "`sync` skipped a directory or file that cannot be read, or a file that is not valid UTF-8 or holds a NUL character, and left its sources as they are. Fix its permissions or save the file as UTF-8 text, or narrow `--glob` to leave a file out.",
+    "`sync` skipped a directory or file that cannot be read, a file that is not valid UTF-8 or holds a NUL character, or a directory or file whose name is not valid UTF-8 or holds a control character, and left its sources as they are. Fix its permissions, save the file as UTF-8 text, or rename it, or narrow `--glob` to leave a file out.",
   source_failed:
     "`insert.sync` could not sync a source, so it was left as it is and `remove_missing` retired nothing in that call. The message names the source and the failure. Sync again once the cause is fixed.",
+  folder_conflict:
+    "`remove_missing` retired nothing, because the folder's sources were synced from another directory with the same name that still exists, and two folders with the same name share their source ids. Sync one of them into its own namespace, or rename it. If you copied the folder rather than moved it, delete or rename the old copy first.",
+  extraction_settings_changed:
+    "`insert.sync` extracted sources whose text had not changed again, because they were last extracted with other extraction settings, and what the new extraction no longer yields was retired. Sync a graph with the same settings everywhere: pin `extraction` on every host, to `regex` when Python and TypeScript share it, since spaCy runs only in Python. After a change you made on purpose, this shows once.",
+  source_unchanged:
+    "`insert.text` made no extraction and no writes, because a current, complete version of its `source_id` already holds this exact text, with the same `event_time` and metadata, extracted with the same extraction settings. Pass `force` to extract it again.",
   grammar_missing:
     '`code.index` parsed no file, because no grammar is installed for the languages of the files it found. Install them with `pip install "selfgraph[code]"` in Python, or `web-tree-sitter` and the grammar packages of your languages in TypeScript.',
   credential_file_readable:
     "A user config file that holds a credential can be read by other users on this machine. Run `chmod 600` on the file the warning names.",
+  redacted:
+    "Text that looked like a secret, or a `<private>` block, was masked before it was stored or sent to the LLM. The message counts the masks; the values are not kept anywhere. If a masked span was not secret, ask the user whether to insert that text with `redact` off.",
 };
 /** Only a dev build is unreleased; a release candidate links to its own tag, as in Python. */
 const DOCS_REF = version.includes("-dev") ? "main" : `ts-v${version}`;
@@ -180,7 +199,7 @@ let agentGuide: string | undefined;
  */
 function agentGuideFile(): string {
   if (agentGuide === undefined) {
-    const root = dirname(dirname(fileURLToPath(import.meta.url)));
+    const root = dirname(dirname(fileURLToPath(moduleUrl(import.meta.url))));
     const paths = [join(root, "errors.md"), join(root, "..", "docs", "errors.md")];
     agentGuide = paths.find((path) => existsSync(path)) ?? paths[0]!;
   }
@@ -366,9 +385,11 @@ export class InternalError extends SelfGraphError {
 export const LLM_HINT = "pass llm in the SelfGraph options (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL)";
 export const EMBEDDER_HINT = "pass embedder= to SelfGraph";
 export const RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings";
-export const STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph";
+export const STORE_CLOSED_MESSAGE =
+  "this store is closed because its last SelfGraph closed or close() was called on it; open a new store";
 export const TOKEN_HINT = "pass auth: TOKEN in the HydraDBStore options (or set SELFGRAPH_AUTH)";
 export const STORE_KUZU_HINT = 'pass store: "kuzu" (or SELFGRAPH_STORE=kuzu)';
+export const STORE_HYDRADB_HINT = 'pass store: "hydradb" (or SELFGRAPH_STORE=hydradb)';
 export const STORE_SQLITE_HINT = 'pass store: "sqlite" (or SELFGRAPH_STORE=sqlite)';
 export const OTHER_ENGINE_HINT = 'pass store: "neo4j" (or store: "memgraph")';
 export const DECAY_HINT = "run maintenance.decay({ dry_run: false }) first";
@@ -449,11 +470,12 @@ const SURFACE_HINTS: ReadonlyArray<readonly [string, string]> = [
   [EMBEDDER_HINT, "which only the SDK can take; use --seeds bm25 or synonyms here"],
   [TOKEN_HINT, "pass --auth TOKEN (or SELFGRAPH_AUTH)"],
   [STORE_KUZU_HINT, "pass --store kuzu (or SELFGRAPH_STORE=kuzu)"],
+  [STORE_HYDRADB_HINT, "pass --store hydradb (or SELFGRAPH_STORE=hydradb)"],
   [STORE_SQLITE_HINT, "pass --store sqlite (or SELFGRAPH_STORE=sqlite)"],
   [OTHER_ENGINE_HINT, "pass --store neo4j (or memgraph)"],
   [DECAY_HINT, "run maintenance decay --apply first"],
   [KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"],
-  ...["uri", "llm_provider", "llm_model", "llm_api_key_env"].map(
+  ...["uri", "llm_provider", "llm_model", "llm_api_key_env", "llm_max_tokens", "start_local"].map(
     (key) => [settingHint(key), `--${key.replaceAll("_", "-")} (or SELFGRAPH_${key.toUpperCase()})`] as const,
   ),
 ];
@@ -556,19 +578,51 @@ function uriUserinfo(uri: string): [number, string] {
   return [uri.length - rest.length, authority.slice(0, Math.max(end, 0))];
 }
 
+const URL_WITH_PARAMS = /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"<>]+/g;
+const URL_TEXT =
+  /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/(?:(?!(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/)(?:[^\s"'<>]|'(?![^A-Za-z0-9\s"'<>]*'[A-Za-z][A-Za-z0-9+.-]*:\/\/)(?=[^\s"<>])))+/g;
+const SECRET_NAME = /(?:key|token|secret|password|passwd|pwd|signature|sig|auth|credential)s?$/;
+
 /**
- * Hide the user and password of a URI so a message can show it.
+ * Replace the value of each query or fragment parameter whose decoded name looks like a credential with ***.
  *
- * @param uri (string): the URI, such as redis://user:pass@host:6379.
- * @return (string): the URI with its userinfo replaced by ***, such as redis://***@host:6379.
+ * @param text (string): a URI, or text that holds one.
+ * @return (string): the text with those values hidden; a parameter name is read after percent-decoding, text is kept.
  */
-export function maskUri(uri: string): string {
-  const [start, userinfo] = uriUserinfo(uri);
-  return userinfo ? `${uri.slice(0, start)}***${uri.slice(start + userinfo.length)}` : uri;
+function maskParams(text: string): string {
+  const param = /[?&#;]([^?&#;=\s'"]*)=/g;
+  const value = /(?:[^&#\s"']|'(?=[^&#\s"]))+/y;
+  let out = "";
+  let kept = 0;
+  for (let found = param.exec(text); found; found = param.exec(text)) {
+    const name = found[1]!.replace(/%[0-9a-f]{2}/gi, (encoded) => String.fromCharCode(parseInt(encoded.slice(1), 16)));
+    if (!SECRET_NAME.test(name.toLowerCase().replace(/[^a-z0-9]/g, ""))) continue;
+    value.lastIndex = param.lastIndex;
+    const held = value.exec(text);
+    if (held) {
+      out += `${text.slice(kept, param.lastIndex)}***`;
+      kept = value.lastIndex;
+      param.lastIndex = kept;
+    }
+  }
+  return out + text.slice(kept);
 }
 
 /**
- * Replace the user and password of a URI with *** wherever a message shows them, raw or escaped.
+ * Hide the user and password of a URI, and the value of a credential query parameter, so a message can show it.
+ *
+ * @param uri (string): the URI, such as a Redis address with a user and password, or an https address ending in ?key=abc.
+ * @return (string): the URI with its userinfo replaced by ***, and the value of each
+ *   parameter named like a key, token, secret, password, signature, or auth replaced by ***.
+ */
+export function maskUri(uri: string): string {
+  const [start, userinfo] = uriUserinfo(uri);
+  const hidden = userinfo ? `${uri.slice(0, start)}***${uri.slice(start + userinfo.length)}` : uri;
+  return maskParams(hidden);
+}
+
+/**
+ * Replace the user, password, and credential query values of a URI with *** wherever a message shows them.
  *
  * @param text (string): the message, which may quote the URI or repeat a driver's text about it.
  * @param uri (string | null | undefined): the configured URI.
@@ -577,16 +631,28 @@ export function maskUri(uri: string): string {
  */
 export function redactUri(text: string, uri: string | null | undefined): string {
   if (!uri) return text;
-  const [start, userinfo] = uriUserinfo(uri);
-  if (!userinfo) return text;
   const masked = maskUri(uri);
+  if (masked === uri) return text;
   const renders = [pyRepr, JSON.stringify, String] as ((value: string) => string)[];
   const whole = renders.reduce((out, render) => out.replaceAll(render(uri), () => render(masked)), text);
+  const [start, userinfo] = uriUserinfo(uri);
+  if (!userinfo) return whole;
   const at = uri.charAt(start + userinfo.length);
   return [userinfo, pyRepr(userinfo).slice(1, -1), JSON.stringify(userinfo).slice(1, -1)].reduce(
     (out, form) => out.replaceAll(`${form}${at}`, () => `***${at}`),
     whole,
   );
+}
+
+/**
+ * Mask the credentials of every URI a message quotes, whether or not the caller knows which URI it configured.
+ *
+ * @param text (string): the message.
+ * @return (string): the message with the userinfo and the credential query values of each URI with a scheme replaced
+ *   by *** (see maskUri).
+ */
+export function redactUrls(text: string): string {
+  return text.replace(URL_WITH_PARAMS, (found) => maskUri(found)).replace(URL_TEXT, (found) => maskUri(found));
 }
 
 /**

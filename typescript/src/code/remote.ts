@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,13 +9,23 @@ import { MAX_ROOTS } from "./files.js";
 
 const HARDENING = ["-c", "core.hooksPath=/dev/null", "-c", "init.templateDir="];
 const LOW_SPEED = ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"];
-const GIT_TIMEOUT = 300;
+export const GIT_TIMEOUT = 300;
 
 class GitTimeout extends Error {}
 
 /** Build a git environment that ignores external config and transport rewrites. @return (NodeJS.ProcessEnv): the process environment with system and global config disabled. */
-function gitEnv(): NodeJS.ProcessEnv {
+export function gitEnv(): NodeJS.ProcessEnv {
   return { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
+}
+
+/** Kill a git process on Windows together with the helpers it started, since killing only the parent leaves them running. @param child (ChildProcess): the git process that outlived its timeout. */
+function killWindowsTree(child: ChildProcess): void {
+  if (child.pid) {
+    try {
+      execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    } catch {}
+  }
+  child.kill("SIGKILL");
 }
 
 /** Run one git command with no terminal, killing it and every helper it started when it outlives the timeout. @param args (string[]): the git arguments. @param timeout (number): the seconds git may run. @return (Promise<void>): resolves when git exits with status 0. */
@@ -28,7 +38,7 @@ function runGit(args: string[], timeout: number): Promise<void> {
       expired = true;
       try {
         if (group && child.pid) process.kill(-child.pid, "SIGKILL");
-        else child.kill("SIGKILL");
+        else killWindowsTree(child);
       } catch {
         child.kill("SIGKILL");
       }
@@ -89,13 +99,22 @@ function commonDir(gitDir: string): string {
   return realpathSync(resolve(gitDir, target));
 }
 
+/** Convert a file URL pathname to a local path, decoding percent escapes first. @param pathname (string): the still-encoded pathname from the URL. @param windows (boolean): apply the Windows drive-letter rule. @return (string): the local path. */
+export function fileUrlPath(pathname: string, windows: boolean = process.platform === "win32"): string {
+  const decoded = decodeURIComponent(pathname);
+  if (!windows) return decoded;
+  const match = /^\/([A-Za-z])[:|](?=\/|$)/.exec(decoded);
+  if (!match) throw new Error("windows file URL path has no drive letter");
+  return `${match[1]}:${decoded.slice(3).replace(/\//g, "\\")}`;
+}
+
 /** Resolve local repository URLs before any fetch. @param root (string): a source URL or path. @return (string): a checked canonical URL or the unchanged remote URL or local path. */
 export function checkedSource(root: string): string {
   if (typeof root !== "string" || !root.toLowerCase().startsWith("file:")) return root;
   try {
     const match = /^file:(?:[/]{2}([^/]*))?([^?#]*)(.*)$/i.exec(root)!;
     if (!match || !["", "localhost"].includes(match[1] ?? "") || !match[2] || match[3]) throw new Error();
-    const source = realpathSync(resolve(decodeURIComponent(match[2]!)));
+    const source = realpathSync(resolve(fileUrlPath(match[2]!)));
     const base = realpathSync(process.cwd());
     if (source !== base && !inside(source, base)) throw new Error();
     const gitDir = localGitDir(source);
@@ -186,6 +205,6 @@ export async function withRoots<T>(
     }
     return await run(paths, remote);
   } finally {
-    for (const temp of temps) await rm(temp, { recursive: true, force: true });
+    for (const temp of temps) await rm(temp, { recursive: true, force: true }).catch(() => undefined);
   }
 }

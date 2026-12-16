@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import email.utils
+import importlib.util
 import logging
 import re
+import sys
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import TypeVar
@@ -20,12 +22,14 @@ from ..errors import (
     ValidationError,
     _connect_failure,
     error_reason,
+    install_command,
     mask_uri,
     redact_uri,
+    redact_urls,
     setting_hint,
 )
 from ..ids import type_name
-from ..models import _KNOWN_PROVIDERS, LLMConfig, as_input, did_you_mean, suggest_key
+from ..models import _KNOWN_PROVIDERS, LLM_MAX_TOKENS, LLMConfig, as_input, did_you_mean, suggest_key
 from ..protocols import Embedder, LLMClient, Provider, Reranker
 
 __all__ = ["build_embedder", "build_llm_client", "build_provider", "resolve_llm", "summarize_error"]
@@ -45,6 +49,8 @@ _RERAISED = ("API call failed on attempt", "Max retries exceeded")
 _SUMMARY_LIMIT = 300
 _RETRY_DELAY = 2.0
 _RETRY_AFTER_LIMIT = 60.0
+_ROUTED_PROVIDERS = _KNOWN_PROVIDERS - {"fireworks", "gateway", "google", "togetherai", "vertex"}
+_MISSING_LLM_PACKAGE = "an LLM needs the 'instructor' and 'litellm' packages; {}"
 
 
 def _drop_reraised(record: logging.LogRecord) -> bool:
@@ -194,7 +200,7 @@ def summarize_error(exc: BaseException, base_url: str | None = None) -> str:
     line = next((line.strip() for line in _ANSI.sub("", str(err)).splitlines() if line.strip()), "")
     if not line or _DANGLING.search(line):
         line = _ANSI.sub("", error_reason(err))
-    text = redact_uri(f"{type(err).__name__}: {line}", base_url)
+    text = redact_urls(redact_uri(f"{type(err).__name__}: {line}", base_url))
     return text if len(text) <= _SUMMARY_LIMIT else text[: _SUMMARY_LIMIT - 3] + "..."
 
 
@@ -211,6 +217,13 @@ def _fatal(exc: BaseException, config: LLMConfig, model: str) -> ExtractionError
         name = type(err).__name__
         status = getattr(err, "status_code", None)
         text = str(err)
+        if name == "IncompleteOutputException":
+            return ExtractionError(
+                f"LLM model {config.model!r} stopped at max_tokens {config.max_tokens or LLM_MAX_TOKENS} before "
+                f"finishing its reply; raise max_tokens in the LLM config or llm_tasks, or pass "
+                f"{setting_hint('llm_max_tokens')}",
+                code="invalid_llm_output",
+            )
         if _MISSING_KEY.search(text):
             var = _KEY_ENV.get(provider.lower()) or (found.group(0) if (found := _KEY_VAR.search(text)) else None)
             own = f"the provider's {var} variable" if var else "the provider's own key variable"
@@ -306,7 +319,7 @@ def check_llm_config(config: LLMConfig) -> None:
     @param config (LLMConfig): the LLM settings.
     @return (None): nothing; raises ValidationError on an unknown provider.
     """
-    if config.base_url:
+    if config.base_url or ("litellm" not in sys.modules and config.provider.lower() in _ROUTED_PROVIDERS):
         return
     try:
         import litellm
@@ -318,34 +331,44 @@ def check_llm_config(config: LLMConfig) -> None:
 
 class _UnifiedLLMClient:
     def __init__(self, config: LLMConfig) -> None:
+        if any(importlib.util.find_spec(name) is None for name in ("instructor", "litellm")):
+            raise SetupError(_MISSING_LLM_PACKAGE.format(install_command("llm")), code="missing_package")
+        check_llm_config(config)
+        self._config = config
+        self.concurrency = config.concurrency
+        self.max_tokens = config.max_tokens
+        self.base_url = config.base_url
+        prefixed = config.model.lower().startswith(f"{config.provider.lower()}/")
+        self._model = config.model if prefixed else f"{config.provider}/{config.model}"
+        self.model_id = self._model
+        self._built = None
+
+    def _instructor(self) -> object:
+        """Build the client on first use, so commands that never call the LLM do not import instructor or litellm.
+
+        @return (instructor.AsyncInstructor): the instructor client over litellm.
+        """
+        if self._built is not None:
+            return self._built
         try:
             import instructor
             import litellm
             from litellm import acompletion
         except ImportError as exc:  # pragma: no cover
-            raise SetupError(
-                "an LLM needs the 'instructor' and 'litellm' packages; pip install \"selfgraph[llm]\"",
-                code="missing_package",
-            ) from exc
-        check_llm_config(config)
+            raise SetupError(_MISSING_LLM_PACKAGE.format(install_command("llm")), code="missing_package") from exc
         litellm.suppress_debug_info = True
         litellm.set_verbose = False
         retry_logger = logging.getLogger("instructor.v2.retry")
         if _drop_reraised not in retry_logger.filters:
             retry_logger.addFilter(_drop_reraised)
-        self._config = config
-        self.concurrency = config.concurrency
-        self.base_url = config.base_url
-        prefixed = config.model.lower().startswith(f"{config.provider.lower()}/")
-        self._model = config.model if prefixed else f"{config.provider}/{config.model}"
-        self.model_id = self._model
         family = self._model.split("/", 1)[0].lower()
         mode = instructor.Mode.JSON if family in _JSON_MODE_PROVIDERS else instructor.Mode.TOOLS
         if mode is instructor.Mode.TOOLS and _rejects_forced_tools(self._model):
             acompletion = _auto_tool_choice(acompletion)
-        if config.api_key is not None:
-            acompletion = _with_key(acompletion, config.api_key)
-        self._client = instructor.from_litellm(acompletion, mode=mode)
+        if self._config.api_key is not None:
+            acompletion = _with_key(acompletion, self._config.api_key)
+        self._built = instructor.from_litellm(acompletion, mode=mode)
+        return self._built
 
     async def generate(self, *, system: str, user: str, output: type[T]) -> T:
         """Call the model and parse its reply into the requested type.
@@ -359,16 +382,22 @@ class _UnifiedLLMClient:
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
-        kwargs = {"max_retries": self._config.max_retries, "num_retries": 0, "drop_params": True}
+        kwargs = {
+            "max_retries": self._config.max_retries,
+            "num_retries": 0,
+            "drop_params": True,
+            "max_tokens": self._config.max_tokens or LLM_MAX_TOKENS,
+        }
         if _sends_temperature(self._model):
             kwargs["temperature"] = self._config.temperature
         if self._config.base_url is not None:
             kwargs["api_base"] = self._config.base_url
         if self._config.timeout is not None:
             kwargs["timeout"] = self._config.timeout
+        client = self._instructor()
         for attempt in range(self._config.max_retries + 1):
             try:
-                return await self._client.chat.completions.create(
+                return await client.chat.completions.create(
                     model=self._model, messages=messages, response_model=output, **kwargs
                 )
             except Exception as exc:
@@ -408,7 +437,7 @@ class _LibraryEmbedder:
             from litellm import aembedding
         except ImportError as exc:
             raise ExtractionError(
-                'embeddings need the optional LLM dependencies; pip install "selfgraph[llm]"',
+                f"embeddings need the optional LLM dependencies; {install_command('llm')}",
                 code="missing_package",
             ) from exc
         config = self._config
@@ -455,6 +484,25 @@ def build_llm_client(config: LLMConfig | str) -> LLMClient:
     @return (LLMClient): the client.
     """
     return _UnifiedLLMClient(model_shorthand(config) if isinstance(config, str) else config)
+
+
+def with_max_tokens(client: LLMClient, limit: int | None, field: str) -> LLMClient:
+    """Give a client built from LLM settings another max_tokens.
+
+    @param client (LLMClient): the client.
+    @param limit (int | None): the output token limit, or None to keep the client's own.
+    @param field (str): the setting that asks for the limit, for the error.
+    @return (LLMClient): the client with that limit; raises ValidationError for a client object SelfGraph did not build.
+    """
+    if limit is None or getattr(client, "max_tokens", None) == limit:
+        return client
+    if not isinstance(client, _UnifiedLLMClient):
+        raise ValidationError(
+            f"{field} needs a model given as provider/model or LLM settings, not a client object",
+            code="invalid_setting",
+            field=field,
+        )
+    return _UnifiedLLMClient(client._config.model_copy(update={"max_tokens": limit}))
 
 
 class _ProviderAdapter:

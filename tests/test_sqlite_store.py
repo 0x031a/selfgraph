@@ -4,6 +4,8 @@ import os
 import random
 import re
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -13,6 +15,7 @@ from helpers import AB_FACTS, extracting_llm, run
 
 from selfgraph import SelfGraph, SQLiteStore
 from selfgraph.errors import StoreError, TransientError
+from selfgraph.stores.sqlite import _KEY_SCHEMA, _PROPERTY_INDEXES, _SCHEMA, _TERMS
 
 
 def test_sqlite_store_persists_a_graph_across_reopen(tmp_path):
@@ -27,6 +30,15 @@ def test_sqlite_store_persists_a_graph_across_reopen(tmp_path):
     assert run(again.relations.get("relation:ab")).to_entity == "t:b"
     assert [r.id for r in run(again.neighbors("t:a")).relations] == ["relation:ab"]
     run(again.close())
+
+
+def test_sqlite_store_writes_a_file_with_synchronous_normal_in_wal_mode(tmp_path):
+    store = SQLiteStore(str(tmp_path / "graph.sqlite"))
+    g = SelfGraph(store=store, namespace="sq")
+    run(g.initialize())
+    assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+    run(g.close())
 
 
 def test_sqlite_store_rolls_back_a_failed_transaction_and_refuses_cypher():
@@ -65,8 +77,9 @@ def test_sqlite_store_maps_a_locked_database_to_a_retryable_write_conflict(tmp_p
     with pytest.raises(TransientError) as exc:
         run(store.upsert_node("ns", "Entity", "x:y", {"id": "x:y", "ns": "ns"}))
     assert exc.value.code == "write_conflict"
-    assert path in str(exc.value)
+    assert repr(path) in str(exc.value)
     assert exc.value.hint.startswith("A concurrent write conflicted")
+    assert str(exc.value).endswith("wait longer with busy_timeout (currently 5 seconds)")
     holder.rollback()
     holder.close()
     run(store.close())
@@ -83,7 +96,7 @@ def test_sqlite_write_waits_for_another_writer_once_and_names_the_file(tmp_path)
     assert time.monotonic() - started < 1
     assert (exc.value.code, str(exc.value)) == (
         "write_conflict",
-        f"SQLite database {path!r} is locked by another writer",
+        f"SQLite database {path!r} is locked by another writer; wait longer with busy_timeout (currently 5 seconds)",
     )
     holder.rollback()
     holder.close()
@@ -95,6 +108,120 @@ def test_sqlite_write_waits_for_another_writer_once_and_names_the_file(tmp_path)
     holder.close()
     assert run(g.entities.get("t:a")).name == "A"
     run(g.close())
+
+
+def test_sqlite_relation_inserts_batch_their_endpoint_probes(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    n = 1000
+    run(
+        g.insert.facts(
+            {
+                "entities": (
+                    [{"type": "Person", "name": f"Person {i}"} for i in range(n)]
+                    + [{"type": "Company", "name": f"Company {i}"} for i in range(n)]
+                )
+            }
+        )
+    )
+    statements = []
+    g.store._conn.set_trace_callback(statements.append)
+    run(
+        g.insert.facts(
+            {
+                "relations": [
+                    {
+                        "from_entity": f"person:person-{i}",
+                        "type": "WORKS_AT",
+                        "to_entity": f"company:company-{i}",
+                    }
+                    for i in range(n)
+                ]
+            }
+        )
+    )
+    g.store._conn.set_trace_callback(None)
+    assert len(statements) < 2500
+    assert len(run(g.relations.list(limit=1000)).items) == n
+    run(g.close())
+
+
+def test_sqlite_busy_timeout_zero_fails_at_once_and_names_the_setting(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path, busy_timeout=0), namespace="sq")
+    run(g.initialize())
+    holder = _lock(g.store)
+    started = time.monotonic()
+    with pytest.raises(TransientError) as exc:
+        run(g.entities.create("Bob", "Person"))
+    assert time.monotonic() - started < 1
+    assert (exc.value.code, str(exc.value)) == (
+        "write_conflict",
+        f"SQLite database {path!r} is locked by another writer; wait longer with busy_timeout (currently 0 seconds)",
+    )
+    holder.rollback()
+    holder.close()
+    run(g.close())
+
+
+def test_sqlite_busy_timeout_waits_for_a_writer_that_releases_the_file(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path, busy_timeout=2), namespace="sq")
+    run(g.initialize())
+    holder = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.1, holder.rollback)
+    release.start()
+    run(g.insert.facts(AB_FACTS))
+    release.join()
+    holder.close()
+    assert run(g.entities.get("t:a")).name == "A"
+    run(g.close())
+
+
+def test_a_zero_busy_timeout_fails_fast_opening_a_locked_file(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    store = SQLiteStore(path)
+    run(store.initialize())
+    run(store.close())
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("PRAGMA journal_mode = DELETE")
+    holder.execute("BEGIN IMMEDIATE")
+    started = time.monotonic()
+    with pytest.raises(StoreError) as exc:
+        SQLiteStore(path, busy_timeout=0)
+    assert time.monotonic() - started < 2
+    assert exc.value.code == "store_unreachable"
+    holder.rollback()
+    holder.close()
+
+
+def test_sqlite_busy_timeout_must_be_a_non_negative_number_of_seconds():
+    for given in (-1, -0.5, True, "30", float("inf"), float("nan"), 10**400):
+        with pytest.raises(StoreError) as exc:
+            SQLiteStore(":memory:", busy_timeout=given)
+        assert (exc.value.code, exc.value.field) == ("invalid_setting", "busy_timeout")
+        assert str(exc.value) == f"busy_timeout must be a non-negative number of seconds, got {given!r}"
+
+
+def test_a_large_busy_timeout_reads_back_clamped_to_the_sqlite_maximum(tmp_path):
+    store = SQLiteStore(str(tmp_path / "graph.sqlite"), busy_timeout=3000000)
+    run(store.initialize())
+    assert store._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 2147483647
+    run(store.close())
+
+
+def test_the_sqlite_busy_timeout_setting_reaches_the_store(tmp_path):
+    from selfgraph.errors import ValidationError
+    from selfgraph.runtime import GraphSettings, _build_store, check_settings
+
+    store = _build_store(GraphSettings(store="sqlite", uri=str(tmp_path / "graph.sqlite"), sqlite_busy_timeout="30"))
+    assert store.busy_timeout == 30.0
+    run(store.close())
+    with pytest.raises(ValidationError) as exc:
+        check_settings(GraphSettings(sqlite_busy_timeout="-1"))
+    assert (exc.value.code, exc.value.field) == ("invalid_setting", "sqlite_busy_timeout")
+    assert str(exc.value) == "sqlite_busy_timeout must be a non-negative number of seconds, got '-1'"
 
 
 def test_sqlite_store_serializes_writers_on_separate_store_objects_without_warning(tmp_path, caplog):
@@ -193,6 +320,111 @@ def test_sqlite_store_cancelled_while_its_commit_is_queued_still_commits(tmp_pat
     run(again.close())
 
 
+_SQL_PROCESS = """
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+for line in sys.stdin:
+    conn.execute(line)
+    print("ok", flush=True)
+"""
+
+
+@contextmanager
+def _other_process(path):
+    child = subprocess.Popen(
+        [sys.executable, "-c", _SQL_PROCESS, path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+
+    def sql(*statements):
+        for statement in statements:
+            child.stdin.write(statement + "\n")
+            child.stdin.flush()
+            assert child.stdout.readline() == "ok\n"
+
+    try:
+        yield sql
+    finally:
+        child.stdin.close()
+        child.wait(10)
+
+
+def test_sqlite_store_opens_and_reads_while_another_process_writes(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    run(g.insert.facts(AB_FACTS))
+    run(g.close())
+    with _other_process(path) as sql:
+        sql("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+        assert [e.name for e in run(g.entities.list()).items] == ["A", "B"]
+        run(g.close())
+        assert time.monotonic() - started < 2
+
+
+def test_sqlite_store_opens_a_new_file_while_another_process_creates_it_and_keeps_writing(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    with _other_process(path) as sql:
+        sql("PRAGMA journal_mode = WAL", "BEGIN IMMEDIATE")
+
+        async def open_while_created():
+            g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+            listed = asyncio.create_task(g.entities.list())
+            await asyncio.sleep(0.3)
+            sql(*_SCHEMA, *_PROPERTY_INDEXES, *_KEY_SCHEMA, *_TERMS, "COMMIT", "BEGIN IMMEDIATE")
+            try:
+                return (await listed).items
+            finally:
+                await g.close()
+
+        assert run(open_while_created()) == []
+
+
+_FIRST_WRITE = """
+import asyncio, sys
+from selfgraph import SelfGraph, SQLiteStore, _unicode
+
+compiled, held = [], [False]
+begin, end, compile_ = SQLiteStore._begin, SQLiteStore._end, _unicode.LazyPattern.__getattr__
+SQLiteStore._begin = lambda self: held.__setitem__(0, True) or begin(self)
+SQLiteStore._end = lambda self, commit: held.__setitem__(0, False) or end(self, commit)
+
+
+def recorded(self, name):
+    if held[0] and self.__dict__.get("_compiled") is None:
+        compiled.append(self._source[:20])
+    return compile_(self, name)
+
+
+_unicode.LazyPattern.__getattr__ = recorded
+
+
+async def main():
+    g = SelfGraph(store=SQLiteStore(sys.argv[1]), namespace="sq")
+    await g.insert.facts({"entities": [{"type": "Person", "name": "Ann Lee"}, {"type": "Company", "name": "Acme Inc."}]})
+    await g.close()
+
+
+asyncio.run(main())
+print(len(compiled))
+"""
+
+
+def test_sqlite_first_write_compiles_no_name_pattern_while_it_holds_the_write_lock(tmp_path):
+    import selfgraph
+
+    src = os.path.dirname(os.path.dirname(selfgraph.__file__))
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([src, os.environ.get("PYTHONPATH", "")])}
+    out = subprocess.run(
+        [sys.executable, "-c", _FIRST_WRITE, str(tmp_path / "graph.sqlite")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == "0"
+
+
 def test_sqlite_edge_versions_reads_many_ids_like_one_read_per_id():
     rng = random.Random(7)
     store = SQLiteStore(":memory:")
@@ -238,6 +470,47 @@ def _recorded(store):
         yield seen
     finally:
         store._execute = execute
+
+
+def test_sqlite_check_answerable_reuses_vocabulary_until_the_database_changes(tmp_path):
+    async def scenario():
+        path = str(tmp_path / "graph.sqlite")
+        store = SQLiteStore(path)
+        async with SelfGraph(store=store, namespace="sq") as graph:
+            await graph.insert.facts({"entities": [{"type": "Person", "name": "Ann", "properties": {"team": "A"}}]})
+            question = "Is region recorded?"
+            with _recorded(store) as seen:
+                first = await graph.check_answerable(question, terms=["region"])
+                assert await graph.check_answerable(question, terms=["region"]) == first
+            assert sum("json_each" in sql for sql, _ in seen) == 2
+            assert first.missing == ["region"]
+
+            await graph.insert.facts({"entities": [{"type": "Person", "name": "Bob", "properties": {"role": "B"}}]})
+            assert set((await store.answer_vocabulary("sq"))["keys"]) == {"team", "role"}
+
+            async with SelfGraph(store=SQLiteStore(path), namespace="sq") as writer:
+                await writer.insert.facts(
+                    {"entities": [{"type": "Person", "name": "Cam", "properties": {"region": "C"}}]}
+                )
+            with _recorded(store) as seen:
+                updated = await graph.check_answerable(question, terms=["region"])
+                assert await graph.check_answerable(question, terms=["region"]) == updated
+            assert sum("json_each" in sql for sql, _ in seen) == 2
+            assert updated.missing == []
+            assert updated.verdict == "answerable"
+            assert set((await store.answer_vocabulary("sq"))["keys"]) == {"team", "role", "region"}
+
+            with pytest.raises(RuntimeError, match="^rollback$"):
+                async with store.transaction() as tx:
+                    await tx.upsert_node(
+                        "sq", "Entity", "person:dev", {"type": "Person", "properties_json": '{"temporary":true}'}
+                    )
+                    assert "temporary" in (await store.answer_vocabulary("sq"))["keys"]
+                    raise RuntimeError("rollback")
+            assert set((await store.answer_vocabulary("sq"))["keys"]) == {"team", "role", "region"}
+            assert (await store.answer_vocabulary("other"))["keys"] == []
+
+    run(scenario())
 
 
 def _assert_indexed(store, seen):
@@ -333,3 +606,99 @@ def test_sqlite_store_reads_a_read_only_file_made_before_the_property_indexes(tm
         run(g.close())
     finally:
         os.chmod(path, 0o600)
+
+
+def test_sqlite_find_reads_the_entity_key_table_instead_of_every_entity(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    people = [{"type": "Person", "name": f"Person {i}"} for i in range(30)]
+    run(g.insert.facts({"entities": [*people, {"type": "Person", "name": "José Müller", "aliases": ["Pepe"]}]}))
+    scans = []
+    read = g.store.match_nodes
+    g.store.match_nodes = lambda ns, label, **kw: scans.append(label) or read(ns, label, **kw)
+    for name in ("pepe", "Jose Muller", "Person 7"):
+        assert len(run(g.entities.find(name))) == 1
+    assert "Entity" not in scans
+    run(g.entities.update("person:josé-müller", remove_aliases=["Pepe"]))
+    assert run(g.entities.find("pepe")) == []
+    run(g.entities.delete("person:person-7"))
+    run(g.close())
+    with sqlite3.connect(path) as conn:
+        assert not conn.execute("SELECT 1 FROM entity_keys WHERE id = 'person:person-7'").fetchall()
+        conn.executescript("DROP TRIGGER nodes_drop_keys; DROP TABLE entity_keys")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    assert [m.entity.id for m in run(g.entities.find("Jose Muller"))] == ["person:josé-müller"]
+    run(g.close())
+
+
+def test_sqlite_insert_resolves_an_alias_another_writer_added_without_key_rows(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    run(g.insert.facts({"entities": [{"name": "Robert Smith", "type": "Person"}]}))
+    run(g.close())
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE nodes SET doc = json_set(doc, '$.aliases', json('[\"Bobby\"]')) WHERE label = 'Entity'")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    res = run(g.insert.facts({"entities": [{"name": "Bobby", "type": "Person"}]}))
+    assert [e.id for e in res.entities] == ["person:robert-smith"]
+    assert [m.entity.id for m in run(g.entities.find("Bobby"))] == ["person:robert-smith"]
+    run(g.close())
+
+
+def test_sqlite_read_only_setting_refuses_writes_and_keeps_reads(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+
+    async def scenario():
+        async with SelfGraph.connect(store="sqlite", uri=path, namespace="sq") as g:
+            await g.insert.facts(AB_FACTS)
+        async with SelfGraph.connect(store="sqlite", uri=path, namespace="sq", read_only=True) as g:
+            assert (await g.entities.get("t:a")).name == "A"
+            with pytest.raises(StoreError) as caught:
+                await g.insert.facts({"entities": [{"type": "Person", "name": "Bob Roe"}]})
+        async with SelfGraph.connect(store="sqlite", uri=path, namespace="sq") as g:
+            return caught.value, await g.entities.get("person:bob-roe")
+
+    err, bob = run(scenario())
+    assert err.code == "read_only_store"
+    assert str(err) == "SQLite statement failed: this SQLite database is open read-only and refuses writes"
+    assert bob is None
+
+
+def test_sqlite_store_reads_the_edges_of_one_entity_through_the_endpoint_indexes():
+    store = SQLiteStore(":memory:")
+    g = SelfGraph(store=store, namespace="sq")
+    run(g.initialize())
+    run(g.insert.facts(AB_FACTS))
+    with _recorded(store) as seen:
+        for filters in ({"from_id": "t:a"}, {"to_id": "t:b"}, {"from_in": ["t:a"]}, {"to_in": ["t:b"]}):
+            assert run(store.match_edges("sq", from_label="Entity", **filters))
+    reads = [(sql, params) for sql, params in seen if "FROM edges r JOIN nodes a" in sql]
+    assert len(reads) == 4
+    for sql, params in reads:
+        plan = " ".join(row[3] for row in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params))
+        assert re.search(r"INDEX edges_(from|to) ", plan), (sql, plan)
+    run(g.close())
+
+
+def test_sqlite_label_scans_read_the_label_index():
+    store = SQLiteStore(":memory:")
+    g = SelfGraph(store=store, namespace="sq", llm=extracting_llm([("Company", "Acme"), ("Person", "Ann")]))
+    run(g.initialize())
+    run(g.insert.sync({"a": "Ann works at Acme.", "b": "Ann joined Acme."}))
+    with _recorded(store) as seen:
+        run(g.search("Ann", k=3))
+        run(g.entities.list())
+    scans = [
+        (sql, params)
+        for sql, params in seen
+        if "FROM nodes n" in sql
+        and "n.label = ?" in sql
+        and "n.id IN" not in sql
+        and "nodes_target_id" not in sql
+        and "nodes_source_id" not in sql
+    ]
+    assert scans
+    for sql, params in scans:
+        plan = " ".join(row[3] for row in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params))
+        assert "INDEX nodes_label" in plan, (sql, plan)
+    run(g.close())

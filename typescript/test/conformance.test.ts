@@ -1,8 +1,9 @@
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ids, KuzuStore, type Readiness, SelfGraph } from "../src/index.js";
+import { ids, type Readiness } from "../src/index.js";
 import { KUZU, live, mask, PY, py, specs, ts } from "./conformance/helpers.js";
 import {
+  answerablePassages,
   cliUsageErrors,
   codeFacts,
   codeHooks,
@@ -13,6 +14,7 @@ import {
   exitCodes,
   hydradbVersions,
   insertWithFacts,
+  kuzuIsolation,
   kuzuOpenErrors,
   kuzuParamErrors,
   kuzuReadOnly,
@@ -20,10 +22,13 @@ import {
   kuzuStatements,
   kuzuValues,
   kuzuVersions,
+  localNode,
+  misspeltEnvCases,
   pgStore,
   pinnedUnicode,
   SUPERSEDE_SCHEMA,
   schemaWarnings,
+  sqliteBusyTimeout,
   sqliteRead,
   sqliteRows,
   sqliteWrite,
@@ -33,6 +38,7 @@ import {
   termFolding,
   tokenChunks,
   unmerge,
+  unspacedScripts,
 } from "./conformance/ts_side.js";
 import { tempDir, tempKuzu, uniqueNs } from "./helpers.js";
 
@@ -52,6 +58,12 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     ]);
   });
 
+  it("starts the local node with the same Docker command and certificate in both languages", () => {
+    const result = localNode();
+    expect(result).toEqual(py("local_node", "-", "-"));
+    expect(result[0]![1]).toContain("GRAPH_TLS_CERTIFICATE=/data/tls/node.crt");
+  });
+
   it.skipIf(!live.get("sqlite"))("writes byte-identical SQLite files that the other SDK reads", async () => {
     const [tsPath, pyPath] = [join(SQLITE_DIR, "ts.sqlite"), join(SQLITE_DIR, "py.sqlite")];
     await sqliteWrite(tsPath);
@@ -65,6 +77,18 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         { type: "KNOWS", props: { note: "replaced", revision: 2, is_current: false } },
         { type: "LIKES", props: { tags: ["x", { y: 1 }] } },
       ],
+    });
+  });
+
+  it.skipIf(!live.get("sqlite"))("parses sqlite busy timeouts and locks identically in both languages", async () => {
+    const [tsPath, pyPath] = [join(SQLITE_DIR, "busy-ts"), join(SQLITE_DIR, "busy-py")];
+    const result = py("sqlite_busy_timeout", pyPath, "-") as Record<string, unknown>;
+    expect(await sqliteBusyTimeout(tsPath)).toEqual(result);
+    expect(result).toMatchObject({
+      frac: 1.5,
+      big: 1234567,
+      neg: { code: "invalid_setting", field: "busy_timeout" },
+      locked: { code: "write_conflict" },
     });
   });
 
@@ -123,27 +147,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
   );
 
   it.skipIf(!live.get("kuzu"))("isolates anonymous Kuzu databases in both languages", async () => {
-    const result: (boolean | string)[] = [];
-    for (const path of ["", ":memory:"]) {
-      await using first = new SelfGraph(new KuzuStore(path));
-      await using second = new SelfGraph(new KuzuStore(path));
-      const entity = await first.entities.create("Jane", "Person");
-      result.push((await second.entities.get(entity.id)) === null);
-      await second.insert.facts({ entities: [{ name: "Jane", type: "Person" }] });
-      await second.entities.delete(entity.id);
-      result.push((await first.entities.get(entity.id))?.id === entity.id);
-    }
-    const shared = new KuzuStore(KUZU);
-    await shared.initialize();
-    for (const options of [{ read_only: true }, { read_only: true, max_db_size: 1024 }]) {
-      try {
-        await new KuzuStore(KUZU, options).initialize();
-        result.push("no error");
-      } catch (exc) {
-        result.push(exc instanceof Error ? exc.message : String(exc));
-      }
-    }
-    await shared.close();
+    const result = await kuzuIsolation(KUZU);
     expect(result.slice(0, 4)).toEqual([true, true, true, true]);
     expect(py("kuzu_isolation", "-", "-")).toEqual(result);
   });
@@ -244,9 +248,20 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     expect(result).toEqual(py("code_ignore", "-", "-"));
   });
 
+  it("flags the same misspelt SELFGRAPH_* variables in both languages", () => {
+    const result = misspeltEnvCases();
+    expect(result[0]!.map(([name, meant]) => [name, meant])).toContainEqual([
+      "SELFGRAPH_READONLY",
+      "SELFGRAPH_READ_ONLY",
+    ]);
+    expect(result).toEqual(py("misspelt_env", "-", "-"));
+  });
+
   it("matches sync globs the same in both languages, without backtracking", () => {
     const result = syncGlobs();
     expect(result[5]).toEqual([true, false]);
+    expect(result[6]).toEqual([true, false, false]);
+    expect(result[7]).toEqual([true, true, false]);
     expect(result).toEqual(py("sync_globs", "-", "-"));
   });
 
@@ -301,10 +316,59 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         [],
         [],
         ["2025"],
+        ["🚀".repeat(500)],
       ]);
       expect(result).toEqual(py("term_folding", "-", "-"));
     },
   );
+
+  it.skipIf(!live.get("kuzu"))(
+    "pairs Southeast Asian scripts and splits unspaced questions at names the same way in both languages",
+    async () => {
+      const result = await unspacedScripts();
+      expect(result.tokens[3]!.slice(0, 3)).toEqual(["အေ", "ော", "ာင"]);
+      expect(result.hits.map((found) => found.map((hit) => hit[0]))).toEqual([
+        ["passage", "passage"],
+        ...Array(4).fill(["passage"]),
+      ]);
+      const reports = result.answerable as Array<{ verdict: string; terms: Array<{ term: string; status: string }> }>;
+      expect(reports.map((r) => [r.verdict, ...r.terms.map((t) => `${t.term}:${t.status}`)])).toEqual([
+        ["answerable", "张伟:entity", "工作:passage"],
+        ["answerable", "田中太郎:entity", "働:passage"],
+        ["answerable", "สมชาย:entity", "ทำงาน:passage"],
+        ["answerable", "ສົມພອນ:entity", "ເຮັດວຽກ:passage"],
+        ["partial", "ann lee:entity", "work:missing"],
+        ["not_answerable", "ผ้าไหมราคา:missing"],
+        ["not_answerable", "อาคารไหม้:missing"],
+        ["partial", "အောင်ကျော်:entity", "ဘာသာဘာသင်:missing"],
+        ["partial", "张伟:entity", "教几何:missing"],
+        ["partial", "张伟:entity", "喜欢几何:missing"],
+        ["answerable", "张伟:entity", "住:passage"],
+        ["answerable", "田中太郎:entity", "東京:passage", "働:passage"],
+        ["answerable", "สมชาย:entity", "ทำงาน:passage"],
+        ["partial", "민수는:passage", "어느:missing", "회사에:passage", "다녀요:missing"],
+        ["partial", "田中太郎:entity", "行:missing"],
+        ["partial", "田中太郎:entity", "父:missing"],
+        ["partial", "田中太郎:entity", "住:missing"],
+        ["partial", "민수:passage", "집:missing", "좋아해요:passage"],
+        ["answerable", "ひろし:entity"],
+      ]);
+      expect(result).toEqual(py("unspaced_scripts", "-", "-"));
+    },
+  );
+
+  it.skipIf(!live.get("kuzu"))("covers terms from passage text the same way in both languages", async () => {
+    const result = (await answerablePassages()) as Array<{ verdict: string; missing: string[] }>;
+    expect(result.map((r) => [r.verdict, r.missing])).toEqual([
+      ["answerable", []],
+      ["partial", ["fail"]],
+      ["answerable", []],
+      ["uncertain", []],
+      ["partial", ["back"]],
+      ["not_answerable", ["backups", "run"]],
+    ]);
+    expect(result).toEqual(py("answerable_passages", "-", "-"));
+  });
 
   it("gives every error code the same CLI exit code in both languages", () => {
     expect(exitCodes()).toEqual(py("exit_codes", "-", "-"));

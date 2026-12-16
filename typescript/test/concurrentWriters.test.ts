@@ -35,6 +35,19 @@ const onCall = (who: string) => ({
   relations: [{ from_entity: `person:${who.toLowerCase()}`, type: "ON_CALL_FOR", to_entity: "team:payments" }],
 });
 
+const ONE_EMPLOYEE = {
+  entities: [{ name: "Person" }, { name: "Company" }],
+  relations: [{ type: "WORKS_AT", to: { types: ["Company"], max_count: 1 } }],
+};
+
+const joins = (who: string, alias: string) => ({
+  entities: [
+    { type: "Person", name: who },
+    { type: "Company", name: "Acme", aliases: [alias] },
+  ],
+  relations: [{ from_entity: `person:${who.toLowerCase()}`, type: "WORKS_AT", to_entity: "company:acme" }],
+});
+
 await forEachStore("concurrent writers", (spec) => {
   const fresh = freshGraphs(spec, "writers");
   const server = spec.name === "neo4j" || spec.name === "memgraph";
@@ -65,6 +78,45 @@ await forEachStore("concurrent writers", (spec) => {
       g.insert.facts({ entities: [{ type: "Company", name: "NWH", properties: { hq: "Oslo" } }] }, { resolver: b }),
     ]);
     expect((await g.entities.list()).items.map((e) => e.name)).toHaveLength(1);
+  });
+
+  it.runIf(spec.name === "neo4j")("creates the evidence index from concurrent initialize calls", async () => {
+    const stores = Array.from({ length: 8 }, () => spec.make());
+    try {
+      for (let round = 0; round < 5; round++) {
+        await stores[0]!.runCypher("DROP INDEX selfgraph_evidence_ns_target_id IF EXISTS");
+        await Promise.all(stores.map((s) => s.initialize()));
+      }
+      const rows = (await stores[0]!.runCypher("SHOW INDEXES YIELD name")).rows;
+      expect(rows.map((r) => r.name)).toContain("selfgraph_evidence_ns_target_id");
+    } finally {
+      await Promise.all(stores.map((s) => s.close?.()));
+    }
+  });
+
+  it.runIf(server)("backfills edge keys from concurrent initialize calls", async () => {
+    const g = fresh();
+    await g.insert.facts({
+      entities: Array.from({ length: 31 }, (_, i) => ({ type: "Thing", name: `t${i}` })),
+      relations: Array.from({ length: 30 }, (_, i) => ({
+        from_entity: `thing:t${i}`,
+        type: "NEXT",
+        to_entity: `thing:t${i + 1}`,
+      })),
+    });
+    const stores = Array.from({ length: 8 }, () => spec.make());
+    const forget = "MATCH (k:EdgeKey) WHERE k.ns = $ns OR (k.id = 'backfilled' AND k.ns = '') DELETE k";
+    try {
+      for (let round = 0; round < 5; round++) {
+        await stores[0]!.runCypher(forget, { ns: g.namespace });
+        await Promise.all(stores.map((s) => s.initialize()));
+      }
+      const rows = (await stores[0]!.runCypher("MATCH (k:EdgeKey {ns: $ns}) RETURN count(k) AS n", { ns: g.namespace }))
+        .rows;
+      expect(Number(rows[0]!.n)).toBe(30);
+    } finally {
+      await Promise.all(stores.map((s) => s.close?.()));
+    }
   });
 
   it.runIf(spec.name === "falkordb")("makes a write on another store object wait for the running one", async () => {
@@ -99,4 +151,28 @@ await forEachStore("concurrent writers", (spec) => {
       await second.close();
     }
   });
+
+  it.runIf(spec.name === "hydradb" || spec.name === "falkordb")(
+    "keeps max_count and merges aliases for writers on two store objects",
+    async () => {
+      const options = { schema: ONE_EMPLOYEE, contradiction: "supersede" } as const;
+      const first = fresh(options);
+      const second = new SelfGraph(spec.make(), { namespace: first.namespace, ...options });
+      try {
+        await first.insert.facts({ entities: [{ type: "Company", name: "Acme" }] });
+        const [a, b] = meeting();
+        await Promise.all([
+          first.insert.facts(joins("Ann", "Acme Inc"), { resolver: a }),
+          second.insert.facts(joins("Bob", "Acme Corp"), { resolver: b }),
+        ]);
+        expect((await first.relations.list({ to_entity: "company:acme" })).items).toHaveLength(1);
+        expect([...((await first.entities.get("company:acme"))?.aliases ?? [])].sort()).toEqual([
+          "Acme Corp",
+          "Acme Inc",
+        ]);
+      } finally {
+        await second.close();
+      }
+    },
+  );
 });

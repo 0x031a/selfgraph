@@ -8,6 +8,8 @@ from helpers import (
     HYDRADB,
     KUZU,
     SQLITE,
+    EmbeddedStore,
+    as_read,
     create_entities,
     employment_graph,
     fresh_graph,
@@ -21,7 +23,6 @@ from helpers import (
 
 from selfgraph import (
     ConflictError,
-    KuzuStore,
     NotFoundError,
     Relation,
     SelfGraph,
@@ -39,7 +40,7 @@ def seed(g):
 @pytest.mark.skipif(not KUZU, reason="fixed-size embedded buffer pool")
 def test_relation_updates_fit_in_the_kuzu_buffer_pool(tmp_path):
     async def check():
-        async with SelfGraph(KuzuStore(str(tmp_path / "graph.kuzu"), buffer_pool_size=64 * 1024**2)) as graph:
+        async with SelfGraph(EmbeddedStore(str(tmp_path / "graph.kuzu"), buffer_pool_size=64 * 1024**2)) as graph:
             await graph.insert.facts(
                 {"entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}]}
             )
@@ -84,7 +85,7 @@ def test_relation_by_id_reads_seek_the_source_node(monkeypatch):
 
 
 def _edge_ids_and_keys(store, ns: str) -> tuple[set[str], set[str]]:
-    if isinstance(store, KuzuStore):
+    if isinstance(store, EmbeddedStore):
         edges = run(
             store._run("MATCH ()-[r:R]->() WHERE r.ns = $ns AND r.sid IS NOT NULL RETURN r.sid AS id", {"ns": ns})
         )
@@ -112,7 +113,7 @@ def test_deleting_an_entity_drops_the_edge_keys_of_its_relations():
 
 
 def _drop_edge_keys(store, ns: str | None = None, id: str | None = None) -> None:
-    kuzu = isinstance(store, KuzuStore)
+    kuzu = isinstance(store, EmbeddedStore)
     if id is None:
         run(store._run("MATCH (e:E) DELETE e" if kuzu else "MATCH (k:EdgeKey) DELETE k"))
     elif kuzu:
@@ -230,6 +231,23 @@ def test_list_filters():
 
     by_from = run(g.relations.list(from_entity="person:soham"))
     assert len(by_from.items) == 2
+
+
+def test_an_empty_type_filter_is_rejected_like_a_blank_one_instead_of_listing_every_relation():
+    g = new_graph()
+    seed(g)
+    run(g.relations.create("person:soham", "WORKS_AT", "company:hydradb"))
+
+    for blank in ("", " "):
+        with pytest.raises(ValidationError, match="^relation type cannot be empty$"):
+            run(g.relations.list(type=blank))
+
+        async def drain(blank=blank):
+            return [r async for r in g.relations.iterate(type=blank)]
+
+        with pytest.raises(ValidationError, match="^relation type cannot be empty$"):
+            run(drain())
+    assert len(run(g.relations.list(type=None)).items) == 1
 
 
 def test_a_type_with_a_digit_before_a_letter_reads_back_and_reinserts():
@@ -352,7 +370,7 @@ def test_an_update_completes_a_relation_an_interrupted_update_left_without_a_cur
     updated = run(g.relations.update(rel.id, **changes))
 
     assert (updated.revision, updated.is_current, updated.properties) == (2, True, expected)
-    assert run(g.relations.get(rel.id)) == updated
+    assert run(g.relations.get(rel.id)) == as_read(updated)
     history = run(g.relations.versions(rel.id))
     assert [(v.revision, v.is_current, v.properties) for v in history] == [
         (2, True, expected),
@@ -456,7 +474,7 @@ def test_an_insert_completes_a_relation_an_interrupted_update_left_without_a_cur
 
     assert (inserted.revision, inserted.is_current, inserted.properties) == (2, True, expected)
     assert inserted.event_time == utc(2024)
-    assert run(g.relations.get(rel.id)) == inserted
+    assert run(g.relations.get(rel.id)) == as_read(inserted)
     assert [(v.revision, v.is_current) for v in run(g.relations.versions(rel.id))] == [(2, True), (1, False)]
 
 

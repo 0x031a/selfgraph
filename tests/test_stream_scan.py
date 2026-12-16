@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from helpers import KUZU
+from helpers import KUZU, EmbeddedStore
 
-from selfgraph import KuzuStore, SelfGraph
+from selfgraph import SelfGraph
 from selfgraph._maintenance import scan_entities, scan_relations
 
 pytestmark = pytest.mark.skipif(not KUZU, reason="the one-query scan is KuzuStore's iter_nodes and iter_edges")
@@ -33,6 +33,8 @@ def _counted(store):
 async def _reads(graph):
     store, ns = graph.store, graph.namespace
     calls = _counted(store)
+    graph._seed_index.clear()
+    graph._answer_index.clear()
     out = {}
     for name, read in (
         ("entities", lambda: scan_entities(store, ns)),
@@ -50,7 +52,7 @@ async def _reads(graph):
 
 def test_whole_namespace_scans_read_kuzu_once():
     async def check():
-        store = KuzuStore(":memory:", max_db_size=1 << 30, buffer_pool_size=256 << 20)
+        store = EmbeddedStore(":memory:", max_db_size=1 << 30, buffer_pool_size=256 << 20)
         graph = SelfGraph(store=store, resolver="exact")
         try:
             await graph.insert.facts(FACTS)

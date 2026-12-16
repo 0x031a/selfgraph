@@ -1,6 +1,13 @@
 import { expect, it, vi } from "vitest";
 
-import { type Extractor, type LLMClient, SelfGraph, type SyncResult, ValidationError } from "../src/index.js";
+import {
+  ExtractionError,
+  type Extractor,
+  type LLMClient,
+  SelfGraph,
+  type SyncResult,
+  ValidationError,
+} from "../src/index.js";
 import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
 const failing = vi.hoisted(() => ({ op: null as string | null }));
@@ -184,6 +191,22 @@ function suite(spec: StoreSpec): void {
     expect((await g.retrieve("cat tea")).seeds.map((s) => s.id).sort()).toEqual(["thing:cat", "thing:tea"]);
   });
 
+  it("leaves the entities of a removed source out of entities.find", async () => {
+    const g = open({ extractor: countingExtractor() });
+    await g.insert.sync({ "a.md": "ann KNOWS bob", "b.md": "cat LIKES tea\nbob READS tea" });
+    await g.entities.create("cat", "Zoo");
+    await g.insert.sync({ "a.md": "ann KNOWS bob" }, { remove_missing: true });
+    const found = async (name: string, options = {}) => (await g.entities.find(name, options)).map((m) => m.entity.id);
+    expect([await found("cat"), await found("cat", { limit: 1 }), await found("tea", { fuzzy: true })]).toEqual([
+      ["zoo:cat"],
+      ["zoo:cat"],
+      [],
+    ]);
+    expect(await found("bob")).toEqual(["thing:bob"]);
+    await g.insert.sync({ "a.md": "ann KNOWS bob", "b.md": "cat LIKES tea" });
+    expect(await found("cat")).toEqual(["thing:cat", "zoo:cat"]);
+  });
+
   it("stops counting a removed or replaced source toward source counts", async () => {
     const g = open({ extractor: countingExtractor() });
     const first = await g.insert.sync({ "a.md": "ann KNOWS bob", "b.md": "ann KNOWS bob" });
@@ -347,6 +370,20 @@ function suite(spec: StoreSpec): void {
     expect(statuses(again)).toEqual({ "a.md": "unchanged", "c.md": "unchanged", "old.md": "removed" });
   });
 
+  it("stops at an LLM error every source would hit", async () => {
+    const users: string[] = [];
+    const llm: LLMClient = {
+      async generate({ user }) {
+        users.push(user);
+        throw new ExtractionError("no API key for LLM provider openai", { code: "llm_auth_failed" });
+      },
+    };
+    const sync = open({ llm }).insert.sync({ "a.md": "Ann met Bob.", "b.md": "Cid met Dee.", "c.md": "Eve met Fay." });
+    await expect(sync).rejects.toMatchObject({ code: "llm_auth_failed" });
+    expect(users.length).toBeGreaterThan(0);
+    expect(users.every((user) => user.includes("Ann met Bob."))).toBe(true);
+  });
+
   it("extracts an unchanged text again when the extraction changed", async () => {
     const g = open({ extraction: "regex" });
     const sources = { "a.md": "Ann Lee works at Acme Corp." };
@@ -366,6 +403,43 @@ function suite(spec: StoreSpec): void {
     const guided = await upgraded.insert.sync(sources, { instructions: { entities: "Only people." } });
     expect(statuses(guided)).toEqual({ "a.md": "updated" });
     expect(llm.calls).toBe(2 * calls);
+  });
+
+  it("warns once per sync when hosts sync with different extraction settings", async () => {
+    const g = open({ extraction: "regex" });
+    const sources = { "a.md": "ann KNOWS bob", "b.md": "cid LIKES tea" };
+    await g.insert.sync(sources);
+    const custom = new SelfGraph(g.store, { namespace: g.namespace, extractor: countingExtractor() });
+    const settingsChanged = (result: SyncResult) =>
+      result.warnings.filter((w) => w.code === "extraction_settings_changed");
+    const down = new SelfGraph(g.store, {
+      namespace: g.namespace,
+      extractor: {
+        extract: async () => {
+          throw new Error("provider down");
+        },
+      },
+    });
+    const failed = await down.insert.sync(sources);
+    expect(statuses(failed)).toEqual({ "a.md": "failed", "b.md": "failed" });
+    expect(settingsChanged(failed)).toEqual([]);
+    const first = await custom.insert.sync({ ...sources, "c.md": "dan KNOWS eve" });
+    expect(statuses(first)).toEqual({ "a.md": "updated", "b.md": "updated", "c.md": "added" });
+    expect(settingsChanged(first).map((w) => [w.code, w.source_id ?? null, w.message])).toEqual([
+      [
+        "extraction_settings_changed",
+        null,
+        "extracted 2 source(s) with unchanged text again because they were last extracted with tier 'regex' and this sync runs tier 'custom'; hosts that sync one graph with different extraction settings extract it all again on every sync",
+      ],
+    ]);
+    expect(settingsChanged(await custom.insert.sync(sources))).toEqual([]);
+    expect(settingsChanged(await g.insert.sync(sources, { force: true }))).toEqual([]);
+    const upgraded = new SelfGraph(g.store, { namespace: g.namespace, llm: extractingLlm() });
+    await upgraded.insert.sync({ "a.md": "ann KNOWS bob" });
+    const back = await custom.insert.sync(sources);
+    expect(settingsChanged(back).map((w) => w.message)).toEqual([
+      "extracted 2 source(s) with unchanged text again because they were last extracted with tier 'regex' or other chunking or LLM settings and this sync runs tier 'custom'; hosts that sync one graph with different extraction settings extract it all again on every sync",
+    ]);
   });
 
   it("extracts again with force and retires what the text no longer yields", async () => {
@@ -606,6 +680,59 @@ function suite(spec: StoreSpec): void {
     const edited = await g.insert.sync({ "notes.md": `Dr Lee works at ${longName}.` });
     expect(edited.sources[0]!.status).toBe("updated");
     expect((await g.relations.list()).items.map((r) => r.id)).toEqual([works]);
+  });
+
+  it("keeps the facts of the steps of a dropped extracted decision", async () => {
+    const people = [
+      ["Person", "Ann"],
+      ["Service", "Billing"],
+      ["Technology", "Postgres"],
+    ];
+    let reply = {
+      entities: [...people, ["Person", "Bob"], ["Person", "Cy"]],
+      relations: [["Bob", "KNOWS", "Cy"]],
+      rationale: "Cheaper.",
+    };
+    const llm: LLMClient = {
+      async generate({ output }) {
+        const [field] = Object.keys((output as unknown as { shape: object }).shape);
+        if (field === "entities") return { entities: reply.entities.map(([type, name]) => ({ type, name })) } as never;
+        if (field === "relations")
+          return {
+            relations: reply.relations.map(([from_entity, type, to_entity]) => ({ from_entity, type, to_entity })),
+          } as never;
+        const step = { from_entity: "Billing", type: "USES", to_entity: "Postgres" };
+        const decision = { title: "Move billing", actor_entity: "Ann", rationale: reply.rationale, steps: [step] };
+        return { [field as string]: field === "decisions" ? [decision] : [] } as never;
+      },
+    };
+    const g = open({ llm });
+    const first = await g.insert.sync({ "notes.md": "Ann moved Billing to Postgres. Cheaper. Bob knows Cy." });
+    const uses = first.sources[0]!.result!.relations.find((r) => r.type === "USES")!.id;
+    reply = { entities: people, relations: [], rationale: "Cheaper.\u001bFaster." };
+    const edited = await g.insert.sync({ "notes.md": "Ann moved Billing to Postgres. Cheaper. Faster." });
+    expect(edited.sources[0]!.status).toBe("updated");
+    expect((await g.relations.list()).items.map((r) => r.id)).toEqual([uses]);
+  });
+
+  it("keeps one source version across line endings and a BOM", async () => {
+    const counter = countingExtractor();
+    const g = open({ extractor: counter });
+    const lf = "ann KNOWS bob\nbob WORKS_AT acme";
+    const first = await g.insert.text(lf, { source_id: "a.md", replace_source: true });
+    for (const text of [
+      lf.replaceAll("\n", "\r\n"),
+      lf.replaceAll("\n", "\r"),
+      `\uFEFF${lf.replaceAll("\n", "\r\n")}`,
+    ]) {
+      const again = await g.insert.text(text, { source_id: "a.md", replace_source: true });
+      expect(again.source_version).toBe(first.source_version);
+    }
+    const calls = counter.calls;
+    const synced = await g.insert.sync({ "a.md": `\uFEFF${lf.replaceAll("\n", "\r\n")}` });
+    expect([statuses(synced), counter.calls]).toEqual([{ "a.md": "unchanged" }, calls]);
+    const chunks = await g.store.childNodes(g.namespace, "SourceVersion", first.source_version!, "HAS_CHUNK", "Chunk");
+    expect(chunks.map((c) => [c.text, lf.slice(c.start_offset as number, c.end_offset as number)])).toEqual([[lf, lf]]);
   });
 }
 

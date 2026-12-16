@@ -28,12 +28,13 @@ afterAll(close);
  *
  * @param tools (string | null): the tools setting.
  * @param readOnly (boolean): whether the server is read-only.
+ * @param over (Record<string, unknown>): settings that replace the defaults, such as namespace or schema.
  * @return (Promise<{ call: (name: string, args: Record<string, unknown>) => Promise<[boolean, Record<string, unknown>]>; destructive: () => Promise<Record<string, unknown>>; tools: () => Promise<Record<string, unknown>[]>; close: () => Promise<void> }>): the client helpers.
  */
-async function connect(tools: string | null, readOnly = false) {
+async function connect(tools: string | null, readOnly = false, over: Record<string, unknown> = {}) {
   const namespace = `policy-${randomUUID().slice(0, 12)}`;
   const settings = { store: "kuzu", uri, namespace, tools, read_only: readOnly, schema: SCHEMA, schema_mode: "strict" };
-  await configure({ ...DEFAULT_SETTINGS, ...settings });
+  await configure({ ...DEFAULT_SETTINGS, ...settings, ...over });
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
   const server = await buildServer();
@@ -123,6 +124,70 @@ describe("MCP write policy", () => {
     }
   });
 
+  it("refuses contradiction arguments that retire other writers' relations in the core profile", async () => {
+    const capped = { relations: [{ type: "WORKS_AT", from: { max_count: 1 } }] };
+    const acme = { entities: PEOPLE, relations: [WORKS_AT] };
+    const globex = {
+      entities: [{ id: "company:globex", name: "Globex", type: "Company" }],
+      relations: [{ ...WORKS_AT, to_entity: "company:globex" }],
+    };
+    const stronger = (mode: string) =>
+      `contradiction '${mode}' is stronger than the server's 'warn' and can retire relations other writers stated`;
+    const enforced =
+      "schema sets a max_count that contradiction 'supersede' enforces by retiring relations other writers stated";
+    const plain = { schema: null, schema_mode: null };
+    const retired = async (namespace: string) => {
+      const write = await connect("write", false, { ...plain, namespace });
+      try {
+        const [, body] = await write.call("list_relations", { include_invalidated: true });
+        const items = body.items as { to_entity: string; invalidated_at?: string | null }[];
+        return items.filter((r) => r.invalidated_at != null).map((r) => r.to_entity);
+      } finally {
+        await write.close();
+      }
+    };
+    const namespace = `policy-${randomUUID().slice(0, 12)}`;
+    const core = await connect(null, false, { ...plain, namespace });
+    try {
+      expect((await core.call("insert_facts", { facts: acme }))[0]).toBe(false);
+      const refused: [Record<string, unknown>, string, string][] = [
+        [{ contradiction: "supersede", schema: capped }, "contradiction", stronger("supersede")],
+        [{ contradiction: "llm" }, "contradiction", stronger("llm")],
+      ];
+      for (const [args, field, reason] of refused) {
+        const [isError, body] = await core.call("insert_facts", { facts: globex, ...args });
+        expect(isError).toBe(true);
+        expect(body).toMatchObject({ code: "profile_required", field });
+        expect(body.error).toBe(reason + needs("write", "core"));
+      }
+      expect((await core.call("insert_facts", { facts: globex, contradiction: "off", schema: capped }))[0]).toBe(false);
+    } finally {
+      await core.close();
+    }
+    expect(await retired(namespace)).toEqual([]);
+    const superseding = await connect(null, false, { ...plain, contradiction: "supersede" });
+    try {
+      expect((await superseding.call("insert_facts", { facts: acme, contradiction: "supersede" }))[0]).toBe(false);
+      const [isError, body] = await superseding.call("insert_text", { text: "x", facts: globex, schema: capped });
+      expect(isError).toBe(true);
+      expect(body).toMatchObject({ code: "profile_required", field: "schema" });
+      expect(body.error).toBe(enforced + needs("write", "core"));
+      expect((await superseding.call("insert_facts", { facts: globex, schema: SCHEMA }))[0]).toBe(false);
+    } finally {
+      await superseding.close();
+    }
+    const other = `policy-${randomUUID().slice(0, 12)}`;
+    const write = await connect("write", false, { ...plain, namespace: other });
+    try {
+      expect((await write.call("insert_facts", { facts: acme }))[0]).toBe(false);
+      const args = { facts: globex, contradiction: "supersede", schema: capped };
+      expect((await write.call("insert_facts", args))[0]).toBe(false);
+    } finally {
+      await write.close();
+    }
+    expect(await retired(other)).toEqual(["company:acme"]);
+  });
+
   it("install memory names only tools and arguments the installed server serves", async () => {
     const every = new Set(TOOLS.map((t) => t.name));
     const calls: Record<string, Record<string, unknown>> = {
@@ -163,6 +228,35 @@ describe("MCP write policy", () => {
             const [isError, body] = await client.call(tool, { ...calls[tool], [arg!]: JSON.parse(value!) });
             expect(isError, JSON.stringify(body)).toBe(false);
           }
+        }
+      } finally {
+        await client.close();
+      }
+    }
+  });
+
+  it("install memory without an LLM saves decisions and preferences from its example", async () => {
+    const note =
+      "We decided to use Postgres for billing because the team already runs it. Ana prefers short PR descriptions.";
+    for (const tools of [null, "write"]) {
+      const options = { user: false, remove: false, command: "selfgraph", args: ["mcp"], settings: {}, tools };
+      const changes = planInstall(["codex"], { ...options, cwd: project, home: project, readOnly: false });
+      const memory = changes.find((c) => c.shown === "AGENTS.md")!.text!;
+      expect([memory.includes("`tiers.extraction`"), memory.includes("`insert_facts`")]).toEqual([true, true]);
+      const facts = JSON.parse(memory.match(/`(\{.*?\})`/)?.[1] ?? "null");
+      facts.entities.push({ id: "tool:node.js", type: "Tool", name: "Node.js" });
+      facts.preferences.push({ subject_entity: "person:ana", key: "runtime", value_entity: "tool:node.js" });
+      const client = await connect(tools ?? "core", false, { schema: null, schema_mode: DEFAULT_SETTINGS.schema_mode });
+      try {
+        const [, plain] = await client.call("insert_text", { text: note, source_id: "note:plain" });
+        expect((plain.tiers as Record<string, string>).extraction).not.toBe("llm");
+        for (const [tool, args] of [
+          ["insert_text", { text: note, source_id: "note:billing-db", facts }],
+          ["insert_facts", { facts, source_id: "note:billing-facts" }],
+        ] as const) {
+          const [isError, body] = await client.call(tool, args);
+          const counts = body.counts as Record<string, number>;
+          expect([isError, counts?.preferences, counts?.decisions], JSON.stringify(body)).toEqual([false, 2, 1]);
         }
       } finally {
         await client.close();

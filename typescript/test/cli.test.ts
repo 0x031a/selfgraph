@@ -56,10 +56,27 @@ describe("built CLI against Kuzu", () => {
     expect(result.err).not.toContain("Usage:");
   });
 
+  it("prints a dropped basic extraction item once", () => {
+    const text = "The United States Department Of Health And Human Services Office sent Ann a letter.";
+    const result = cli(["--store", "kuzu", "--uri", join(dir, "dropped.kuzu"), "insert", "text", text]);
+    expect(result.code).toBe(0);
+    expect(result.err.split("extraction_partial_failure: dropped an extracted entity")).toHaveLength(2);
+  });
+
   const kuzu = ["--store", "kuzu", "--uri", join(dir, "cli.kuzu")];
   const seed = (ns: string[], ...names: string[]) => {
     for (const name of names) cli([...kuzu, ...ns, "entity", "create", "--name", name, "--type", "T"]);
   };
+
+  it("reads one entity as of a time with entity get --as-of", () => {
+    const ns = ["--namespace", "cli_point_as_of"];
+    seed(ns, "A");
+    const past = cli([...kuzu, ...ns, "entity", "get", "t:a", "--as-of", "2000-01-01"]);
+    expect(past.code).toBe(1);
+    expect(past.err).toContain("error[not_found]: Entity 't:a' does not exist");
+    const now = new Date().toISOString();
+    expect((cli([...kuzu, ...ns, "entity", "get", "t:a", "--known-at", now]).out as { id: string }).id).toBe("t:a");
+  });
 
   it("merges two stored entities with entity merge", () => {
     const ns = ["--namespace", "cli_merge"];
@@ -166,6 +183,24 @@ describe("built CLI against Kuzu", () => {
     expect(kvForm.out).toMatchObject({ source_id: "s2" });
   });
 
+  it("1296 insert text skips a source that already holds the text unless forced", () => {
+    const args = [
+      ...kuzu,
+      "--namespace",
+      "cli_same_text",
+      "insert",
+      "text",
+      "Acme Corp hired Jane Doe.",
+      "--source-id",
+      "note",
+    ];
+    type Reply = { relations: unknown[]; warnings: { code: string }[] };
+    expect((cli(args).out as Reply).relations).not.toEqual([]);
+    const again = cli(args).out as Reply;
+    expect([again.relations, again.warnings.map((w) => w.code)]).toEqual([[], ["source_unchanged"]]);
+    expect((cli([...args, "--force"]).out as Reply).relations).not.toEqual([]);
+  });
+
   it("prints diff summaries and JSON", () => {
     const ns = ["--namespace", "cli_diff"];
     seed(ns, "Ann", "Anvil");
@@ -183,7 +218,7 @@ describe("built CLI against Kuzu", () => {
     expect(summary.out).toContain(`+ decision ${decision.id}: Pick a tool`);
     expect(summary.out).toContain(
       "2 entities created, 1 relations added, 0 revised, 0 retired, 1 certified, 0 uncertified, " +
-        "1 preferences added, 0 revised, 1 decisions created, 0 updated, 0 merges, 0 unmerges, " +
+        "1 preferences added, 0 revised, 0 retired, 1 decisions created, 0 updated, 0 merges, 0 unmerges, " +
         "0 source versions added",
     );
     const json = cli([...args, "--json"]);
@@ -193,7 +228,7 @@ describe("built CLI against Kuzu", () => {
       relations_certified: [{ id: rel.id }],
       preferences_added: [{ id: pref.id }],
       decisions_created: [{ id: decision.id }],
-      limitations: ["Entity edits are not visible."],
+      limitations: ["Entity edits are not visible.", "Event time corrections are not visible."],
     });
     const anvil = cli([...args, "--entity", "T:Anvil", "--json"]).out as Record<string, Array<{ id: string }>>;
     expect(anvil.entities_created!.map((e) => e.id)).toEqual(["t:anvil"]);
@@ -207,8 +242,11 @@ describe("built CLI against Kuzu", () => {
       "preference_added",
     ]);
     const lines = (cli([...args, "--entity", "t:anvil", "--timeline"]).out as string).trimEnd().split("\n");
-    expect(lines[1]).toBe("Note: Entity edits are not visible.");
-    expect(lines.slice(2).map((line) => line.split(" ").slice(1).join(" "))).toEqual([
+    expect(lines.slice(1, 3)).toEqual([
+      "Note: Entity edits are not visible.",
+      "Note: Event time corrections are not visible.",
+    ]);
+    expect(lines.slice(3).map((line) => line.split(" ").slice(1).join(" "))).toEqual([
       "entity_created t:anvil",
       `relation_added ${rel.id} revision 1`,
       `relation_certified ${rel.id} revision 1`,
@@ -217,6 +255,18 @@ describe("built CLI against Kuzu", () => {
     const bad = cli([...args, "--entity", "anvil"]);
     expect(bad.code).toBe(2);
     expect(bad.err).toContain("entity id must be 'type:name'");
+  });
+
+  it("prints a preference retired by its opposite stance in the diff summary", () => {
+    const ns = ["--namespace", "cli_diff_pref_retired"];
+    seed(ns, "Jane", "Postgres");
+    const pref = ["preference", "create", "t:jane", "database", "t:postgres"];
+    const old = cli([...kuzu, ...ns, ...pref]).out as { id: string };
+    const now = cli([...kuzu, ...ns, ...pref, "--stance", "disinterest"]).out as { id: string };
+    const summary = cli([...kuzu, ...ns, "diff", "--since", "1900-01-01", "--until", "2100-01-01"]);
+    expect(summary.code).toBe(0);
+    expect(summary.out).toContain(`- preference ${old.id}: t:jane database -> t:postgres invalidated_by=${now.id}`);
+    expect(summary.out).toContain("2 preferences added, 0 revised, 1 retired, ");
   });
 
   it("reports an export filesystem error with a code, a field, and no traceback", () => {
@@ -336,7 +386,8 @@ describe("built CLI against Kuzu", () => {
     const help = cli(["mcp", "--help"]);
     expect(help.out).toContain("--store");
     expect(help.out).toContain("--schema");
-    expect(help.out).toContain("default: server default");
+    expect(help.out).toContain("--sqlite-busy-timeout");
+    expect(String(help.out).replaceAll(/\s+/g, " ")).toContain("default: server default");
     expect(cli(["schema", "--help"]).out).toContain("null\nschema import");
     const init = cli([...kuzu, "--database", "x", "--auth", "u:p", "--resolver", "fuzzy", "init"]);
     expect(init.code).toBe(0);
@@ -344,6 +395,37 @@ describe("built CLI against Kuzu", () => {
     expect(init.err).toContain("warning: --auth is ignored by store kuzu");
     const quiet = cli([...kuzu, "init"], { env: { SELFGRAPH_DATABASE: "x", SELFGRAPH_AUTH: "u:p" } });
     expect([quiet.code, quiet.err]).toEqual([0, ""]);
+  });
+
+  it("warns about a misspelt SELFGRAPH_* variable and refuses drop-namespace while one is set", () => {
+    const typo = [...kuzu.slice(0, 2), "--uri", join(dir, "typo.kuzu")];
+    for (const ns of ["default", "work"]) {
+      expect(cli([...typo, "--namespace", ns, "entity", "create", "--name", ns, "--type", "Person"]).code).toBe(0);
+    }
+    const drop = cli([...typo, "drop-namespace", "--yes"], {
+      env: { SELFGRAPH_NAMESPAC: "work", SELFGRAPH_LLM_KEY: "fake" },
+    });
+    expect(drop.code).toBe(2);
+    expect(drop.err).toMatch(
+      /^error\[invalid_setting\]: not dropping a namespace: SELFGRAPH_NAMESPAC is not a selfgraph setting and is ignored; did you mean 'SELFGRAPH_NAMESPACE'\?\n/,
+    );
+    expect(drop.err).toContain("field: namespace");
+    const listing = cli([...typo, "namespaces"], {
+      env: {
+        SELFGRAPH_READONLY: "1",
+        SELFGRAPH_LLM_KEY: "fake",
+        SELFGRAPH_API_KEY: "fake",
+        SELFGRAPH_LLM_API_KEY_ENV: "SELFGRAPH_API_KEY",
+      },
+    });
+    expect(listing.code).toBe(0);
+    expect((listing.out as { namespaces: Array<{ namespace: string }> }).namespaces.map((n) => n.namespace)).toEqual([
+      "default",
+      "work",
+    ]);
+    expect(listing.err).toBe(
+      "warning: SELFGRAPH_READONLY is not a selfgraph setting and is ignored; did you mean 'SELFGRAPH_READ_ONLY'?\n",
+    );
   });
 
   it("checks every setting and settings file before version and mcp, exiting 2", () => {
@@ -362,6 +444,8 @@ describe("built CLI against Kuzu", () => {
         "error[invalid_setting]: llm_concurrency must be a positive integer, got '++5'",
       ],
       [[], { SELFGRAPH_LLM_CONCURRENCY: "++5" }, "llm_concurrency must be a positive integer, got '++5'"],
+      [["--llm-max-tokens", "0"], {}, "error[invalid_setting]: llm_max_tokens must be a positive integer, got '0'"],
+      [[], { SELFGRAPH_LLM_MAX_TOKENS: "lots" }, "llm_max_tokens must be a positive integer, got 'lots'"],
       [["--llm-concurrency", "\u0665"], {}, "llm_concurrency must be a positive integer"],
       [[], { SELFGRAPH_LLM_CONCURRENCY: "99999999999999999999" }, "llm_concurrency must be a positive integer"],
       [["--llm-timeout", "1_0"], {}, "llm_timeout must be a positive number"],
@@ -418,6 +502,34 @@ describe("built CLI against Kuzu", () => {
     const settings = { ...DEFAULT_SETTINGS, llm_model: "openai/m", llm_timeout: value };
     expect(() => checkSettings(settings)).not.toThrow();
     expect(buildLlm(settings)?.timeout).toBe(seconds);
+  });
+
+  it("checks max_tokens the same on config, settings and tasks", () => {
+    expect(checkLlmConfig({ provider: "openai", model: "m" }).max_tokens).toBeNull();
+    expect(buildLlm({ ...DEFAULT_SETTINGS, llm_model: "openai/m", llm_max_tokens: " 300 " })?.max_tokens).toBe(300);
+    for (const value of [0, -1, true, "5", 2.5, 2 ** 53]) {
+      expect(() => checkLlmConfig({ provider: "openai", model: "m", max_tokens: value as number })).toThrow(
+        expect.objectContaining({ code: "invalid_argument", field: "max_tokens" }),
+      );
+    }
+    expect(() => checkSettings({ ...DEFAULT_SETTINGS, llm_max_tokens: "0" })).toThrow(
+      "llm_max_tokens must be a positive integer, got '0'",
+    );
+    expect(checkSettings({ ...DEFAULT_SETTINGS, llm_tasks: '{"entities":{"max_tokens":4000}}' }).llm_tasks).toEqual({
+      entities: { max_tokens: 4000 },
+    });
+    for (const task of [
+      '{"entities":{"max_tokens":0}}',
+      '{"relations":{"max_tokens":true}}',
+      '{"seeds":{"max_tokens":5}}',
+    ]) {
+      expect(() => checkSettings({ ...DEFAULT_SETTINGS, llm_tasks: task })).toThrow(
+        expect.objectContaining({
+          code: "invalid_setting",
+          message: expect.stringContaining("must be an object with optional enabled"),
+        }),
+      );
+    }
   });
 
   it.each([
@@ -590,7 +702,6 @@ describe("built CLI against Kuzu", () => {
       [["relation", "certify"], "the following arguments are required: id, --by", "relation certify"],
       [["check-answerable"], "the following arguments are required: question", "check-answerable"],
       [["code", "index"], "the following arguments are required: DIRECTORY", "code index"],
-      [["drop-namespace"], "the following arguments are required: --yes", "drop-namespace"],
       [["entity", "list", "--limit"], "expected one argument", "entity list", "limit"],
       [["entity", "create", "--name", "--type", "T"], "expected one argument", "entity create", "name"],
       [["relation", "list", "--", "extra"], "unexpected argument 'extra'", "relation list"],
@@ -654,6 +765,9 @@ describe("built CLI against Kuzu", () => {
     const ns = ["--namespace", "cli_update"];
     seed(ns, "a", "b", "c");
     const rel = (cli([...kuzu, ...ns, "relation", "create", "t:a", "KNOWS", "t:b"]).out as { id: string }).id;
+    const correct = ["relation", "correct", rel, "--event-time", "2022-01-01", "--revision", "1"];
+    const corrected = cli([...kuzu, ...ns, ...correct]);
+    expect(corrected.out).toMatchObject({ relation: { event_time: "2022-01-01T00:00:00Z" }, changed: [] });
     const pref = (cli([...kuzu, ...ns, "preference", "create", "t:a", "likes", "t:b"]).out as { id: string }).id;
     const decision = (...args: string[]) => cli([...kuzu, ...ns, "decision", ...args]);
     const update = (...args: string[]) => decision("update", "decision:d", ...args);
@@ -925,6 +1039,22 @@ describe("built CLI against Kuzu", () => {
     expect(closed.stderr).toBe("");
     expect(closed.stdout.trim()).toBe("status=141");
   });
+
+  it("reads '-' from a pipe whose writer sends the rest of its input later", () => {
+    const ns = ["--namespace", "cli_slow_stdin"];
+    const facts = JSON.stringify(A_KNOWS_B);
+    const half = Math.floor(facts.length / 2);
+    const writer = `process.stdout.write(${JSON.stringify(facts.slice(0, half))}); setTimeout(() => process.stdout.write(${JSON.stringify(facts.slice(half))}), 2500);`;
+    const args = [CLI, ...kuzu, ...ns, "insert", "facts", "-"].map((a) => `'${a}'`).join(" ");
+    const res = spawnSync(
+      "sh",
+      ["-c", `'${process.execPath}' -e '${writer.replaceAll("'", "'\\''")}' | '${process.execPath}' ${args}`],
+      { encoding: "utf8", env: { ...process.env, ...ENV } },
+    );
+    expect(res.stderr).not.toContain("error[");
+    expect(res.status).toBe(0);
+    expect(JSON.parse(res.stdout).relations).toHaveLength(1);
+  });
 });
 
 describe("CLI settings", () => {
@@ -938,8 +1068,36 @@ describe("CLI settings", () => {
     expect(buildGraph({ ...neo4j, namespace: undefined as never }).namespace).toBe("default");
   });
 
+  it("lets a given LLM key ignore both key variables", async () => {
+    const env = {
+      SELFGRAPH_LLM_API_KEY: "sk-fake-env",
+      SELFGRAPH_LLM_API_KEY_ENV: "NOPE_UNSET",
+      MY_KEY: "sk-fake-named",
+    };
+    const pick = (s: GraphSettings) => [s.llm_api_key, s.llm_api_key_env];
+    expect(pick(settingsFromEnv({}, env))).toEqual(["sk-fake-env", "NOPE_UNSET"]);
+    expect(pick(settingsFromEnv({ llm_api_key: "sk-fake-flag" }, env))).toEqual(["sk-fake-flag", null]);
+    expect(pick(settingsFromEnv({ llm_api_key_env: "MY_KEY" }, env))).toEqual([null, "MY_KEY"]);
+    expect(pick(settingsFromEnv({ llm_api_key: "sk-fake-flag", llm_api_key_env: "MY_KEY" }, env))).toEqual([
+      "sk-fake-flag",
+      "MY_KEY",
+    ]);
+    const llm = { store: "kuzu", uri: join(dir, "key.kuzu"), llm_provider: "openai", llm_model: "gpt-4o-mini" };
+    vi.stubEnv("SELFGRAPH_LLM_API_KEY_ENV", "NOPE_UNSET");
+    try {
+      await SelfGraph.fromEnv({ ...llm, llm_api_key: "sk-fake-flag" }).close();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    const flags = ["--store", "kuzu", "--uri", llm.uri, "--llm-provider", "openai", "--llm-model", "gpt-4o-mini"];
+    expect(cli([...flags, "--llm-api-key", "sk-fake-flag", "entity", "list"], { env }).code).toBe(0);
+    const res = cli([...flags, "entity", "list"], { env });
+    expect(res.code).toBe(1);
+    expect(res.err).toContain("NOPE_UNSET, named by --llm-api-key-env (or SELFGRAPH_LLM_API_KEY_ENV)");
+  });
+
   it("resolves the store kind", () => {
-    expect(storeKind({ ...DEFAULT_SETTINGS })).toBe("sqlite");
+    expect(storeKind({ ...DEFAULT_SETTINGS })).toBe("hydradb");
     expect(storeKind({ ...DEFAULT_SETTINGS, uri: "bolt://x:1" })).toBe("hydradb");
     expect(storeKind({ ...DEFAULT_SETTINGS, store: "Neo4j", uri: "bolt://x:1" })).toBe("neo4j");
   });

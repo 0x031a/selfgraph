@@ -13,6 +13,11 @@ Inc", "Acme Corp", and "ACME" into one `company:acme`, with no merge record.
 Set the mode on the graph, or override it on one insert:
 
 ```python
+from selfgraph import SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
+facts = {"entities": [{"type": "Company", "name": "Acme Inc"}]}
+text = "Jane Doe joined Acme."
 graph = SelfGraph(store, resolver="default")
 result = await graph.insert.facts(facts)
 await graph.insert.text(text, resolver="exact")
@@ -21,7 +26,7 @@ await graph.insert.text(text, resolver="exact")
 | Mode | What merges |
 |------|-------------|
 | `exact` | Nothing beyond derived ids. Runs no extra queries. The mode at `level="light"`. |
-| `default` (default) | An id match, a shared external id, or a name or alias match. LLM-free and deterministic. Same as `DefaultResolver()`. |
+| `default` (default) | An id match, a shared external id, or a name or eligible alias match. LLM-free and deterministic. Same as `DefaultResolver()`. |
 | `fuzzy` | Everything `default` merges, plus same-type names whose lexical similarity reaches 0.92, also within one insert. LLM-free. Same as `DefaultResolver(fuzzy=True)`. |
 | `llm` | Everything `fuzzy` merges, plus pairs in a similarity band that the configured LLM confirms. Needs `llm=`. |
 
@@ -47,8 +52,8 @@ candidate:
 2. Then the compatible entities earlier in the same insert, unless the resolver
    sets `within_batch` to false.
 3. For a candidate of type `Thing` (the extraction fallback), also entities of
-   other types, stored or in the same insert, whose name or an alias matches its
-   name or an alias, ignoring case. So `thing:robert-johnson` folds into
+   other types, stored or in the same insert, whose name or eligible alias matches its
+   name or an eligible alias, ignoring case. So `thing:robert-johnson` folds into
    `person:robert-johnson`. A typed candidate is never offered a `Thing`.
 
 It never sees the rest of the namespace.
@@ -83,8 +88,14 @@ the first signal that fires:
 |--------|------------|--------|
 | The candidate's id equals the entity's id. | 1.0 | `id` |
 | The candidate and the entity share an external id key with the same value. Keys and values are never blank: inserts, `create`, and `update` reject them. | 1.0 | `external_id` |
-| Any of the candidate's name and aliases matches the entity's name or one of its aliases, after NFC normalization and case folding. | 0.95 | `alias` |
-| Same type, and the lexical similarity of a candidate name or alias and an entity name or alias reaches `threshold`. Only with `fuzzy=True`. | the best score | `similarity` |
+| The candidate's name or an eligible alias matches the entity's name or an eligible alias, after NFC normalization and case folding. | 0.95 | `alias` |
+| Same type, and the lexical similarity of a candidate name or eligible alias and an entity name or eligible alias reaches `threshold`. Only with `fuzzy=True`. | the best score | `similarity` |
+
+An alias that starts with `the`, `a`, `an`, `this`, `that`, `these`, or
+`those` (ignoring case), or whose cased letters are all lowercase, cannot
+trigger an alias or similarity merge on its own. Modern Georgian is treated as
+uncased for this check. These aliases are still stored and searchable with
+`entities.find`.
 
 The highest confidence wins. A tie goes to the lexicographically smallest id. A
 name match and an alias match score the same. So a candidate with alias `Jane`,
@@ -117,8 +128,8 @@ the same distinguishing tokens (`distinct_names`). Id derivation is unaffected.
 | Rule | Kept apart |
 |------|------------|
 | Digit runs of the case-folded names, each with the letters right after it, must be identical as multisets. | `Employee1` and `Employee2`, `Project 12` and `Project 13`, `Server00` and `Server0`, `GPT-4` and `GPT-4o`, `3rd Avenue` and `3 Avenue` |
-| When both names have single-letter words, those must match. | `Model A` and `Model B` (but `John F Kennedy` and `John Kennedy` can merge) |
-| Generational suffixes `Jr`, `Sr`, `II`, `III`, and `IV` must match. | `Bobby Tables Jr` and `Bobby Tables`, `Henry Ford II` and `Henry Ford III` |
+| When both names have single letters, those must match. A single letter is a one-letter word or a lone capital that ends a word after a letter that is not a capital. | `Model A` and `Model B`, `CompanyA` and `CompanyB` (but `John F Kennedy` and `John Kennedy`, or `CompanyA` and `Company A`, can merge) |
+| Generational and regnal suffixes `Jr`, `Sr`, and the Roman numerals `II` to `XXXIX` must match. | `Bobby Tables Jr` and `Bobby Tables`, `Henry Ford II` and `Henry Ford III`, `Henry VII` and `Henry VIII`, `Louis XV` and `Louis XVI` |
 | The `+` and `#` symbols, read as the words `plus` and `sharp`, must match. | `C`, `C++`, and `C#`, `A` and `A+` (but `C++` and `C plus plus` can merge) |
 | A dot that starts a word, read as the word `dot`, must match. | `.NET` and `NET` (but `.NET` and `Dot NET` can merge) |
 | When both names have several words, every word of the shorter one (of both, at equal length) needs a counterpart in the other. | `Katherine Zorkfuzzy` and `Katherine Zorkdefault` |
@@ -245,7 +256,9 @@ absorbed id would fold them, so unmerging restores them too.
 - Recreates the absorbed entity, with the evidence the merge wrote on the
   survivor (restoring its `source_count`) and the merge's `created_at`. The
   survivor drops that evidence and recounts its `source_count`, unless a direct
-  statement or another live merge wrote the same row.
+  statement or another live merge wrote the same row. An entity created under
+  the absorbed id since the merge keeps its own external ids and property
+  values; the absorbed ones fill only missing keys.
 - Removes from the survivor only what the merge added. Its aliases, external ids,
   and properties end up exactly as they were before.
 - Moves each rewritten object back between its original endpoints, with the
@@ -259,16 +272,31 @@ absorbed id would fold them, so unmerging restores them too.
   Decision steps follow relations the unmerge deletes. A moved decision keeps a step list
   edited after the merge instead of replaying its original steps. A moved relation that a
   [replaced source](inserting.md#replacing-a-source) retired is written back
-  retired, so an unmerge never brings back a withdrawn fact. A relation that
+  retired, so an unmerge never brings back a withdrawn fact. One stated by hand
+  after its source withdrew it stays current. A relation that
   existed before the merge goes back to the revision it had when only the merge
   wrote after it, nothing certified it, and no other live merge or statement
   backs it, so one the merge made current again goes back retired. A survivor
-  relation a removed relation retired is current again.
+  relation a removed relation retired, by a `max_count` cap or the
+  [LLM judge](schema.md#llm-judged-contradictions), is current again, and so
+  is one the judge retired for a relation whose merge revision is undone.
   One a contradiction retired comes back current, since the conflict came from
-  the merged identity.
+  the merged identity. Likewise a survivor preference that a moved opposite
+  stance superseded is current again, and one that was retired before
+  `entities.merge` made it current goes back retired unless it was
+  stated again after the merge.
+- Moves back a retired relation with the versions and evidence the
+  merge carried. What was stated on the survivor since the merge stays there, as
+  a history of its own numbered from revision 1.
 - Refuses, with `ValidationError` and before writing anything, when a relation
   it would move is [certified](trust.md#certification). The mark verified the
   merged endpoints, so uncertify the relation first.
+- Refuses, with `ConflictError` and before writing anything, when a fact written
+  since the merge holds the id a moved retired relation would take back.
+- Refuses, with `ValidationError` code `merge_order` and before writing
+  anything, while a later live merge absorbed this merge's survivor or moved a
+  relation, preference, or decision this merge wrote. The message names the
+  newest such merge. Unmerge chained merges newest first.
 - Where another live merge rewrote the same object, updates that merge's record
   to undo from the new place. Unmerging every merge of an insert, in any order,
   leaves exactly what the insert would have written without them.
@@ -292,7 +320,10 @@ and values. The absorbed entity adds its name and aliases as aliases, fills
 missing external ids and properties, and its current relations, preferences,
 decisions, and evidence move to the survivor. A moved relation the survivor
 already has keeps the survivor's properties, and the absorbed one fills only
-missing keys. It returns an `InsertResult` with
+missing keys. A moved preference or decision the survivor already has (same
+key and value, or same title) keeps the survivor's as it is, so unmerge leaves
+it unchanged and brings the absorbed one back beside it. It returns an
+`InsertResult` with
 the survivor, the moved objects, the record, and the `entity_merged` and
 `merge_self_loop` warnings.
 
@@ -309,8 +340,10 @@ off, as `unmerge` writes them back.
 - A certified relation of the absorbed entity is refused, as `unmerge` refuses one.
 - Older relation and preference versions of the absorbed entity go with it, as
   on delete, so `unmerge` restores its current facts.
-- Merge records that rewrote onto the absorbed entity are not updated. Unmerge
-  them first if you may want to undo them later.
+- An earlier merge into the absorbed entity, or one that wrote a moved object,
+  keeps its record as it is. The moved evidence remembers that merge, so after
+  this merge is unmerged the earlier one undoes exactly. Until then `unmerge`
+  refuses the earlier one with `merge_order`.
 
 To find candidates, [`maintenance.duplicate_entities`](maintenance.md#duplicate_entities)
 lists stored entities the default resolver would merge, each group ready to pass
@@ -337,20 +370,23 @@ Each match is `{entity, score, matched}`:
 
 | `matched` | When | `score` |
 |-----------|------|---------|
-| `name` | The name equals the entity's name after NFC normalization and case folding. | 1.0 |
+| `name` | The name equals the entity's name after NFC normalization and case folding, or derives the entity's id under its type, as an insert that merges into it would: `Acme Incorporated` and `Acme` find `company:acme`. | 1.0 |
 | `alias` | It equals one of the entity's aliases the same way. | 1.0 |
+| `name` or `alias` | They are equal only once accents on Latin letters are dropped: `Jose Muller` finds `José Müller`. | 0.95 |
 | `similarity` | Only with `fuzzy`: the lexical similarity of the names reaches 0.92 and `distinct_names` keeps them together. | the similarity |
 
 Matches come highest score first, then by id. `type` keeps one type, ignoring
-case, and a schema alias matches its type. Deleted entities are never returned.
+case, and a schema alias matches its type. Deleted entities are never returned,
+and neither is an entity whose evidence all comes from replaced source versions
+and that no current relation names, such as a function of a deleted file.
 
 `external_id={"crm": "42"}` looks up an external id instead of a name. It takes
 one `{system: id}` pair, matched exactly as resolution compares external ids,
 and each match has `matched` `external_id` and `score` 1.0. Pass a name or
 `external_id`, not both; `fuzzy` works only with a name. TypeScript passes
 `null` for the name: `entities.find(null, { external_id: { crm: "42" } })`.
-A name or external id lookup reads the index resolution keeps; `fuzzy` reads
-every entity.
+A name or external id lookup reads the index resolution keeps, a key table on
+SQLite; `fuzzy` reads every entity.
 
 ## CLI and MCP
 
@@ -371,8 +407,10 @@ The options and fields keep their Python names. Both SDKs score names and make
 decisions identically, and a parity fixture checks it.
 
 ```ts
-import { DefaultResolver, SelfGraph } from "@hydradb/selfgraph";
+import { DefaultResolver, SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
 
+const store = new SQLiteStore("graph.sqlite");
+const facts = { entities: [{ type: "Company", name: "International Business Machines" }] };
 const graph = new SelfGraph(store, { resolver: "default" });
 await graph.insert.facts(facts, { resolver: new DefaultResolver({ fuzzy: true }) });
 const page = await graph.entities.merges("company:international-business-machines");

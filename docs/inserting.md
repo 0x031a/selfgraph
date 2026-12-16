@@ -14,6 +14,28 @@ same input twice gives the same graph. If a later insert names a stored entity
 another way, such as `Acme, Inc.` after `Acme`, the stored name stays and the new
 form becomes an alias.
 
+Each entity, relation, preference, and decision in the result has an `outcome`:
+`"created"`, `"updated"` (a stored record changed, a relation or preference
+got a new revision, or the insert retired it), or `"unchanged"`. `outcomes`
+counts them per kind, with all four kinds present even when zero, and `status`
+sums up the insert the same way: `"created"` for a source with no current
+version before (or, with no `source_id`, an insert that only created records),
+`"unchanged"` when the source's version was already current and no record
+changed, else `"updated"`. An insert counts only what it wrote once it held the
+write lock, so of two writers inserting the same facts at once only the first
+reports them created. `entities.create`, `entities.update`, `entities.merge`
+(which also sets `status` and `outcomes`), `entities.unmerge`, `entities.retype`,
+`relations.create`, `relations.update`, `relations.certify`,
+`relations.uncertify`, and the other resource writes set `outcome` on the
+records they return. Deletes and `sources.retire` return counts and ids, not
+records, so they have no `outcome`.
+
+```python
+facts = {"entities": [{"name": "Acme", "type": "Company"}]}
+result = await graph.insert.facts(facts, source_id="crm")
+print(result.status, result.outcomes["entities"])  # created {'created': 1, 'updated': 0, 'unchanged': 0}
+```
+
 Property and external-id maps reject the key `__proto__` at any nesting depth,
 including inside arrays, with a `ValidationError` in both SDKs. This also applies
 to CLI, MCP, and custom extractor inputs.
@@ -34,6 +56,8 @@ result = await graph.insert.text(
 | `metadata` | Fields attached to the source. |
 | `replace_source` | The text is the new content of `source_id`. See [Replacing a source](#replacing-a-source). |
 | `chunking` | `"tokens"` (default) or `"markdown"`. See [Chunking](#chunking). |
+| `redact` | Masks secrets and `<private>` blocks first. See [Redacting secrets](#redacting-secrets). |
+| `force` | Extracts the text again even when `source_id` already holds it. See [Inserting the same text again](#inserting-the-same-text-again). |
 
 Empty or whitespace-only text raises `ValidationError` before any LLM call.
 
@@ -55,14 +79,42 @@ Which extractor runs depends on what you configure:
 out of extraction even when `llm=` is set, and `"llm"` requires one. The result's
 `tiers["extraction"]` names the engine that ran. See [tiers](tiers.md).
 
+### Inserting the same text again
+
+A retry, or a script that saves the same note twice, costs nothing. When a
+current version of `source_id` already holds exactly this text (line endings
+and a leading BOM aside, after [redaction](#redacting-secrets)), is complete,
+was stored with the same `event_time` and `metadata` (a date and its ISO text
+are the same time, and key order does not matter), and was extracted with the
+same extraction settings (extractor, model, prompts, instructions, schema, and
+chunking), `insert.text` makes no extraction and no writes. The result names
+that `source_version`, lists no facts, and carries a
+[`source_unchanged`](errors.md#source_unchanged) warning. With
+`replace_source`, the version must be the source's only current one, as in
+[`insert.sync`](#keeping-a-folder-in-sync), and `source_diff` lists every
+current relation of the source as kept. Pass `force=True` to extract it
+again: what the new extraction yields is added next to what the version already
+holds. A new `event_time` or `metadata` extracts the text again, so the new
+facts carry that event time and a custom extractor sees that metadata. The
+version keeps the `event_time` and metadata it was first stored with, so later
+inserts with the new values extract again too. Text given with `facts` is always
+written.
+
 ### Replacing a source
 
 Sources are content-addressed. Inserting changed text under the same
 `source_id` records a new version, and the facts extracted from the old version
 stay current. Inserting the same text again keeps the version as first stored,
-with its `event_time` and metadata. When the new text replaces the old one, say so:
+with its `event_time` and metadata. Line endings are turned into LF and one
+leading byte order mark (U+FEFF) is dropped before the text is hashed, chunked,
+and stored, so the same text with CRLF, CR, or LF endings, or saved with a BOM,
+is the same version, and chunk offsets count into the LF text. When the new
+text replaces the old one, say so:
 
 ```python
+from pathlib import Path
+
+handbook_v2 = Path("handbook.md").read_text(encoding="utf-8")
 result = await graph.insert.text(handbook_v2, source_id="handbook", replace_source=True)
 print(result.source_diff)  # kept, added, and retired relation ids
 ```
@@ -81,19 +133,23 @@ print(result.source_diff)  # kept, added, and retired relation ids
 - Every entity and relation the older versions supported is recounted, so a
   source whose new text no longer states a fact stops counting in its
   `source_count`. Its evidence records stay. Text extracted again unchanged
-  (`force`, or other extraction settings) keeps the counts it had.
+  (`force`, or other extraction settings) keeps the counts it had. So does a
+  fact another source still states when [facts](#facts-with-their-text) given
+  with a text the source held before drop it: the stored version's evidence
+  for it still counts.
 - Each retired relation adds a `fact_retired_by_source` warning. Entities are
   never deleted; one left with no facts shows up in
   [readiness](trust.md#readiness) as `orphan_entity`. When all its evidence is
   from replaced versions and no current relation names it, `search` and
-  `retrieve` no longer seed from it (see [seeding](retrieval.md#seeding-tiers)).
+  `retrieve` no longer seed from it (see [seeding](retrieval.md#seeding-tiers))
+  and `entities.find` no longer returns it.
 - A retired relation the new text states again comes back as its next
   revision, under `contradiction="supersede"` too. There, a relation the new
   text states that a retired relation had displaced at a `max_count` endpoint
   comes back as well, so text that goes from A to B and back to A ends with A
-  current. So does one another source still states, or one stated by hand or
-  with no evidence, as after [deleting](schema.md#contradictions) the relation
-  that displaced it. A source that `sync` or the code index removes settles its
+  current, even when another source still states B. So does one another source
+  still states, or one stated by hand or with no evidence, as after
+  [deleting](schema.md#contradictions) the relation that displaced it. A source that `sync` or the code index removes settles its
   endpoints the same way. Unlike a deleted relation, the retired one stays in
   history, so the one that comes back starts where the last retired one at
   that endpoint ended, and `as_of` never reads two values at a `max_count`
@@ -106,14 +162,17 @@ print(result.source_diff)  # kept, added, and retired relation ids
   `completed`. Each adds a `fact_retired_by_source` warning. One with evidence
   from another current source stays as it is, and one written without a source
   (by `preferences.create`, `decisions.create`, or an insert with no
-  `source_id`) is never touched, even after a source states it too. A
+  `source_id`) is never touched, even after a source states it too. That
+  holds for a preference written by hand again after a source retired it. A
   preference whose opposite stance had superseded it comes back as current
   when that stance is retired this way and a current source or a hand write
   still states it. A hand edit, such as `preferences.update` or
   `decisions.update`, records no evidence, so it does not keep one a source
   stated. A retired preference the new text states again is current again. A
-  reversed decision the new text states again keeps `reversed` unless it gives
-  a `status`.
+  decision its sources reversed this way that the new text states again is
+  `completed` again, or takes the `status` the text gives, so reverting a note
+  restores it. A decision last reversed by hand keeps `reversed` unless the
+  text gives a `status`.
 
 `replace_source` needs a `source_id`.
 
@@ -124,6 +183,10 @@ transcripts you keep as files, and makes the graph follow it. Only the sources
 whose text changed are extracted.
 
 ```python
+from pathlib import Path
+
+acme_text = Path("notes/acme.md").read_text(encoding="utf-8")
+globex_text = Path("notes/globex.md").read_text(encoding="utf-8")
 result = await graph.insert.sync(
     {"notes/acme.md": acme_text, "notes/globex.md": globex_text},
     remove_missing=True,
@@ -139,7 +202,7 @@ Each source gets one status:
 
 | Status | When | Cost |
 |--------|------|------|
-| `unchanged` | The source's only current version has exactly this text, is complete, and was extracted with the same extraction settings. Versions are content-addressed, so this takes a hash and two reads. | No extraction and no writes. |
+| `unchanged` | The source's only current version has exactly this text (line endings and a leading BOM aside), is complete, and was extracted with the same extraction settings. Versions are content-addressed, so this takes a hash and two reads. | No extraction and no writes. |
 | `added` | The source has no current version. | One `insert.text` with `replace_source`. |
 | `updated` | The source has a current version with other text, or an incomplete one, or one with this text extracted with other settings, or `force` is set. | One `insert.text` with `replace_source`, which retires what the new text or extraction no longer says. |
 | `removed` | The text is empty, or `remove_missing` is set and the mapping does not name a source an earlier sync with the same `folder` wrote. | Its relations and preferences are retired and its decisions are marked `reversed`. Nothing is extracted. |
@@ -170,6 +233,13 @@ Each source gets one status:
   another folder, stay as they are. Leaving `folder` out is a folder of its own.
   [`selfgraph sync`](cli.md#sync) passes the folder's name, which also starts
   each source id.
+- `path` names the directory the sources were read from, and each sync stores
+  it on the sources it names. With `remove_missing`, a sync that passes `path`
+  retires nothing while a source it would retire was synced from another
+  directory that still exists, and adds a
+  [`folder_conflict`](errors.md#folder_conflict) warning. A directory that is
+  gone counts as moved, so its sources are retired as usual.
+  [`selfgraph sync`](cli.md#sync) passes the folder's real path.
 - A `None` (`null` in TypeScript) text leaves its source as it is: it is not
   extracted, and `remove_missing` does not retire it.
 - A version is incomplete when a chunk's extraction call failed or an item
@@ -177,7 +247,8 @@ Each source gets one status:
   a `chunk_id` reports. When an extraction call failed, the version retires
   nothing. When items were only dropped, the version keeps each fact that
   touches an entity a dropped relation, preference, or decision named (matched
-  by canonical name or alias) and retires the rest as usual, so a line deleted
+  by canonical name or alias; a decision names its actor, its outcome, and the
+  endpoints of its steps) and retires the rest as usual, so a line deleted
   from the note is retired even while another line keeps a dropped item. A
   dropped item none of whose names resolved keeps every fact. The next sync
   extracts the whole text again, so the failed chunks are retried, and a run
@@ -191,6 +262,9 @@ Each source gets one status:
   [`source_failed`](errors.md#source_failed) warning, and the sources after it
   still run. When any source failed, `remove_missing` retires nothing in that
   call, so a failure never retires a source by mistake.
+- An LLM error that every source would hit, `llm_auth_failed`,
+  `llm_model_not_found`, or `missing_package`, stops the sync at the first
+  source and is raised once, instead of failing each source the same way.
 - The mapping is checked before any write. Each key must be a non-empty source
   id, and each text a string without NUL characters, or `None`.
 - `sync` also takes `instructions`, `prompts`, `schema`, `schema_mode`,
@@ -201,6 +275,11 @@ Each source gets one status:
   instructions and schema catalog filled in. Changing any of them, such as
   moving from `regex` to an LLM, makes the next sync extract an unchanged text
   again as `updated`, and what the new extraction no longer yields is retired.
+  The sync then adds one
+  [`extraction_settings_changed`](errors.md#extraction_settings_changed)
+  warning. Hosts that sync one graph with different settings, such as Python
+  with a spaCy model and TypeScript, undo each other on every sync, so pin
+  `extraction` on each.
   A version written by `insert.facts`, or by `insert.text` with `facts`, has no
   fingerprint, so the next sync extracts it.
 - A client of your own has no model id, and a custom `extractor` counts as
@@ -214,9 +293,11 @@ MCP [`sync_folder`](mcp.md#syncing-a-folder) tool.
 ### With an LLM
 
 ```python
-from selfgraph import LLMConfig, SelfGraph
+from selfgraph import LLMConfig, SelfGraph, SQLiteStore
 
-graph = SelfGraph(store=store, llm=LLMConfig(provider="openai", model="gpt-4o-mini"))
+store = SQLiteStore("graph.sqlite")
+llm = LLMConfig(provider="openai", model="gpt-4o-mini")
+graph = SelfGraph(store=store, llm=llm)
 ```
 
 This needs the `llm` extra. Any litellm provider works. For an OpenAI-compatible
@@ -240,9 +321,10 @@ including its chained cause.
 | `LLMConfig` option | Default | CLI and MCP |
 |--------------------|---------|-------------|
 | `temperature` | 0 | |
-| `max_retries` | 3 retries of a reply that does not parse, and of a 408, 409, 429 or 5xx response for every provider. A 408 is retried only when the server sent it; reaching `timeout` is not retried. A retry waits for the provider's `retry-after-ms` or `Retry-After` when it asks for under 60 seconds, else backs off 2, 4, 8 seconds and so on. | |
+| `max_retries` | 3 retries of a reply that does not parse or lacks the pass's array (such as `entities`), and of a 408, 409, 429 or 5xx response for every provider. A 408 is retried only when the server sent it; reaching `timeout` is not retried. A retry waits for the provider's `retry-after-ms` or `Retry-After` when it asks for under 60 seconds, else backs off 2, 4, 8 seconds and so on. | |
 | `timeout` | 120 seconds per LLM call. `None` waits indefinitely. | `--llm-timeout` |
 | `concurrency` | 4 chunks at once, each running four calls. | `--llm-concurrency` |
+| `max_tokens` | 8192 output tokens per LLM call. Both SDKs send it on every provider call, so a reply is cut at the same length in either. A reply that stops at the limit raises `ExtractionError` with `invalid_llm_output`, naming `max_tokens`. | `--llm-max-tokens` |
 
 The CLI options also read their `SELFGRAPH_*` variables. Gemini models extract in
 JSON mode and are sent no `temperature`. Anthropic models that reject a forced tool call, such
@@ -254,7 +336,7 @@ The config is checked when it is built. These raise `ValidationError`:
 - an unknown provider, or an unknown key such as `apikey` (with a did-you-mean
   suggestion);
 - a missing model;
-- a `timeout` or `concurrency` that is not positive;
+- a `timeout` or `concurrency` that is not positive, or a `max_tokens` that is not a positive integer;
 - a first-party provider with another provider's model prefix
   (`provider="anthropic", model="gemini/x"`).
 
@@ -269,7 +351,9 @@ Text longer than one chunk logs `extracting chunk 3/12` at INFO on the
 `selfgraph` logger. The CLI prints these lines on stderr.
 
 A missing LLM package raises `SetupError` with code `missing_package` when the
-client or graph is constructed, before any extraction call. In TypeScript,
+client or graph is constructed, before any extraction call. The LLM library itself
+loads on the first model call, so a graph with an LLM configured opens as fast as one
+without, and read-only commands never load it. In TypeScript,
 `LLMConfig.parse(...)` validates config fields when the config is built.
 
 #### When extraction fails
@@ -471,6 +555,71 @@ Both can link the wrong pair. Use an LLM when the graph matters, or extract the
 facts yourself and pass them with the text, as [facts with their text](#facts-with-their-text)
 shows. `instructions` and `prompts` are ignored here, with a `prompts_ignored` warning.
 
+### Redacting secrets
+
+Before text is hashed, chunked, extracted, or stored, every insert masks what
+looks like a secret, so it never reaches the LLM provider or the graph's
+history:
+
+- A `<private>...</private>` block becomes `[private]`. One left open runs to
+  the end of the text.
+- A provider key (`sk-`, `sk-proj-`, `sk-ant-`, `sk_live_`, `rk_live_`,
+  `sk_test_`, `rk_test_`, `whsec_`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`,
+  `github_pat_`, `glpat-`, `glrt-`, `gldt-`, `glptt-`, `xoxa-`, `xoxb-`,
+  `xoxe-`, `xoxp-`, `xoxr-`, `xapp-`, `AKIA`, `ASIA`, `AIza`, `hf_`, `npm_`,
+  `pypi-`, `SG.`, `ya29.`, `dop_v1_`, `doo_v1_`, `dor_v1_`, `shpat_`,
+  `shpca_`, `shppa_`, `shpss_`, `dapi`, `gsk_`, `lin_api_`, `lin_oauth_`), a
+  JSON Web Token (`eyJ...` in three dotted parts), a Telegram bot token
+  (`123456789:AA...`, also inside an `api.telegram.org/bot...` URL), a PEM
+  or PGP private key block, a `Bearer` token, an `Authorization: Basic` credential,
+  the secret path of a Slack (`hooks.slack.com/services/`) or Discord
+  (`discord.com/api/webhooks/`) webhook URL, and the password of a URI such
+  as `postgres://user:pass@host` (up to the last `@` before the host) become
+  `[redacted]`.
+- So does the value of an assignment whose name ends in `key`, `secret`,
+  `token`, `password`, `passwd`, or `pwd`, such as `OPENAI_API_KEY=[redacted]`
+  or `"token": [redacted]`. Names that only contain one of these words, such as
+  `max_tokens` or `tokenizer`, are left alone. A quoted value is always masked.
+  An unquoted `name: value` is masked when the value holds a digit and is at
+  least 8 characters long, and an unquoted `name=value` when the value mixes
+  letters and digits, is at least 6 characters long, and is not a function
+  call. Symbols such as `P@ssw0rd!` count as part of the value. So
+  `max_tokens=1024`, `primary_key=True`, and `key=lambda x: x[1]` stay as
+  written, and so does an all-letter value such as `PASSWORD=hunter`; quote it
+  or add a pattern if you need it masked.
+
+The same pass masks relation evidence quotes in `insert.facts`, in the facts
+given to `insert.text`, and in `relations.create` and `relations.update`, which
+follow the graph's setting. Entity names, properties, and metadata are stored
+as given, and so are the files `code.index` reads.
+
+Masking is on by default. The result carries one `redacted` warning that
+counts what was masked, never the values. `redact` on the graph, or on one
+`insert.text`, `insert.sync`, or `insert.facts` call, takes `True` (the default
+patterns), `False` (no masking), or a list of extra regular expressions masked
+as `[redacted]` along with the defaults:
+
+```python
+note = "Ticket ACME-123456 was escalated by Jane."
+graph = SelfGraph(store, redact=[r"\bACME-[0-9]{6}\b"])
+await graph.insert.text(note, source_id="note", redact=False)  # this call keeps the text as is
+```
+
+Patterns match case-insensitively, with `\b`, `\w`, and `\d` limited to
+ASCII, the same in Python and TypeScript. Write extra patterns in syntax both
+regex engines accept. Each extra pattern is matched on its own, so its groups,
+group names, and backreferences such as `\1` refer to that pattern only.
+For a backreference to a group that may be skipped, put the `?` inside the
+group, as in `(['"]?)ACME-\d+\1`: Python and JavaScript disagree on
+`(['"])?ACME-\d+\1` when the group is skipped. Write each pattern so every
+match is non-empty; a pattern such as `|CORP-\d+` matches empty text first and
+masks nothing there.
+`insert.sync` masks each text before it hashes it, so an
+unchanged note with a secret stays unchanged on the next sync. The CLI takes
+`--redact` and the MCP server `SELFGRAPH_REDACT`: `true`, `false`, or a JSON
+list of extra patterns. Masking does not touch text stored before it was on;
+delete or replace those sources to remove it.
+
 ## From facts
 
 `insert.facts` writes an `Extraction`, or a dict with the same shape. Nothing is
@@ -488,6 +637,17 @@ extracted. For example, pass the following dictionary to `await graph.insert.fac
     ]
 }
 ```
+
+An endpoint is an entity id or `{"type": ..., "name": ...}`: a relation's
+`from_entity` and `to_entity`, a preference's `subject_entity`, `value_entity`,
+and `about_entity`, and a decision's `actor_entity`, `outcome_entity`, and each
+of its `alternative_entities`. A `{type, name}` endpoint becomes the id an entity
+of that type and name gets, `entity_id(type, name)`, so the caller never builds
+an id. When that entity is in the same facts, schema aliases and the resolver
+apply as they do to it; a stored entity is matched by its id, so give its schema
+type.
+For example, `{"from_entity": {"type": "Person", "name": "Jane Doe"}, "type":
+"WORKS_AT", "to_entity": "company:acme"}` links `person:jane-doe`.
 
 A relation can list `certifications`, each `{by, at, until}`, as an
 [export](retrieval.md#export-as-facts) writes them. They are stored only on a
@@ -529,12 +689,20 @@ An agent with no `llm` configured can extract the facts itself. Pass them with
 the text in one call:
 
 ```python
+text = "Jane Doe works at Acme."
+facts = {
+    "entities": [{"type": "Person", "name": "Jane Doe"}, {"type": "Company", "name": "Acme"}],
+    "relations": [{"from_entity": "person:jane-doe", "type": "WORKS_AT", "to_entity": "company:acme"}],
+}
 result = await graph.insert.text(text, source_id="note", facts=facts)
 ```
 
 Nothing is extracted, so `result.tiers` has no `extraction` entry. The text is
 stored as the source, so [retrieval](retrieval.md) returns its passages with
-citations, and `replace_source` retires what only older versions stated. The facts are checked as `insert.facts` checks them: in `strict`
+citations, and `replace_source` retires what only older versions stated. With
+a text the source held before, current or replaced, `replace_source` takes the
+facts as the source's whole content: what they no longer state is retired, with
+a `fact_retired_by_source` warning, though the version is the stored one. The facts are checked as `insert.facts` checks them: in `strict`
 schema mode a fact outside the schema is rejected rather than dropped.
 `instructions` and `prompts` guide extraction, so passing them with `facts`
 raises `invalid_argument` on the `facts` field. The CLI takes `insert text TEXT
@@ -598,8 +766,8 @@ line of its own, and `check_answerable` does not match question terms against it
 
 ### Relative times
 
-Every time argument (`event_time`, `as_of`, `known_at`, `since`, `until`, `now`,
-`older_than`) also takes a relative time: a positive whole number followed by
+Every time argument (`event_time`, `as_of`, `known_at`, `valid_from`, `valid_to`,
+`since`, `until`, `now`, `older_than`) also takes a relative time: a positive whole number followed by
 `m` (minutes), `h` (hours), `d` (days), or `w` (weeks), read as that long before
 now in UTC. `7d` is seven days ago and `90m` is ninety minutes ago.
 
@@ -665,6 +833,10 @@ and `sync`, `chunking` on the MCP `insert_text` and `sync_folder` tools) chunk t
   code blocks. A section runs from its heading line to the next heading.
 - **Sizes.** Each section is chunked as `chunk_text` chunks text, so no chunk
   spans two sections. A section with nothing under its heading gets no chunk.
+- **Pipe tables.** When a table spans chunks, each continuation repeats the header
+  and separator in its text. These rows count toward the token budget. Offsets
+  point to the original source span, excluding any repeated prefix. If there is
+  no room for both the header and body text, ordinary chunking applies.
 - **`section`.** Each chunk carries its heading path joined with ` > `, such as
   `Guide > Install`, and `""` before the first heading. The Chunk node stores it.
 - **Retrieval.** A passage with a section starts with one

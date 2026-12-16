@@ -4,7 +4,7 @@ import asyncio
 from contextlib import suppress
 
 import pytest
-from helpers import AUTO_COMMIT, CYPHER, FALKORDB, SQLITE, fresh_graph, new_graph, run
+from helpers import AUTO_COMMIT, CYPHER, FALKORDB, HYDRADB, SQLITE, TEST_STORE, fresh_graph, make_store, new_graph, run
 
 from selfgraph.resolution import DefaultResolver
 
@@ -116,3 +116,75 @@ def test_a_write_on_another_store_object_waits_for_the_running_one():
         return waited
 
     assert run(race()), "a write on a second store object ran while the first held the graph"
+
+
+ONE_EMPLOYEE = {
+    "entities": [{"name": "Person"}, {"name": "Company"}],
+    "relations": [{"type": "WORKS_AT", "to": {"types": ["Company"], "max_count": 1}}],
+}
+
+
+def _joins(who: str, alias: str) -> dict:
+    return {
+        "entities": [
+            {"type": "Person", "name": who},
+            {"type": "Company", "name": "Acme", "aliases": [alias]},
+        ],
+        "relations": [{"from_entity": f"person:{who.lower()}", "type": "WORKS_AT", "to_entity": "company:acme"}],
+    }
+
+
+@pytest.mark.skipif(not (HYDRADB or FALKORDB), reason="only a server auto-commit store has store objects to race")
+def test_writers_on_two_store_objects_keep_max_count_and_merge_aliases():
+    first = fresh_graph("two-stores", schema=ONE_EMPLOYEE, contradiction="supersede")
+    second = new_graph(namespace=first.namespace, schema=ONE_EMPLOYEE, contradiction="supersede")
+    run(first.insert.facts({"entities": [{"type": "Company", "name": "Acme"}]}))
+
+    async def race() -> None:
+        a, b = _meeting()
+        await asyncio.gather(
+            first.insert.facts(_joins("Ann", "Acme Inc"), resolver=a),
+            second.insert.facts(_joins("Bob", "Acme Corp"), resolver=b),
+        )
+
+    run(race())
+    current = [r.from_entity for r in run(first.relations.list(to_entity="company:acme")).items]
+    aliases = sorted(run(first.entities.get("company:acme")).aliases)
+    run(second.close())
+    assert len(current) == 1, f"max_count 1 left {current} current"
+    assert aliases == ["Acme Corp", "Acme Inc"], f"a concurrent alias merge was lost: {aliases}"
+
+
+@pytest.mark.skipif(TEST_STORE != "neo4j", reason="only Neo4j creates the evidence range index")
+def test_concurrent_initialize_creates_the_evidence_index():
+    stores = [make_store() for _ in range(8)]
+
+    async def race() -> list[str]:
+        for _ in range(5):
+            await stores[0].run_cypher("DROP INDEX selfgraph_evidence_ns_target_id IF EXISTS")
+            await asyncio.gather(*(s.initialize() for s in stores))
+        return [row["name"] for row in (await stores[0].run_cypher("SHOW INDEXES YIELD name")).rows]
+
+    assert "selfgraph_evidence_ns_target_id" in run(race())
+
+
+@pytest.mark.skipif(
+    TEST_STORE not in ("neo4j", "cypher", "memgraph"), reason="only Neo4j and Memgraph backfill edge keys"
+)
+def test_concurrent_initialize_backfills_edge_keys():
+    g = fresh_graph("edgekeys")
+    things = [{"type": "Thing", "name": f"t{i}"} for i in range(31)]
+    nexts = [{"from_entity": f"thing:t{i}", "type": "NEXT", "to_entity": f"thing:t{i + 1}"} for i in range(30)]
+    run(g.insert.facts({"entities": things, "relations": nexts}))
+    stores = [make_store() for _ in range(8)]
+    forget = "MATCH (k:EdgeKey) WHERE k.ns = $ns OR (k.id = 'backfilled' AND k.ns = '') DELETE k"
+
+    async def race() -> int:
+        for _ in range(5):
+            await stores[0].run_cypher(forget, {"ns": g.namespace})
+            await asyncio.gather(*(s.initialize() for s in stores))
+        return (
+            await stores[0].run_cypher("MATCH (k:EdgeKey {ns: $ns}) RETURN count(k) AS n", {"ns": g.namespace})
+        ).rows[0]["n"]
+
+    assert run(race()) == 30

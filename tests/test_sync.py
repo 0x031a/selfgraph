@@ -1,7 +1,7 @@
 import pytest
 from helpers import AUTO_COMMIT, FakeLLM, extracting_llm, fresh_graph, new_graph, run
 
-from selfgraph import EntityInput, Extraction, RelationInput, ValidationError, _ops
+from selfgraph import EntityInput, Extraction, ExtractionError, RelationInput, ValidationError, _ops
 
 
 class CountingExtractor:
@@ -220,6 +220,21 @@ def test_removing_a_source_whose_only_sync_failed_retires_its_version(monkeypatc
     assert run(g.search("quux", kinds=["passage"])).hits == []
 
 
+def test_entities_find_leaves_out_the_entities_of_a_removed_source():
+    g = fresh_graph("sync-find", extractor=CountingExtractor())
+    run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "cat LIKES tea\nbob READS tea"}))
+    run(g.entities.create("cat", "Zoo"))
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}, remove_missing=True))
+
+    def found(name, **options):
+        return [m.entity.id for m in run(g.entities.find(name, **options))]
+
+    assert (found("cat"), found("cat", limit=1), found("tea", fuzzy=True)) == (["zoo:cat"], ["zoo:cat"], [])
+    assert found("bob") == ["thing:bob"]
+    run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "cat LIKES tea"}))
+    assert found("cat") == ["thing:cat", "zoo:cat"]
+
+
 def test_a_none_text_leaves_its_source_as_it_is():
     counter = CountingExtractor()
     g = fresh_graph("sync-none", extractor=counter)
@@ -230,7 +245,7 @@ def test_a_none_text_leaves_its_source_as_it_is():
 
 
 def test_a_source_with_a_failed_chunk_is_extracted_again_on_the_next_sync():
-    from selfgraph.extraction.extractor import _EntitiesOut, _EntityOut, _RelationsOut
+    from selfgraph.extraction.extractor import _EntitiesOut, _EntityOut
 
     failing = [True]
 
@@ -239,7 +254,7 @@ def test_a_source_with_a_failed_chunk_is_extracted_again_on_the_next_sync():
             raise RuntimeError("provider 500")
         return _EntitiesOut(entities=[_EntityOut(type="Person", name=n) for n in ("Ann", "Bob") if n in user])
 
-    g = fresh_graph("sync-partial", llm=FakeLLM({"_EntitiesOut": entities, "_RelationsOut": _RelationsOut()}))
+    g = fresh_graph("sync-partial", llm=FakeLLM({"_EntitiesOut": entities}))
     sources = {"notes.md": "Ann likes tea. " * 400 + "\n\n" + "Bob likes coffee. " * 400}
     first = run(g.insert.sync(sources))
     assert statuses(first) == {"notes.md": "added"}
@@ -281,6 +296,15 @@ def test_a_failing_source_is_reported_and_the_rest_still_sync():
     assert statuses(again) == {"a.md": "unchanged", "c.md": "unchanged", "old.md": "removed"}
 
 
+def test_an_llm_error_every_source_would_hit_stops_the_sync():
+    llm = FakeLLM({"_EntitiesOut": ExtractionError("no API key for LLM provider openai", code="llm_auth_failed")})
+    g = fresh_graph("sync-keyless", llm=llm)
+    with pytest.raises(ExtractionError) as caught:
+        run(g.insert.sync({"a.md": "Ann met Bob.", "b.md": "Cid met Dee.", "c.md": "Eve met Fay."}))
+    assert caught.value.code == "llm_auth_failed"
+    assert llm.calls and all("Ann met Bob." in user for _, _, user in llm.calls)
+
+
 def test_a_changed_extraction_extracts_an_unchanged_text_again():
     g = fresh_graph("sync-reextract", extraction="regex")
     sources = {"a.md": "Ann Lee works at Acme Corp."}
@@ -296,6 +320,48 @@ def test_a_changed_extraction_extracts_an_unchanged_text_again():
     assert statuses(run(upgraded.insert.sync(sources))) == {"a.md": "unchanged"} and len(llm.calls) == calls
     guided = run(upgraded.insert.sync(sources, instructions={"entities": "Only people."}))
     assert statuses(guided) == {"a.md": "updated"} and len(llm.calls) == 2 * calls
+
+
+class DownExtractor:
+    async def extract(self, document):
+        """Fail like a provider that is down.
+
+        @param document (ParsedDocument): the text.
+        @return (Extraction): never returns.
+        """
+        raise RuntimeError("provider down")
+
+
+def test_hosts_with_different_extraction_settings_warn_once_per_sync():
+    g = fresh_graph("sync-settings-changed", extraction="regex")
+    sources = {"a.md": "ann KNOWS bob", "b.md": "cid LIKES tea"}
+    run(g.insert.sync(sources))
+    down = new_graph(store=g.store, namespace=g.namespace, extractor=DownExtractor())
+    failed = run(down.insert.sync(sources))
+    assert statuses(failed) == {"a.md": "failed", "b.md": "failed"}
+    assert not [w for w in failed.warnings if w.code == "extraction_settings_changed"]
+    custom = new_graph(store=g.store, namespace=g.namespace, extractor=CountingExtractor())
+    first = run(custom.insert.sync({**sources, "c.md": "dan KNOWS eve"}))
+    assert statuses(first) == {"a.md": "updated", "b.md": "updated", "c.md": "added"}
+    assert [(w.code, w.source_id, w.message) for w in first.warnings if w.code == "extraction_settings_changed"] == [
+        (
+            "extraction_settings_changed",
+            None,
+            "extracted 2 source(s) with unchanged text again because they were last extracted with tier 'regex' "
+            "and this sync runs tier 'custom'; hosts that sync one graph with different extraction settings extract "
+            "it all again on every sync",
+        )
+    ]
+    assert not [w for w in run(custom.insert.sync(sources)).warnings if w.code == "extraction_settings_changed"]
+    assert not [w for w in run(g.insert.sync(sources, force=True)).warnings if w.code == "extraction_settings_changed"]
+    upgraded = new_graph(store=g.store, namespace=g.namespace, llm=extracting_llm([("Person", "Ann")], []))
+    run(upgraded.insert.sync({"a.md": "ann KNOWS bob"}))
+    back = run(custom.insert.sync(sources))
+    assert [w.message for w in back.warnings if w.code == "extraction_settings_changed"] == [
+        "extracted 2 source(s) with unchanged text again because they were last extracted with tier 'regex' or other "
+        "chunking or LLM settings and this sync runs tier 'custom'; hosts that sync one graph with different "
+        "extraction settings extract it all again on every sync"
+    ]
 
 
 def test_force_extracts_again_and_retires_what_the_text_no_longer_yields():
@@ -324,7 +390,7 @@ def test_a_re_extraction_that_failed_mid_write_is_extracted_again(monkeypatch):
 
 
 def test_a_retry_of_a_failed_chunk_that_failed_mid_write_is_extracted_again(monkeypatch):
-    from selfgraph.extraction.extractor import _EntitiesOut, _EntityOut, _RelationsOut
+    from selfgraph.extraction.extractor import _EntitiesOut, _EntityOut
 
     failing = [True]
 
@@ -333,7 +399,7 @@ def test_a_retry_of_a_failed_chunk_that_failed_mid_write_is_extracted_again(monk
             raise RuntimeError("provider 500")
         return _EntitiesOut(entities=[_EntityOut(type="Person", name=n) for n in ("Ann", "Bob") if n in user])
 
-    g = fresh_graph("sync-partial-crash", llm=FakeLLM({"_EntitiesOut": entities, "_RelationsOut": _RelationsOut()}))
+    g = fresh_graph("sync-partial-crash", llm=FakeLLM({"_EntitiesOut": entities}))
     sources = {"notes.md": "Ann likes tea. " * 400 + "\n\n" + "Bob likes coffee. " * 400}
     assert "extraction_partial_failure" in [w.code for w in run(g.insert.sync(sources)).warnings]
     failing[0] = False
@@ -475,3 +541,38 @@ def test_a_dropped_extracted_relation_matches_a_spelling_variant_of_a_stored_ent
     edited = run(g.insert.sync({"notes.md": f"Dr Lee works at {LONG_NAME}."}))
     assert edited.sources[0].status == "updated"
     assert [r.id for r in run(g.relations.list()).items] == [works]
+
+
+def test_a_dropped_extracted_decision_keeps_the_facts_of_its_steps():
+    from selfgraph.extraction.extractor import _DecisionsOut, _DecOut, _StepOut
+
+    people = [("Person", "Ann"), ("Service", "Billing"), ("Technology", "Postgres")]
+    llm = extracting_llm([*people, ("Person", "Bob"), ("Person", "Cy")], [("Bob", "KNOWS", "Cy")])
+
+    def decide(rationale):
+        step = _StepOut(from_name="Billing", type="USES", to_name="Postgres")
+        dec = _DecOut(title="Move billing", actor_name="Ann", rationale=rationale, steps=[step])
+        return _DecisionsOut(decisions=[dec])
+
+    llm.responses["_DecisionsOut"] = decide("Cheaper.")
+    g = fresh_graph("sync-dropped-decision", llm=llm)
+    first = run(g.insert.sync({"notes.md": "Ann moved Billing to Postgres. Cheaper. Bob knows Cy."}))
+    uses = next(r.id for r in first.sources[0].result.relations if r.type == "USES")
+    llm.responses = {**extracting_llm(people).responses, "_DecisionsOut": decide("Cheaper.\x1bFaster.")}
+    edited = run(g.insert.sync({"notes.md": "Ann moved Billing to Postgres. Cheaper. Faster."}))
+    assert edited.sources[0].status == "updated"
+    assert [r.id for r in run(g.relations.list()).items] == [uses]
+
+
+def test_line_endings_and_a_bom_keep_one_source_version():
+    counter = CountingExtractor()
+    g = fresh_graph("sync-crlf", extractor=counter)
+    lf = "ann KNOWS bob\nbob WORKS_AT acme\n"
+    first = run(g.insert.text(lf, source_id="a.md", replace_source=True))
+    for text in (lf.replace("\n", "\r\n"), lf.replace("\n", "\r"), "\ufeff" + lf.replace("\n", "\r\n")):
+        assert run(g.insert.text(text, source_id="a.md", replace_source=True)).source_version == first.source_version
+    calls = counter.calls
+    synced = run(g.insert.sync({"a.md": "\ufeff" + lf.replace("\n", "\r\n")}))
+    assert statuses(synced) == {"a.md": "unchanged"} and counter.calls == calls
+    chunks = run(g.store.child_nodes(g.namespace, "SourceVersion", first.source_version, "HAS_CHUNK", "Chunk"))
+    assert [(c["text"], lf[c["start_offset"] : c["end_offset"]]) for c in chunks] == [(lf, lf)]

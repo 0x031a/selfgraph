@@ -21,7 +21,7 @@ from .._ops import (
 from .._serde import EDGE_TYPES, preference_stance_of
 from .._tracing import traced
 from .._unicode import LETTER_CLASS, LazyPattern, lower
-from ..errors import ExtractionError, ValidationError
+from ..errors import ExtractionError, SetupError, ValidationError
 from ..llm.base import resolve_llm, summarize_error
 from ..llm.tasks import LLMTasks, check_llm_tasks, extraction_models
 from ..models import (
@@ -67,7 +67,7 @@ class EntityOut(BaseModel):
 
 
 class EntitiesOut(BaseModel):
-    entities: list[EntityOut] = Field(default_factory=list)
+    entities: list[EntityOut]
 
 
 class RelationOut(BaseModel):
@@ -111,7 +111,7 @@ def _lenient_event_time(value: str | None) -> datetime | None:
 
 
 class RelationsOut(BaseModel):
-    relations: list[RelationOut] = Field(default_factory=list)
+    relations: list[RelationOut]
 
 
 class PreferenceOut(BaseModel):
@@ -149,7 +149,7 @@ class PreferenceOut(BaseModel):
 
 
 class PreferencesOut(BaseModel):
-    preferences: list[PreferenceOut] = Field(default_factory=list)
+    preferences: list[PreferenceOut]
 
 
 class StepOut(BaseModel):
@@ -213,7 +213,7 @@ class DecisionOut(BaseModel):
 
 
 class DecisionsOut(BaseModel):
-    decisions: list[DecisionOut] = Field(default_factory=list)
+    decisions: list[DecisionOut]
 
 
 _EntityOut = EntityOut
@@ -228,6 +228,19 @@ _DecisionsOut = DecisionsOut
 
 
 _log = logging.getLogger("selfgraph")
+
+
+def log_partial_failures(warnings: list[InsertWarning]) -> None:
+    """Log each extraction_partial_failure warning, so the CLI need not print it again.
+
+    @param warnings (list[InsertWarning]): the extraction's warnings.
+    @return (None): nothing.
+    """
+    for warning in warnings:
+        if warning.code == "extraction_partial_failure":
+            _log.warning("%s: %s", warning.code, warning.message)
+
+
 _FALLBACK_TYPE = "Thing"
 _LETTER = LazyPattern(f"[{LETTER_CLASS}]")
 
@@ -300,6 +313,9 @@ def _checked_output(result: object, schema: type[BaseModel], kind: str) -> BaseM
         hasattr(result, "__dict__") and not hasattr(result, kind)
     ):
         raise ExtractionError(f"{head}: {kind}: field required", code="invalid_llm_output")
+    value = result.get(kind) if isinstance(result, Mapping) else getattr(result, kind, [])
+    if not isinstance(value, (list, tuple)):
+        raise ExtractionError(f"{head}: {kind}: expected array", code="invalid_llm_output")
     try:
         return schema.model_validate(result, from_attributes=True)
     except PydanticValidationError as exc:
@@ -334,7 +350,7 @@ class LLMExtractor(_WarningSink):
         check_prompts(prompts)
         check_prompts(call_prompts)
         self._llm = resolve_llm(llm) if isinstance(llm, str) else llm
-        self._models = extraction_models(check_llm_tasks(llm_tasks), self._llm)
+        self._models = extraction_models(check_llm_tasks(llm_tasks), self._llm, llm)
         self._schema = schema
         self._source_id = source_id
         self._chunking = chunking
@@ -423,7 +439,7 @@ class LLMExtractor(_WarningSink):
                         model.generate(system=system, user=user, output=schema),
                     )
                     return getattr(_checked_output(result, schema, kind), kind)
-                except ExtractionError:
+                except (ExtractionError, SetupError):
                     raise
                 except Exception as exc:  # noqa: BLE001
                     return InsertWarning(
@@ -469,6 +485,7 @@ class LLMExtractor(_WarningSink):
                 f"extraction failed for the whole input ({failed} of {len(tasks)} LLM calls failed); "
                 f"first: {self._warnings[0].message}"
             )
+        log_partial_failures(self._warnings)
         _log.debug(
             "LLM extraction: %d entities, %d relations from %d chunks (%d warnings)",
             len(facts.entities),
@@ -688,6 +705,7 @@ class LLMExtractor(_WarningSink):
             return rid
 
         promoted: list[PreferenceOut] = []
+        promoted_ends: list[tuple[str, str]] = []
         for rel in tagged(raw_relations):
             from_id = resolve(rel.from_name, endpoint_types(rel.type, "from"))
             to_id = resolve(rel.to_name, endpoint_types(rel.type, "to"))
@@ -700,6 +718,7 @@ class LLMExtractor(_WarningSink):
                         pref = PreferenceOut(subject_name=rel.from_name, stance=stance, key=key, value_name=rel.to_name)
                         pref._evidence = rel._evidence
                         promoted.append(pref)
+                        promoted_ends.append((from_id, to_id))
                         continue
                     add_relation(
                         from_id, rel.type, to_id, rel.properties, _lenient_event_time(rel.event_time), rel._evidence
@@ -714,13 +733,17 @@ class LLMExtractor(_WarningSink):
         stated: set[tuple[str, str, str]] = set()
         for index, pref in enumerate(tagged([*raw_preferences, *promoted])):
             mark = len(journal)
-            subject_id = resolve(pref.subject_name)
-            value_id = resolve(pref.value_name)
-            if not (subject_id and value_id):
-                rollback(mark)
-                hold([(pref.subject_name, subject_id), (pref.value_name, value_id)])
-                continue
-            if index >= len(raw_preferences) and (subject_id, pref.stance, value_id) in stated:
+            is_promoted = index >= len(raw_preferences)
+            if is_promoted:
+                subject_id, value_id = promoted_ends[index - len(raw_preferences)]
+            else:
+                subject_id = resolve(pref.subject_name)
+                value_id = resolve(pref.value_name)
+                if not (subject_id and value_id):
+                    rollback(mark)
+                    hold([(pref.subject_name, subject_id), (pref.value_name, value_id)])
+                    continue
+            if is_promoted and (subject_id, pref.stance, value_id) in stated:
                 continue
             try:
                 _validate_strength(pref.strength)
@@ -746,13 +769,14 @@ class LLMExtractor(_WarningSink):
             mark = len(journal)
             actor_id = resolve(dec.actor_name)
             try:
-                _require_optional_text("decision summary", dec.summary)
-                _require_optional_text("decision rationale", dec.rationale)
+                _require_optional_text("decision summary", dec.summary, lines=True)
+                _require_optional_text("decision rationale", dec.rationale, lines=True)
                 tid = _ids.decision_id(actor_id, dec.title)
             except ValidationError as exc:
                 rollback(mark)
                 _dropped(sink, "decision", exc)
-                lost.append([name for name in (dec.actor_name,) if name is not None])
+                ends = [dec.actor_name, dec.outcome_name, *(n for s in dec.steps for n in (s.from_name, s.to_name))]
+                lost.append([name for name in ends if name is not None])
                 continue
             step_ids: list[str] = []
             for step in dec.steps:

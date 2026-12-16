@@ -54,6 +54,46 @@ def test_replace_source_with_facts_retires_what_only_older_versions_stated():
     assert [relation.type for relation in second.relations] == ["JOINED"]
 
 
+def test_replace_source_with_the_same_text_retires_what_the_facts_no_longer_state():
+    g = fresh_graph("replace-same")
+    joined = {"from_entity": "person:bob-diaz", "type": "JOINED", "to_entity": "team:payments"}
+    entities = [*FACTS["entities"], {"type": "Person", "name": "Bob Diaz"}]
+    both = {"entities": entities, "relations": [*FACTS["relations"], joined]}
+    first = run(g.insert.text(TEXT, source_id="doc1", facts=both))
+    leads, bob = (next(r.id for r in first.relations if r.type == kind) for kind in ("LEADS", "JOINED"))
+    second = run(g.insert.text(TEXT, source_id="doc1", replace_source=True, facts=FACTS))
+    assert second.source_version == first.source_version
+    assert second.source_diff.model_dump() == {"kept": [leads], "added": [], "retired": [bob]}
+    assert [(w.code, w.message) for w in second.warnings] == [
+        ("fact_retired_by_source", f"relation {bob} was retired: source doc1 no longer states it")
+    ]
+    [retired] = run(g.relations.versions(bob))
+    assert (retired.is_current, retired.invalidated_by) == (False, second.source_version)
+
+
+def test_replace_source_back_to_an_older_text_retires_what_the_facts_no_longer_state():
+    g = fresh_graph("replace-revert")
+
+    def uses(*tools):
+        people = [{"type": "Person", "name": "Ann Lee"}]
+        relations = [{"from_entity": "person:ann-lee", "type": "USES", "to_entity": f"tool:{t}"} for t in tools]
+        return {"entities": people + [{"type": "Tool", "name": t} for t in tools], "relations": relations}
+
+    first = run(g.insert.text("Ann uses x, y and z.", source_id="a", facts=uses("x", "y", "z")))
+    x, y = (next(r.id for r in first.relations if r.to_entity == f"tool:{t}") for t in "xy")
+    second = run(g.insert.text("Ann uses x, y and w.", source_id="a", replace_source=True, facts=uses("x", "y", "w")))
+    w = next(r.id for r in second.relations if r.to_entity == "tool:w")
+    run(g.insert.text("Ann uses w.", source_id="b", facts=uses("w")))
+    third = run(g.insert.text("Ann uses x, y and z.", source_id="a", replace_source=True, facts=uses("x")))
+    assert third.source_version == first.source_version
+    assert third.source_diff.retired == [y]
+    assert [(wr.code, wr.message) for wr in third.warnings] == [
+        ("fact_retired_by_source", f"relation {y} was retired: source a no longer states it")
+    ]
+    assert run(g.relations.get(y)) is None
+    assert {rid: run(g.relations.get(rid)).source_count for rid in (x, w)} == {x: 1, w: 1}
+
+
 MEMORY = {
     "entities": [
         {"type": "Person", "name": "Ann Lee"},
@@ -125,6 +165,34 @@ def test_replace_source_brings_back_a_preference_the_text_states_again():
     ]
     assert run(g.preferences.get(first.preferences[0].id)).is_current
     assert run(g.decisions.get(first.decisions[0].id)).status == "active"
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_a_decision_its_source_reversed_comes_back_when_the_text_states_it_again_unlike_a_hand_reversal(removed):
+    g = fresh_graph(f"replace-decision-back-{removed}")
+    stated = {**MEMORY, "decisions": [{"title": "Use Stripe", "outcome_entity": "tool:stripe"}]}
+    [dec] = run(g.insert.text("Use Stripe.", source_id="note", facts=stated)).decisions
+    if removed:
+        run(g.insert.sync({"note": ""}))
+    else:
+        run(g.insert.text("Use Adyen.", source_id="note", replace_source=True, facts=ADYEN))
+    assert run(g.decisions.get(dec.id)).status == "reversed"
+    run(g.insert.text("Use Stripe.", source_id="note", replace_source=True, facts=stated))
+    assert run(g.decisions.get(dec.id)).status == "completed"
+    run(g.decisions.update(dec.id, status="reversed"))
+    run(g.insert.text("Use Stripe. Fees are low.", source_id="note", replace_source=True, facts=stated))
+    assert run(g.decisions.get(dec.id)).status == "reversed"
+
+
+def test_a_reversal_the_replacing_text_states_stays_when_a_later_version_gives_no_status():
+    g = fresh_graph("replace-decision-text-reversed")
+    stated = {**MEMORY, "decisions": [{"title": "Use Stripe", "outcome_entity": "tool:stripe"}]}
+    [dec] = run(g.insert.text("Use Stripe.", source_id="note", facts=stated)).decisions
+    reversed_ = {**MEMORY, "decisions": [{**stated["decisions"][0], "status": "reversed"}]}
+    run(g.insert.text("Stripe was dropped.", source_id="note", replace_source=True, facts=reversed_))
+    assert run(g.decisions.get(dec.id)).status == "reversed"
+    run(g.insert.text("Use Stripe, dropped.", source_id="note", replace_source=True, facts=stated))
+    assert run(g.decisions.get(dec.id)).status == "reversed"
 
 
 @pytest.mark.parametrize("unmerge", [False, True])
@@ -214,6 +282,21 @@ def test_a_source_that_drops_a_hand_written_preference_or_decision_leaves_it_cur
     assert run(g.decisions.get(dec.id)).status == "active"
 
 
+def test_a_preference_written_by_hand_after_a_source_retired_it_outlives_the_source():
+    stated = {"entities": MEMORY["entities"], "preferences": MEMORY["preferences"]}
+    for by_hand in (True, False):
+        g = fresh_graph(f"replace-memory-rewritten-{by_hand}")
+        [pref] = run(g.insert.text("Ann avoids mocks.", source_id="note", facts=stated)).preferences
+        run(g.insert.text("Use Adyen.", source_id="note", replace_source=True, facts=ADYEN))
+        if by_hand:
+            run(g.preferences.create("person:ann-lee", "practice", "practice:mocks", stance="disinterest"))
+        run(g.insert.text("Ann avoids mocks.", source_id="note", replace_source=True, facts=stated))
+        last = run(g.insert.text("Use Adyen.", source_id="note", replace_source=True, facts=ADYEN))
+        retired = f"preference {pref.id} was retired: source note no longer states it"
+        assert (retired in [w.message for w in last.warnings]) is not by_hand
+        assert (run(g.preferences.get(pref.id)) is not None) is by_hand
+
+
 @pytest.mark.parametrize("removed", [True, False])
 def test_withdrawing_the_opposite_stance_brings_back_the_preference_another_source_states(removed):
     g = fresh_graph(f"replace-memory-stance-{removed}")
@@ -227,3 +310,34 @@ def test_withdrawing_the_opposite_stance_brings_back_the_preference_another_sour
     else:
         run(g.insert.text("Use Adyen.", source_id="avoids", replace_source=True, facts=ADYEN))
     assert [(p.id, p.stance) for p in run(g.preferences.list("person:ann-lee")).items] == [(pref.id, "preference")]
+
+
+NUL_QUOTE_MESSAGE = "evidence quote cannot contain NUL or unpaired surrogate characters"
+
+
+@pytest.mark.parametrize("quote", ["a\x00b", "a\ud800b"])
+def test_an_evidence_quote_with_a_nul_or_lone_surrogate_is_refused_before_any_write(quote):
+    facts = {**FACTS, "relations": [{**FACTS["relations"][0], "evidence": [{"quote": quote}]}]}
+    g = fresh_graph("nulquote")
+    for call in (
+        lambda: g.insert.text(TEXT, source_id="doc1", facts=facts),
+        lambda: g.insert.facts(facts, source_id="doc2"),
+    ):
+        with pytest.raises(ValidationError) as caught:
+            run(call())
+        assert str(caught.value) == NUL_QUOTE_MESSAGE
+        assert caught.value.code == "invalid_argument"
+    assert run(g.entities.list()).items == []
+    assert run(g.relations.list()).items == []
+
+
+def test_a_relation_created_by_hand_refuses_a_nul_quote_but_keeps_a_control_character():
+    g = fresh_graph("nulquote-hand")
+    run(g.insert.facts({"entities": FACTS["entities"]}))
+    bad = [{"source_id": "s", "quote": "a\x00b"}]
+    with pytest.raises(ValidationError) as caught:
+        run(g.relations.create("person:ann-lee", "LEADS", "team:payments", evidence=bad))
+    assert str(caught.value) == NUL_QUOTE_MESSAGE
+    ok = [{"source_id": "s", "quote": "a\x07b"}]
+    kept = run(g.relations.create("person:ann-lee", "LEADS", "team:payments", evidence=ok))
+    assert [ev.quote for ev in run(g.relations.evidence(kept.id)).items] == ["a\x07b"]

@@ -35,6 +35,7 @@ __all__ = [
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _UNSTORABLE = re.compile(r"[\x00\ud800-\udfff]")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+_LINE_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
 def _has_surrogate(text: str) -> bool:
@@ -55,13 +56,14 @@ def _unstorable(text: str) -> bool:
     return _UNSTORABLE.search(text) is not None
 
 
-def _has_control(text: str) -> bool:
+def _has_control(text: str, *, lines: bool = False) -> bool:
     """Report whether text contains a C0/C1 control character, DEL, or a lone surrogate.
 
     @param text (str): the text to inspect.
+    @param lines (bool): allow tabs, line feeds, and carriage returns, as free text holds.
     @return (bool): True when a control or surrogate character is present.
     """
-    return _CONTROL.search(text) is not None
+    return (_LINE_CONTROL if lines else _CONTROL).search(text) is not None
 
 
 def _is_blank(value: str) -> bool:
@@ -347,12 +349,17 @@ def _is_mark(ch: str) -> bool:
 def _word_runs(text: str) -> list[str]:
     """Split text into its runs of letters and digits, each with the combining marks written on them.
 
+    Invisible format characters, such as a soft hyphen or a word joiner, are dropped first, so a word they sit inside
+    stays one run. A zero-width space separates runs, as it does words in Thai, Lao, Khmer, and Burmese.
+
     @param text (str): the text to split.
     @return (list[str]): the runs, in order; underscore, whitespace, punctuation, and symbols separate them.
     """
     runs: list[str] = []
     for part in _ASCII_GAP.split(text):
-        runs.extend([part] if part.isascii() else _NON_IDENT.sub("_", part).split("_"))
+        runs.extend(
+            [part] if part.isascii() else _NON_IDENT.sub("_", _FORMAT.sub("", part.replace("\u200b", " "))).split("_")
+        )
     return [run for run in runs if run]
 
 
@@ -365,6 +372,15 @@ def normalize_text(value: str) -> str:
     return unicodedata.normalize("NFC", value)
 
 
+def normalize_source_text(text: str) -> str:
+    """Turn CRLF and lone CR into LF and drop one leading U+FEFF, so line endings and a BOM never make a new version.
+
+    @param text (str): the source text.
+    @return (str): the text as it is hashed and stored.
+    """
+    return text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _fold_name(value: str) -> str:
     """NFKC-normalize and casefold text, folding the Turkic dotted capital I to i, so name variants share one form.
 
@@ -372,6 +388,15 @@ def _fold_name(value: str) -> str:
     @return (str): the NFKC-normalized, casefolded text.
     """
     return unicodedata.normalize("NFKC", casefold(unicodedata.normalize("NFKC", value).replace("\u0130", "i")))
+
+
+def preference_key(key: str) -> str:
+    """Fold a preference key like a name, so case and width variants of one key match.
+
+    @param key (str): the preference key.
+    @return (str): the NFKC-normalized, casefolded key.
+    """
+    return _fold_name(key)
 
 
 def _name_slug(text: str) -> str:
@@ -564,7 +589,7 @@ def relation_id(from_entity: str, type: str, to_entity: str) -> str:
 
 
 def preference_id(subject_entity: str, stance: str, key: str, value_entity: str) -> str:
-    """A hash of the canonical entity ids, stance, and NFC-normalized key.
+    """A hash of the canonical entity ids, stance, and folded key.
 
     @param subject_entity (str): the subject entity id.
     @param stance (str): the preference stance.
@@ -577,7 +602,7 @@ def preference_id(subject_entity: str, stance: str, key: str, value_entity: str)
     _require_str("preference key", key)
     _require_str("value_entity", value_entity)
     return (
-        f"preference:{_hash(_canonical_id(subject_entity), stance, normalize_text(key), _canonical_id(value_entity))}"
+        f"preference:{_hash(_canonical_id(subject_entity), stance, preference_key(key), _canonical_id(value_entity))}"
     )
 
 

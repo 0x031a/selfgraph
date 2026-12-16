@@ -1,10 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes } from "node:crypto";
 
 import { blake2b } from "@noble/hashes/blake2.js";
 import type { Driver, Session } from "neo4j-driver";
 
-import { errorMessage, OTHER_ENGINE_HINT, SelfGraphError, StoreError, TOKEN_HINT } from "../errors.js";
+import { errorMessage, OTHER_ENGINE_HINT, SelfGraphError, StoreError, TOKEN_HINT, TransientError } from "../errors.js";
 import { comparePy, pyJsonDumps, pyRepr, pyStr, utf8 } from "../internal/py.js";
+import { sleep } from "../internal/time.js";
 import { L_ENTITY, L_EVIDENCE, L_MERGE } from "../labels.js";
 import { type CypherResult, SecretStr } from "../models.js";
 import { batches } from "../ops.js";
@@ -21,7 +23,7 @@ import {
   type Props,
   type UpsertNodeOptions,
 } from "../protocols.js";
-import { matchKeys } from "../resolution.js";
+import { lookupKeys } from "../resolution.js";
 import { decodeEntity } from "../serde.js";
 import { hasSurrogate } from "../validate.js";
 import {
@@ -48,11 +50,21 @@ import { docs, edgeRow, firstDoc, mergedCurrentEdge } from "./docRows.js";
 const EDGE = "RELATES";
 const KEY = "_SgEntityKey";
 const SEEK_BATCH = 256;
+const PROP_IN_KEYS = 512;
+const PROP_IN_BATCH = 170;
 const PARALLEL = 32;
 const queuing = new AsyncLocalStorage<object>();
 const HANDSHAKE_RETRIES = 50;
 const HANDSHAKE_JITTER_MS = 25;
 const MIN_VERSION = [0, 5, 0] as const;
+const WRITE_LEASE_MS = 10_000;
+const WRITE_WAIT_MS = 5_000;
+const LEASE_READ = "MATCH (n:_SgWriteLock {id: $id}) RETURN n.fence AS fence, n.holder AS holder";
+const LEASE_WRITE =
+  "UNWIND $rows AS row MERGE (n {id: row.id}) SET n:_SgWriteLock, n.fence = row.fence, n.holder = row.holder, " +
+  "n.__hydradb_update_if_newer_by = row.fence";
+const INIT_WRITE = "UNWIND $rows AS row MERGE (n {id: row.id}) SET n:_SgInit";
+const WRITES = /\b(?:CREATE|MERGE|SET|DELETE|REMOVE)\b/;
 const SERVER_VERSION =
   /(?:^| )SlateDBGraph\/(([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -61,6 +73,7 @@ const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 const MAX_WRITE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024;
 const WRITE_BATCH = 1000;
 const DELETE_BATCH = 1024;
+const DROP_LABEL_BATCH = 4;
 const TRANSIENT_MARKERS = ["snapshot", "epoch", "transient", "serializ", "conflict", "lock"];
 const OTHER_ENGINE_MARKERS = [
   "protocol version",
@@ -203,6 +216,60 @@ const docOf = (value: unknown): string => pyJsonDumps(value, { default: pyStr })
 const same = (alias: string, key: string, param: string): string =>
   `NOT ${alias}.\`${requireIdentifier(key)}\` <> $${param}`;
 
+/**
+ * Pick the edge column an unanchored match seeds its source vertices on.
+ *
+ * @param fromLabel (string): the source node label.
+ * @param type (string | null | undefined): the requested edge type.
+ * @param equals (Props | null | undefined): the equality filters.
+ * @return ([string, unknown] | undefined): the column and value to seek, preferring a scalar equals entry, then the
+ *   edge type, then a non-Entity source label; undefined falls back to a namespace scan.
+ */
+const edgeSeek = (
+  fromLabel: string,
+  type: string | null | undefined,
+  equals: Props | null | undefined,
+): [string, unknown] | undefined => {
+  for (const [key, value] of sortedEntries(equals)) {
+    if (key !== "ns" && ["string", "number", "boolean"].includes(typeof value)) return [key, value];
+  }
+  if (type != null) return ["etype", type];
+  if (fromLabel !== "Entity") return ["fl", fromLabel];
+  return undefined;
+};
+/**
+ * The distinct values of a property list, in order.
+ *
+ * @param values (Iterable<unknown>): the values to deduplicate.
+ * @return (unknown[]): the first occurrence of each value, in order.
+ */
+function uniqueValues(values: Iterable<unknown>): unknown[] {
+  const seen = new Set<unknown>();
+  const out: unknown[] = [];
+  for (const value of values) {
+    if (seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  return out;
+}
+
+/**
+ * The encoded index keys an IN list costs: 1 for strings and booleans, 3 per number, 4 for zero.
+ *
+ * @param values (readonly unknown[]): the IN list values.
+ * @return (number): the encoded key count.
+ */
+function propInCost(values: readonly unknown[]): number {
+  let total = 0;
+  for (const value of values) {
+    if (typeof value === "string" || typeof value === "boolean") total += 1;
+    else if (value === 0 || value === 0n) total += 4;
+    else total += 3;
+  }
+  return total;
+}
+
 const BY_SID = `MATCH ()-[r:${EDGE} {sid: $sid}]->() WHERE ${same("r", "ns", "ns")}`;
 const DELETE_BY_ID = "UNWIND $rows AS row MATCH (n {id: row.id}) DETACH DELETE n";
 const SET_BY_SID = `UNWIND $rows AS row MATCH ()-[r:${EDGE} {sid: row.sid}]->() WHERE ${same("r", "ns", "ns")}`;
@@ -247,6 +314,21 @@ function nodeWriteRow(ns: string, label: string, id: string, props: Props): Prop
 }
 
 /**
+ * The surrogate id an edge write creates, derivable from its stored identity columns.
+ *
+ * @param ns (string): namespace.
+ * @param fromId (string): the source node id.
+ * @param type (string): the edge type.
+ * @param toId (string): the destination node id.
+ * @param sid (unknown): the stored relation id, or null/undefined for unversioned edges.
+ * @param revision (unknown): the stored revision, or null/undefined for unversioned edges.
+ * @return (bigint): the edge's surrogate id.
+ */
+function edgeId(ns: string, fromId: string, type: string, toId: string, sid: unknown, revision: unknown): bigint {
+  return surrogateKey(ns, `${fromId}|${type}|${toId}|${pyStr(sid ?? null)}|${pyStr(revision ?? null)}`);
+}
+
+/**
  * The row an edge write creates.
  *
  * @param ns (string): the namespace.
@@ -275,7 +357,7 @@ function edgeWriteRow(
     tb: toId,
     fl: fromLabel,
     tl: toLabel,
-    id: surrogateKey(ns, `${fromId}|${type}|${toId}|${pyStr(sid ?? null)}|${pyStr(props.revision ?? null)}`),
+    id: edgeId(ns, fromId, type, toId, sid, props.revision),
     ns,
     etype: type,
     doc: docOf(props),
@@ -336,7 +418,7 @@ const sets = (alias: string, row: Props, skip: readonly string[]): string =>
  */
 function keysOf(props: Props): Set<string> {
   const ent = decodeEntity(props);
-  return matchKeys(ent.name, ent.aliases, ent.external_ids);
+  return lookupKeys(ent.id, ent.name, ent.aliases, ent.external_ids);
 }
 
 /**
@@ -379,14 +461,14 @@ const sidKey = (ns: string, sid: string): bigint => surrogateKey(ns, `\x00sid\x0
 const labelKey = (label: string): bigint => surrogateKey("", `\x00label\x00${label}`);
 
 /**
- * Count the rows of each ns value.
+ * Read the rows of a grouped count into a count per namespace.
  *
- * @param rows (CypherResult["rows"]): rows with an ns column.
- * @return (Map<string, number>): the number of rows per namespace.
+ * @param rows (CypherResult["rows"]): rows with an ns column and a c count.
+ * @return (Map<string, number>): the count per namespace.
  */
-function tally(rows: CypherResult["rows"]): Map<string, number> {
+function perNamespace(rows: CypherResult["rows"]): Map<string, number> {
   const counts = new Map<string, number>();
-  for (const { ns } of rows) if (ns != null) counts.set(ns as string, (counts.get(ns as string) ?? 0) + 1);
+  for (const { ns, c } of rows) if (ns != null) counts.set(ns as string, Number(c));
   return counts;
 }
 
@@ -404,13 +486,34 @@ interface QueuedWrite {
 
 const overlap = (a: ReadonlySet<bigint>, b: ReadonlySet<bigint>): boolean => [...a].some((x) => b.has(x));
 
+const LEASE_ID = surrogateKey("", "selfgraph:write-lock");
+const INIT_ID = surrogateKey("", "selfgraph:init");
+
+interface Lease {
+  fence: number;
+  holder: string;
+}
+
 export type HydraDBStoreOptions = BoltStoreOptions;
 
+/**
+ * Whether a match_edges list filter can match nothing, so the call skips its query.
+ *
+ * @param from_in (readonly string[] | undefined): the from_in filter.
+ * @param to_in (readonly string[] | undefined): the to_in filter.
+ * @return (boolean): true when either filter was given empty.
+ */
+const emptyEdgeFilter = (from_in?: readonly string[] | null, to_in?: readonly string[] | null): boolean =>
+  (from_in != null && from_in.length === 0) || (to_in != null && to_in.length === 0);
+
 export class HydraDBStore extends AutoCommitStore implements GraphStore {
+  override readonly isolatesProcesses = true;
   readonly parallelReads = 4;
   readonly queryLabels: readonly string[] = [EDGE];
   readonly relationEdge = EDGE;
-  private readonly driver: Driver;
+  readonly typeMatch = "match (n:Entity) and filter on n.type = '{}'";
+  readonly typeLabel = LABEL_KEY;
+  protected driver: Driver;
   private readonly uri: SecretStr;
   private readonly database: string;
   private readonly hasAuth: boolean;
@@ -420,6 +523,10 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   private readonly pendingNodes = new Set<string>();
   private failure: unknown = null;
   private draining: Promise<void> | null = null;
+  private readonly leaseMs = WRITE_LEASE_MS;
+  private leaseSeen: { fence: number; holder: string; since: number } | null = null;
+  private leaseLost = false;
+  private leaseUntil: number | null = null;
 
   /**
    * A store for HydraDB over Bolt, using integer surrogate keys and auto-commit writes.
@@ -556,6 +663,116 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
+   * Read the database's write lease.
+   *
+   * @return (Lease | null): its fence and holder, or null before any writer took it.
+   */
+  private async lease(): Promise<Lease | null> {
+    const row = (await this.exec(LEASE_READ, { id: LEASE_ID })).rows[0];
+    return row ? { fence: Number(row.fence), holder: String(row.holder ?? "") } : null;
+  }
+
+  /**
+   * Write the lease when fence is newer than the stored one, which HydraDB checks and writes atomically.
+   *
+   * @param fence (number): the stored fence plus one, so only one of several writers that read the same lease wins.
+   * @param holder (string): the new holder's token, or "" to free the lease.
+   * @return (boolean): whether the write won, so holder now holds the lease at fence.
+   */
+  private async setLease(fence: number, holder: string): Promise<boolean> {
+    await this.exec(LEASE_WRITE, { rows: [{ id: LEASE_ID, fence, holder }] });
+    const lease = await this.lease();
+    return lease !== null && lease.fence === fence && lease.holder === holder;
+  }
+
+  /**
+   * Run one idempotent internal write to check that the node accepts writes.
+   *
+   * @return (Promise<void>): resolves once the write lands; throws StoreError when the node refuses writes.
+   */
+  protected async probeWrite(): Promise<void> {
+    await this.exec(INIT_WRITE, { rows: [{ id: INIT_ID }] });
+  }
+
+  /**
+   * Renew or free the lease this write holds, unless another writer has taken it over.
+   *
+   * @param token (string): this write's token.
+   * @param holder (string): the holder to pass it to, token to renew or "" to free it.
+   * @return (boolean): whether the lease was passed on.
+   */
+  private async passLease(token: string, holder: string): Promise<boolean> {
+    const lease = await this.lease();
+    if (lease === null || lease.holder !== token) return false;
+    return this.setLease(lease.fence + 1, holder);
+  }
+
+  /**
+   * Whether a writer may take the lease: nobody holds it, or its holder has not renewed it for a lease term. Each renewal bumps the fence, so an unchanged fence and holder for a whole term on this store's own monotonic clock means the holder died, whatever the writers' wall clocks say.
+   *
+   * @param lease (Lease | null): the lease as read.
+   * @param now (number): this store's monotonic clock in milliseconds.
+   * @return (boolean): whether the lease is free or dead.
+   */
+  private leaseFree(lease: Lease | null, now: number): boolean {
+    if (lease === null || !lease.holder) return true;
+    const seen = this.leaseSeen;
+    if (seen === null || seen.fence !== lease.fence || seen.holder !== lease.holder) {
+      this.leaseSeen = { fence: lease.fence, holder: lease.holder, since: now };
+      return false;
+    }
+    return now - seen.since >= this.leaseMs;
+  }
+
+  /**
+   * Hold the database's write lease for one write, so writers in other processes or store objects wait their turn.
+   *
+   * @param fn (() => Promise<T>): the write.
+   * @return (Promise<T>): its result, once the lease is released.
+   */
+  override async holdWriters<T>(fn: () => Promise<T>): Promise<T> {
+    const token = randomBytes(16).toString("hex");
+    const deadline = performance.now() + WRITE_WAIT_MS;
+    this.leaseLost = false;
+    for (;;) {
+      const started = performance.now();
+      const lease = await this.lease();
+      if (this.leaseFree(lease, performance.now()) && (await this.setLease((lease?.fence ?? 0) + 1, token))) {
+        this.leaseUntil = started + this.leaseMs;
+        break;
+      }
+      if (performance.now() >= deadline) {
+        throw new TransientError(`HydraDB database ${this.database} is locked by another writer`, {
+          code: "write_conflict",
+        });
+      }
+      await sleep(20);
+    }
+    this.leaseSeen = null;
+    let renewing: Promise<unknown> = Promise.resolve();
+    const renew = setInterval(() => {
+      renewing = renewing
+        .then(async () => {
+          if (this.leaseLost) return;
+          const started = performance.now();
+          if (await this.passLease(token, token)) this.leaseUntil = started + this.leaseMs;
+          else this.leaseLost = true;
+        })
+        .catch(() => undefined);
+    }, this.leaseMs / 3);
+    renew.unref();
+    try {
+      return await fn();
+    } finally {
+      clearInterval(renew);
+      await renewing;
+      await this.passLease(token, "").catch(() => undefined);
+      this.leaseLost = false;
+      this.leaseUntil = null;
+    }
+  }
+
+  /**
    * Run one write at a time on this store, running its queued writes before it ends, even when it fails.
    *
    * @param fn ((tx: GraphPrimitives) => Promise<T>): the writes to run.
@@ -592,6 +809,12 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    */
   private async exec(query: string, params?: Record<string, unknown> | null): Promise<CypherResult> {
     this.requireOpen();
+    const expired = this.leaseUntil !== null && performance.now() >= this.leaseUntil;
+    if ((this.leaseLost || expired) && query !== LEASE_WRITE && WRITES.test(query)) {
+      throw new TransientError(`HydraDB database ${this.database} write lease was taken over by another writer`, {
+        code: "write_conflict",
+      });
+    }
     const boltParams = toBoltParams(params);
     try {
       return await withHandshakeRetry(async () => {
@@ -810,9 +1033,10 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     for (const [keys, iids] of cleared.values()) {
       for (const batch of batches(iids, DELETE_BATCH)) {
         const params = { iids: batch };
+        const have = keys.map((k) => `n.\`${requireIdentifier(k)}\` IS NOT NULL`).join(" OR ");
         const found = await this._run(
-          `MATCH (n:${label}) WHERE n.id IN $iids AND (${keys.map((k) => `n.\`${requireIdentifier(k)}\` IS NOT NULL`).join(" OR ")}) RETURN n.sid AS sid`,
-          params,
+          `MATCH (n) WHERE n.id IN $iids AND ${same("n", "label", "label")} AND (${have}) RETURN n.sid AS sid`,
+          { ...params, label },
           batch,
         );
         const members = new Set(batch);
@@ -896,14 +1120,14 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    * Read the entities sharing a match key with some keys, through the key index instead of a scan. A key row whose entity is gone or no longer has that key, after an alias or external id was removed, is deleted on the way, so the index never grows stale.
    *
    * @param ns (string): the namespace.
-   * @param keys (Iterable<string>): the match keys, as matchKeys derives them.
+   * @param keys (Iterable<string>): the match keys, as lookupKeys derives them.
    * @return (Props[]): the matching entities' properties.
    */
   async entitiesMatching(ns: string, keys: Iterable<string>): Promise<Props[]> {
     const wanted = new Map([...keys].map((k) => [String(surrogateKey(ns, k)), k]));
     const hits: [bigint, string, string][] = [];
     const iids = new Map<string, unknown>();
-    for (const batch of batches([...wanted.keys()].map(BigInt).sort(compareKeys), SEEK_BATCH)) {
+    for (const batch of batches([...wanted.keys()].map(BigInt).sort(compareKeys), PROP_IN_BATCH)) {
       const res = await this._run(
         `MATCH (k:${KEY}) WHERE k.key IN $keys RETURN k.id AS id, k.key AS key, k.eid AS eid`,
         {
@@ -941,12 +1165,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    *
    * @param label (string): the label of the deleted nodes; only entities have key rows.
    * @param iids (readonly bigint[]): the deleted nodes' surrogate ids.
+   * @param ns (string): the namespace the delete is scoped to, when the caller knows it.
    * @return (void): nothing.
    */
-  private async dropKeys(label: string, iids: readonly bigint[]): Promise<void> {
+  private async dropKeys(label: string, iids: readonly bigint[], ns?: string): Promise<void> {
     if (label !== L_ENTITY) return;
-    for (const batch of batches(iids, SEEK_BATCH)) {
-      await this._run(`MATCH (k:${KEY}) WHERE k.eid IN $iids DETACH DELETE k`, { iids: batch });
+    const where = ns === undefined ? "k.eid IN $iids" : `k.eid IN $iids AND ${same("k", "ns", "ns")}`;
+    const params: Props = ns === undefined ? {} : { ns };
+    for (const batch of batches([...new Set(iids)], PROP_IN_BATCH)) {
+      await this._run(`MATCH (k:${KEY}) WHERE ${where} DETACH DELETE k`, { ...params, iids: batch });
     }
   }
 
@@ -958,7 +1185,9 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
 
   async matchNodes(ns: string, label: string, options: MatchNodesOptions = {}): Promise<Props[]> {
     const { equals, any_of, skip = 0, limit = DEFAULT_MATCH_LIMIT, id_gt } = options;
-    if (!sortedEntries(equals).length && !sortedEntries(any_of).length) {
+    const anyOfEntries = sortedEntries(any_of);
+    if (anyOfEntries.some(([, values]) => !(values as readonly unknown[]).length)) return [];
+    if (!sortedEntries(equals).length && !anyOfEntries.length) {
       const key = sortKey(ns, label);
       const params: Props = { skip, limit };
       const where = [`n.\`${key}\` STARTS WITH ''`];
@@ -971,6 +1200,51 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       );
       return docs(res.rows);
     }
+    const taken = new Set(sortedEntries(equals).map(([key]) => key));
+    const seekOn = any_of?.id == null ? anyOfEntries.find(([key]) => !taken.has(key)) : undefined;
+    if (!seekOn) {
+      const { query, params } = this.matchQuery(ns, label, { equals, any_of, skip, limit, id_gt });
+      return docs((await this._run(query, params, (params.iids as bigint[] | undefined) ?? [labelKey(label)])).rows);
+    }
+    const [key, values] = seekOn;
+    const rest = Object.fromEntries(anyOfEntries.filter(([other]) => other !== key)) as Record<
+      string,
+      readonly unknown[]
+    >;
+    const seeks = uniqueValues(values as readonly unknown[]).map((value) =>
+      this.matchQuery(ns, label, {
+        equals: { ...equals, [key]: value },
+        any_of: rest,
+        skip: 0,
+        limit: skip + limit,
+        id_gt,
+      }),
+    );
+    const rows = [...(await this._run(seeks[0]!.query, seeks[0]!.params, [labelKey(label)])).rows];
+    for (const wave of batches(seeks.slice(1), PARALLEL)) {
+      for (const found of await Promise.all(wave.map((seek) => this.exec(seek.query, seek.params))))
+        rows.push(...found.rows);
+    }
+    const nodes = new Map<string, (typeof rows)[number]>();
+    for (const row of rows) nodes.set(JSON.stringify([row.stored_ns, row.stored_id]), row);
+    const merged = [...nodes.values()].sort((a, b) => comparePy(a.__ob as string, b.__ob as string));
+    return docs(merged.slice(skip, skip + limit));
+  }
+
+  /**
+   * Build the statement that reads one page of filtered nodes, each row carrying its sort value as __ob.
+   *
+   * The engine seeks an equality in the property map, and scans the whole label for an IN list it expects many
+   * rows from, so matchNodes turns a list on a property other than the id into one equality seek per value.
+   *
+   * @param ns (string): namespace.
+   * @param label (string): the node label.
+   * @param options (MatchNodesOptions): the filters with skip and limit set.
+   * @return ({ query: string; params: Props }): the statement and its parameters.
+   */
+  private matchQuery(ns: string, label: string, options: MatchNodesOptions): { query: string; params: Props } {
+    const { equals, any_of, skip, limit, id_gt } = options;
+    const anyOfEntries = sortedEntries(any_of);
     const params: Props = { ns, label, skip, limit };
     const ids = any_of?.id;
     let pattern: string;
@@ -978,7 +1252,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     if (ids != null) {
       pattern = "n";
       where = ["n.id IN $iids", same("n", "label", "label"), same("n", "ns", "ns")];
-      params.iids = ids.map((i) => surrogateKey(ns, i as string));
+      params.iids = [...new Set(ids.map((i) => surrogateKey(ns, i as string)))];
       sortedEntries(equals).forEach(([key, value], i) => {
         where.push(same("n", key, `eq${i}`));
         params[`eq${i}`] = value;
@@ -987,34 +1261,35 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       pattern = keyed("n", label, equals, params);
       where = [same("n", "ns", "ns")];
     }
-    sortedEntries(any_of).forEach(([key, values], i) => {
+    anyOfEntries.forEach(([key, values], i) => {
       if (key === "id") return;
-      where.push(`n.\`${requireIdentifier(key)}\` IN $in${i}`);
-      params[`in${i}`] = [...(values as unknown[])];
+      const unique = uniqueValues(values as Iterable<unknown>);
+      const pred = `n.\`${requireIdentifier(key)}\` IN $in${i}`;
+      where.push(propInCost(unique) > PROP_IN_KEYS ? `NOT (NOT ${pred})` : pred);
+      params[`in${i}`] = unique;
     });
     whereAfter("n.sid", id_gt, where, params);
-    const res = await this._run(
-      `MATCH (${pattern}) WHERE ${where.join(" AND ")} ` +
+    return {
+      query:
+        `MATCH (${pattern}) WHERE ${where.join(" AND ")} ` +
         "RETURN n.doc AS doc, n.sid AS stored_id, n.ns AS stored_ns, n.`sid` AS __ob ORDER BY __ob SKIP $skip LIMIT $limit",
       params,
-      (params.iids as bigint[] | undefined) ?? [labelKey(label)],
-    );
-    return docs(res.rows);
+    };
   }
 
   /**
-   * Count the nodes of a label in each namespace, reading one row per node and tallying them.
+   * Count the nodes of a label in each namespace with one grouped count.
    *
    * @param label (string): the node label.
    * @return (Map<string, number>): the count per namespace, for namespaces holding any.
    */
   async countNodesByNs(label: string): Promise<Map<string, number>> {
-    const res = await this._run(`MATCH (n:${label}) RETURN n.ns AS ns`, null, [labelKey(label)]);
-    return tally(res.rows);
+    const res = await this._run(`MATCH (n:${label}) RETURN n.ns AS ns, count(*) AS c`, null, [labelKey(label)]);
+    return perNamespace(res.rows);
   }
 
   /**
-   * Count the edges between two node labels in each namespace, reading one row per edge and tallying them.
+   * Count the edges between two node labels in each namespace with one grouped count.
    *
    * @param fromLabel (string): the source node label.
    * @param toLabel (string): the destination node label.
@@ -1026,9 +1301,32 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     toLabel: string,
     options: CountEdgesOptions = {},
   ): Promise<Map<string, number>> {
-    const where = options.current_only ? " WHERE r.is_current = true" : "";
-    const res = await this._run(`MATCH (a:${fromLabel})-[r:${EDGE}]->(b:${toLabel})${where} RETURN r.ns AS ns`);
-    return tally(res.rows);
+    const where = [same("r", "fl", "from_label"), same("r", "tl", "to_label")];
+    const params: Props = { from_label: fromLabel, to_label: toLabel };
+    if (options.current_only) {
+      where.push(same("r", "is_current", "current"));
+      params.current = true;
+    }
+    const res = await this._run(
+      `MATCH (:${fromLabel})-[r:${EDGE}]->(:${toLabel}) WHERE ${where.join(" AND ")} RETURN r.ns AS ns, count(*) AS c`,
+      params,
+    );
+    return perNamespace(res.rows);
+  }
+
+  /** Count nodes of one label in a namespace. */
+  async countNodesInNs(ns: string, label: string): Promise<number> {
+    const res = await this._run(`MATCH (n:${label}) WHERE n.ns = $ns RETURN count(*) AS c`, { ns }, [labelKey(label)]);
+    return Number(res.rows[0]?.c ?? 0);
+  }
+
+  /** Count edges in a namespace by endpoint labels and current status. */
+  async countEdgeVersionsInNs(ns: string): Promise<[string, string, boolean, number][]> {
+    const res = await this._run(
+      `MATCH (a)-[r:${EDGE}]->() WHERE a.ns = $ns AND ${same("r", "ns", "ns")} RETURN r.fl AS fl, r.tl AS tl, r.is_current AS active, count(*) AS n`,
+      { ns },
+    );
+    return res.rows.map((row) => [String(row.fl), String(row.tl), row.active === true, Number(row.n)]);
   }
 
   async deleteNode(ns: string, label: string, id: string): Promise<void> {
@@ -1037,26 +1335,71 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   async deleteNodes(ns: string, label: string, ids: readonly string[]): Promise<void> {
-    for (const batch of batches(ids, DELETE_BATCH)) {
+    for (const batch of batches([...new Set(ids)], DELETE_BATCH)) {
       const iids = batch.map((id) => surrogateKey(ns, id));
       let keys: bigint[] = [];
+      let needDrop = false;
       if (label === L_ENTITY) {
-        const found = await this._run(
-          `MATCH (k:${KEY}) WHERE k.eid IN $iids AND ${same("k", "ns", "ns")} RETURN k.id AS id LIMIT $limit`,
-          { iids, ns, limit: DELETE_BATCH },
-        );
-        keys = found.rows.map((row) => BigInt(row.id as bigint));
+        if (iids.length <= PROP_IN_BATCH) {
+          const found = await this._run(
+            `MATCH (k:${KEY}) WHERE k.eid IN $iids AND ${same("k", "ns", "ns")} RETURN k.id AS id LIMIT $limit`,
+            { iids, ns, limit: DELETE_BATCH },
+          );
+          keys = found.rows.map((row) => BigInt(row.id as bigint));
+          needDrop = keys.length === DELETE_BATCH;
+        } else {
+          needDrop = true;
+        }
       }
       for (const doomed of batches([...iids, ...keys], DELETE_BATCH)) {
         await this._run(DELETE_BY_ID, { rows: doomed.map((id) => ({ id })) });
       }
-      if (keys.length === DELETE_BATCH) {
-        await this._run(`MATCH (k:${KEY}) WHERE k.eid IN $iids AND ${same("k", "ns", "ns")} DETACH DELETE k`, {
-          iids,
-          ns,
-        });
+      if (needDrop) {
+        await this.dropKeys(label, iids, ns);
       }
     }
+  }
+
+  async deleteNamespaceNodes(ns: string, labels: readonly string[]): Promise<Map<string, number>> {
+    const counts = new Map(labels.map((label) => [label, 0]));
+    const pending = [...labels, KEY];
+    const ids = new Set<bigint>();
+    let fullPage = false;
+    while (pending.length) {
+      const group = pending.slice(0, fullPage ? 1 : DROP_LABEL_BATCH);
+      const query = group
+        .map(
+          (label) =>
+            `MATCH (n:${requireIdentifier(label)}) WHERE ${same("n", "ns", "ns")} RETURN n.id AS iid, '${label}' AS kind LIMIT $limit`,
+        )
+        .join(" UNION ALL ");
+      const result = await this._run(query, { ns, limit: DELETE_BATCH });
+      const pages = new Map(group.map((label) => [label, [] as bigint[]]));
+      for (const row of result.rows) {
+        if (typeof row.iid !== "bigint" && !Number.isSafeInteger(row.iid)) {
+          throw new StoreError(`Invalid HydraDB node id in namespace ${pyRepr(ns)}`);
+        }
+        pages.get(String(row.kind))!.push(BigInt(row.iid as bigint));
+      }
+      for (const [label, page] of pages) {
+        const before = ids.size;
+        for (const id of page) ids.add(id);
+        if (label !== KEY) counts.set(label, counts.get(label)! + ids.size - before);
+        fullPage = page.length === DELETE_BATCH;
+        if (fullPage) break;
+        pending.shift();
+      }
+      if (fullPage || ids.size >= DELETE_BATCH || !pending.length) {
+        for (const batch of batches([...ids], DELETE_BATCH)) {
+          await this._run(`MATCH (n) WHERE n.id IN $ids AND ${same("n", "ns", "ns")} DETACH DELETE n`, {
+            ns,
+            ids: batch,
+          });
+        }
+        ids.clear();
+      }
+    }
+    return counts;
   }
 
   async deleteNodesBy(ns: string, label: string, equals: Props): Promise<number> {
@@ -1126,27 +1469,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       const keys = unset(props);
       if (!keys.length) return;
       const row = out[i]!;
+      const entry: Props = { f: row.f, t: row.t, id: row.id };
+      if ("sid" in row) entry.sid = row.sid;
+      if ("revision" in row) entry.revision = row.revision;
       const group = cleared.get(keys.join("\u0000")) ?? [];
-      group.push({ f: row.f, t: row.t, id: row.id });
+      group.push(entry);
       cleared.set(keys.join("\u0000"), group);
     });
     for (const [joined, ends] of cleared) {
-      const ids = ends.map((row) => row.id as bigint);
-      const have = joined
-        .split("\u0000")
-        .map((key) => `r.\`${requireIdentifier(key)}\` IS NOT NULL`)
-        .join(" OR ");
-      const found = await this._run(
-        `MATCH (a:${fromLabel})-[r:${EDGE}]->() WHERE a.id IN $sources ` + `AND (${have}) RETURN r.sid AS sid LIMIT 1`,
-        { ids, sources: [...new Set(ends.map((row) => row.f as bigint))] },
-        [...ids, ...ends.map((row) => row.f as bigint)],
-      );
-      if (!found.rows.length) continue;
-      await this._run(
-        `UNWIND $rows AS row MATCH (a:${fromLabel} {id: row.f})-[r:${EDGE} {id: row.id}]->` +
-          `(b:${toLabel} {id: row.t}) REMOVE ${removes("r", joined.split("\u0000"))}`,
-        { rows: ends },
-      );
+      await this.clearUnsetEdgeKeys(ns, fromLabel, toLabel, joined.split("\u0000"), ends);
     }
     const retiring = out.filter((r) => r.is_current === false);
     for (const batch of [...byColumns(retiring), ...byColumns(out.filter((r) => r.is_current !== false))]) {
@@ -1164,6 +1495,65 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
         retires,
         retires,
         batch.some((r) => r.is_current === true),
+      );
+    }
+  }
+
+  /**
+   * Probe for stored copies of the edges about to lose properties, then remove those columns, batched like MERGE.
+   *
+   * @param ns (string): namespace.
+   * @param fromLabel (string): source node label.
+   * @param toLabel (string): destination node label.
+   * @param keys (readonly string[]): the properties being unset.
+   * @param ends (Props[]): the f, t, id, sid, and revision (when known) of each edge being written.
+   * @return (Promise<void>): nothing.
+   */
+  private async clearUnsetEdgeKeys(
+    ns: string,
+    fromLabel: string,
+    toLabel: string,
+    keys: readonly string[],
+    ends: Props[],
+  ): Promise<void> {
+    const have = keys.map((key) => `r.\`${requireIdentifier(key)}\` IS NOT NULL`).join(" OR ");
+    const remove = removes("r", keys);
+    for (const batch of byColumns(ends)) {
+      const ids = batch.map((row) => row.id as bigint);
+      const sources = [...new Set(batch.map((row) => row.f as bigint))];
+      const params: Props = { sources, ns };
+      const reads: bigint[] = [...ids, ...sources];
+      let scoped = ` AND ${same("r", "ns", "ns")}`;
+      if ("sid" in batch[0]!) {
+        const sids = [...new Set(batch.map((row) => row.sid as string))];
+        scoped += " AND NOT (NOT r.sid IN $sids)";
+        params.sids = sids;
+        reads.push(...sids.map((sid) => sidKey(ns, sid)));
+      }
+      if ("revision" in batch[0]!) {
+        const revs = [...new Set(batch.map((row) => row.revision as number))];
+        scoped += " AND NOT (NOT r.revision IN $revs)";
+        params.revs = revs;
+      }
+      const found = await this._run(
+        `MATCH (a:${fromLabel})-[r:${EDGE}]->() WHERE a.id IN $sources${scoped} ` +
+          `AND (${have}) RETURN r.fa AS fa, r.etype AS etype, r.tb AS tb, r.sid AS sid, r.revision AS revision`,
+        params,
+        reads,
+      );
+      const hits = new Set(
+        found.rows.map((row) =>
+          edgeId(ns, row.fa as string, row.etype as string, row.tb as string, row.sid, row.revision),
+        ),
+      );
+      const removeRows = batch
+        .filter((row) => hits.has(row.id as bigint))
+        .map((row) => ({ f: row.f, t: row.t, id: row.id }));
+      if (!removeRows.length) continue;
+      await this._run(
+        `UNWIND $rows AS row MATCH (a:${fromLabel} {id: row.f})-[r:${EDGE} {id: row.id}]->` +
+          `(b:${toLabel} {id: row.t}) REMOVE ${remove}`,
+        { rows: removeRows },
       );
     }
   }
@@ -1278,6 +1668,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    * @return (number): the number of deleted versions.
    */
   async deleteEdgesFrom(ns: string, ids: readonly string[], sources: readonly string[]): Promise<number> {
+    if (!ids.length || !sources.length) return 0;
     const res = await this._run(
       `MATCH (a)-[r:${EDGE}]->() WHERE a.id IN $sources AND ${same("r", "ns", "ns")} AND NOT (NOT r.sid IN $sids) DELETE r RETURN count(r) AS n`,
       { ns, sids: [...ids], sources: [...new Set(sources)].map((s) => surrogateKey(ns, s)) },
@@ -1300,6 +1691,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       limit = DEFAULT_MATCH_LIMIT,
       id_gt,
     } = options;
+    if (emptyEdgeFilter(from_in, to_in)) return [];
     const params: Props = { ns, skip, limit };
     let apat = `a:${from_label}`;
     let bpat = to_label ? `b:${to_label}` : "b";
@@ -1346,9 +1738,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       params.id_gt = id_gt;
     }
     if (!fromAnchored && !toAnchored) {
-      const seek = sortedEntries(equals).find(
-        ([key, value]) => key !== "ns" && ["string", "number", "boolean"].includes(typeof value),
-      );
+      const seek = edgeSeek(from_label, type, equals);
       if (seek) {
         const [key, value] = seek;
         const seeds = await this._run(

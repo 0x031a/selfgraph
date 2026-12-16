@@ -1,7 +1,8 @@
 import json
+from datetime import datetime, timezone
 
 import pytest
-from helpers import fresh_graph, kuzu_main, mcp_session, run
+from helpers import ANN_ACME_GLOBEX, WORKS_AT_SPEC, fresh_graph, instant, kuzu_main, mcp_session, run
 
 from selfgraph import ValidationError
 from selfgraph.extraction.chunking import count_tokens
@@ -35,7 +36,7 @@ def test_context_formats_share_records_and_trust_labels():
     prompt = retrieve()
     assert (
         prompt.context
-        == "GRAPH [certified] (via hub) #3 | Hub -[HAS]-> Ada\nGRAPH #4 | Ada [Thing]\nGRAPH #5 | Hub [Thing]"
+        == "GRAPH [certified] [unsourced] (via hub) #3 | Hub -[HAS]-> Ada\nGRAPH #4 | Ada [Thing]\nGRAPH #5 | Hub [Thing]"
     )
     assert retrieve(context_format="prompt").context == prompt.context
     assert retrieve(context_format="compact").context == " || ".join(prompt.context.splitlines())
@@ -52,13 +53,56 @@ def test_context_formats_share_records_and_trust_labels():
         "kind": "relation",
         "id": relation_id,
         "text": "Hub -[HAS]-> Ada",
-        "labels": ["certified", "via_hub"],
+        "labels": ["certified", "unsourced", "via_hub"],
         "n": 3,
+        "source_id": None,
+        "source_version": None,
+        "source_ids": [],
     }
     assert retrieve(
         context_format=lambda data: f"{data.subgraph.relations[0].id}:{','.join(data.records[0].labels)}"
-    ).context == (f"{relation_id}:certified,via_hub")
+    ).context == (f"{relation_id}:certified,unsourced,via_hub")
     assert json.loads(retrieve(context_format="json", budget_tokens=1).context) == []
+
+
+def test_relations_over_a_max_count_are_marked_as_conflicts_at_read_time():
+    graph = fresh_graph("context-conflicts", schema=WORKS_AT_SPEC, contradiction="warn")
+    run(graph.insert.facts({"entities": [*ANN_ACME_GLOBEX, {"type": "Company", "name": "Initech"}]}))
+    acme, globex, initech = (
+        run(graph.relations.create("person:ann", "WORKS_AT", f"company:{c}", event_time=f"{y}-01-01T00:00:00Z")).id
+        for c, y in (("acme", 2020), ("globex", 2022), ("initech", 2024))
+    )
+    run(graph.relations.delete(initech))
+    expected = [{"endpoint": "person:ann", "side": "from", "type": "WORKS_AT", "relations": sorted([acme, globex])}]
+
+    prompt = run(graph.retrieve("where does Ann work"))
+    assert prompt.context.splitlines()[:2] == [
+        "GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Globex",
+        "GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Acme",
+    ]
+    assert [c.model_dump() for c in prompt.conflicts] == expected
+    assert run(graph.retrieve("where does Ann work", context_format="compact")).context.startswith(
+        "GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Globex || GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Acme"
+    )
+    markdown = run(graph.retrieve("where does Ann work", context_format="markdown")).context
+    assert markdown.startswith("- ` GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Globex `")
+    records = json.loads(run(graph.retrieve("where does Ann work", context_format="json")).context)
+    assert [(r["id"], r["labels"]) for r in records[:2]] == [
+        (globex, ["conflict", "unsourced"]),
+        (acme, ["conflict", "unsourced"]),
+    ]
+    assert prompt.model_dump(mode="json")["conflicts"] == expected
+
+    cut = run(graph.retrieve(entity_ids=["company:acme"], depth=1, budget_tokens=60))
+    assert [r.id for r in cut.subgraph.relations] == [acme]
+    assert cut.context.splitlines()[0] == "GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Acme"
+    assert [c.model_dump() for c in cut.conflicts] == expected
+    before = run(graph.retrieve("where does Ann work", as_of="2021-01-01T00:00:00Z"))
+    assert "[conflict]" not in before.context and before.conflicts == []
+
+    run(graph.relations.create("person:ann", "WORKS_AT", "company:initech", contradiction="supersede"))
+    settled = run(graph.retrieve("where does Ann work"))
+    assert "[conflict]" not in settled.context and settled.conflicts == []
 
 
 def test_entity_records_carry_aliases_and_properties():
@@ -68,7 +112,8 @@ def test_entity_records_carry_aliases_and_properties():
     line = "Ann [Person] (aka Annie) {title=CTO}"
     assert run(graph.retrieve("what is Ann's title")).context == f"GRAPH | {line}"
     records = json.loads(run(graph.retrieve("what is Ann's title", context_format="json")).context)
-    assert records == [{"kind": "entity", "id": "person:ann", "text": line, "labels": [], "n": None}]
+    entity = {"kind": "entity", "id": "person:ann", "text": line, "labels": [], "n": None}
+    assert records == [{**entity, "source_id": None, "source_version": None, "source_ids": []}]
     tight = run(graph.retrieve("what is Ann's title", budget_tokens=5))
     assert count_tokens(tight.context) <= 5
     assert tight.context_records == []
@@ -141,3 +186,92 @@ def test_context_format_cli_mcp_and_validation(tmp_path, capsys):
         with pytest.raises(ValidationError) as exc:
             run(graph.retrieve("unknown", context_format=format))
         assert exc.value.field == "context_format"
+
+
+def test_context_records_and_evidence_carry_their_sources():
+    graph = fresh_graph("context-sources")
+    ann, globex = {"type": "Person", "name": "Ann Lee"}, {"type": "Company", "name": "Globex"}
+    facts = {
+        "entities": [ann, globex],
+        "relations": [{"from_entity": "person:ann-lee", "type": "WORKS_AT", "to_entity": "company:globex"}],
+    }
+    run(graph.insert.text("Ann Lee works at Globex.", source_id="notes/b.md", facts=facts))
+    rid = run(graph.insert.text("Ann Lee joined Globex in March.", source_id="notes/a.md", facts=facts)).relations[0].id
+    before = datetime.now(timezone.utc).isoformat()
+    run(graph.insert.text("Ann Lee left.", source_id="notes/b.md", facts={"entities": [ann]}, replace_source=True))
+
+    def sources(result):
+        return {r.id: (r.source_id, r.source_version, r.source_ids) for r in result.context_records}
+
+    now = run(graph.retrieve("Ann Lee Globex", numbered=True))
+    passages = {r.text: r for r in now.context_records if r.kind == "passage"}
+    assert {text: r.source_ids for text, r in passages.items()} == {
+        "Ann Lee joined Globex in March.": ["notes/a.md"],
+        "Ann Lee left.": ["notes/b.md"],
+    }
+    for r in passages.values():
+        assert (r.source_id, r.source_version) == (r.source_ids[0], r.id.rpartition(":chunk:")[0])
+    found = sources(now)
+    assert found[rid] == ("notes/a.md", None, ["notes/a.md"])
+    assert found["person:ann-lee"] == ("notes/a.md", None, ["notes/a.md", "notes/b.md"])
+    assert found["company:globex"] == ("notes/a.md", None, ["notes/a.md"])
+    assert [e.model_dump() for e in now.evidence] == [r.model_dump(exclude={"labels"}) for r in now.context_records]
+
+    earlier = run(graph.retrieve("Ann Lee Globex", as_of=before))
+    assert sources(earlier)[rid] == ("notes/a.md", None, ["notes/a.md", "notes/b.md"])
+    structured = run(graph.retrieve("Ann Lee Globex", context_format="json"))
+    assert json.loads(structured.context) == [r.model_dump() for r in structured.context_records]
+
+    with mcp_session("context-sources") as srv:
+        run(srv.insert_text("Ann Lee joined Globex in March.", source_id="notes/a.md"))
+        evidence = run(srv.retrieve(query="Ann Lee Globex", numbered=True))["evidence"]
+        assert {e["source_id"] for e in evidence} == {"notes/a.md"}
+        assert evidence[0]["source_version"] == evidence[0]["id"].rpartition(":chunk:")[0]
+
+
+def test_records_with_no_evidence_are_marked_unsourced():
+    graph = fresh_graph("context-unsourced")
+    board = [
+        {"id": "hypothesis:leak", "type": "Hypothesis", "name": "cache leak"},
+        {"id": "observation:heap", "type": "Observation", "name": "heap dump"},
+        {"id": "observation:gc", "type": "Observation", "name": "gc pauses"},
+    ]
+    heap = {"from_entity": "observation:heap", "type": "SUPPORTS", "to_entity": "hypothesis:leak"}
+    gc = {"from_entity": "observation:gc", "type": "SUPPORTS", "to_entity": "hypothesis:leak"}
+    preference = {"subject_entity": "observation:gc", "key": "cause", "value_entity": "hypothesis:leak"}
+    decision = {"title": "Cap the cache", "outcome_entity": "hypothesis:leak"}
+    evidence = [{"source_id": "obs:heap", "quote": "LRU cache holding 3.1 GB"}]
+    run(graph.insert.facts({"entities": board, "relations": [{**heap, "evidence": evidence}]}))
+    run(graph.insert.facts({"relations": [gc], "preferences": [preference], "decisions": [decision]}))
+
+    def marks(result):
+        return [(r.kind, r.labels, r.source_ids) for r in result.context_records if r.kind not in ("passage", "entity")]
+
+    unsourced = [("preference", ["unsourced"], []), ("decision", ["unsourced"], [])]
+    now = run(graph.retrieve("cache leak"))
+    assert now.context.splitlines()[:4] == [
+        "GRAPH | heap dump -[SUPPORTS]-> cache leak",
+        "GRAPH [unsourced] | gc pauses -[SUPPORTS]-> cache leak",
+        "GRAPH [unsourced] | gc pauses prefers cache leak (cause)",
+        "GRAPH [unsourced] | Decision: Cap the cache; outcome cache leak",
+    ]
+    assert marks(now) == [("relation", [], ["obs:heap"]), ("relation", ["unsourced"], []), *unsourced]
+    assert run(graph.retrieve("cache leak", context_format="compact")).context.startswith(
+        "GRAPH | heap dump -[SUPPORTS]-> cache leak || GRAPH [unsourced] | gc pauses -[SUPPORTS]-> cache leak"
+    )
+    records = json.loads(run(graph.retrieve("cache leak", context_format="json")).context)
+    assert [r["labels"] for r in records if r["kind"] == "relation"] == [[], ["unsourced"]]
+
+    learned = instant()
+    facts = {
+        "relations": [{**gc, "evidence": [{"quote": "The gc pauses grow with the cache."}]}],
+        "preferences": [preference],
+    }
+    run(
+        graph.insert.text(
+            "The gc pauses grow with the cache.", source_id="obs:gc", facts={**facts, "decisions": [decision]}
+        )
+    )
+    then = run(graph.retrieve("cache leak", known_at=learned))
+    assert marks(then) == [("relation", [], ["obs:heap"]), ("relation", ["unsourced"], []), *unsourced]
+    assert [labels for _, labels, _ in marks(run(graph.retrieve("cache leak")))] == [[], [], [], []]

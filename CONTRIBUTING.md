@@ -28,7 +28,7 @@ to this repository.
 
 ## Pull request rules
 
-- Link an approved issue with `Closes #N`. You must be the issue author or an assignee. If not, a bot closes the PR. To be assigned, comment `/take` on an unassigned approved issue (up to 10 assigned issues at a time).
+- Link an approved issue with `Closes #N`. You must be the issue author or an assignee. If not, a bot closes the PR. To be assigned, ask on the issue; a maintainer assigns it with `/assign @user` (up to 10 assigned issues per person).
 - Keep a maximum of 10 open PRs. If you open more, a bot closes your newest PR. Get an earlier PR merged or closed first. To ask, post in `#pr-discussion` on Discord.
 - Keep each PR small and change only what the issue asks for. If a PR is large or has unrelated changes, we ask you to split it.
 - A PR over 1,000 changed lines (additions plus deletions, lockfiles excluded) is not reviewed. Split it into stacked PRs: open the first against `main`, base each next one on the previous branch, and give the order in each description ("1/3", "2/3").
@@ -39,9 +39,23 @@ to this repository.
 
 ## Build and test
 
-Install with `pip install -e ".[dev]"`. [`AGENTS.md`](AGENTS.md) covers the
-lint and test commands, the graph backend the test suite needs, the TypeScript
-port, the architecture, and the conventions every change must follow.
+| Command | What it does |
+|---------|--------------|
+| `make dev` | Installs the Python package in editable mode with the dev and store extras, and runs `npm ci` in `typescript/`. |
+| `make test` | Runs the Python suite and the TypeScript suite on embedded SQLite. The fast local default. |
+| `make test-store STORE=kuzu` | Runs both suites on one store: `kuzu`, `ladybug`, `sqlite`, `neo4j`, `memgraph`, `falkordb`, or `hydradb`. A server store reads its address from the variables in [`AGENTS.md`](AGENTS.md). |
+| `make ci` | Runs what CI runs: ruff, pyright, Biome, `tsc`, the build, both suites and the conformance test on Kuzu, and the probes. |
+
+Set `PYTHON=` to pick an interpreter, such as `make test PYTHON=.venv/bin/python`.
+[`AGENTS.md`](AGENTS.md) covers the architecture and the conventions every change
+must follow. To add a backend or a code index language, read
+[Adding a store](docs/contributing/adding-a-store.md) or
+[Adding a language](docs/contributing/adding-a-language.md).
+
+A change a user must act on, such as a renamed option or a changed default, gets
+a line in [`CHANGELOG.md`](CHANGELOG.md) under Unreleased, and a before and after
+in [Upgrading](docs/upgrading.md). The PR gate asks for the changelog line when
+"Breaking changes" in the description is not `None.`.
 
 ## Before you push
 
@@ -60,6 +74,11 @@ Most review rounds are spent on mechanical misses. Catch them yourself first.
    Python or TypeScript change, `plan_apply.py` for maintenance or the contradiction
    judge, `secret_echo.py` for store or connection code, and `unmerge_order.py` for
    resolution and merges.
+3. If you change anything under `.github/`, run
+   `uvx zizmor@1.33.1 --offline --min-severity medium --config .github/zizmor.yml .github/`.
+   The CI `lint` job runs the same. Every PR also gets a dependency review that fails
+   on a new dependency with a high or critical advisory, and `area:` labels from
+   `.github/labeler.yml`.
 
 ### Checklist
 
@@ -67,6 +86,7 @@ Most review rounds are spent on mechanical misses. Catch them yourself first.
 - Reuse existing helpers; grep for the literal, regex, or Cypher before you write a new function.
 - No dead, defensive, backward-compatibility, legacy-data, or migration code.
 - One-line doxygen docstrings only; give the TypeScript side the same `@return`; no narration comments, em dashes, or BOMs.
+- A result field covered by `scripts/gen_spec.py` needs a `Field(description=...)` in Python; run `python scripts/gen_spec.py` to write the TypeScript JSDoc from it.
 - Change Python and TypeScript together (results, ids, encoding, error text, warning codes, flags, MCP shapes); any change to parsing, validation, error text, or ordering needs a case in both `py_side.py` and `ts_side.ts`.
 - Fix every sibling path: node and edge, single and batch, every store, scalar and nested, explicit and generated ids, API and CLI and MCP.
 - Key by owner and name, not the surface form; scope synonyms and certification to the owner; handle keys with `\0`, `:`, and `"`.

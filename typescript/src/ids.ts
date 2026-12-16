@@ -54,7 +54,7 @@ function memo(cache: Map<string, string>, args: readonly unknown[], derive: () =
 }
 
 const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
-const FORMAT = new RegExp(`[${FORMAT_CLASS}]`, "gu");
+export const FORMAT = new RegExp(`[${FORMAT_CLASS}]`, "gu");
 const PUNCT = new RegExp(`[^${WORD_CLASS}${PY_WS_CLASS}${MARK_CLASS}${SYMBOL_CLASS}]+`, "gu");
 const SYMBOL = new RegExp(`[${SYMBOL_CLASS}]+`, "gu");
 const TRADE_MARKS = /[\u00a9\u00ae\u2120\u2122]/gu;
@@ -71,7 +71,7 @@ const LEADING_DOT = new RegExp(`(?<![${WORD_CLASS}${MARK_CLASS}.])\\.(?=[${ALNUM
 export const DOT_WORD = " dot ";
 const CAMEL = /(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/g;
 const DIGIT_LETTER = /(?<=[0-9])(?=[A-Z])/g;
-const ENTITY_SUFFIXES = new Set([
+export const ENTITY_SUFFIXES = new Set([
   "inc",
   "incorporated",
   "corp",
@@ -139,11 +139,15 @@ export function isMark(ch: string): boolean {
 /**
  * Split text into its runs of letters and digits, each with the combining marks written on them.
  *
+ * Invisible format characters, such as a soft hyphen or a word joiner, are dropped first, so a word they sit inside stays one run. A zero-width space separates runs, as it does words in Thai, Lao, Khmer, and Burmese.
+ *
  * @param text (string): the text to split.
  * @return (string[]): the runs, in order; underscore, whitespace, punctuation, and symbols separate them.
  */
 export function wordRuns(text: string): string[] {
   return text
+    .replaceAll("\u200b", " ")
+    .replace(FORMAT, "")
     .replace(NON_IDENT, "_")
     .split("_")
     .filter((run) => run.length > 0);
@@ -160,6 +164,16 @@ export function normalizeText(value: string): string {
 }
 
 /**
+ * Turn CRLF and lone CR into LF and drop one leading U+FEFF, so line endings and a BOM never make a new version.
+ *
+ * @param text (string): the source text.
+ * @return (string): the text as it is hashed and stored.
+ */
+export function normalizeSourceText(text: string): string {
+  return (text.startsWith("\uFEFF") ? text.slice(1) : text).replace(/\r\n?/g, "\n");
+}
+
+/**
  * NFKC-normalize and casefold text, folding the Turkic dotted capital I to i, so name variants share one form.
  *
  * @param value (string): the text to fold.
@@ -167,6 +181,16 @@ export function normalizeText(value: string): string {
  */
 function foldName(value: string): string {
   return casefold(value.normalize("NFKC").replaceAll("\u0130", "i")).normalize("NFKC");
+}
+
+/**
+ * Fold a preference key like a name, so case and width variants of one key match.
+ *
+ * @param key (string): the preference key.
+ * @return (string): the NFKC-normalized, casefolded key.
+ */
+export function preferenceKey(key: string): string {
+  return foldName(key);
 }
 
 /**
@@ -352,7 +376,7 @@ export function relationId(fromEntity: string, type: string, toEntity: string): 
 }
 
 /**
- * A hash of the canonical entity ids, stance, and NFC-normalized key.
+ * A hash of the canonical entity ids, stance, and folded key.
  *
  * @param subjectEntity (string): the subject entity id.
  * @param stance (string): the preference stance.
@@ -367,7 +391,7 @@ export function preferenceId(subjectEntity: string, stance: string, key: string,
   requireStr("value_entity", valueEntity);
   return tagged(
     "preference",
-    hashParts(canonicalId(subjectEntity), stance, normalizeText(key), canonicalId(valueEntity)),
+    hashParts(canonicalId(subjectEntity), stance, preferenceKey(key), canonicalId(valueEntity)),
   );
 }
 
