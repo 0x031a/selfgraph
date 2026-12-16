@@ -47,6 +47,10 @@ await forEachStore("store errors", (spec) => {
         const query = edge
           ? "MATCH ()-[r:R]->() WHERE r.ns = $ns AND r.sid = $id SET r.doc = $doc"
           : "MATCH (n:N) WHERE n.ns = $ns AND n.id = $id SET n.doc = $doc";
+        const kept = edge
+          ? "MATCH ()-[r:R]->() WHERE r.ns = $ns AND r.sid = $id RETURN r.doc AS doc"
+          : "MATCH (n:N) WHERE n.ns = $ns AND n.id = $id RETURN n.doc AS doc";
+        const [intact] = (await g.runCypher(kept, { ns: g.namespace, id })).rows;
         await g.runCypher(query, {
           ns: g.namespace,
           id,
@@ -65,6 +69,7 @@ await forEachStore("store errors", (spec) => {
           });
           await expect(read()).rejects.toMatchObject({ message: expect.stringContaining(g.namespace) });
         }
+        await g.runCypher(query, { ns: g.namespace, id, doc: intact!.doc as string });
       }
     },
   );
