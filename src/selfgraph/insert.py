@@ -78,6 +78,7 @@ class Insert:
         facts: Extraction | Mapping[str, Any] | None = None,
         redact: Redact | None = None,
         force: bool = False,
+        restate: bool = True,
         **options: Unpack[_NoOptions],
     ) -> InsertResult:
         """Extract and upsert text facts; content.upsert_text is the noun path and insert.text its compatibility alias.
@@ -109,6 +110,9 @@ class Insert:
                 False for none, or extra regular expressions; None uses the graph's setting.
             force: extract the text again even when source_id already holds it with the same event_time, metadata, and
                 extraction settings.
+            restate: False on the last call of a version whose facts are written over several calls with the same
+                text, so replace_source retires only what older versions stated and keeps what the earlier calls wrote;
+                needs replace_source and facts.
 
         Returns:
             what was inserted, with source_diff when replace_source is set.
@@ -131,6 +135,7 @@ class Insert:
                 "facts",
                 "redact",
                 "force",
+                "restate",
             ],
         )
         rules = self._rules(redact)
@@ -150,6 +155,7 @@ class Insert:
                 chunking=chunking,
                 facts=facts,
                 force=force,
+                restate=restate,
                 rules=rules,
             )
 
@@ -180,13 +186,14 @@ class Insert:
         facts: Extraction | Mapping[str, Any] | None = None,
         restated: bool = False,
         force: bool = False,
+        restate: bool = True,
         rules: Redactor | None,
     ) -> InsertResult:
         """Validate, extract, and write one text, as insert.text does inside its span.
 
         @param text (str): the text.
         @param restated (bool): the text restates its whole source, so replace_source retires what it no longer
-            yields even when the text is unchanged; every other parameter is insert.text's.
+            yields even when the text is unchanged; every other parameter, restate included, is insert.text's.
         @param rules (Redactor | None): masks the text and evidence quotes before anything else reads them.
         @return (InsertResult): what was inserted.
         """
@@ -199,9 +206,15 @@ class Insert:
         _require_optional_text("source_id", source_id)
         _require_bool("replace_source", replace_source)
         _require_bool("force", force)
+        _require_bool("restate", restate)
         require_chunking(chunking)
         if replace_source and source_id is None:
             raise ValidationError("replace_source needs a source_id: it replaces that source's earlier versions")
+        if not restate and (not replace_source or facts is None):
+            raise ValidationError(
+                "restate needs replace_source and facts: it finishes a version written over several insert.text calls",
+                field="restate",
+            )
         metadata = _require_json_mapping("metadata", metadata)
         event_time = parse_time(event_time, "event_time")
         text = normalize_source_text(text)
@@ -240,7 +253,7 @@ class Insert:
                 resolver=resolver,
                 contradiction=contradiction,
                 replace_source=replace_source,
-                restated=replace_source,
+                restated=replace_source and restate,
                 chunking=chunking,
             )
         extractor = self._c._build_extractor(
