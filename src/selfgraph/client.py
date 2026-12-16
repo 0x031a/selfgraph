@@ -1608,7 +1608,23 @@ class SelfGraph:
             schema=schema if schema is not None else self._schema,
             source_id=source_id,
             chunking=chunking,
+            stored=self._stored_names,
         )
+
+    async def _stored_names(self, names: list[str]) -> list[str]:
+        """Keep the names a stored entity has as its name or an alias, folded the way a Thing merges into it.
+
+        @param names (list[str]): the names to look up.
+        @return (list[str]): the names some stored entity matches.
+        """
+        found = []
+        for name in names:
+            try:
+                if any(m.score == 1.0 for m in await self.entities.find(name, limit=1)):
+                    found.append(name)
+            except ValidationError:
+                continue
+        return found
 
     async def _apply_facts(
         self,

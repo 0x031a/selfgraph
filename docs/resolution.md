@@ -51,7 +51,8 @@ candidate:
 1. Every stored entity of a compatible type, ordered by id.
 2. Then the compatible entities earlier in the same insert, unless the resolver
    sets `within_batch` to false.
-3. For a candidate of type `Thing` (the extraction fallback), also entities of
+3. For a candidate of type `Thing` (the extraction fallback for a name the
+   entity pass did not list, see [With an LLM](inserting.md#with-an-llm)), also entities of
    other types, stored or in the same insert, whose name or eligible alias matches its
    name or an eligible alias, ignoring case. So `thing:robert-johnson` folds into
    `person:robert-johnson`. A typed candidate is never offered a `Thing`.
