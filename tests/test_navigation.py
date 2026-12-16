@@ -14,7 +14,7 @@ from helpers import (
     unique_ns,
 )
 
-from selfgraph import NotFoundError, SyncSelfGraph, ValidationError
+from selfgraph import NotFoundError, SyncSelfGraph, ValidationError, retrieval
 
 LINKS = [("a", "b"), ("a", "c"), ("b", "d"), ("c", "d"), ("d", "e"), ("f", "a")]
 
@@ -58,6 +58,32 @@ def test_neighbors_by_depth_and_direction():
     impact = run(g.neighbors("thing:d", depth=3, direction="in"))
     assert reached(impact) == [("thing:b", 1), ("thing:c", 1), ("thing:a", 2), ("thing:f", 3)]
     assert reached(run(g.neighbors("thing:e", depth=4, direction="out"))) == []
+
+
+def test_neighbors_read_only_the_requested_direction(monkeypatch):
+    g = graph()
+    run(
+        g.insert.facts(
+            {"relations": [{"id": "relation:aa", "from_entity": "thing:a", "type": "LINKS", "to_entity": "thing:a"}]}
+        )
+    )
+    match = g.store.match_edges
+    reads = []
+
+    async def record(*args, **kwargs):
+        for key in ("from_in", "to_in"):
+            if kwargs.get(key):
+                reads.append(key)
+        return await match(*args, **kwargs)
+
+    monkeypatch.setattr(g.store, "match_edges", record)
+    for direction, anchors in (("out", ["from_in"]), ("in", ["to_in"]), ("both", ["from_in", "to_in"])):
+        reads.clear()
+        result = run(g.neighbors("thing:a", direction=direction))
+        assert sorted(reads) == anchors
+        assert [r.id for r in result.relations].count("relation:aa") == 1
+        past = run(g.neighbors("thing:a", direction=direction, as_of=instant()))
+        assert [r.id for r in past.relations] == [r.id for r in result.relations]
 
 
 def test_neighbors_follow_only_the_given_types():
@@ -153,9 +179,40 @@ def test_arguments_are_validated():
         (g.neighbors("a"), "entity id must be 'type:name'"),
         (g.find_path("thing:a", "thing:b", max_depth=5), "max_depth must be between 1 and 4, got 5"),
         (g.find_path("thing:a", "thing:b", as_of="soon"), "invalid as_of"),
+        (g.check_answerable("q", depth=5), "depth must be between 1 and 4, got 5"),
+        (g.check_answerable("q", depth=0), "depth must be between 1 and 4, got 0"),
+        (
+            g.check_answerable("q", terms=[f"t{i}" for i in range(1001)]),
+            "terms must name at most 1000 phrases, got 1001",
+        ),
+        (
+            g.check_answerable("q", terms=["x" * 501]),
+            r"a term is too long \(501 characters\); keep terms at most 500 characters",
+        ),
     ):
         with pytest.raises(ValidationError, match=message):
             run(call)
+    assert run(g.check_answerable("q", terms=["🚀" * 500])).missing == ["🚀" * 500]
+    with pytest.raises(
+        ValidationError, match=r"a term is too long \(501 characters\); keep terms at most 500 characters"
+    ):
+        run(g.check_answerable("q", terms=["🚀" * 501]))
+
+
+def test_term_links_skips_walks_for_a_single_term(monkeypatch):
+    calls = []
+    real = retrieval._reach_set
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(retrieval, "_reach_set", counting)
+    adjacency = {"thing:a": {"thing:b"}, "thing:b": {"thing:a"}}
+    assert retrieval._term_links({"a": {"thing:a"}}, adjacency, 3, set()) == (True, [])
+    assert calls == []
+    assert retrieval._term_links({"a": {"thing:a"}, "b": {"thing:a"}}, adjacency, 3, set()) == (True, [])
+    assert len(calls) == 1
 
 
 def test_sync_client_navigates():

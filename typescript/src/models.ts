@@ -73,6 +73,8 @@ export type DateTimeInput = z.input<typeof DateTimeInput>;
 const nullable = <T extends z.ZodType>(schema: T) => schema.nullish().transform((v) => v ?? null);
 export const optString = nullable(z.string());
 const optNumber = nullable(z.number());
+/** Any number, NaN and infinity included, so the unit check reports them with the Python wording. */
+const optUnit = nullable(z.custom<number>((value) => typeof value === "number", { error: "Expected number" }));
 export const optInt = nullable(z.number().int());
 const optDate = nullable(DateTimeInput);
 const props = <V extends z.ZodType<JsonValue>>(label: string, values?: V) =>
@@ -363,6 +365,10 @@ export interface MergeRewrite {
   evidence: Evidence[];
   /** For each evidence row, the merges that carried it; empty when all were direct. */
   evidence_via: string[][];
+  /** True when the relation had no current version and moved with every version and its evidence. */
+  retired: boolean;
+  /** For a retired record, each version the merge moved: its revision, creation time and ends. */
+  carried: JsonObject[];
 }
 
 export interface MergeRecord {
@@ -648,6 +654,8 @@ export interface PruneResult {
   relation_ids: string[];
   /** The certified relations kept, with the entities they connect, unless include_certified was set. */
   certified: string[];
+  /** The relations kept because a decision uses them as a step. */
+  decision_steps: string[];
   /** The live merge records a removed entity takes with it, whose unmerge is then lost. */
   merge_ids: string[];
   /** Each relation that keeps its newest version with how many older versions retired_before removes. */
@@ -754,7 +762,7 @@ export const EvidenceInput = z.strictObject({
   }),
   start_offset: nullable(z.number().int()),
   end_offset: nullable(z.number().int()),
-  confidence: nullable(z.number()).transform((value) => {
+  confidence: optUnit.transform((value) => {
     if (value !== null) requireUnit("evidence confidence", value, true);
     return value;
   }),
@@ -811,7 +819,7 @@ export const PreferenceInput = z.strictObject({
   key: noControl("preference key"),
   value_entity: entityRef,
   about_entity: nullable(entityRef),
-  strength: optNumber,
+  strength: optUnit,
   properties: props("preference property"),
   event_time: optDate,
 });
@@ -1042,7 +1050,7 @@ export type CitationEvidence =
 
 type CitationRecord = Pick<ContextEvidence, "n" | "text"> & Partial<Pick<ContextEvidence, "kind" | "id">>;
 
-export type ContextLabel = "certified" | "conflict" | "via_hub" | "reversed";
+export type ContextLabel = "certified" | "conflict" | "unsourced" | "via_hub" | "reversed";
 
 export interface ContextRecord {
   kind: ContextEvidence["kind"];

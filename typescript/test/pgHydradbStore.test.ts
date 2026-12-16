@@ -6,6 +6,7 @@ import pg from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PgHydraDBStore, SelfGraph, StoreError, type ValidationError } from "../src/index.js";
+import { loadOptional } from "../src/internal/optional.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { buildStore, checkSettings, settingsFromEnv } from "../src/runtime.js";
 
@@ -105,6 +106,7 @@ it("a host that accepts the connection but never answers fails initialize at the
   const silent = createServer(() => {});
   await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
   const port = (silent.address() as { port: number }).port;
+  await loadOptional("pg", "pg is a dev dependency", StoreError);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     const store = new PgHydraDBStore(`postgresql://reader:pw@127.0.0.1:${port}/db`, { graph: "work" });
@@ -242,8 +244,8 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
   it("retrieve from a question finds the rows that answer it", async () => {
     const result = await open().retrieve("who works at Acme");
     expect(result.seeds[0]!.id).toBe("company:acme");
-    expect(result.context).toContain("GRAPH | Ann Lee -[WORKS_AT]-> Acme");
-    expect(result.context).toContain("GRAPH | Chloé Durand -[WORKS_AT]-> Acme");
+    expect(result.context).toContain("GRAPH [unsourced] | Ann Lee -[WORKS_AT]-> Acme");
+    expect(result.context).toContain("GRAPH [unsourced] | Chloé Durand -[WORKS_AT]-> Acme");
     expect(result.seeds.map((s) => s.id)).not.toContain("company:globex");
     expect("truncated" in result).toBe(false);
   });
@@ -277,7 +279,9 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
     await owner(
       `INSERT INTO ${name}.people VALUES (5, 'Dana Wu'); INSERT INTO ${name}.employment VALUES (13, 5, 'globex')`,
     );
-    expect((await g.retrieve("who works at Globex")).context).toContain("GRAPH | Dana Wu -[WORKS_AT]-> Globex");
+    expect((await g.retrieve("who works at Globex")).context).toContain(
+      "GRAPH [unsourced] | Dana Wu -[WORKS_AT]-> Globex",
+    );
   });
 
   it("check answerable judges the rows a question names and their walk", async () => {
@@ -301,6 +305,8 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
     expect(await codeOf(() => g.insert.facts({ entities: [{ type: "Person", name: "Eve" }] }))).toBe("read_only_store");
     expect(await codeOf(() => g.store.upsertNode("default", "Entity", "person:9", {}))).toBe("read_only_store");
     expect(await codeOf(() => g.dropNamespace())).toBe("read_only_store");
+    expect(await codeOf(() => g.store.countNodesInNs("default", "Entity"))).toBe("unsupported_read");
+    expect(await codeOf(() => g.store.countEdgeVersionsInNs("default"))).toBe("unsupported_read");
     expect(await codeOf(() => g.entities.list())).toBe("unsupported_read");
     expect(await codeOf(() => g.runCypher("MATCH (n) RETURN n"))).toBe("unsupported_read");
     const grants = await owner(
@@ -419,7 +425,7 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
     await configure(settingsFromEnv({ store: "postgres", uri: reader, database: name, read_only: "true" }, {}));
     try {
       const found = await callTool("retrieve", { query: "who works at Acme" });
-      expect((found.result as { context: string }).context).toContain("GRAPH | Ann Lee -[WORKS_AT]-> Acme");
+      expect((found.result as { context: string }).context).toContain("GRAPH [unsourced] | Ann Lee -[WORKS_AT]-> Acme");
     } finally {
       await close();
     }
@@ -446,7 +452,7 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
     try {
       const result = await g.retrieve("who advises Acme");
       expect(result.truncated).toBe(true);
-      expect(result.context).toContain("GRAPH | Ann Lee -[ADVISES]-> Acme");
+      expect(result.context).toContain("GRAPH [unsourced] | Ann Lee -[ADVISES]-> Acme");
       const near = await g.neighbors("company:acme");
       expect([near.truncated, near.neighbors.map((n) => n.entity.id)]).toEqual([true, ["person:1"]]);
       expect(await g.relations.get("relation:ties:2")).toBeNull();
@@ -468,7 +474,7 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
     expect((await g.neighbors(firm)).neighbors.map((n) => n.entity.id)).toEqual(["person:2"]);
     expect((await g.relations.get("relation:works_at:14"))!.to_entity).toBe(firm);
     expect((await g.retrieve(null, { entity_ids: [firm], depth: 1 })).context).toContain(
-      "GRAPH | Bob Stone -[WORKS_AT]-> ACME Corp",
+      "GRAPH [unsourced] | Bob Stone -[WORKS_AT]-> ACME Corp",
     );
   });
 
