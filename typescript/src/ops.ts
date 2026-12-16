@@ -21,6 +21,7 @@ import {
   L_SCHEDULE,
   L_SCHEMA,
   L_SOURCE,
+  L_SOURCE_COUNT,
   L_SOURCE_VERSION,
   L_STEP,
   L_TOMBSTONE,
@@ -774,6 +775,7 @@ export async function liveSources(
  * @return (Promise<void>): nothing.
  */
 async function writeSourceCounts(runner: Runner, ns: string, counts: ReadonlyMap<string, number>): Promise<void> {
+  await dropWitnesses(runner, ns, [...counts.keys()]);
   const entities = await nodesById(runner, ns, L_ENTITY, [...counts.keys()]);
   const byType = new Map<string, NodeRow[]>();
   for (const [eid, props] of entities) {
@@ -848,13 +850,116 @@ export function movedVia(row: Props, statements: readonly string[]): string[] {
   return dedupList(evidenceVia(row).flatMap((held) => statements.map((s) => viaOf([...words(held), ...words(s)]))));
 }
 
+const WITNESS_FROM = 16;
+const WITNESS_EVIDENCE = 256;
+
+/**
+ * The id of a target's source count witness (see witnessed).
+ *
+ * @param target (string): the entity or relation id.
+ * @return (string): the witness id.
+ */
+function witnessId(target: string): string {
+  return `${L_SOURCE_COUNT}:${target}`;
+}
+
+/**
+ * Delete the source count witnesses of targets whose live sources change outside an insert, so the next insert
+ * recounts them; a retired relation keeps its count and would otherwise pass the witness check.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targets (readonly string[]): the entity and relation ids.
+ * @return (Promise<void>): nothing.
+ */
+export async function dropWitnesses(runner: Runner, ns: string, targets: readonly string[]): Promise<void> {
+  for (const batch of batches(targets.map(witnessId))) await runner.deleteNodes(ns, L_SOURCE_COUNT, batch);
+}
+
+/**
+ * List the targets whose stored source count the write that last raised it finished, so it can be added to.
+ *
+ * A write that raises a target's count first stores a witness with the new count and the evidence it adds; one that
+ * adds more than WITNESS_EVIDENCE records stores none, so the old witness no longer matches the count. The
+ * count can be added to when it still equals the witness's and that evidence is all stored; a write stopped before
+ * its evidence, or a count changed since by another path, sends the target back to a full recount.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param held (ReadonlyMap<string, number>): each target's stored source count.
+ * @return (Promise<Set<string>>): the targets whose stored count is whole.
+ */
+async function witnessed(runner: Runner, ns: string, held: ReadonlyMap<string, number>): Promise<Set<string>> {
+  const stored = await nodesById(runner, ns, L_SOURCE_COUNT, [...held.keys()].map(witnessId));
+  const marks = new Map<string, string[]>();
+  for (const [target, count] of held) {
+    const mark = stored.get(witnessId(target));
+    if (mark !== undefined && mark.count === count) marks.set(target, mark.evidence as string[]);
+  }
+  const found = await nodesById(runner, ns, L_EVIDENCE, dedupList([...marks.values()].flat()));
+  return new Set([...marks].filter(([, evids]) => evids.every((e) => found.has(e))).map(([target]) => target));
+}
+
+/**
+ * Read what the targets' counts start from: the live sources of a target with a whole stored count among the
+ * given sources only, and every live source of any other target.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targets (readonly string[]): the targets that gain an evidence record.
+ * @param sources (readonly string[]): the sources of the records they gain.
+ * @param held (ReadonlyMap<string, number>): the stored source count of each target the caller read.
+ * @return (Promise<[Map<string, Set<string>>, Map<string, number>]>): each target's live sources read, and the
+ *   count of its live sources left unread.
+ */
+async function heldSources(
+  runner: Runner,
+  ns: string,
+  targets: readonly string[],
+  sources: readonly string[],
+  held: ReadonlyMap<string, number>,
+): Promise<[Map<string, Set<string>>, Map<string, number>]> {
+  const big = new Map(targets.filter((t) => (held.get(t) ?? 0) >= WITNESS_FROM).map((t) => [t, held.get(t)!]));
+  const whole = await witnessed(runner, ns, big);
+  const rest = targets.filter((t) => !whole.has(t));
+  const sourcesOf = await liveSources(runner, ns, await nodesWhere(runner, ns, L_EVIDENCE, "target_id", rest));
+  const rows: Props[] = [];
+  for (const batch of batches([...whole])) {
+    for (const of of batches(sources)) {
+      const listing = nodeListing(runner, ns, L_EVIDENCE, { any_of: { target_id: batch, source_id: of } });
+      rows.push(...(await scan(listing, Infinity, BATCH)));
+    }
+  }
+  const live = await liveSources(runner, ns, rows);
+  const unread = new Map<string, number>();
+  for (const target of whole) {
+    const found = live.get(target) ?? new Set<string>();
+    sourcesOf.set(target, found);
+    unread.set(target, held.get(target)! - found.size);
+  }
+  return [sourcesOf, unread];
+}
+
+/** How planEvidence counts sources. */
+interface PlanOptions {
+  /** Each item's statements, as viaOf gives them; omitted for all direct. */
+  via?: ReadonlyArray<readonly string[]> | null;
+  /** The stored source count of targets the caller read under its lock. */
+  held?: ReadonlyMap<string, number>;
+  /** Count sources; false skips the reads for a caller that stores no count. */
+  count?: boolean;
+}
+
 /**
  * Find which evidence records are not stored yet and how many distinct sources each target then holds.
  *
  * Records are looked up by id first; only a target missing a record is then read for the sources it already has.
- * The count is the distinct sources the target's evidence will hold, not an increment on the stored count, so a
- * write retried after one that stopped between the count and the evidence ends on the same number. A target with
- * no stored version has no stored evidence, so targets in newTargets skip both lookups.
+ * Evidence from a replaced source version does not count, so a removed source stops counting.
+ * The count is the distinct sources the target's evidence will hold, not an increment on a count read before a
+ * write that may have stopped, so a write retried after one that stopped between the count and the evidence ends
+ * on the same number. A target with a whole stored count in held (see witnessed) reads only its evidence from the
+ * records' sources and adds the new ones to that count; any other target reads all its evidence. A target with no
+ * stored version has no stored evidence, so targets in newTargets skip both lookups.
  * Each record also lists the statements that wrote it (see evidenceVia), so an unmerge moves exactly the rows a
  * merge carried; a stored record that gains a statement is rewritten with its original created_at.
  *
@@ -862,7 +967,7 @@ export function movedVia(row: Props, statements: readonly string[]): string[] {
  * @param ns (string): the namespace.
  * @param items (ReadonlyArray<readonly [string, Evidence]>): (target id, evidence) pairs to record.
  * @param newTargets (ReadonlySet<string>): targets known to have no stored evidence.
- * @param via (ReadonlyArray<readonly string[]> | null): each item's statements, as viaOf gives them; null for all direct.
+ * @param options (PlanOptions): the statements of each item, the stored counts, and whether to count.
  * @return ([NodeRow[], Map<string, number>]): the records to write, and the source count of each target that gains a
  *   source.
  */
@@ -871,7 +976,7 @@ async function planEvidence(
   ns: string,
   items: ReadonlyArray<readonly [string, Evidence]>,
   newTargets: ReadonlySet<string>,
-  via: ReadonlyArray<readonly string[]> | null = null,
+  { via = null, held = new Map(), count = true }: PlanOptions = {},
 ): Promise<[NodeRow[], Map<string, number>]> {
   const pending = new Map<string, readonly [string, Evidence, Set<string>]>();
   items.forEach(([target, ev], i) => {
@@ -882,28 +987,43 @@ async function planEvidence(
   });
   const known = [...pending].filter(([, [target]]) => !newTargets.has(target)).map(([evid]) => evid);
   const stored = await nodesById(runner, ns, L_EVIDENCE, known);
-  const unstored = dedupList(known.filter((evid) => !stored.has(evid)).map((evid) => pending.get(evid)![0]));
-  const sourcesOf = await liveSources(runner, ns, await nodesWhere(runner, ns, L_EVIDENCE, "target_id", unstored));
+  const unstored = known.filter((evid) => !stored.has(evid)).map((evid) => pending.get(evid)!);
+  const [sourcesOf, unread] =
+    count && unstored.length
+      ? await heldSources(
+          runner,
+          ns,
+          dedupList(unstored.map(([target]) => target)),
+          dedupList(unstored.map(([, ev]) => ev.source_id)),
+          held,
+        )
+      : [new Map<string, Set<string>>(), new Map<string, number>()];
   const records: NodeRow[] = [];
   const counts = new Map<string, number>();
+  const added = new Map<string, string[]>();
   for (const [evid, [target, ev, statements]] of pending) {
     const prior = stored.get(evid);
     if (prior !== undefined) {
-      const held = evidenceVia(prior);
-      const added = [...statements].filter((s) => !held.includes(s));
-      if (added.length) records.push([evid, { ...prior, via: [...held, ...added] }]);
+      const heldVia = evidenceVia(prior);
+      const newVia = [...statements].filter((s) => !heldVia.includes(s));
+      if (newVia.length) records.push([evid, { ...prior, via: [...heldVia, ...newVia] }]);
       continue;
     }
     const props = encodeEvidenceProps({ ns, id: evid, target_id: target, evidence: ev });
     if (statements.size !== 1 || !statements.has(DIRECT)) props.via = [...statements];
     records.push([evid, props]);
+    added.set(target, [...(added.get(target) ?? []), evid]);
     const sources = sourcesOf.get(target) ?? new Set<string>();
     sourcesOf.set(target, sources);
-    if (!sources.has(ev.source_id)) {
+    if (count && !sources.has(ev.source_id)) {
       sources.add(ev.source_id);
-      counts.set(target, sources.size);
+      counts.set(target, (unread.get(target) ?? 0) + sources.size);
     }
   }
+  const marks: NodeRow[] = [...counts]
+    .filter(([t, n]) => n >= WITNESS_FROM && added.get(t)!.length <= WITNESS_EVIDENCE && !newTargets.has(t))
+    .map(([t, n]) => [witnessId(t), { id: witnessId(t), ns, target_id: t, count: n, evidence: added.get(t)! }]);
+  for (const batch of batches(marks)) await runner.upsertNodes(ns, L_SOURCE_COUNT, batch);
   return [records, counts];
 }
 
@@ -926,7 +1046,7 @@ export async function recordEvidence(
   known: Date,
 ): Promise<void> {
   const items = [...targets].flatMap((t) => evidence.map((ev) => [t, ev] as const));
-  const [records] = await planEvidence(runner, ns, items, new Set());
+  const [records] = await planEvidence(runner, ns, items, new Set(), { count: false });
   await writeEvidence(runner, ns, records, known);
 }
 
@@ -1451,7 +1571,10 @@ export async function upsertEntities(
     ns,
     eids.flatMap((eid) => evidence.map((ev) => [eid, ev] as const)),
     new Set(eids.filter((eid) => !stored.has(eid))),
-    via === null ? null : eids.flatMap((eid) => evidence.map((_, i) => [...(via.get(eid)?.[i] ?? [DIRECT])])),
+    {
+      via: via === null ? null : eids.flatMap((eid) => evidence.map((_, i) => [...(via.get(eid)?.[i] ?? [DIRECT])])),
+      held: new Map([...stored].map(([eid, e]) => [eid, e.source_count])),
+    },
   );
 
   const current = new Map(stored);
@@ -4451,7 +4574,10 @@ export async function upsertRelations(
     ns,
     keyed.flatMap((k) => k.evidence.map((ev) => [k.rid, ev] as const)),
     new Set(rids.filter((rid) => !stored.has(rid))),
-    options.via === undefined ? null : keyed.flatMap((k) => k.via!),
+    {
+      via: options.via === undefined ? null : keyed.flatMap((k) => k.via!),
+      held: new Map([...stored].map(([rid, edge]) => [rid, relationOf(edge).source_count])),
+    },
   );
   const [tracker, existing] = await contradictionCheck(
     runner,
@@ -4673,6 +4799,7 @@ export async function createRelation(
     ns,
     args.evidence.map((ev) => [rid, ev] as const),
     prior === null ? new Set([rid]) : new Set(),
+    { held: prior === null ? new Map() : new Map([[rid, prior.source_count]]) },
   );
   const createdAt = now();
   const props = encodeRelationProps({
@@ -7186,6 +7313,7 @@ async function supersedeSource(
   const knownAt = toIso(known);
   const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known, histories);
   const candidates = [...new Set(stale)].sort(comparePy);
+  await dropWitnesses(runner, ns, candidates);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
     keep === null
@@ -7286,9 +7414,9 @@ async function supersedeSource(
   if (rows.some((row) => row.id === keep && (row.replaced_by ?? null) !== null)) {
     const equals = { source_id: sourceId, source_version: keep };
     const kept = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), Infinity, BATCH);
-    const restored = [...new Set(kept.map((row) => row.target_id as string))]
-      .filter((t) => !counts.has(t))
-      .sort(comparePy);
+    const revived = [...new Set(kept.map((row) => row.target_id as string))].sort(comparePy);
+    await dropWitnesses(runner, ns, revived);
+    const restored = revived.filter((t) => !counts.has(t));
     const live = await liveSources(
       runner,
       ns,

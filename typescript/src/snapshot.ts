@@ -10,6 +10,7 @@ import {
   L_PROFILE,
   L_SCHEMA,
   L_SOURCE,
+  L_SOURCE_COUNT,
   L_SOURCE_VERSION,
   L_TOMBSTONE,
   L_TRACE,
@@ -25,7 +26,8 @@ import { decodeEntity, decodeEvidence, decodeSourceVersion, decodeTombstone, dec
 import { typeName } from "./validate.js";
 
 const SNAPSHOT_VERSION = 1;
-const SNAPSHOT_LABELS = LABELS.filter((label) => label !== L_EDGE_KEY && label !== L_WRITE_GENERATION);
+const DERIVED_LABELS = [L_WRITE_GENERATION, L_SOURCE_COUNT];
+const SNAPSHOT_LABELS = LABELS.filter((label) => label !== L_EDGE_KEY && !DERIVED_LABELS.includes(label));
 const NODE_DECODERS: Readonly<Record<string, (props: Props) => unknown>> = {
   [L_ENTITY]: decodeEntity,
   [L_EVIDENCE]: decodeEvidence,
@@ -464,10 +466,10 @@ export async function dropRows(
   if (dryRun) {
     for (const label of SNAPSHOT_LABELS) held.set(label, await runner.countNodesInNs(ns, label));
   } else if (runner.deleteNamespaceNodes) {
-    held = await runner.deleteNamespaceNodes(ns, [L_WRITE_GENERATION, ...SNAPSHOT_LABELS]);
-    held.delete(L_WRITE_GENERATION);
+    held = await runner.deleteNamespaceNodes(ns, [...DERIVED_LABELS, ...SNAPSHOT_LABELS]);
+    for (const label of DERIVED_LABELS) held.delete(label);
   } else {
-    await runner.deleteNodesBy(ns, L_WRITE_GENERATION, {});
+    for (const label of DERIVED_LABELS) await runner.deleteNodesBy(ns, label, {});
     for (const label of SNAPSHOT_LABELS) held.set(label, await runner.deleteNodesBy(ns, label, {}));
   }
   const count = (label: string) => held.get(label) ?? 0;

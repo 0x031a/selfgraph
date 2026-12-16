@@ -41,6 +41,7 @@ L_SCHEMA = "GraphSchema"
 L_EDGE_KEY = "EdgeKey"
 L_WRITE_GENERATION = "WriteGeneration"
 L_SCHEDULE = "GraphSchedule"
+L_SOURCE_COUNT = "SourceCountWitness"
 ABOUT_DROPPED = "about_dropped"
 
 R_HAS_PROFILE = "HAS_PROFILE"
@@ -72,6 +73,7 @@ LABELS = (
     L_EDGE_KEY,
     L_WRITE_GENERATION,
     L_SCHEDULE,
+    L_SOURCE_COUNT,
 )
 EDGE_TYPES = frozenset(
     {

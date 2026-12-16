@@ -2802,6 +2802,8 @@ async def _part_retired(runner: Any, ns: str, rw: MergeRewrite, versions: list[d
             p = _ops._preference_of(newest)
             out.stay_id = _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity)
         out.taken = bool(await _stored_versions(runner, ns, rw.kind, out.stay_id))
+    if "source_count" in props:
+        await _ops._drop_witnesses(runner, ns, _ops._dedup_list([rw.id, str(rw.original["id"]), out.stay_id]))
     return out
 
 
@@ -3125,6 +3127,7 @@ async def _leave_evidence(runner: Any, ns: str, relation_id: str, split: _Split)
     @param split (_Split): what _split_evidence found on it.
     @return (None): nothing.
     """
+    await _ops._drop_witnesses(runner, ns, [relation_id])
     edge = await runner.get_current_edge(ns, relation_id)
     if edge is not None and edge["props"].get("source_count") != len(split.sources):
         await runner.update_current_edge(ns, relation_id, {"source_count": len(split.sources)})
@@ -3158,6 +3161,7 @@ async def _leave_entity_evidence(runner: Any, ns: str, entity_id: str, split: _S
     @param split (_Split): what _split_evidence found on it.
     @return (None): nothing.
     """
+    await _ops._drop_witnesses(runner, ns, [entity_id])
     props = await runner.get_node(ns, L_ENTITY, entity_id)
     if props is not None and props.get("source_count") != len(split.sources):
         await runner.upsert_nodes(
@@ -3592,6 +3596,8 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
             }
         )
     made_at = at if held is not None else rec.created_at
+    restoring = [str(rw.original["id"]) for rw in rec.rewrites if rw.kind == "relation"]
+    await _ops._drop_witnesses(runner, ns, [absorbed_id, *restoring])
     [entity] = await _ops.upsert_entities(
         runner,
         ns,
