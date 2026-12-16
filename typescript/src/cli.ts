@@ -117,6 +117,7 @@ import {
   misspeltEnvText,
   namespaceListing,
   parseJson,
+  privateDefault,
   readJson,
   readText,
   resolvedKind,
@@ -944,8 +945,12 @@ async function migrateGraph(
   const ladybug = toStore === "ladybug";
   const open = (path: string): GraphStore => (ladybug ? new LadybugStore(path) : new SQLiteStore(path));
   const sidecars = ladybug ? ["", ".wal"] : ["", "-wal", "-shm"];
-  if (ladybug) to ||= defaultStorePath("ladybug");
+  if (ladybug && !to) {
+    to = defaultStorePath("ladybug");
+    privateDefault(to, "ladybug");
+  }
   if (!to) {
+    privateDefault(defaultStorePath("hydradb"), "hydradb");
     const local = new LocalHydraDBStore(
       defaultStorePath("hydradb"),
       scope?.database ?? null,
