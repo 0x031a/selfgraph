@@ -41,26 +41,26 @@ await forEachStore("context formats", (spec) => {
 
     const prompt = await graph.retrieve("where does Ann work");
     expect(prompt.context.split("\n").slice(0, 2)).toEqual([
-      "GRAPH [conflict] | Ann -[WORKS_AT]-> Globex",
-      "GRAPH [conflict] | Ann -[WORKS_AT]-> Acme",
+      "GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Globex",
+      "GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Acme",
     ]);
     expect(prompt.conflicts).toEqual(expected);
     const compact = await graph.retrieve("where does Ann work", { context_format: "compact" });
     expect(compact.context).toMatch(
-      /^GRAPH \[conflict\] \| Ann -\[WORKS_AT\]-> Globex \|\| GRAPH \[conflict\] \| Ann -\[WORKS_AT\]-> Acme/,
+      /^GRAPH \[conflict\] \[unsourced\] \| Ann -\[WORKS_AT\]-> Globex \|\| GRAPH \[conflict\] \[unsourced\] \| Ann -\[WORKS_AT\]-> Acme/,
     );
     const markdown = await graph.retrieve("where does Ann work", { context_format: "markdown" });
-    expect(markdown.context.startsWith("- ` GRAPH [conflict] | Ann -[WORKS_AT]-> Globex `")).toBe(true);
+    expect(markdown.context.startsWith("- ` GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Globex `")).toBe(true);
     const json = await graph.retrieve("where does Ann work", { context_format: "json" });
     const records = JSON.parse(json.context) as { id: string; labels: string[] }[];
     expect(records.slice(0, 2).map((r) => [r.id, r.labels])).toEqual([
-      [globex, ["conflict"]],
-      [acme, ["conflict"]],
+      [globex, ["conflict", "unsourced"]],
+      [acme, ["conflict", "unsourced"]],
     ]);
 
     const cut = await graph.retrieve(null, { entity_ids: ["company:acme"], depth: 1, budget_tokens: 60 });
     expect(cut.subgraph.relations.map((r) => r.id)).toEqual([acme]);
-    expect(cut.context.split("\n")[0]).toBe("GRAPH [conflict] | Ann -[WORKS_AT]-> Acme");
+    expect(cut.context.split("\n")[0]).toBe("GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Acme");
     expect(cut.conflicts).toEqual(expected);
     const before = await graph.retrieve("where does Ann work", { as_of: "2021-01-01T00:00:00Z" });
     expect([before.context.includes("[conflict]"), before.conflicts]).toEqual([false, []]);
@@ -181,7 +181,7 @@ await forEachStore("context formats", (spec) => {
 
     const prompt = await retrieve();
     expect(prompt.context).toBe(
-      "GRAPH [certified] (via hub) #3 | Hub -[HAS]-> Ada\nGRAPH #4 | Ada [Thing]\nGRAPH #5 | Hub [Thing]",
+      "GRAPH [certified] [unsourced] (via hub) #3 | Hub -[HAS]-> Ada\nGRAPH #4 | Ada [Thing]\nGRAPH #5 | Hub [Thing]",
     );
     expect((await retrieve({ context_format: "prompt" })).context).toBe(prompt.context);
     expect((await retrieve({ context_format: "compact" })).context).toBe(prompt.context.split("\n").join(" || "));
@@ -201,7 +201,7 @@ await forEachStore("context formats", (spec) => {
       kind: "relation",
       id: relationId,
       text: "Hub -[HAS]-> Ada",
-      labels: ["certified", "via_hub"],
+      labels: ["certified", "unsourced", "via_hub"],
       n: 3,
       source_id: null,
       source_version: null,
@@ -213,11 +213,64 @@ await forEachStore("context formats", (spec) => {
           context_format: ({ subgraph, records }) => `${subgraph.relations[0]!.id}:${records[0]!.labels.join(",")}`,
         })
       ).context,
-    ).toBe(`${relationId}:certified,via_hub`);
+    ).toBe(`${relationId}:certified,unsourced,via_hub`);
     expect(JSON.parse((await retrieve({ context_format: "json", budget_tokens: 1 })).context)).toEqual([]);
     for (const format of ["xml", () => 42]) {
       await expect(retrieve({ context_format: format as never })).rejects.toMatchObject({ field: "context_format" });
     }
+  });
+
+  it("marks records with no evidence as unsourced", async () => {
+    const graph = open();
+    const board = [
+      { id: "hypothesis:leak", type: "Hypothesis", name: "cache leak" },
+      { id: "observation:heap", type: "Observation", name: "heap dump" },
+      { id: "observation:gc", type: "Observation", name: "gc pauses" },
+    ];
+    const heap = { from_entity: "observation:heap", type: "SUPPORTS", to_entity: "hypothesis:leak" };
+    const gc = { from_entity: "observation:gc", type: "SUPPORTS", to_entity: "hypothesis:leak" };
+    const preference = { subject_entity: "observation:gc", key: "cause", value_entity: "hypothesis:leak" };
+    const decision = { title: "Cap the cache", outcome_entity: "hypothesis:leak" };
+    const evidence = [{ source_id: "obs:heap", quote: "LRU cache holding 3.1 GB" }];
+    await graph.insert.facts({ entities: board, relations: [{ ...heap, evidence }] });
+    await graph.insert.facts({ relations: [gc], preferences: [preference], decisions: [decision] });
+    const marks = (result: { context_records: ContextRecord[] }) =>
+      result.context_records
+        .filter((r) => r.kind !== "passage" && r.kind !== "entity")
+        .map((r) => [r.kind, r.labels, r.source_ids]);
+
+    const unsourced = [
+      ["preference", ["unsourced"], []],
+      ["decision", ["unsourced"], []],
+    ];
+    const now = await graph.retrieve("cache leak");
+    expect(now.context.split("\n").slice(0, 4)).toEqual([
+      "GRAPH | heap dump -[SUPPORTS]-> cache leak",
+      "GRAPH [unsourced] | gc pauses -[SUPPORTS]-> cache leak",
+      "GRAPH [unsourced] | gc pauses prefers cache leak (cause)",
+      "GRAPH [unsourced] | Decision: Cap the cache; outcome cache leak",
+    ]);
+    expect(marks(now)).toEqual([["relation", [], ["obs:heap"]], ["relation", ["unsourced"], []], ...unsourced]);
+    const compact = await graph.retrieve("cache leak", { context_format: "compact" });
+    expect(
+      compact.context.startsWith(
+        "GRAPH | heap dump -[SUPPORTS]-> cache leak || GRAPH [unsourced] | gc pauses -[SUPPORTS]-> cache leak",
+      ),
+    ).toBe(true);
+    const json = await graph.retrieve("cache leak", { context_format: "json" });
+    const records = JSON.parse(json.context) as ContextRecord[];
+    expect(records.filter((r) => r.kind === "relation").map((r) => r.labels)).toEqual([[], ["unsourced"]]);
+
+    const learned = new Date();
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    const facts = { relations: [{ ...gc, evidence: [{ quote: "The gc pauses grow with the cache." }] }] };
+    await graph.insert.text("The gc pauses grow with the cache.", {
+      source_id: "obs:gc",
+      facts: { ...facts, preferences: [preference], decisions: [decision] },
+    });
+    const then = await graph.retrieve("cache leak", { known_at: learned });
+    expect(marks(then)).toEqual([["relation", [], ["obs:heap"]], ["relation", ["unsourced"], []], ...unsourced]);
+    expect(marks(await graph.retrieve("cache leak")).map(([, labels]) => labels)).toEqual([[], [], [], []]);
   });
 
   it("gives context records and evidence their sources", async () => {

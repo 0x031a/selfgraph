@@ -17,11 +17,11 @@ const PLACES = [
   { type: "Fruit", name: "Mango" },
 ];
 const LEXICAL = [
-  "GRAPH | Ann -[LIVES_IN]-> Paris",
+  "GRAPH [unsourced] | Ann -[LIVES_IN]-> Paris",
   "GRAPH | Paris [City]",
   "GRAPH | Ann [Person]",
-  "GRAPH | Ann -[WORKS_AT]-> Acme",
-  "GRAPH | Ann -[LIKES]-> Mango",
+  "GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme",
+  "GRAPH [unsourced] | Ann -[LIKES]-> Mango",
   "GRAPH | Acme [Company]",
   "GRAPH | Mango [Fruit]",
 ];
@@ -73,7 +73,7 @@ function suite(spec: StoreSpec): void {
     expect(cited.evidence!.map((e) => e.n)).toEqual(LEXICAL.map((_, i) => i + 1));
     expect(cited.evidence!.map((e) => e.text)).toEqual(LEXICAL.map(body));
     expect(cited.context.split("\n").slice(0, 2)).toEqual([
-      "GRAPH #1 | Ann -[LIVES_IN]-> Paris",
+      "GRAPH [unsourced] #1 | Ann -[LIVES_IN]-> Paris",
       "GRAPH #2 | Paris [City]",
     ]);
     expect([cited.evidence![1]!.kind, cited.evidence![1]!.id]).toEqual(["entity", "city:paris"]);
@@ -98,7 +98,7 @@ function suite(spec: StoreSpec): void {
     const g = await places({ embedder });
     const order = (await g.retrieve("mango")).context.split("\n").map(body);
     const lines = (await g.retrieve("mango", { rerank: "embeddings" })).context.split("\n");
-    expect(lines.slice(0, 2)).toEqual(["GRAPH | Ann -[LIKES]-> Mango", "GRAPH | Mango [Fruit]"]);
+    expect(lines.slice(0, 2)).toEqual(["GRAPH [unsourced] | Ann -[LIKES]-> Mango", "GRAPH | Mango [Fruit]"]);
     expect(embedder.calls).toEqual([["mango"], order]);
     const custom = (await (await places({ reranker: reranker() })).retrieve("Ann")).context.split("\n");
     expect(custom).toEqual([...custom].sort((a, b) => body(b).length - body(a).length));
