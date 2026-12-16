@@ -3853,6 +3853,13 @@ async def write(graph):
             "Apollo 13 met Apollo 17. Stroustrup made C++20, C++ and C#. 马云 founded Alibaba.", source_id="near-miss"
         )
     )
+    openers = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_openers", extraction="regex")
+    out["opener_text"] = to_jsonable(
+        await openers.insert.text(
+            "Yesterday Evan Hall visited Berlin. However, Bob Stone left. In March, Ann met June Carter.",
+            source_id="openers",
+        )
+    )
     works_at = ids.relation_id("person:jane-doe", "WORKS_AT", "company:acme")
     out["rel_update"] = to_jsonable(
         await graph.relations.update(
