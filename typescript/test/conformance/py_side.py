@@ -1493,6 +1493,8 @@ SYNC_GLOB_CASES = [
     ["a**/b", ["ab", "ax/y/b", "a/xb"]],
     ["[a].md", ["[a].md", "a.md"]],
     ["*a" * 10 + ".md", ["a" * 10 + ".md", "a" * 39 + "c"]],
+    ["./docs/*.md", ["docs/a.md", "./docs/a.md", "docs/x/a.md"]],
+    [".\\docs\\**\\*.md", ["docs/a.md", "docs/x/a.md", "docs\\a.md"]],
 ]
 CODE_LANGUAGE_NAMES = ["a.PY", "t.d.ts", "V.TSX", "k.cu", "m.Rb", "x.swift", "a.tar.gz", ".py", "Makefile", "s.css"]
 
@@ -2356,6 +2358,44 @@ async def sqlite_read(path):
     edges = await store.match_edges("conf", from_label="Entity")
     await store.close()
     return {"nodes": nodes, "edges": edges}
+
+
+async def sqlite_busy_timeout(path):
+    """Report busy_timeout parsing and the locked-write message for one SQLite file prefix.
+
+    @param path (str): the file prefix both sides' cases derive their paths from.
+    @return (dict): each value's accepted seconds or error fields, and the locked write's error.
+    """
+    out = {}
+    for label, value in (
+        ("neg", -1),
+        ("text", "30"),
+        ("inf", float("inf")),
+        ("frac", 1.5),
+        ("big", 1234567),
+        ("tiny", 0.000001),
+    ):
+        file = f"{path}-{label}.sqlite"
+        try:
+            store = SQLiteStore(file, busy_timeout=value)
+        except SelfGraphError as exc:
+            out[label] = {"code": exc.code, "field": exc.field, "error": str(exc)}
+        else:
+            out[label] = store.busy_timeout
+            await store.close()
+    locked_path = f"{path}-locked.sqlite"
+    store = SQLiteStore(locked_path, busy_timeout=0.000001)
+    await store.initialize()
+    holder = sqlite3.connect(locked_path, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    locked = await error_of(store.upsert_node("conf", "Entity", "x:y", {"id": "x:y", "ns": "conf"}))
+    holder.rollback()
+    holder.close()
+    await store.close()
+    if isinstance(locked, dict):
+        locked["error"] = locked["error"].replace(repr(locked_path)[1:-1], "<path>").replace(locked_path, "<path>")
+    out["locked"] = locked
+    return out
 
 
 def sqlite_rows(path):
@@ -7101,6 +7141,17 @@ async def hydradb_versions():
     return fields
 
 
+def local_node() -> list:
+    """The port, Docker start command, and certificate path of a project's local node, for folders that need quoting.
+
+    @return (list): one [port, command, cert] entry per folder.
+    """
+    from selfgraph.stores._local import node_cert, node_port, start_command
+
+    folders = ("/home/u/.selfgraph/projects/app-0123456789ab.hydradb", '/home/u/it\'s "x"/ünï-0123456789ab.hydradb')
+    return [[node_port(folder), start_command(folder, node_port(folder)), node_cert(folder)] for folder in folders]
+
+
 def exit_codes() -> list:
     """The code the CLI would exit with for each error code, so both SDKs compare one table.
 
@@ -7348,6 +7399,89 @@ async def cut_decision_deletes():
     return out
 
 
+async def cut_source_restore_case(store, ns, mode, cut):
+    """Run retire or replace_source with a failed write or restore, retry, and read the stored state back.
+
+    @param store (KuzuStore): the store.
+    @param ns (str): a fresh namespace.
+    @param mode (str): "retire" or "replace".
+    @param cut (int | str | None): a write index, "restore" to fail create_edges on the restored edge, or None.
+    @return (tuple[int, dict]): the number of store writes the first attempt made, and the state after retry.
+    """
+    schema = {
+        "entities": [{"name": "Person"}, {"name": "Company"}],
+        "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}],
+    }
+
+    def works_at(company):
+        return {
+            "entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": company}],
+            "relations": [{"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:" + company.lower()}],
+        }
+
+    graph = SelfGraph(store=store, namespace=ns, schema=schema, contradiction="supersede")
+    await graph.initialize()
+    await graph.insert.text("Ann works at Acme.", source_id="doc1", event_time="2020-01-01", facts=works_at("Acme"))
+    await graph.insert.text("Ann works at Globex.", source_id="doc2", event_time="2024-01-01", facts=works_at("Globex"))
+    acme = ids.relation_id("person:ann", "WORKS_AT", "company:acme")
+    globex = ids.relation_id("person:ann", "WORKS_AT", "company:globex")
+
+    def act():
+        if mode == "retire":
+            return graph.sources.retire("doc2")
+        return graph.insert.text(
+            "Ann moved on.", source_id="doc2", replace_source=True, facts={"entities": [], "relations": []}
+        )
+
+    if cut == "restore":
+        original = store.create_edges
+
+        async def flaky(ns_arg, from_label, to_label, rows):
+            if any(row[3].get("id") == acme for row in rows):
+                raise ConnectionError("connection lost")
+            return await original(ns_arg, from_label, to_label, rows)
+
+        store.create_edges = flaky
+        try:
+            await act()
+        except ConnectionError:
+            pass
+        finally:
+            delattr(store, "create_edges")
+        writes = 0
+    else:
+        writes = await cut_run(store, cut, act)
+    await act()
+    doc2 = await graph.sources.get("doc2")
+    return writes, {
+        "current": [r.to_entity for r in (await graph.relations.list()).items],
+        "globex_current": await graph.relations.get(globex) is not None,
+        "doc2_current": doc2 is not None and doc2.source_version is not None,
+    }
+
+
+async def cut_source_restore():
+    """Cut sources.retire and replace_source on restore and at every write, retry, and check the restored fact.
+
+    @return (dict): per mode, the clean state, whether failing create_edges on restore recovered, and any failing cuts.
+    """
+    import tempfile
+
+    store = KuzuStore(os.path.join(tempfile.mkdtemp(prefix="sg-conf-cut-"), "g.kuzu"))
+    out = {}
+    for mode in ("retire", "replace"):
+        writes, whole = await cut_source_restore_case(store, f"{mode}-clean", mode, None)
+        _, restore_state = await cut_source_restore_case(store, f"{mode}-restore", mode, "restore")
+        cuts = [await cut_source_restore_case(store, f"{mode}-{cut}", mode, cut) for cut in range(writes)]
+        out[mode] = {
+            "whole": whole,
+            "restore_ok": restore_state == whole,
+            "failed_cuts": [cut for cut, (_, state) in enumerate(cuts) if state != whole],
+        }
+    await store.close()
+    return out
+
+
 async def provider_capabilities(store):
     class Provider:
         async def generate(self, *, system, user, output):
@@ -7526,14 +7660,23 @@ async def main():
     if cmd == "kuzu_cut_delete":
         json.dump(await cut_decision_deletes(), sys.stdout)
         return
+    if cmd == "kuzu_cut_source_restore":
+        json.dump(await cut_source_restore(), sys.stdout)
+        return
     if cmd == "sqlite_files":
         json.dump(await sqlite_files(sys.argv[2], sys.argv[3]), sys.stdout, ensure_ascii=False)
+        return
+    if cmd == "sqlite_busy_timeout":
+        json.dump(await sqlite_busy_timeout(sys.argv[2]), sys.stdout, ensure_ascii=False)
         return
     if cmd == "hydradb_versions":
         json.dump(await hydradb_versions(), sys.stdout)
         return
     if cmd == "exit_codes":
         json.dump(exit_codes(), sys.stdout)
+        return
+    if cmd == "local_node":
+        json.dump(local_node(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "cli_usage_errors":
         json.dump(cli_usage_errors(), sys.stdout)
