@@ -586,7 +586,8 @@ need exclusive access to the store.
 ## Warning codes
 
 An insert reports a warning with a code instead of failing. The first paragraph
-of each section is the hint the CLI and MCP server show with the warning.
+of each section is the hint the CLI shows with the warning. The MCP server
+adjusts a hint to the tool profile it serves, as [its page](mcp.md) describes.
 
 #### `unknown_entity_type`
 
