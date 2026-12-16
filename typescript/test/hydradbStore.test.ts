@@ -4,9 +4,10 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
 import { type GraphStore, HydraDBStore, SelfGraph, StoreError, TransientError } from "../src/index.js";
-import { pyStr } from "../src/internal/py.js";
-import { independentReads, preferencesAbout } from "../src/ops.js";
+import { comparePy, pyStr } from "../src/internal/py.js";
+import { independentReads, listEntities, preferencesAbout } from "../src/ops.js";
 import type { GraphPrimitives, Props } from "../src/protocols.js";
+import { encodeEntityProps } from "../src/serde.js";
 import { surrogateKey } from "../src/stores/hydradb.js";
 import {
   ANN_AT_ACME,
@@ -1249,6 +1250,53 @@ describe("value list seeks", () => {
       await store.close();
     }
   });
+});
+
+it("seeks a type filter to its ids instead of reading every entity", async () => {
+  const made = new Date("2024-01-01T00:00:00Z");
+  const named = [
+    ...Array.from({ length: 3000 }, (_, i) => ["Passage", `p${String(i).padStart(4, "0")}`]),
+    ...["acme", "zeta"].map((name) => ["Company", name]),
+  ];
+  const stored = named
+    .map(([type, name]) =>
+      encodeEntityProps({
+        ns: "seek",
+        id: `${type!.toLowerCase()}:${name}`,
+        type: type!,
+        name: name!,
+        aliases: [],
+        external_ids: {},
+        properties: {},
+        source_count: 1,
+        created_at: made,
+        updated_at: made,
+      }),
+    )
+    .sort((a, b) => comparePy(a.id as string, b.id as string));
+  const sent: Array<{ query: string; params: Record<string, unknown> }> = [];
+  const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
+  const driver = store as unknown as {
+    exec: (query: string, params: Record<string, unknown>) => Promise<{ rows: unknown[] }>;
+  };
+  driver.exec = async (query, params) => {
+    sent.push({ query, params });
+    const after = (params.id_gt as string | undefined) ?? "";
+    const skip = Number(params.skip);
+    const rows = stored
+      .filter((doc) => comparePy(doc.id as string, after) > 0)
+      .slice(skip, skip + Number(params.limit));
+    return { rows: rows.map((doc) => ({ doc: JSON.stringify(doc), stored_id: doc.id, stored_ns: "seek" })) };
+  };
+  try {
+    const found = await listEntities(store, "seek", { type: "COMPANY", skip: 0, limit: 50 });
+    expect(found.map((e) => e.id)).toEqual(["company:acme", "company:zeta"]);
+  } finally {
+    await store.close();
+  }
+  expect(sent.map(({ params }) => [params.id_gt, Number(params.limit)])).toEqual([["company:", 50]]);
+  expect(sent[0]!.query).toContain("STARTS WITH '' AND n.`");
+  expect(sent[0]!.query).toContain("` > $id_gt");
 });
 
 it("filters version reads after selecting sources", async () => {
