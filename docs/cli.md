@@ -339,7 +339,7 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
 | `--resolver`, `--contradiction` | the global flag | Override the global flag for this sync. |
 
 - Hidden directories, whose names start with `.`, are skipped. A link to a file
-  is followed, a link to a directory is not.
+  is followed, a link or a Windows junction to a directory is not.
 - Files and directories that a `.gitignore` or `.selfgraphignore` file in `DIR`
   or below it excludes are skipped, as in [`code index`](code.md), so a
   gitignored `private/` or `*.local.md` is never read or sent to the LLM. With

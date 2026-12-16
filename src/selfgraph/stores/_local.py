@@ -20,7 +20,7 @@ from .hydradb import HydraDBStore
 
 __all__ = ["LocalHydraDBStore", "node_cert", "node_port", "node_token", "on_path"]
 
-IMAGE = "ghcr.io/hydra-db/hydradb:0.5.0"
+IMAGE = "ghcr.io/hydra-db/hydradb:0.6.0"
 _START_SECONDS = 60
 _PULL_SECONDS = 600
 _DOCKER_SECONDS = 120
@@ -31,11 +31,14 @@ _NOT_WRITABLE_MARKERS = (
     "no write service available",
     "databaseunavailable",
 )
+_LEFTOVER_LEASE = "internal query execution error"
 _HANDSHAKE = bytes.fromhex("6060b01700000405000000040000000000000000")
 _NODE_ENV = {
     "CLOUD_PROVIDER": "local",
     "GRAPH_NODE_LOG": "warn",
     "RUST_MIN_STACK": "33554432",
+    "GRAPH_GRACEFUL_SHUTDOWN_MS": "5000",
+    "GRAPH_WAL_FLUSH_INTERVAL_MS": "1",
 }
 _LEASES = ("store", "graph", "data", "namespaces", "*", "graphs", "*", "_writer_leases", "*", "*")
 _TLS = "tls"
@@ -423,6 +426,16 @@ class LocalHydraDBStore(HydraDBStore):
                         f"another Bolt service holds port {self.port}; stop it (a node SelfGraph started with "
                         f"docker is the container selfgraph-hydradb-{self.port}), then start this project's node "
                         f"with: {start_line(self.folder, self.port)}",
+                        code="store_not_started",
+                        field="store",
+                    ) from exc
+                if initialized and _LEFTOVER_LEASE in str(exc).lower():
+                    raise StoreError(
+                        f"the HydraDB node for this project at {uri} answers but fails every write with an internal "
+                        f"error; {log!r} names the cause, most often a write lease that a node stopped without a clean "
+                        f"shutdown left in {os.path.join(self.folder, 'store')!r}; for that, stop the node (a node "
+                        f"SelfGraph started with docker stops with: docker stop selfgraph-hydradb-{self.port}), and "
+                        f"SelfGraph deletes the lease and starts it again on the next call",
                         code="store_not_started",
                         field="store",
                     ) from exc

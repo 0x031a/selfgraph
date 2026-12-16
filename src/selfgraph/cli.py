@@ -40,7 +40,7 @@ from ._install import (
 )
 from .citations import check_citations
 from .code._changes import git_diff
-from .code._files import SKIPPED_RULES, ignore_rules
+from .code._files import SKIPPED_RULES, ignore_rules, is_directory
 from .code._ignore import ignored, parse_rules
 from .code._remote import _inside, remote_name
 from .errors import (
@@ -988,7 +988,7 @@ def _code_stamps(roots: list[str], patterns: list[str]) -> dict[str, tuple[int, 
             local = [*rules, *ignore_rules(directory, rel, [entry.name for entry in entries])[0]]
             for entry in entries:
                 child = f"{rel}/{entry.name}" if rel else entry.name
-                if entry.is_dir(follow_symlinks=False):
+                if is_directory(entry):
                     if not entry.name.startswith(".") and not ignored([*local, *extra], child, True):
                         pending.append((entry.path, child, local))
                 elif entry.is_file(follow_symlinks=False):

@@ -29,6 +29,7 @@ under Unreleased here.
 
 ### Changed
 
+- The HydraDB store requires HydraDB 0.6.0 and the local node runs 0.6.0. A 0.5.0 node is refused with `unsupported_store_version`; move a 0.5.0 graph with `export_snapshot` and `import_snapshot` (#1679).
 - The default store is a local HydraDB node per project. A project with a Kuzu graph from 0.3.0 refuses to start an empty graph beside it until you run `selfgraph migrate` or set the store (#1189, #1209).
 - Kuzu graphs are kept per project, and a locked graph opens read-only (#900).
 - The MCP server serves the `core` tool profile by default (#882) and stays pinned to its namespace (#947).

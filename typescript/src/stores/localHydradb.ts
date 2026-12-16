@@ -26,7 +26,7 @@ import { pyRepr, pySplit, pyStrip, shellQuote } from "../internal/py.js";
 import { hiddenDriver } from "./bolt.js";
 import { HydraDBStore } from "./hydradb.js";
 
-export const IMAGE = "ghcr.io/hydra-db/hydradb:0.5.0";
+export const IMAGE = "ghcr.io/hydra-db/hydradb:0.6.0";
 const START_SECONDS = 60;
 /** The time limits, in seconds, of docker pull and of every other docker command; tests shorten them. */
 export const DOCKER_LIMITS = { pull: 600, other: 120 };
@@ -37,11 +37,14 @@ const NOT_WRITABLE_MARKERS = [
   "no write service available",
   "databaseunavailable",
 ];
+const LEFTOVER_LEASE = "internal query execution error";
 const HANDSHAKE = Buffer.from("6060b01700000405000000040000000000000000", "hex");
 const NODE_ENV = {
   CLOUD_PROVIDER: "local",
   GRAPH_NODE_LOG: "warn",
   RUST_MIN_STACK: "33554432",
+  GRAPH_GRACEFUL_SHUTDOWN_MS: "5000",
+  GRAPH_WAL_FLUSH_INTERVAL_MS: "1",
 };
 const TLS = "tls";
 const CERT_ARGS = ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "36500"];
@@ -588,6 +591,16 @@ export class LocalHydraDBStore extends HydraDBStore {
               `Bolt service holds port ${this.port}; stop it (a node SelfGraph started with docker is the ` +
               `container selfgraph-hydradb-${this.port}), then start this project's node ` +
               `with: ${startLine(this.folder, this.port)}`,
+            { cause: exc, code: "store_not_started", field: "store" },
+          );
+        }
+        if (initialized && exc.message.toLowerCase().includes(LEFTOVER_LEASE)) {
+          throw new StoreError(
+            `the HydraDB node for this project at ${uri} answers but fails every write with an internal error; ` +
+              `${pyRepr(log)} names the cause, most often a write lease that a node stopped without a clean ` +
+              `shutdown left in ${pyRepr(join(this.folder, "store"))}; for that, stop the node (a node SelfGraph ` +
+              `started with docker stops with: docker stop selfgraph-hydradb-${this.port}), and SelfGraph deletes ` +
+              "the lease and starts it again on the next call",
             { cause: exc, code: "store_not_started", field: "store" },
           );
         }

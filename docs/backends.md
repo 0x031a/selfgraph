@@ -24,7 +24,7 @@ HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"))
 | `KuzuStore` | Embedded Kuzu, in process, no server. | `kuzu` |
 | `LadybugStore` | Embedded LadybugDB, the maintained fork of Kuzu, in process, no server ([details](#ladybugdb)). | `ladybug` |
 | `SQLiteStore` | Embedded SQLite, in process, no server ([details](#sqlite)). | core |
-| `HydraDBStore` | HydraDB 0.5.0 or newer. | core |
+| `HydraDBStore` | HydraDB 0.6.0 or newer. | core |
 | `PgHydraDBStore` | Postgres tables that a pg_hydradb graph registers, read-only ([details](#postgres-tables-read-only)). | `postgres` |
 
 Neo4j and Memgraph are tested on Bolt.
@@ -242,7 +242,7 @@ node:
 - With `start_local` on, the default (turn it off with `start_local=False`,
   `--no-start-local`, or `SELFGRAPH_START_LOCAL=0`), it starts a missing node in the background
   instead: HydraDB's `graph-node` when it is on `PATH`, else the
-  `ghcr.io/hydra-db/hydradb:0.5.0` image with Docker, as a container named
+  `ghcr.io/hydra-db/hydradb:0.6.0` image with Docker, as a container named
   `selfgraph-hydradb-<port>`. It prints one line on stderr when it starts the
   node, and pulls a missing image first with a note on stderr and a 10-minute
   limit. It waits up to 60 seconds for the node and raises
@@ -254,6 +254,22 @@ node:
   so it would fail every write. Whenever no node answers, SelfGraph first
   deletes those leftover leases, so the next node, started by SelfGraph or by
   hand, writes again with the graph intact.
+- SelfGraph starts the node with `GRAPH_GRACEFUL_SHUTDOWN_MS=5000`. A stop or
+  restart (`docker stop`, `docker restart`, Docker Desktop) then ends cleanly
+  within Docker's 10-second stop timeout, also while an MCP server or another
+  client stays connected, so the node keeps writing after a restart. If a node
+  that answers still fails every write with an internal error, the first call
+  raises [`store_not_started`](errors.md#store_not_started) that names
+  `node.log` and the `docker stop` command that clears a leftover lease.
+- A node SelfGraph started on 0.5.0 keeps running and fails `initialize` with
+  [`unsupported_store_version`](errors.md#unsupported_store_version). A 0.6.0
+  node started on a store that 0.5.0 wrote still reads it, but relations stored
+  before this release have no list order, so an unfiltered relation list in
+  that namespace falls back to a slower full read. To upgrade, export the graph
+  with `export_snapshot` from the SelfGraph release you ran on 0.5.0, stop the
+  container `selfgraph-hydradb-<port>`, move `store/` out of the project's
+  HydraDB folder, and import the snapshot into the new node with
+  `import_snapshot`.
 
 To use your own HydraDB server, pass its URI and token as below.
 
@@ -355,7 +371,7 @@ pass `None` (`null` in TypeScript) to wait for ever.
 **`HydraDBStore`** takes its token bare or in the second slot of a pair.
 See [Run HydraDB locally](quickstart.md#run-hydradb-locally) for the address
 and token setup. On initialization, a server that reports a HydraDB version
-below 0.5.0 raises [`unsupported_store_version`](errors.md#unsupported_store_version).
+below 0.6.0 raises [`unsupported_store_version`](errors.md#unsupported_store_version).
 If the server does not report a recognizable HydraDB version, the connection
 probe still runs.
 
@@ -382,11 +398,11 @@ Each node or edge row goes in one Bolt message, which HydraDB caps at 2 MiB, so 
 may take at most 2 MiB minus 64 KiB. A larger row raises `StoreError` before
 it is written. Batches are split to stay under the cap.
 
-For HydraDB 0.5.0, setting `GRAPH_WAL_FLUSH_INTERVAL_MS=1` in the server's
-container environment reduces the wait for a durable write. The default is
-10 ms and the minimum is 1 ms. The server still waits for its WAL flush before
-acknowledging writes. More frequent flushes can increase object-storage requests.
-Batch operations share this cost across records.
+Every HydraDB write waits for a WAL flush, every 10 ms by default. The local
+node SelfGraph starts sets `GRAPH_WAL_FLUSH_INTERVAL_MS=1`, the minimum, which
+cuts a single-entity insert by about a third. Set it in your own server's
+environment for the same effect. More frequent flushes can increase
+object-storage requests. Batch operations share this cost across records.
 
 **`FalkorDBStore`** passes extra keyword arguments to the FalkorDB client and
 rejects unknown ones. The TypeScript store accepts a
