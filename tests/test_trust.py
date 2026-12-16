@@ -258,7 +258,7 @@ def test_retrieve_lists_hubs_marks_lines_through_them_and_can_skip_them():
     )
     result = run(g.retrieve("Ada", k=1, depth=2))
     assert result.hubs == ["thing:hub"]
-    assert "GRAPH (via hub) | Hub -[HAS]-> Ada" in result.context.splitlines()
+    assert "GRAPH [unsourced] (via hub) | Hub -[HAS]-> Ada" in result.context.splitlines()
     assert "thing:bo" in {e.id for e in result.subgraph.entities}
     skipped = run(g.retrieve("Ada", k=1, depth=2, skip_hubs=True))
     assert {e.id for e in skipped.subgraph.entities} == {"thing:ada", "thing:hub"}
@@ -343,8 +343,8 @@ def test_certified_relations_survive_supersede_and_lead_retrieval():
         assert [w.code for w in result.warnings] == ["certified_kept"]
         assert run(g.relations.get(old.id)).is_current
         context = run(g.retrieve("Ann")).context
-        assert "GRAPH [certified] [conflict] | Ann -[WORKS_AT]-> Acme" in context
-        assert "GRAPH [conflict] | Ann -[WORKS_AT]-> Globex" in context
+        assert "GRAPH [certified] [conflict] [unsourced] | Ann -[WORKS_AT]-> Acme" in context
+        assert "GRAPH [conflict] [unsourced] | Ann -[WORKS_AT]-> Globex" in context
         bumped = run(
             g.relations.uncertify(old.id)
             if action == "uncertify"
