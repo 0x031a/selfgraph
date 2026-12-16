@@ -2137,7 +2137,7 @@ function decisionText(d: DecisionTrace): string {
  * @param asOf (AsOf | null): the time of the read, a default read's scheduled time included, or null for now.
  * @param asked (AsOf | null): the time the caller asked for, or null for a default read.
  * @param valid (Preference[] | null): the preference versions valid at asked, or null for a default read.
- * @return ([[Entity, number][], DecisionTrace[]]): the entity seeds, then up to k in all of the subjects and values of those preferences and the actors, outcomes, and alternatives of those decisions, scored by the query stems their record holds, most first, then by record id; and those decisions, in that order.
+ * @return ([[Entity, number][], DecisionTrace[]]): the entity seeds, then up to k in all of the subjects and values of those preferences and the actors, outcomes, and alternatives of those decisions, scored by the query stems their record holds, most first, then by record id; and those decisions, in that order. A stem that more than k records hold is too common to pick records and is not counted while another stem matches a record, and only the first k less the entity seeds records are used.
  */
 async function recordSeeds(
   store: GraphPrimitives,
@@ -2151,16 +2151,27 @@ async function recordSeeds(
 ): Promise<[[Entity, number][], DecisionTrace[]]> {
   const terms = stemSet(queryTokens);
   if (!terms.size || scored.length >= k) return [scored, []];
-  const held = (text: string): number => [...stemSet(tokens(text))].filter((t) => terms.has(t)).length;
+  const holds = (text: string): Set<string> => new Set([...stemSet(tokens(text))].filter((t) => terms.has(t)));
   const prefs = valid ?? (await ops.preferencesAsOf(store, ns, asOf));
-  let records: [number, string, string[], DecisionTrace | null][] = prefs.map((p) => [
-    held(p.key),
+  const held: [Set<string>, string, string[], DecisionTrace | null][] = prefs.map((p) => [
+    holds(p.key),
     p.id,
     [p.subject_entity, p.value_entity],
     null,
   ]);
-  for (const d of await decisionsAt(store, ns, asOf)) records.push([held(decisionText(d)), d.id, decisionRefs(d), d]);
-  records = records.filter(([hits]) => hits).sort((a, b) => b[0] - a[0] || comparePy(a[1], b[1]));
+  for (const d of await decisionsAt(store, ns, asOf)) held.push([holds(decisionText(d)), d.id, decisionRefs(d), d]);
+  let common = new Set([...terms].filter((t) => held.filter(([h]) => h.has(t)).length > k));
+  if (!held.some(([h]) => [...h].some((t) => !common.has(t)))) common = new Set();
+  const records = held
+    .map(([h, id, refs, d]): [number, string, string[], DecisionTrace | null] => [
+      [...h].filter((t) => !common.has(t)).length,
+      id,
+      refs,
+      d,
+    ])
+    .filter(([hits]) => hits)
+    .sort((a, b) => b[0] - a[0] || comparePy(a[1], b[1]))
+    .slice(0, k - scored.length);
   const have = new Set(scored.map(([e]) => e.id));
   const ranked = new Map<string, number>();
   for (const [hits, , refs] of records) {

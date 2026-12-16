@@ -164,6 +164,39 @@ function suite(spec: StoreSpec) {
     expect((await g.checkAnswerable("billing")).verdict).toBe("answerable");
   });
 
+  it("skips a stem most decisions hold and stops at k when seeding from records", async () => {
+    const g = open();
+    await g.entities.create("Postgres", "Tool");
+    const common = Array.from({ length: 40 }, (_, i) => ({
+      title: `Topic ${i}`,
+      rationale: "We decided this in the weekly sync.",
+    }));
+    await g.insert.facts({
+      decisions: [...common, { title: "Use Postgres for billing", outcome_entity: "tool:postgres" }],
+    });
+    const result = await g.retrieve("what did we decide about Postgres");
+    expect(result.context_records.filter((r) => r.kind === "decision").map((r) => r.text)).toEqual([
+      "Decision: Use Postgres for billing; outcome Postgres",
+    ]);
+    const sync = await g.retrieve("weekly sync", { k: 3 });
+    expect(sync.context_records.filter((r) => r.kind === "decision")).toHaveLength(3);
+  });
+
+  it("sorts a newer value from insert facts above an older value from a note", async () => {
+    const g = open();
+    await seed(g);
+    const noted = { subject_entity: "person:soham", key: "database", value_entity: "company:neo4j" };
+    await g.insert.text("note", { source_id: "note:soham", facts: { preferences: [noted] }, event_time: "2026-11-01" });
+    await g.insert.facts({ preferences: [{ ...noted, value_entity: "company:hydradb", event_time: "2026-12-01" }] });
+    const lines = (await g.retrieve("Soham")).context_records
+      .filter((r) => r.kind === "preference")
+      .map((r) => [r.text, r.labels]);
+    expect(lines).toEqual([
+      ["Soham prefers HydraDB (database, since 2026-12-01)", ["conflict", "unsourced"]],
+      ["Soham prefers Neo4j (database, since 2026-11-01)", ["conflict"]],
+    ]);
+  });
+
   it("does not mark a value that replaced another as a conflict over a range", async () => {
     const g = open();
     await seed(g);

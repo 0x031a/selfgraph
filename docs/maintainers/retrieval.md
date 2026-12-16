@@ -31,8 +31,11 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    relation names is dropped. The top `k` entities become seeds. When fewer
    than `k` seed, a preference whose key, or a decision whose title, summary, or
    rationale holds a query stem adds its subject and value, or its actor,
-   outcome, and alternatives, scored by the stems it holds, until `k` seed. Such a
-   decision is also collected, even when it names no entity.
+   outcome, and alternatives, scored by the stems it holds, until `k` seed. A stem
+   that more than `k` of these records hold is too common and is not counted while
+   another stem matches a record, and at most `k` less the entity seeds records
+   are used. Such a decision is also
+   collected, even when it names no entity.
 2. **Traverse.** Current relations are walked in BFS or DFS order up to `depth`
    hops. This collects up to `max_nodes` entities and the relations among them.
    With `ppr`, BFS collects up to four times `max_nodes` candidates (at most

@@ -2006,18 +2006,24 @@ async def _record_seeds(
     @param valid (list[Preference] | None): the preference versions valid at asked, or None for a default read.
     @return (tuple[list[tuple[Entity, float]], list[DecisionTrace]]): the entity seeds, then up to k in all of the
         subjects and values of those preferences and the actors, outcomes, and alternatives of those decisions, scored
-        by the query stems their record holds, most first, then by record id; and those decisions, in that order.
+        by the query stems their record holds, most first, then by record id; and those decisions, in that order. A
+        stem that more than k records hold is too common to pick records and is not counted while another stem matches
+        a record, and only the first k less the entity seeds records are used.
     """
     terms = _stems(tokens)
     if not terms or len(scored) >= k:
         return scored, []
     prefs = valid if valid is not None else await _ops.preferences_as_of(graph.store, ns, as_of)
-    records: list[tuple[int, str, list[str], DecisionTrace | None]] = [
-        (len(terms & _stems(_tokens(p.key))), p.id, [p.subject_entity, p.value_entity], None) for p in prefs
+    held: list[tuple[set[str], str, list[str], DecisionTrace | None]] = [
+        (terms & _stems(_tokens(p.key)), p.id, [p.subject_entity, p.value_entity], None) for p in prefs
     ]
     for d in await _decisions_at(graph, ns, as_of):
-        records.append((len(terms & _stems(_tokens(_decision_text(d)))), d.id, _decision_refs(d), d))
-    records = [r for r in sorted(records, key=lambda r: (-r[0], r[1])) if r[0]]
+        held.append((terms & _stems(_tokens(_decision_text(d))), d.id, _decision_refs(d), d))
+    common = {t for t in terms if sum(t in h for h, *_ in held) > k}
+    if not any(h - common for h, *_ in held):
+        common = set()
+    records = [(len(h - common), rid, refs, d) for h, rid, refs, d in held]
+    records = [r for r in sorted(records, key=lambda r: (-r[0], r[1])) if r[0]][: k - len(scored)]
     have = {e.id for e, _ in scored}
     ranked: dict[str, float] = {}
     for hits, _, refs, _ in records:
