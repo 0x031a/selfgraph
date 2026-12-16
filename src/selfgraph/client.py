@@ -52,11 +52,10 @@ from .extraction.prompts import check_prompts
 from .ids import (
     _require_namespace,
     canonical_entity_id,
-    content_hash,
     decision_id,
     entity_id,
     source_node_id,
-    source_version_id,
+    text_version_id,
     type_name,
 )
 from .insert import Insert
@@ -1582,6 +1581,7 @@ class SelfGraph:
         schema: Schema | None = None,
         source_id: str | None = None,
         chunking: Chunking = "tokens",
+        sizes: tuple[int, int] | None = None,
     ) -> Extractor:
         """Choose the extractor for one insert: custom, then LLM when the extraction tier is llm, then the fallback.
 
@@ -1590,6 +1590,7 @@ class SelfGraph:
         @param schema (Schema | None): the per-call schema, or None for the graph's.
         @param source_id (str | None): the source id the warnings belong to.
         @param chunking (Chunking): how the LLM extractor splits the text, the same way the source is stored.
+        @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
         @return (Extractor): the extractor.
         """
         if self._extractor is not None:
@@ -1608,6 +1609,7 @@ class SelfGraph:
             schema=schema if schema is not None else self._schema,
             source_id=source_id,
             chunking=chunking,
+            sizes=sizes,
         )
 
     async def _apply_facts(
@@ -1632,6 +1634,7 @@ class SelfGraph:
         chunking: Chunking = "tokens",
         fingerprint: str | None = None,
         held: frozenset[str] | None = None,
+        sizes: tuple[int, int] | None = None,
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -1656,6 +1659,7 @@ class SelfGraph:
         @param fingerprint (str | None): the extraction settings that produced the facts, stored on the source version.
         @param held (frozenset[str] | None): the lowercased names an item dropped from extraction named, whose facts an
             incomplete version keeps; None keeps every fact of an incomplete version.
+        @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
         @return (InsertResult): the insert result.
         """
         await self._ensure_ready()
@@ -1740,7 +1744,7 @@ class SelfGraph:
             had = await _ops.current_versions(tx, ns, source_id) if source_id is not None else []
             restates = False
             if restated and source_id is not None:
-                version = source_version_id(source_id, content_hash((parsed_text or "").encode("utf-8")))
+                version = text_version_id(source_id, parsed_text or "", sizes)
                 restates = await tx.get_node(ns, L_SOURCE_VERSION, version) is not None
 
             incomplete = any(w.code == "extraction_partial_failure" and w.chunk_id is not None for w in warnings)
@@ -1756,6 +1760,7 @@ class SelfGraph:
                     event_time=default_event_time,
                     chunking=chunking,
                     incomplete=incomplete,
+                    sizes=sizes,
                 )
 
             await _ops.preserve_entity_writes(

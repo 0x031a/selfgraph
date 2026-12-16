@@ -16,9 +16,9 @@ from ._redact import Redact, Redactor, redacted_warning, redactor
 from ._serde import L_SOURCE_VERSION, now
 from ._tracing import insert_attributes, sync_attributes, traced_method
 from .errors import ExtractionError, SelfGraphError, ValidationError
-from .extraction.chunking import Chunking, require_chunking
+from .extraction.chunking import Chunking, chunk_sizes, require_chunking
 from .extraction.extractor import LLMExtractor
-from .ids import _require_str, _unstorable, content_hash, normalize_source_text, source_version_id, type_name
+from .ids import _require_str, _unstorable, content_hash, normalize_source_text, text_version_id, type_name
 from .llm.base import summarize_error
 from .models import (
     Extraction,
@@ -75,6 +75,8 @@ class Insert:
         contradiction: ContradictionMode | None = None,
         replace_source: bool = False,
         chunking: Chunking = "tokens",
+        chunk_size: int | None = None,
+        chunk_overlap: int | None = None,
         facts: Extraction | Mapping[str, Any] | None = None,
         redact: Redact | None = None,
         force: bool = False,
@@ -103,6 +105,9 @@ class Insert:
             contradiction: Conflict handling policy, defaulting to the graph's policy.
             replace_source: treat the text as a replacement of source_id's earlier versions.
             chunking: "tokens", or "markdown" to split on headings and keep each chunk's section.
+            chunk_size: the maximum tokens per chunk, None for 512. A size other than the default makes the text a
+                version of its own, next to the one chunked another way; with replace_source it retires that one.
+            chunk_overlap: the tokens consecutive chunks share, None for min(64, chunk_size // 4).
             facts: entities, relations, preferences, and decisions to store with the text instead of extracting
                 them; the text is still recorded as the source, and evidence without a source_id cites it.
             redact: True to mask private blocks and secrets in the text and evidence quotes with the shared patterns,
@@ -128,6 +133,8 @@ class Insert:
                 "contradiction",
                 "replace_source",
                 "chunking",
+                "chunk_size",
+                "chunk_overlap",
                 "facts",
                 "redact",
                 "force",
@@ -151,6 +158,8 @@ class Insert:
                 facts=facts,
                 force=force,
                 rules=rules,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
             )
 
     def _rules(self, redact: Redact | None) -> Redactor | None:
@@ -181,6 +190,8 @@ class Insert:
         restated: bool = False,
         force: bool = False,
         rules: Redactor | None,
+        chunk_size: int | None = None,
+        chunk_overlap: int | None = None,
     ) -> InsertResult:
         """Validate, extract, and write one text, as insert.text does inside its span.
 
@@ -200,6 +211,7 @@ class Insert:
         _require_bool("replace_source", replace_source)
         _require_bool("force", force)
         require_chunking(chunking)
+        sizes = chunk_sizes(chunk_size, chunk_overlap)
         if replace_source and source_id is None:
             raise ValidationError("replace_source needs a source_id: it replaces that source's earlier versions")
         metadata = _require_json_mapping("metadata", metadata)
@@ -242,14 +254,15 @@ class Insert:
                 replace_source=replace_source,
                 restated=replace_source,
                 chunking=chunking,
+                sizes=sizes,
             )
         extractor = self._c._build_extractor(
-            instructions, prompts, schema=active_schema, source_id=source_id, chunking=chunking
+            instructions, prompts, schema=active_schema, source_id=source_id, chunking=chunking, sizes=sizes
         )
         tier = self._tier(extractor)
-        fingerprint = _fingerprint(extractor, tier, chunking)
+        fingerprint = _fingerprint(extractor, tier, chunking, sizes)
         if not force:
-            version = source_version_id(source_id, content_hash(text.encode("utf-8")))
+            version = text_version_id(source_id, text, sizes)
             current, stored = await self._version(source_id, version)
             held = current == [version] if replace_source else version in current
             same = all(stored.get(k) == v for k, v in version_fields(metadata, event_time).items())
@@ -286,6 +299,7 @@ class Insert:
             chunking=chunking,
             fingerprint=fingerprint,
             held=extractor.held if isinstance(extractor, LLMExtractor) else None,
+            sizes=sizes,
         )
 
     async def _llm_facts(self, text: str, source_id: str) -> tuple[Extraction, list[InsertWarning]] | None:
@@ -350,6 +364,8 @@ class Insert:
         resolver: EntityResolver | ResolverMode | None = None,
         contradiction: ContradictionMode | None = None,
         chunking: Chunking = "tokens",
+        chunk_size: int | None = None,
+        chunk_overlap: int | None = None,
         force: bool = False,
         redact: Redact | None = None,
         **options: Unpack[_NoOptions],
@@ -381,6 +397,8 @@ class Insert:
             resolver: Entity matching policy, defaulting to the graph's policy.
             contradiction: Conflict handling policy, defaulting to the graph's policy.
             chunking: how a changed source is chunked, as insert.text takes it.
+            chunk_size: the maximum tokens per chunk of a changed source, as insert.text takes it.
+            chunk_overlap: the tokens consecutive chunks share, as insert.text takes it.
             force: extract every given source again, even when its text and extraction settings are unchanged.
             redact: how each text is masked before it is hashed, stored, or sent to the LLM, as insert.text takes it.
 
@@ -401,6 +419,8 @@ class Insert:
                 "resolver",
                 "contradiction",
                 "chunking",
+                "chunk_size",
+                "chunk_overlap",
                 "force",
                 "redact",
             ],
@@ -414,6 +434,7 @@ class Insert:
             _require_str("path", path)
         _require_bool("force", force)
         require_chunking(chunking)
+        sizes = chunk_sizes(chunk_size, chunk_overlap)
         rules = self._rules(redact)
         for source_id, text in sources.items():
             _require_str("source_id", source_id)
@@ -422,9 +443,9 @@ class Insert:
         instructions = as_input(ExtractionInstructions, instructions, "instructions")
         prompts = as_input(ExtractionPrompts, prompts, "prompts")
         active = as_schema(schema)
-        extractor = self._c._build_extractor(instructions, prompts, schema=active, chunking=chunking)
+        extractor = self._c._build_extractor(instructions, prompts, schema=active, chunking=chunking, sizes=sizes)
         tier = self._tier(extractor)
-        fingerprint = _fingerprint(extractor, tier, chunking)
+        fingerprint = _fingerprint(extractor, tier, chunking, sizes)
         async with self._c._writing():
             ns = self._c.namespace
             synced: list[SyncedSource] = []
@@ -439,7 +460,7 @@ class Insert:
                     await self._remove(source_id, synced, warnings, active, contradiction)
                     continue
                 masked = text if rules is None else rules.mask(text)[0]
-                version = source_version_id(source_id, content_hash(masked.encode("utf-8")))
+                version = text_version_id(source_id, masked, sizes)
                 current, stored = await self._version(source_id, version)
                 same = current == [version]
                 if same and _fresh(stored, fingerprint) and not force:
@@ -461,6 +482,8 @@ class Insert:
                         restated=same,
                         force=True,
                         rules=rules,
+                        chunk_size=chunk_size,
+                        chunk_overlap=chunk_overlap,
                     )
                 except Exception as exc:  # noqa: BLE001
                     if isinstance(exc, SelfGraphError) and exc.code in _STOPS_SYNC:
@@ -484,7 +507,7 @@ class Insert:
                 if same and not force and not stored.get("incomplete") and stored.get("extraction_fingerprint"):
                     changed.append(stored["extraction_fingerprint"])
             if changed:
-                warnings.append(_settings_changed(changed, tier, chunking))
+                warnings.append(_settings_changed(changed, tier, chunking, sizes))
             key = folder or ""
             for source in [s for s in synced if s.status != "removed"]:
                 await self._c._in_tx(
@@ -609,15 +632,18 @@ class Insert:
     upsert_facts = facts
 
 
-def _fingerprint(extractor: Any, tier: str, chunking: Chunking) -> str:
+def _fingerprint(extractor: Any, tier: str, chunking: Chunking, sizes: tuple[int, int] | None = None) -> str:
     """Digest the extraction settings that decide what a source yields, so a change to them reads as a change.
 
     @param extractor (Any): the extractor of the insert.
     @param tier (str): the extraction tier it runs.
     @param chunking (Chunking): how the text is chunked.
+    @param sizes (tuple[int, int] | None): the chunk size and overlap, or None for the defaults, which add nothing.
     @return (str): the digest.
     """
     settings: dict[str, Any] = {"chunking": chunking, "extraction": tier}
+    if sizes is not None:
+        settings["chunk_size"], settings["chunk_overlap"] = sizes
     if isinstance(extractor, LLMExtractor):
         settings["passes"] = extractor.settings()
     return content_hash(json.dumps(settings, sort_keys=True).encode("utf-8"))
@@ -651,15 +677,18 @@ def _unchanged(source_id: str, version: str, diff: SourceDiff | None) -> InsertR
     )
 
 
-def _settings_changed(stored: list[str], tier: str, chunking: Chunking) -> InsertWarning:
+def _settings_changed(
+    stored: list[str], tier: str, chunking: Chunking, sizes: tuple[int, int] | None = None
+) -> InsertWarning:
     """Warn that sources with unchanged text were extracted again only because the extraction settings changed.
 
     @param stored (list[str]): the fingerprint each such source was last extracted with.
     @param tier (str): the extraction tier this sync runs.
     @param chunking (Chunking): how this sync chunks the text.
+    @param sizes (tuple[int, int] | None): the chunk size and overlap this sync uses, or None for the defaults.
     @return (InsertWarning): the extraction_settings_changed warning.
     """
-    named = {t: _fingerprint(None, t, chunking) for t in ("custom", "regex", "spacy")}
+    named = {t: _fingerprint(None, t, chunking, sizes) for t in ("custom", "regex", "spacy")}
     known = sorted(t for t, digest in named.items() if digest in stored)
     other = ["other chunking or LLM settings"] if set(stored) - set(named.values()) else []
     was = [f"tier {t!r}" for t in known] + other

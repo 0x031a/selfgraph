@@ -5787,6 +5787,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.rows_folded = await rowsFolded(graph);
   out.placeholders = await placeholders(graph);
   out.markdown_chunking = await markdownChunking(graph);
+  out.chunk_sizes = await chunkSizesCase(graph);
   out.tied_move = await tiedMove(graph);
   out.passage_seeds = await passageSeeds(graph);
   out.namespaces = await namespaceList(graph);
@@ -5892,6 +5893,47 @@ async function markdownChunking(graph: SelfGraph): Promise<unknown> {
     context: (await g.retrieve("Ann widget install")).context,
     numbered: [numbered.context, numbered.evidence],
     unknown: await errorOf(() => g.insert.sync({ guide: MARKDOWN_DOC }, { chunking: "words" as Chunking })),
+  });
+}
+
+/**
+ * Store one text at the default and at other chunk sizes, and reject sizes out of range.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown>): each insert's version and warnings, the chunks a non-default size stores, and the errors.
+ */
+async function chunkSizesCase(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_chunk_sizes` });
+  const inserts = [
+    await g.insert.text(MARKDOWN_DOC, { source_id: "doc" }),
+    await g.insert.text(MARKDOWN_DOC, { source_id: "doc", chunk_size: 8, chunk_overlap: 2 }),
+    await g.insert.text(MARKDOWN_DOC, { source_id: "doc", chunk_size: 512, chunk_overlap: 64 }),
+    await g.insert.text(MARKDOWN_DOC, { source_id: "doc", chunk_size: 16, replace_source: true }),
+  ];
+  const stored = await g.store.childNodes(
+    g.namespace,
+    "SourceVersion",
+    inserts[1]!.source_version!,
+    "HAS_CHUNK",
+    "Chunk",
+  );
+  const errors = [];
+  for (const options of [
+    { chunk_size: 0 },
+    { chunk_size: 8, chunk_overlap: 8 },
+    { chunk_overlap: -1 },
+    { chunk_size: 1.5 },
+  ]) {
+    errors.push(await errorOf(() => g.insert.text(MARKDOWN_DOC, { source_id: "doc", ...options })));
+  }
+  return toJsonable({
+    inserts: inserts.map((r) => [r.source_version, r.warnings.map((w) => w.code)]),
+    diff: inserts[3]!.source_diff,
+    stored: stored
+      .sort((a, b) => Number(a.index) - Number(b.index))
+      .map((c) => [c.id, c.text, c.start_offset, c.end_offset]),
+    errors,
+    sync: await errorOf(() => g.insert.sync({ doc: MARKDOWN_DOC }, { chunk_size: 4, chunk_overlap: 4 })),
   });
 }
 

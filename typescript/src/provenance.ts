@@ -1,6 +1,6 @@
 import { type Chunking, chunkBy, loadTokenizer } from "./chunking.js";
 import * as ids from "./ids.js";
-import { pyJsonDumps, pyStr, utf8 } from "./internal/py.js";
+import { pyJsonDumps, pyStr } from "./internal/py.js";
 import { toIso } from "./internal/time.js";
 import { childEdgeId, L_CHUNK, L_SOURCE, L_SOURCE_VERSION, R_HAS_CHUNK, R_HAS_VERSION } from "./labels.js";
 import type { Evidence, JsonObject } from "./models.js";
@@ -29,7 +29,7 @@ export function versionFields(
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
- * @param args ({ source_id: string; parsed_text: string; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean }): the source id, parsed text, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, and whether a chunk failed extraction, which marks the version incomplete until linkVersion.
+ * @param args ({ source_id: string; parsed_text: string; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean; sizes?: [number, number] | null }): the source id, parsed text, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, whether a chunk failed extraction, which marks the version incomplete until linkVersion, and the chunk size and overlap from chunkSizes, or null for the defaults.
  * @return ([string, Evidence[]]): the source version id and the base evidence.
  */
 export async function recordSource(
@@ -44,10 +44,11 @@ export async function recordSource(
     event_time?: Date | null;
     chunking?: Chunking;
     incomplete?: boolean;
+    sizes?: [number, number] | null;
   },
 ): Promise<[string, Evidence[]]> {
   const { source_id: sourceId, parsed_text: text } = args;
-  const sv = ids.sourceVersionId(sourceId, ids.contentHash(utf8(text)));
+  const sv = ids.textVersionId(sourceId, text, args.sizes ?? null);
   const sourceNode = ids.sourceNodeId(sourceId);
 
   await runner.upsertNode(ns, L_SOURCE, sourceNode, { id: sourceNode, ns, source_id: sourceId });
@@ -68,7 +69,7 @@ export async function recordSource(
   }
 
   await loadTokenizer();
-  const chunks: NodeRow[] = chunkBy(text, args.chunking ?? "tokens").map((chunk) => {
+  const chunks: NodeRow[] = chunkBy(text, args.chunking ?? "tokens", args.sizes ?? null).map((chunk) => {
     const cid = ids.chunkId(sv, chunk.index);
     return [
       cid,

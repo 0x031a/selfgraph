@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 
 import type { GraphAccess } from "./access.js";
-import { type Chunking, requireChunking } from "./chunking.js";
+import { type Chunking, chunkSizes, requireChunking } from "./chunking.js";
 import { judgeContradictions } from "./contradiction.js";
 import { ExtractionError, errorMessage, SelfGraphError, ValidationError } from "./errors.js";
 import { NERExtractor } from "./extraction/basic.js";
@@ -103,6 +103,10 @@ export interface InsertTextOptions {
   replace_source?: boolean;
   /** Split by token count or by heading. */
   chunking?: Chunking;
+  /** The maximum tokens per chunk, null for 512. A size other than the default makes the text a version of its own, next to the one chunked another way; with replace_source it retires that one. */
+  chunk_size?: number | null;
+  /** The tokens consecutive chunks share, null for min(64, chunk_size / 4) rounded down. */
+  chunk_overlap?: number | null;
   /** Entities, relations, preferences, and decisions to store with the text instead of extracting them; evidence without a source_id cites source_id. */
   facts?: FactsInput | null;
   /** Mask private blocks and secrets in the text and evidence quotes: true for the shared patterns, false for none, or extra regular expressions. Defaults to the graph's setting. */
@@ -145,6 +149,8 @@ const TEXT_KEYS = keysOf<InsertTextOptions>({
   contradiction: true,
   replace_source: true,
   chunking: true,
+  chunk_size: true,
+  chunk_overlap: true,
   facts: true,
   redact: true,
   force: true,
@@ -162,6 +168,10 @@ export interface SyncOptions {
   resolver?: EntityResolver | ResolverMode | null;
   contradiction?: ContradictionMode | null;
   chunking?: Chunking;
+  /** The maximum tokens per chunk of a changed source, as insert.text takes it. */
+  chunk_size?: number | null;
+  /** The tokens consecutive chunks share, as insert.text takes it. */
+  chunk_overlap?: number | null;
   /** Extract every given source again, even when its text and extraction settings are unchanged. */
   force?: boolean;
   /** How each text is masked before it is hashed, stored, or sent to the LLM, as insert.text takes it. */
@@ -180,6 +190,8 @@ const SYNC_KEYS = keysOf<SyncOptions>({
   resolver: true,
   contradiction: true,
   chunking: true,
+  chunk_size: true,
+  chunk_overlap: true,
   force: true,
   redact: true,
 });
@@ -217,10 +229,17 @@ function isDirectory(path: string): boolean {
  * @param extractor (Extractor | null): the extractor of the insert, or null for none.
  * @param tier (string): the extraction tier it runs.
  * @param chunking (Chunking): how the text is chunked.
+ * @param sizes ([number, number] | null): the chunk size and overlap, or null for the defaults, which add nothing.
  * @return (string): the digest.
  */
-function fingerprint(extractor: Extractor | null, tier: string, chunking: Chunking): string {
+function fingerprint(
+  extractor: Extractor | null,
+  tier: string,
+  chunking: Chunking,
+  sizes: [number, number] | null = null,
+): string {
   const settings: Record<string, unknown> = { chunking, extraction: tier };
+  if (sizes !== null) [settings.chunk_size, settings.chunk_overlap] = sizes;
   if (extractor instanceof LLMExtractor) settings.passes = extractor.settings();
   return ids.contentHash(utf8(pyJsonDumps(settings, { sortKeys: true })));
 }
@@ -269,10 +288,16 @@ function unchanged(sourceId: string, version: string, diff: SourceDiff | null): 
  * @param stored (string[]): the fingerprint each such source was last extracted with.
  * @param tier (string): the extraction tier this sync runs.
  * @param chunking (Chunking): how this sync chunks the text.
+ * @param sizes ([number, number] | null): the chunk size and overlap this sync uses, or null for the defaults.
  * @return (InsertWarning): the extraction_settings_changed warning.
  */
-function settingsChanged(stored: string[], tier: string, chunking: Chunking): InsertWarning {
-  const named = new Map(["custom", "regex", "spacy"].map((t) => [t, fingerprint(null, t, chunking)]));
+function settingsChanged(
+  stored: string[],
+  tier: string,
+  chunking: Chunking,
+  sizes: [number, number] | null = null,
+): InsertWarning {
+  const named = new Map(["custom", "regex", "spacy"].map((t) => [t, fingerprint(null, t, chunking, sizes)]));
   const digests = new Set(named.values());
   const known = [...named].filter(([, digest]) => stored.includes(digest)).map(([t]) => `tier ${pyRepr(t)}`);
   const was = [...known, ...(stored.some((digest) => !digests.has(digest)) ? ["other chunking or LLM settings"] : [])];
@@ -339,6 +364,7 @@ export interface Provenance {
   chunking?: Chunking;
   fingerprint?: string | null;
   held?: Set<string> | null;
+  sizes?: [number, number] | null;
 }
 
 /**
@@ -434,6 +460,7 @@ export class Insert {
    * @param schema (ParsedSchema | null): the per-call schema, or null for the graph's.
    * @param sourceId (string | null): the source id the warnings belong to.
    * @param chunking (Chunking): how the LLM extractor splits the text, the same way the source is stored.
+   * @param sizes ([number, number] | null): the chunk size and overlap from chunkSizes, or null for the defaults.
    * @return (Extractor): the extractor.
    */
   private extractorFor(
@@ -442,6 +469,7 @@ export class Insert {
     schema: ParsedSchema | null,
     sourceId: string | null,
     chunking: Chunking,
+    sizes: [number, number] | null = null,
   ): Extractor {
     const { extractor, llm, passes, prompts, instructions, extraction } = this.setup;
     if (extractor !== null) return extractor;
@@ -455,6 +483,7 @@ export class Insert {
       schema: schema ?? this.graph.schema,
       source_id: sourceId,
       chunking,
+      sizes,
     });
   }
 
@@ -562,7 +591,7 @@ export class Insert {
         (await tx.getNode(
           ns,
           L_SOURCE_VERSION,
-          ids.sourceVersionId(source.source_id, ids.contentHash(utf8(source.parsed_text))),
+          ids.textVersionId(source.source_id, source.parsed_text, source.sizes ?? null),
         )) !== null;
       const incomplete = source.warnings.some((w) => w.code === "extraction_partial_failure" && w.chunk_id !== null);
       if (source.source_id !== null) {
@@ -846,6 +875,7 @@ export class Insert {
     requireBool("force", force);
     const chunking = options.chunking ?? "tokens";
     requireChunking(chunking);
+    const sizes = chunkSizes(options.chunk_size, options.chunk_overlap);
     if (replaceSource && options.source_id == null) {
       throw new ValidationError("replace_source needs a source_id: it replaces that source's earlier versions");
     }
@@ -888,6 +918,7 @@ export class Insert {
           replace_source: replaceSource,
           restated: replaceSource,
           chunking,
+          sizes,
         },
         activeSchema,
         options.schema_mode ?? null,
@@ -897,11 +928,11 @@ export class Insert {
         null,
       );
     }
-    const extractor = this.extractorFor(callInstructions, callPrompts, activeSchema, sourceId, chunking);
+    const extractor = this.extractorFor(callInstructions, callPrompts, activeSchema, sourceId, chunking, sizes);
     const tier = this.tierOf(extractor);
-    const settings = fingerprint(extractor, tier, chunking);
+    const settings = fingerprint(extractor, tier, chunking, sizes);
     if (!force) {
-      const version = ids.sourceVersionId(sourceId, ids.contentHash(utf8(text)));
+      const version = ids.textVersionId(sourceId, text, sizes);
       const [current, stored] = await this.storedVersion(sourceId, version);
       const held = replaceSource ? current.length === 1 && current[0] === version : current.includes(version);
       const same = Object.entries(versionFields(options.metadata ?? null, eventTime)).every(
@@ -940,6 +971,7 @@ export class Insert {
         chunking,
         fingerprint: settings,
         held: extractor instanceof LLMExtractor ? extractor.held : null,
+        sizes,
       },
       activeSchema,
       options.schema_mode ?? null,
@@ -1004,6 +1036,7 @@ export class Insert {
     requireBool("force", force);
     const chunking = textOptions.chunking ?? "tokens";
     requireChunking(chunking);
+    const sizes = chunkSizes(textOptions.chunk_size, textOptions.chunk_overlap);
     const rules = this.rules(textOptions.redact);
     for (const [sourceId, text] of Object.entries(sources)) {
       requireStr("source_id", sourceId);
@@ -1018,9 +1051,10 @@ export class Insert {
       active,
       null,
       chunking,
+      sizes,
     );
     const tier = this.tierOf(extractor);
-    const settings = fingerprint(extractor, tier, chunking);
+    const settings = fingerprint(extractor, tier, chunking, sizes);
     const synced: SyncedSource[] = [];
     const warnings: InsertWarning[] = [];
     const changed: string[] = [];
@@ -1034,7 +1068,7 @@ export class Insert {
         await this.removeSynced(sourceId, synced, warnings, active, textOptions.contradiction);
         continue;
       }
-      const version = ids.sourceVersionId(sourceId, ids.contentHash(utf8(rules === null ? text : rules.mask(text)[0])));
+      const version = ids.textVersionId(sourceId, rules === null ? text : rules.mask(text)[0], sizes);
       const [current, stored] = await this.storedVersion(sourceId, version);
       const same = current.length === 1 && current[0] === version;
       if (same && !force && fresh(stored, settings)) {
@@ -1078,7 +1112,7 @@ export class Insert {
         changed.push(stored.extraction_fingerprint as string);
       }
     }
-    if (changed.length) warnings.push(settingsChanged(changed, tier, chunking));
+    if (changed.length) warnings.push(settingsChanged(changed, tier, chunking, sizes));
     const key = folder ?? "";
     for (const source of synced.filter((s) => s.status !== "removed")) {
       await this.graph.write((tx, ns) => ops.markSynced(tx, ns, source.source_id, key, path));

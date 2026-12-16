@@ -4824,6 +4824,7 @@ async def write(graph):
     out["rows_folded"] = await rows_folded(graph)
     out["placeholders"] = await placeholders(graph)
     out["markdown_chunking"] = await markdown_chunking(graph)
+    out["chunk_sizes"] = await chunk_sizes(graph)
     out["tied_move"] = await tied_move(graph)
     out["passage_seeds"] = await passage_seeds(graph)
     out["namespaces"] = await namespace_list(graph)
@@ -4940,6 +4941,44 @@ async def markdown_chunking(graph):
             "context": (await g.retrieve("Ann widget install")).context,
             "numbered": [numbered.context, numbered.evidence],
             "unknown": await error_of(g.insert.sync({"guide": MARKDOWN_DOC}, chunking="words")),
+        }
+    )
+
+
+async def chunk_sizes(graph):
+    """Store one text at the default and at other chunk sizes, and reject sizes out of range.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (dict): each insert's version and warnings, the chunks a non-default size stores, and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_chunk_sizes")
+    inserts = [
+        await g.insert.text(MARKDOWN_DOC, source_id="doc"),
+        await g.insert.text(MARKDOWN_DOC, source_id="doc", chunk_size=8, chunk_overlap=2),
+        await g.insert.text(MARKDOWN_DOC, source_id="doc", chunk_size=512, chunk_overlap=64),
+        await g.insert.text(MARKDOWN_DOC, source_id="doc", chunk_size=16, replace_source=True),
+    ]
+    sized = inserts[1].source_version
+    return to_jsonable(
+        {
+            "inserts": [[r.source_version, [w.code for w in r.warnings]] for r in inserts],
+            "diff": inserts[3].source_diff,
+            "stored": [
+                [c["id"], c["text"], c["start_offset"], c["end_offset"]]
+                for c in await g.store.child_nodes(
+                    g.namespace, "SourceVersion", sized, "HAS_CHUNK", "Chunk", order_by="index"
+                )
+            ],
+            "errors": [
+                await error_of(g.insert.text(MARKDOWN_DOC, source_id="doc", **options))
+                for options in [
+                    {"chunk_size": 0},
+                    {"chunk_size": 8, "chunk_overlap": 8},
+                    {"chunk_overlap": -1},
+                    {"chunk_size": 1.5},
+                ]
+            ],
+            "sync": await error_of(g.insert.sync({"doc": MARKDOWN_DOC}, chunk_size=4, chunk_overlap=4)),
         }
     )
 

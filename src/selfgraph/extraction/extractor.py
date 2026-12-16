@@ -349,6 +349,7 @@ class LLMExtractor(_WarningSink):
         source_id: str | None = None,
         chunking: Chunking = "tokens",
         llm_tasks: LLMTasks | None = None,
+        sizes: tuple[int, int] | None = None,
     ) -> None:
         check_prompts(prompts)
         check_prompts(call_prompts)
@@ -357,6 +358,7 @@ class LLMExtractor(_WarningSink):
         self._schema = schema
         self._source_id = source_id
         self._chunking = chunking
+        self._sizes = sizes
         self._schema = schema
         self._client_prompts = prompts
         self._client_instructions = instructions
@@ -394,7 +396,7 @@ class LLMExtractor(_WarningSink):
 
     async def extract(self, document: ParsedDocument) -> Extraction:
         self._warnings = []
-        chunks = chunk_by(document.text, self._chunking)
+        chunks = chunk_by(document.text, self._chunking, self._sizes)
         if not chunks:
             return Extraction()
 
@@ -419,11 +421,7 @@ class LLMExtractor(_WarningSink):
         concurrency = getattr(self._llm, "concurrency", None)
         chunks_at_once = concurrency if type(concurrency) is int and concurrency > 0 else LLM_CONCURRENCY
         gate = asyncio.Semaphore(chunks_at_once * len(kinds))
-        version = (
-            None
-            if self._source_id is None
-            else _ids.source_version_id(self._source_id, _ids.content_hash(document.text.encode("utf-8")))
-        )
+        version = None if self._source_id is None else _ids.text_version_id(self._source_id, document.text, self._sizes)
 
         def chunk_id(chunk) -> str | None:
             return None if version is None else _ids.chunk_id(version, chunk.index)

@@ -56,6 +56,7 @@ result = await graph.insert.text(
 | `metadata` | Fields attached to the source. |
 | `replace_source` | The text is the new content of `source_id`. See [Replacing a source](#replacing-a-source). |
 | `chunking` | `"tokens"` (default) or `"markdown"`. See [Chunking](#chunking). |
+| `chunk_size`, `chunk_overlap` | Tokens per chunk and tokens consecutive chunks share, 512 and `min(64, chunk_size // 4)` by default. See [Chunk size](#chunk-size). |
 | `redact` | Masks secrets and `<private>` blocks first. See [Redacting secrets](#redacting-secrets). |
 | `force` | Extracts the text again even when `source_id` already holds it. See [Inserting the same text again](#inserting-the-same-text-again). |
 
@@ -856,6 +857,25 @@ The default `"tokens"` writes the same chunks, ids, and offsets as before, with 
 off the content-addressed version, so syncing or inserting the same text again
 with the other chunking overwrites chunks by index and leaves any extra ones. Give
 it another `source_id` instead.
+
+### Chunk size
+
+`insert.text` and `insert.sync` take `chunk_size` and `chunk_overlap`
+(`chunk_size` and `chunk_overlap` in TypeScript too, `--chunk-size` and
+`--chunk-overlap` on `insert text` and `sync`). They follow the rules of
+`max_tokens` and `overlap_tokens` above, and a value out of range raises
+`ValidationError` naming the option. They apply to the stored chunks and to the
+chunks LLM extraction sends, with either `chunking`.
+
+At the default sizes the version id is the digest of the text alone, as before.
+Any other size adds the size and overlap to it, so the same text chunked another
+way is a version of its own, with its own chunks, and both sizes are part of the
+extraction settings that decide whether [the same text](#inserting-the-same-text-again)
+is extracted again. Inserting a source at a new size without `replace_source`
+keeps the version at the old size current next to the new one, and retrieval sees
+both. With `replace_source=True` the new version retires the old one, as any new
+text would. `insert.sync` always replaces, so a sync at a new size extracts every
+source again and leaves one current version each.
 
 ## Unknown keys
 

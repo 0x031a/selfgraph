@@ -857,6 +857,8 @@ async def _sync_files(graph, args, folder: Path, scan: FolderScan, changed: Coll
             resolver=args.call_resolver,
             contradiction=args.call_contradiction,
             chunking=args.chunking,
+            chunk_size=args.chunk_size,
+            chunk_overlap=args.chunk_overlap,
             force=args.force,
         )
     finally:
@@ -1203,9 +1205,9 @@ def _add_call_overrides(p: argparse.ArgumentParser) -> None:
 
 
 def _add_chunking(p: argparse.ArgumentParser) -> None:
-    """Add the --chunking flag of the commands that store source text.
+    """Add the --chunking, --chunk-size, and --chunk-overlap flags of the commands that store source text.
 
-    @param p (argparse.ArgumentParser): the parser to add it to.
+    @param p (argparse.ArgumentParser): the parser to add them to.
     @return (None): nothing.
     """
     p.add_argument(
@@ -1213,6 +1215,18 @@ def _add_chunking(p: argparse.ArgumentParser) -> None:
         default="tokens",
         choices=CHUNKINGS,
         help="how source text is chunked: tokens, or markdown to split on headings and keep each chunk's section",
+    )
+    p.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="most tokens per chunk (default 512); another size stores the text as a version of its own",
+    )
+    p.add_argument(
+        "--chunk-overlap",
+        type=int,
+        default=None,
+        help="tokens consecutive chunks share (default min(64, chunk size / 4))",
     )
 
 
@@ -1767,6 +1781,8 @@ def build_parser() -> argparse.ArgumentParser:
                 contradiction=a.call_contradiction,
                 replace_source=a.replace_source,
                 chunking=a.chunking,
+                chunk_size=a.chunk_size,
+                chunk_overlap=a.chunk_overlap,
                 facts=None if a.facts is None else read_json(a.facts, "facts"),
                 force=a.force,
             )
