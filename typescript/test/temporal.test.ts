@@ -2,6 +2,7 @@ import { expect, it, vi } from "vitest";
 
 import {
   ConflictError,
+  type EvidenceInput,
   type Extractor,
   type GraphPrimitives,
   ids,
@@ -2029,6 +2030,92 @@ function suite(spec: StoreSpec): void {
       ["company:acme"],
     ]);
     expect((await g.relations.get(ACME))!.is_current).toBe(true);
+  });
+
+  it("end retires a relation with no successor and reads after the end skip it", async () => {
+    const g = await graph("supersede");
+    await insert(g, [annAt("acme", 2020)]);
+    const ended = await g.relations.end(ACME, { at: "2022-01-01" });
+    expect([ended.revision, ended.is_current, ended.invalidated_at, ended.invalidated_by]).toEqual([
+      1,
+      false,
+      at(2022),
+      null,
+    ]);
+    const asOf = async (year: number) =>
+      (await g.relations.list({ as_of: `${year}-06-01` })).items.map((r) => r.to_entity);
+    expect([await asOf(2021), await asOf(2023)]).toEqual([["company:acme"], []]);
+    for (const [start, rows] of [
+      ["2021-01-01", ["company:acme"]],
+      ["2023-01-01", []],
+    ] as const) {
+      const page = await g.relations.list({
+        from_entity: "person:ann",
+        valid_from: start,
+        valid_to: `${start.slice(0, 4)}-12-31`,
+      });
+      expect(page.items.map((r) => r.to_entity)).toEqual(rows);
+    }
+    expect((await g.retrieve("where does Ann work", { as_of: "2023-06-01" })).subgraph.relations).toEqual([]);
+    await insert(g, [annAt("globex", 2024)]);
+    expect((await g.relations.get(GLOBEX))!.is_current).toBe(true);
+    expect((await g.relations.versions(ACME)).map((v) => [v.revision, v.invalidated_at])).toEqual([[1, at(2022)]]);
+    const [back] = (await insert(g, [annAt("acme", 2025)])).relations;
+    expect([back!.revision, back!.is_current]).toEqual([2, true]);
+    expect((await g.relations.versions(GLOBEX))[0]!.invalidated_by).toBe(ACME);
+  });
+
+  it("end needs a time after the start and a current relation", async () => {
+    const g = await graph();
+    await insert(g, [annAt("acme", 2020)]);
+    const early = await g.relations.end(ACME, { at: "2020-01-01" }).catch((exc: unknown) => exc);
+    expect([(early as ValidationError).field, (early as ValidationError).message]).toEqual([
+      "at",
+      `relation ${ACME} took effect at 2020-01-01T00:00:00Z, so it can only end after that`,
+    ]);
+    await g.relations.end(ACME, { at: "2021-01-01" });
+    const again = await g.relations.end(ACME).catch((exc: unknown) => exc);
+    expect([(again as ValidationError).code, (again as ValidationError).message]).toEqual([
+      "relation_invalidated",
+      `relation ${ACME} ended at 2021-01-01T00:00:00Z; create it again to reassert it`,
+    ]);
+    await insert(g, [annAt("globex", 2020)]);
+    await g.relations.end(GLOBEX, { at: "2099-01-01" });
+    expect(await currentIds(g)).toEqual([GLOBEX]);
+    expect((await g.relations.list({ as_of: "2100-01-01" })).items).toEqual([]);
+  });
+
+  it("end records its evidence with the relation", async () => {
+    const g = await graph();
+    await insert(g, [annAt("acme", 2020)]);
+    const bad = [{ quote: "left Acme" }] as unknown as EvidenceInput[];
+    const errors = [];
+    for (const write of [
+      () => g.relations.update(ACME, { evidence: bad }),
+      () => g.relations.end(ACME, { at: "2022-01-01", evidence: bad }),
+    ]) {
+      const exc = (await write().catch((e: unknown) => e)) as ValidationError;
+      errors.push([exc.code, exc.field, exc.message]);
+    }
+    expect(errors[1]).toEqual(errors[0]);
+    expect((await g.relations.get(ACME))!.is_current).toBe(true);
+    const cv = { source_id: "doc:cv", quote: "left Acme in 2022" };
+    const ended = await g.relations.end(ACME, { at: "2022-01-01", evidence: [cv] });
+    expect([ended.invalidated_at, ended.source_count]).toEqual([at(2022), 1]);
+    const evidence = (await g.relations.evidence(ACME)).items;
+    expect(evidence.map((e) => [e.source_id, e.source_version, e.quote])).toEqual([
+      ["doc:cv", "doc:cv:manual", cv.quote],
+    ]);
+  });
+
+  it("unmerge keeps the end of a relation the merge moved", async () => {
+    const g = await graph();
+    const [rel] = (await insert(g, [worksAt("person:bob", "company:acme", 2020)])).relations;
+    await g.relations.end(rel!.id, { at: "2099-01-01" });
+    const [merge] = (await g.entities.merge("person:ann", "person:bob")).merges;
+    await g.entities.unmerge(merge!.id);
+    const [back] = await g.relations.versions(rel!.id);
+    expect([back!.from_entity, back!.invalidated_at, back!.invalidated_by]).toEqual(["person:bob", at(2099), null]);
   });
 
   it("an insert that restates a corrected start keeps the correction", async () => {

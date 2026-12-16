@@ -405,6 +405,38 @@ fixed.changed    # ids whose validity changed, such as the Acme relation
   `event_time`, which keeps no versions, so it matches
   `decisions.update(id, event_time=)`.
 
+### Ending a relation
+
+A relation can stop being true with nothing replacing it, such as a board seat
+someone left or a contract that expired. `end(id, at=T)` retires its current
+version at T, keeping its history:
+
+```python
+seat = await graph.relations.create("person:ann", "BOARD_MEMBER_OF", "org:acme", event_time="2001-03-01")
+ended = await graph.relations.end(
+    seat.id, at="2004-03-01", evidence=[{"source_id": "doc:filing", "quote": "Ann resigned from the board"}]
+)
+ended.invalidated_at   # 2004-03-01, with no invalidated_by
+```
+
+- `evidence` takes the same records as `update`, such as the quote saying it
+  ended. They are added to the relation's evidence, listed by
+  `relations.evidence(id)`, and counted in the ended version's `source_count`.
+- `as_of` and range reads (`valid_from`, `valid_to`) after T, and `retrieve`
+  with `as_of`, no longer return it. Reads before T still do.
+- It no longer holds a [max_count](schema.md#contradictions) slot, so a later
+  relation at that endpoint retires nothing. The relations it retired stay
+  retired.
+- `at` defaults to now. A T in the future keeps the relation current until then.
+  A T at or before the version's start fails with `invalid_argument` and
+  `field="at"`. Ending a retired relation fails with `relation_invalidated`.
+- Inserting it again with a later `event_time` makes it current again as the
+  next revision. One with an earlier `event_time` restates history and leaves it
+  ended.
+- `unmerge` moves an ended relation back ended.
+- TypeScript: `graph.relations.end(id, { at, evidence })`. CLI:
+  `selfgraph relation end ID [--at T] [--evidence JSON]`. MCP: `end_relation` (write profile).
+
 ## Preferences
 
 A preference records that a subject prefers or avoids a value entity along a key.

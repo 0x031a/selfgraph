@@ -1535,6 +1535,14 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
       emit(cmd, (g) => g.relations.correct(id, { event_time: o.eventTime, revision: o.revision ?? null })),
     );
   rel
+    .command("end <id>")
+    .description("end a relation at a time with nothing replacing it, keeping its history")
+    .option("--at <iso>", `when it stopped being true (default: now; ${ISO})`, timeArg("at"))
+    .option("--evidence <JSON>", `add ${EVIDENCE_HELP}`, collect, [])
+    .action((id, o, cmd) =>
+      emit(cmd, (g) => g.relations.end(id, { at: o.at ?? null, evidence: evidenceOf(o.evidence) })),
+    );
+  rel
     .command("certify <id>")
     .description("mark a current relation as verified, so nothing retires it automatically")
     .requiredOption("--by <name>", "who verified it")

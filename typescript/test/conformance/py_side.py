@@ -5510,6 +5510,16 @@ async def supersede(graph):
         out["corrected_too_late"] = None
     except ValidationError as exc:
         out["corrected_too_late"] = [exc.code, exc.field, str(exc)]
+    out["ended"] = []
+    advises = await fixing.relations.create("person:ann", "ADVISES", "company:acme", event_time="2020-01-01")
+    for when in ("2020-01-01", "2021-01-01", "2022-01-01"):
+        try:
+            rel = await fixing.relations.end(advises.id, at=when, evidence=[{"source_id": "doc:end", "quote": "q"}])
+            ended = [rel.revision, rel.is_current, rel.invalidated_by, _serde.json_iso(rel.invalidated_at)]
+            out["ended"].append([*ended, rel.source_count])
+        except ValidationError as exc:
+            out["ended"].append([exc.code, exc.field, str(exc)])
+    out["ended_evidence"] = [[e.source_id, e.quote] for e in (await fixing.relations.evidence(advises.id)).items]
     return out
 
 
