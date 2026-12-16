@@ -1,9 +1,9 @@
 import { z } from "zod";
 
-import { ConflictError, ExtractionError, NotFoundError, needsLlm, ValidationError } from "./errors.js";
+import { ConflictError, ExtractionError, NotFoundError, needsLlm, storedDataError, ValidationError } from "./errors.js";
 import { FALLBACK_TYPE } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
-import { dumps, loads } from "./internal/json.js";
+import { dumps, loads, loadsStored } from "./internal/json.js";
 import { contextPayload } from "./internal/payload.js";
 import { comparePy, cpLen, deepEqual, pyFloatRepr, pyRepr, pySplit, pyStrip } from "./internal/py.js";
 import { epochMicros, fromIso, jsonIso, now, sleep, toIso } from "./internal/time.js";
@@ -2129,20 +2129,24 @@ async function loadEntries(runner: Runner, ns: string, records: readonly Props[]
 function decodeMerge(props: Props, entries: readonly Props[] = []): MergeRecord {
   const listed: Record<string, unknown[]> = { source: [], rewrite: [] };
   for (const row of [...entries].sort((a, b) => Number(a.seq) - Number(b.seq))) {
-    listed[row.kind as string]!.push(loads<unknown>(row.value_json, null));
+    const value = loadsStored<unknown>(row, "value_json", null);
+    if (row.kind === "source" && typeof value !== "string") throw storedDataError(row, "value_json", "a string");
+    if (row.kind === "rewrite" && (value === null || Array.isArray(value) || typeof value !== "object"))
+      throw storedDataError(row, "value_json", "a JSON object");
+    listed[row.kind as string]!.push(value);
   }
   return {
     id: props.id as string,
     survivor_id: props.survivor_id as string,
     absorbed_id: props.absorbed_id as string,
-    absorbed: loads<JsonObject>(props.absorbed_json, {}),
+    absorbed: loadsStored<JsonObject>(props, "absorbed_json", {}, "object"),
     reason: (props.reason as string | null) || "",
     confidence: Number(props.confidence ?? 0) || 0,
     source_id: (props.source_id as string | null | undefined) ?? null,
     source_ids: listed.source as string[],
-    added_aliases: loads<string[]>(props.added_aliases_json, []),
-    added_external_ids: loads<string[]>(props.added_external_ids_json, []),
-    added_properties: loads<string[]>(props.added_properties_json, []),
+    added_aliases: loadsStored<string[]>(props, "added_aliases_json", [], "array"),
+    added_external_ids: loadsStored<string[]>(props, "added_external_ids_json", [], "array"),
+    added_properties: loadsStored<string[]>(props, "added_properties_json", [], "array"),
     rewrites: (listed.rewrite as MergeRewrite[]).map((rw) => ({
       kind: rw.kind,
       id: rw.id,
@@ -3114,6 +3118,8 @@ async function partRetired(
     }
     out.taken = (await storedVersions(runner, ns, rw.kind, out.stayId)).length > 0;
   }
+  if ("source_count" in props)
+    await ops.dropWitnesses(runner, ns, [...new Set([rw.id, rw.original.id as string, out.stayId])]);
   return out;
 }
 
@@ -3468,6 +3474,7 @@ function splitEvidence(rows: Props[], statement: string, mergeId: string, earlie
  * @return (Promise<void>): nothing.
  */
 async function leaveEvidence(runner: Runner, ns: string, relationId: string, split: Split): Promise<void> {
+  await ops.dropWitnesses(runner, ns, [relationId]);
   const edge = await runner.getCurrentEdge(ns, relationId);
   if (edge !== null && edge.props.source_count !== split.sources.size) {
     await runner.updateCurrentEdge(ns, relationId, { source_count: split.sources.size });
@@ -3506,6 +3513,7 @@ async function writeSplit(runner: Runner, ns: string, split: Split): Promise<voi
  * @return (Promise<void>): nothing.
  */
 async function leaveEntityEvidence(runner: Runner, ns: string, entityId: string, split: Split): Promise<void> {
+  await ops.dropWitnesses(runner, ns, [entityId]);
   const props = await runner.getNode(ns, L_ENTITY, entityId);
   if (props !== null && props.source_count !== split.sources.size) {
     await runner.upsertNodes(ns, L_ENTITY, [[entityId, { ...props, source_count: split.sources.size }]], {
@@ -3972,6 +3980,8 @@ export async function unmerge(
     };
   }
   const madeAt = held !== null ? at : rec.created_at;
+  const restoring = rec.rewrites.filter((rw) => rw.kind === "relation").map((rw) => rw.original.id as string);
+  await ops.dropWitnesses(runner, ns, [absorbedId, ...restoring]);
   const [entity] = await ops.upsertEntities(
     runner,
     ns,
@@ -4180,6 +4190,7 @@ export async function unmerge(
   }
 
   const decisions: DecisionTrace[] = [];
+  const leftBehind: [string, Set<string>][] = [];
   const decisionRws = rec.rewrites.filter((r) => r.kind === "decision");
   const droppedSiblingIds = new Set<string>();
   const siblingStepMap = new Map<string, string>();
@@ -4216,10 +4227,7 @@ export async function unmerge(
     for (const s of currentSteps) stepsExist = stepsExist && (await ops.relationExists(runner, ns, s));
     if (!stepsExist) continue;
     const kept = current !== null && !rw.existed ? current : original;
-    if (kept === current) {
-      if (backedElsewhere(rw, rec, siblings)) handed.add(JSON.stringify([rw.kind, rw.id]));
-      else await ops.deleteTraceQuietly(runner, ns, rw.id);
-    }
+    if (kept === current && backedElsewhere(rw, rec, siblings)) handed.add(JSON.stringify([rw.kind, rw.id]));
     const alternatives: string[] = [];
     for (const [i, o] of original.alternative_entities.entries()) {
       const alternative = await end(o, rewritten.alternative_entities[i] ?? null);
@@ -4253,7 +4261,9 @@ export async function unmerge(
       outcome_entity: outcome,
       alternative_entities: alternatives,
     };
-    const existed = await runner.nodeExists(ns, L_TRACE, tidOf(back));
+    const tid = tidOf(back);
+    const replaced = !rw.existed && !handed.has(JSON.stringify([rw.kind, rw.id]));
+    const existed = !(replaced && current !== null && tid === rw.id) && (await runner.nodeExists(ns, L_TRACE, tid));
     const trace = await ops.upsertTrace(runner, ns, {
       tid: back.id,
       title: back.title,
@@ -4269,11 +4279,16 @@ export async function unmerge(
     });
     decisions.push(trace);
     moved.push([rw, { ...rw, id: trace.id, rewritten: dumpDecision(back), existed, dropped: false }]);
+    if (replaced && tid !== rw.id) {
+      const touched = (await ops.tracesTouchingRelations(runner, ns, back.steps)).get(rw.id);
+      if (current !== null || touched?.size) leftBehind.push([rw.id, touched ?? new Set()]);
+    }
   }
 
   const left = moved.filter(([rw]) => rw.kind !== "relation" && !rw.existed);
   const back = left.filter(([rw]) => !handed.has(JSON.stringify([rw.kind, rw.id])));
   await moveEvidence(runner, ns, new Map(back.map(([rw, to]) => [rw.id, to.id])));
+  for (const [tid, found] of leftBehind) await ops.deleteMovedTrace(runner, ns, tid, found);
   const judged = await ops.retiredBy(runner, ns, gone, new Set(gone.map((edge) => edge.props.id as string)));
   const undid = await ops.retiredBy(runner, ns, undone, new Set(undone.map((edge) => edge.props.id as string)));
   judged.push(...undid.filter((edge) => edge.props.invalidated_known_at === toIso(rec.created_at)));

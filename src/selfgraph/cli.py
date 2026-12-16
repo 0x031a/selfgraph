@@ -40,7 +40,7 @@ from ._install import (
 )
 from .citations import check_citations
 from .code._changes import git_diff
-from .code._files import SKIPPED_RULES, ignore_rules
+from .code._files import SKIPPED_RULES, check_roots, ignore_rules, is_directory
 from .code._ignore import ignored, parse_rules
 from .code._remote import _inside, remote_name
 from .errors import (
@@ -1043,7 +1043,8 @@ def _code_stamps(roots: list[str], patterns: list[str]) -> dict[str, tuple[int, 
     """
     found: dict[str, tuple[int, int]] = {}
     extra = parse_rules("\n".join(patterns), "")
-    pending = [(root, "", list(SKIPPED_RULES)) for root in roots]
+    real, _ = check_roots(roots)
+    pending = [(root, "", list(SKIPPED_RULES)) for root in real]
     while pending:
         directory, rel, rules = pending.pop()
         try:
@@ -1052,7 +1053,7 @@ def _code_stamps(roots: list[str], patterns: list[str]) -> dict[str, tuple[int, 
             local = [*rules, *ignore_rules(directory, rel, [entry.name for entry in entries])[0]]
             for entry in entries:
                 child = f"{rel}/{entry.name}" if rel else entry.name
-                if entry.is_dir(follow_symlinks=False):
+                if is_directory(entry):
                     if not entry.name.startswith(".") and not ignored([*local, *extra], child, True):
                         pending.append((entry.path, child, local))
                 elif entry.is_file(follow_symlinks=False):
@@ -1316,6 +1317,8 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
                 "ignored by kuzu, ladybug, and sqlite"
             },
         ),
+        ("--tenant", {"help": "HydraDB tenant that scopes the database; ignored by every other store"}),
+        ("--sub-tenant", {"help": "HydraDB sub-tenant within --tenant; ignored by every other store"}),
         ("--namespace", {"help": "graph namespace (default 'default')"}),
         ("--llm-provider", {"help": "any litellm provider, e.g. anthropic, openai, ollama"}),
         ("--llm-model", {"help": "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider"}),
@@ -1548,6 +1551,7 @@ def build_parser() -> argparse.ArgumentParser:
             a.to_store,
             a.settings if a.settings.store else None,
             a.only_namespace,
+            a.settings,
         )
     )
     ca = sub.add_parser(
@@ -2489,7 +2493,7 @@ def _env_store(given: Mapping[str, str], settings: GraphSettings) -> dict[str, s
     }
 
 
-_INHERITED_KEYS = ("store", "uri", "database", "read_only")
+_INHERITED_KEYS = ("store", "uri", "database", "tenant", "sub_tenant", "read_only")
 
 
 def server_settings(entry: Mapping[str, str]) -> GraphSettings:
@@ -2504,6 +2508,8 @@ def server_settings(entry: Mapping[str, str]) -> GraphSettings:
         store=entry.get("store"),
         uri=entry.get("uri"),
         database=entry.get("database"),
+        tenant=entry.get("tenant"),
+        sub_tenant=entry.get("sub_tenant"),
         namespace="default" if namespace is None else namespace,
         read_only=entry.get("read_only"),
     )
@@ -2525,7 +2531,15 @@ def check_server_store(settings: GraphSettings, cwd: Any = None) -> None:
         store another process holds, such as the server install set up before, passes.
     """
     kind = store_kind(settings)
-    values = (settings.store, settings.uri, settings.database, settings.namespace, settings.read_only)
+    values = (
+        settings.store,
+        settings.uri,
+        settings.database,
+        settings.tenant,
+        settings.sub_tenant,
+        settings.namespace,
+        settings.read_only,
+    )
     server = kind in STORES and kind not in _CHECKED_STORES
     default = settings.store is None and settings.uri is None
     omitted = (settings.store is None and settings.uri is not None) or (
@@ -2725,7 +2739,7 @@ def main(argv: list[str] | None = None) -> int:
     ignored = ignored_settings(settings) if args.command not in ("version", "migrate") else []
     for key in ignored:
         if getattr(args, key, None) is not None:
-            print(f"warning: --{key} is ignored by store {args.store}", file=sys.stderr)
+            print(f"warning: --{key.replace('_', '-')} is ignored by store {args.store}", file=sys.stderr)
     settings = dataclasses.replace(settings, **dict.fromkeys(ignored))
     misspelt = misspelt_env(settings.llm_api_key_env)
     try:

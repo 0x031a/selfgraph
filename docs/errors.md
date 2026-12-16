@@ -412,6 +412,10 @@ applied before the retry runs it again.
 
 A stored node or edge is malformed. Repair the document identified by the message in its namespace before reading it again.
 
+A persisted field that holds JSON (a name ending in `_json`) is never read as empty when it does not parse or
+holds the wrong shape: the error names that field, and a write that would replace it fails before touching the
+record. A missing field still takes its default.
+
 #### `graph_closed`
 
 This graph instance has been closed and cannot be reused. Create a new store and graph instance before making another call.
@@ -438,7 +442,7 @@ No store is set, this project has no default SQLite file and has not been migrat
 
 No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node (`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks.
 
-No store is set (or the store is `hydradb` with no URI) and nothing answers on this project's local node port. With `start_local` off SelfGraph only looks for the node; with it on (the default), SelfGraph found neither `graph-node` nor `docker` on PATH, a docker command failed or passed its time limit (the message holds Docker's error), or the node it started did not answer within 60 seconds. Two projects can map to the same port: when the node on the port rejects this project's token, the message says another node or Bolt service holds the port and names the container SelfGraph would have started there. A server on the port that does not prove it holds this project's TLS certificate gets the same kind of message, and SelfGraph does not send it the token. The message holds the Docker command that starts the node with this project's data and token ([the local node](backends.md#the-local-hydradb-node)). `readiness` reports it as unreachable with this message.
+No store is set (or the store is `hydradb` with no URI) and nothing answers on this project's local node port. With `start_local` off SelfGraph only looks for the node; with it on (the default), SelfGraph found neither `graph-node` nor `docker` on PATH, a docker command failed or passed its time limit (the message holds Docker's error), or the node it started did not answer within 60 seconds. Two projects can map to the same port: when the node on the port rejects this project's token, the message says another node or Bolt service holds the port and names the container SelfGraph would have started there. A server on the port that does not prove it holds this project's TLS certificate gets the same kind of message, and SelfGraph does not send it the token. A node that answers but fails every write with an internal error most often has a write lease left by a node that stopped without a clean shutdown (`node.log` names the cause): the message names the `docker stop` command, and the next call deletes the lease and starts the node again. The message holds the Docker command that starts the node with this project's data and token ([the local node](backends.md#the-local-hydradb-node)). `readiness` reports it as unreachable with this message.
 
 #### `store_auth_failed`
 
@@ -577,7 +581,7 @@ port, or a non-Bolt URI such as `http://` fails there.
 | No token | `HydraDB needs a token: pass auth=TOKEN to HydraDBStore (or set SELFGRAPH_AUTH)` | `pass --auth TOKEN (or SELFGRAPH_AUTH)` |
 | Protocol mismatch, or a missing database reported by Neo4j or Memgraph | adds `if this is Neo4j or Memgraph, pass store="neo4j" (or store="memgraph")` | adds `pass --store neo4j (or memgraph)` |
 | Missing database on HydraDB | `database 'foo' not found` | `database 'foo' not found` |
-| HydraDB version below 0.5.0 | `unsupported_store_version` names the server version and minimum | Same message and upgrade hint |
+| HydraDB version below 0.6.0 | `unsupported_store_version` names the server version and minimum | Same message and upgrade hint |
 
 **Neo4j and Memgraph.** `initialize()` lists the existing constraints first and
 skips the constraint DDL when they are all in place. Concurrent CLI calls do not
@@ -586,7 +590,8 @@ need exclusive access to the store.
 ## Warning codes
 
 An insert reports a warning with a code instead of failing. The first paragraph
-of each section is the hint the CLI and MCP server show with the warning.
+of each section is the hint the CLI shows with the warning. The MCP server
+adjusts a hint to the tool profile it serves, as [its page](mcp.md) describes.
 
 #### `unknown_entity_type`
 
@@ -712,6 +717,13 @@ apart, or merge the rows yourself.
 `insert.facts` adds one per shared id. Rows that are exactly equal fold without
 a warning. A relation's derived id comes from its endpoints and type, so two
 stints at one company need their own ids.
+
+`insert.text` adds one per relation id whose extracted rows give it two
+different `event_time` values or two values for one property. The relation
+keeps the last of each. The id uses the schema's names, so rows written with
+a type alias fold with rows that use the type name. Rows that repeat a
+relation, leave out its `event_time`, or add other properties fold without
+one, since nothing is lost.
 
 #### `extraction_partial_failure`
 

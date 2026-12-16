@@ -29,6 +29,7 @@ under Unreleased here.
 
 ### Changed
 
+- The HydraDB store requires HydraDB 0.6.0 and the local node runs 0.6.0. A 0.5.0 node is refused with `unsupported_store_version`; move a 0.5.0 graph with `export_snapshot` and `import_snapshot` (#1679).
 - The default store is a local HydraDB node per project. A project with a Kuzu graph from 0.3.0 refuses to start an empty graph beside it until you run `selfgraph migrate` or set the store (#1189, #1209).
 - Kuzu graphs are kept per project, and a locked graph opens read-only (#900).
 - The MCP server serves the `core` tool profile by default (#882) and stays pinned to its namespace (#947).
@@ -44,6 +45,9 @@ under Unreleased here.
 - The schema is stored per namespace and loaded by default (#884).
 - Provider reranking stays off at the default level (#943).
 - Node support matches the dependencies' engines (#822). **TypeScript**
+- On the Cypher stores, Kuzu, and SQLite, an empty `checked_cypher` reads its note types from a store catalog, so a malformed stored document reachable only through those notes no longer raises `invalid_stored_data`; direct entity and relation reads still do (#1518).
+- `SourceCountWitness` is a reserved label, so it cannot be used as an entity type (#1707).
+- A stored field holding JSON (a name ending in `_json`) that is present but malformed raises `invalid_stored_data` naming that field, where it was decoded as empty or reported as another error (#1677).
 
 ### Deprecated
 
@@ -68,6 +72,7 @@ None.
 - API keys and store passwords are masked in reprs, logs, errors, and printed settings (#949, #1051, #1155).
 - Extraction input stays inside its prompt fence (#870).
 - Obsidian export and code index file sources stay inside their root, and git hooks never write through symlinks (#1017, #1070).
+- `selfgraph llm enable` installs from an empty folder, with uv configuration files off and uv taken only from absolute `PATH` entries, so a cloned repo's `pip/`, `uv` or `uv.toml` cannot steer the install (#1568). **Python**
 
 ## 0.3.0
 

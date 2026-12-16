@@ -144,7 +144,7 @@ what the parser recovered, and each error line is reported as a notice.
 | `CONTAINS` | a file, or the declaration a declaration is nested in | the declaration | `line` |
 | `USES_MODULE` | a file | a module it imports | `lines` |
 | `IMPORTS` | a file | an indexed file one of its imports names | `lines`, `resolution` |
-| `REEXPORTS` | a file | an indexed file it re-exports from, as in `export * from "./helpers"` | `lines`, `resolution` |
+| `REEXPORTS` | a file | an indexed file it re-exports from, as in `export * from "./helpers"` or `export * as ns from "./helpers"` | `lines`, `resolution` |
 | `CALL_SITE` | the innermost declaration around the call, or the file for top-level code | the call site | `lines` |
 | `CALLS` | the caller, as for `CALL_SITE` | the function or method the call reaches | `lines`, `resolution` |
 | `CONSTRUCTS` | the caller, as for `CALL_SITE` | the class or other type the call builds | `lines`, `resolution` |
@@ -192,8 +192,9 @@ target: a plain name such as `helper()` resolves to the nearest declaration of
 that name in an enclosing scope, and `resolution` is `scope`. When the nearest
 binding is an import, such as `from a import helper` or
 `import make, { Widget } from "./widget"`, the call follows it to the
-declaration that file binds at its top level, through re-exports and
-`export *`, and `resolution` is `import`. A Python decorator is a call too:
+declaration that file binds at its top level, through re-exports,
+`export *`, and `export * as ns` (so `bar.ns.helper()` reaches `helper`), and
+`resolution` is `import`. A Python decorator is a call too:
 `@logged` calls `logged` the way `@deco_arg(3)` calls `deco_arg`. A name bound to a variable in a
 nearer scope resolves only when every assignment to it there names the same
 declaration, as in `f = helper`. A parameter and a name neither declared nor
@@ -457,7 +458,10 @@ const result = await graph.code.commits("./myapp", { revisions: "main..HEAD" });
   working tree raises `ValidationError` "code root 'DIR' is not in a git working
   tree". Git reads only `safe.directory`, `core.autocrlf`, and `core.eol` from
   your system and global config, with global precedence, so a repository's own
-  setting wins. Diff drivers (`textconv`, external diffs) never run.
+  setting wins. Diff drivers (`textconv`, external diffs) never run, nor do
+  hooks, `core.fsmonitor`, signature programs (`gpg.program`), or filter
+  drivers that the repository's or a submodule's config names, and git never
+  fetches missing objects, so a partial clone reads only what it holds.
 - `pull_request` takes a pull request the caller read from its host: `number`,
   `title`, and an optional `body`. It becomes the source `pullrequest:<number>`
   with the title and body as text, and its `PullRequest` entity links with
@@ -703,8 +707,9 @@ and must not overlap.
 | `entities` | 200,000 | The run fails before any write. |
 | `relations` | 500,000 | The run fails before any write. |
 
-Hidden files and folders and symbolic links are never read. Dependency and build
-folders (`node_modules`, `vendor`, `dist`, `build`, `coverage`, `venv`, `target`,
+Hidden files and folders, symbolic links, and Windows directory junctions are
+never read. Dependency and build folders (`node_modules`, `vendor`, `dist`,
+`build`, `coverage`, `venv`, `target`,
 `release`, `__pycache__`) are skipped at any depth by default patterns that come
 before every other rule, so a `!` pattern such as `!src/build/` keeps a source
 folder that has one of these names. Paths matched by a `.gitignore` or

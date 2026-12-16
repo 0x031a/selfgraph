@@ -149,6 +149,37 @@ function suite(spec: StoreSpec): void {
     expect((await named.checkAnswerable("x", { terms: ["Windows 1.3"] })).missing).toEqual(["Windows 1.3"]);
   });
 
+  it("checks the sign, currency and percent mark of a number", async () => {
+    const g = open();
+    await g.insert.text("Acme revenue was 1.2 million in 2021 at a rate of 5.", {
+      source_id: "d1",
+      facts: { entities: [{ name: "Acme", type: "Company" }] },
+    });
+    for (const [term, missing] of [
+      ["1.2 million", []],
+      ["-1.2 million", ["-1.2 million"]],
+      ["$1.2 million", ["$1.2 million"]],
+      ["5%", ["5%"]],
+    ] as const) {
+      expect((await g.checkAnswerable("What was Acme's revenue?", { terms: ["Acme", term] })).missing).toEqual(missing);
+    }
+    const marked = open();
+    const none = { entities: [], relations: [] };
+    await marked.insert.text("The low was -5C and revenue was $1.2 million at 5% growth.", {
+      source_id: "m",
+      facts: none,
+    });
+    for (const [question, missing] of [
+      ["Was the low -5C?", []],
+      ["Was revenue $1.2 million?", []],
+      ["Was revenue €1.2 million?", ["€1.2"]],
+      ["Was growth 5 percent?", []],
+      ["Was the low -$5?", ["-$5"]],
+    ] as const) {
+      expect((await marked.checkAnswerable(question)).missing, question).toEqual(missing);
+    }
+  });
+
   it("keeps a number whole in a question without terms", async () => {
     const g = open();
     const none = { entities: [], relations: [] };
@@ -160,8 +191,8 @@ function suite(spec: StoreSpec): void {
       ["Did Acme have 1,250 employees?", null],
       ["Acme revenue rose 3.5%?", null],
       ["Did Acme have 250,1 employees?", "250,1"],
-      ["Acme revenue rose 5.3%?", "5.3"],
-      ["Was Acme revenue $2.1 billion?", "2.1"],
+      ["Acme revenue rose 5.3%?", "5.3%"],
+      ["Was Acme revenue $2.1 billion?", "$2.1"],
     ] as const) {
       const result = await g.checkAnswerable(question);
       if (number === null) expect(result.verdict, question).toBe("answerable");
@@ -614,6 +645,31 @@ function suite(spec: StoreSpec): void {
     expect((await g.readiness()).lint.map((i) => i.code)).toContain("unsupported_fact");
   });
 
+  it("excludes scheduled decisions from readiness counts before their event time", async () => {
+    const g = open();
+    const alice = await g.entities.create("Alice", "Person");
+    await g.decisions.create("Ship now", { actor_entity: alice.id, event_time: "2020-01-01" });
+    await g.decisions.create("Use SQLite", { actor_entity: alice.id, event_time: "2099-01-01" });
+    const bob = await g.entities.create("Bob", "Person");
+    await g.decisions.create("Move office", { actor_entity: bob.id, event_time: "2099-01-01" });
+    const report = await g.readiness();
+    expect(report.counts.decisions).toBe(1);
+    expect(report.lint.filter((i) => i.code === "orphan_entity")).toEqual([]);
+    expect((await g.decisions.list()).items.map((d) => d.title).sort()).toEqual([
+      "Move office",
+      "Ship now",
+      "Use SQLite",
+    ]);
+    expect((await g.retrieve(null, { entity_ids: [alice.id] })).subgraph.decisions.map((d) => d.title)).toEqual([
+      "Ship now",
+    ]);
+    expect(
+      (await g.retrieve(null, { entity_ids: [alice.id], as_of: "2099-01-01" })).subgraph.decisions
+        .map((d) => d.title)
+        .sort(),
+    ).toEqual(["Ship now", "Use SQLite"]);
+  });
+
   it("renders an Obsidian vault", async () => {
     const g = open();
     await g.insert.facts({
@@ -989,6 +1045,50 @@ function suite(spec: StoreSpec): void {
       const query = `MATCH (n:${label}) WHERE ${where?.split("; ")[0]} AND n.ns = $ns RETURN count(*) AS c`;
       expect((await g.runCypher(query, { ns: g.namespace })).rows).toEqual([{ c: 1 }]);
     }
+  });
+
+  it("does not read every entity to build cypher notes", async ({ skip }) => {
+    const g = await employment();
+    if (!("catalog" in g.store)) skip();
+    await g.insert.facts({
+      entities: Array.from({ length: 200 }, (_, i) => ({ type: "Person", name: `filler${i}` })),
+      relations: [worksAt("person:ann", "company:acme")],
+    });
+    const counted = { rows: 0 };
+    const mutable = g.store as unknown as Record<string, unknown>;
+    for (const name of ["matchNodes", "matchEdges"]) {
+      const original = mutable[name] as ((...args: never[]) => Promise<unknown[]>) | undefined;
+      if (!original) continue;
+      mutable[name] = async (...args: never[]) => {
+        const rows = await original(...args);
+        counted.rows += rows.length;
+        return rows;
+      };
+    }
+    for (const name of ["iterNodes", "iterEdges"]) {
+      const original = mutable[name] as ((...args: never[]) => AsyncIterable<unknown[]>) | undefined;
+      if (!original) continue;
+      mutable[name] = async function* (...args: never[]) {
+        for await (const rows of original(...args)) {
+          counted.rows += rows.length;
+          yield rows;
+        }
+      };
+    }
+    const query = "MATCH (p:Persn {name: 'ann'})-[:WORKZ_AT]->(c) RETURN p";
+    let notes: string[];
+    try {
+      notes = (await checkedCypher(g, query)).warnings;
+    } catch (exc) {
+      if (!(exc instanceof StoreError)) throw exc;
+      notes = [exc.message];
+    }
+    const text = notes.join(" ");
+    expect(text).toContain("label 'Persn' is not stored");
+    expect(text).toContain("stored: Company, Person");
+    expect(text).toContain("relationship type 'WORKZ_AT' is not stored");
+    expect(text).toContain("is named 'ann', but one is named 'Ann'");
+    expect(counted.rows).toBeLessThan(50);
   });
 
   it("reads the strings an etype filter compares", () => {
