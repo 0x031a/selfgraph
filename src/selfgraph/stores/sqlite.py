@@ -17,7 +17,7 @@ from functools import partial
 from typing import Any
 
 from .._serde import L_ENTITY
-from ..errors import StoreError, TransientError, mask_uri, split_scheme
+from ..errors import StoreError, TransientError, mask_uri, split_scheme, stored_data_error
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult, JsonValue
 from ..retrieval import answer_keys
@@ -540,7 +540,15 @@ class SQLiteStore(AutoCommitStore):
                     "ON n.ns = d.ns AND n.id = d.id AND n.label = ? WHERE d.ns = ?",
                     (L_ENTITY, ns),
                 ):
-                    props = {} if row["doc"] is None else json.loads(row["doc"])
+                    if row["doc"] is None:
+                        props = {}
+                    else:
+                        try:
+                            props = json.loads(row["doc"])
+                        except json.JSONDecodeError:
+                            raise stored_data_error({"id": row["id"], "ns": ns}) from None
+                        if not isinstance(props, dict):
+                            raise stored_data_error({"id": row["id"], "ns": ns})
                     if self._keyed:
                         self._write_keys(ns, row["id"], props)
                     if row["doc"] is None:
@@ -886,6 +894,27 @@ class SQLiteStore(AutoCommitStore):
             (ns,),
         )
         return {(r["fl"], r["tl"], bool(r["active"])): r["n"] for r in rows}
+
+    async def catalog(self, ns: str) -> tuple[list[str], list[str]]:
+        """Read the distinct entity types and current relation types of a namespace, in the database.
+
+        @param ns (str): namespace.
+        @return (tuple[list[str], list[str]]): the entity types, and the current relation types between entities.
+        """
+        entities = await self._rows(
+            "SELECT DISTINCT CASE WHEN json_valid(doc) THEN json_extract(doc, '$.type') END AS t "
+            "FROM nodes WHERE ns = ? AND label = ?",
+            (ns, L_ENTITY),
+        )
+        relations = await self._rows(
+            f"SELECT DISTINCT r.etype AS t FROM {_JOIN} WHERE r.ns = ? AND a.label = ? AND b.label = ? "
+            "AND r.is_current = 1",
+            (ns, L_ENTITY, L_ENTITY),
+        )
+        return (
+            [r["t"] for r in entities if isinstance(r["t"], str)],
+            [r["t"] for r in relations if r["t"] is not None],
+        )
 
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace.

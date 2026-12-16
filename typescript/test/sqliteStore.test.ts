@@ -761,6 +761,28 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await g.close();
   });
 
+  it("catalog skips malformed and non-string types", async () => {
+    const path = join(dir, "catalog-malformed.sqlite");
+    const store = new SQLiteStore(path);
+    await store.initialize();
+    await store.upsertNode("sq", "Entity", "person:ada", { id: "person:ada", ns: "sq", type: "Person", name: "Ada" });
+    await store.upsertNode("sq", "Entity", "person:bo", { id: "person:bo", ns: "sq", type: "Person", name: "Bo" });
+    await store.upsertNode("sq", "Entity", "drink:cy", { id: "drink:cy", ns: "sq", type: "Drink", name: "Cy" });
+    const raw = new sqlite!.DatabaseSync(path);
+    const doc = JSON.parse(raw.prepare("SELECT doc FROM nodes WHERE id = 'person:ada'").get()!.doc as string) as Record<
+      string,
+      unknown
+    >;
+    doc.type = 123;
+    raw.prepare("UPDATE nodes SET doc = ? WHERE id = 'person:ada'").run(JSON.stringify(doc));
+    raw.exec("DROP INDEX IF EXISTS nodes_source_id");
+    raw.exec("DROP INDEX IF EXISTS nodes_target_id");
+    raw.prepare("UPDATE nodes SET doc = '{' WHERE id = 'person:bo'").run();
+    raw.close();
+    expect(await store.catalog("sq")).toEqual([["Drink"], []]);
+    await store.close();
+  });
+
   it("pages snapshot nodes by keyset, not offset", async () => {
     const path = join(dir, `snap-paging-${process.pid}-${Math.random()}.sqlite`);
     const skips: string[] = [];

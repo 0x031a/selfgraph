@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import random
@@ -677,6 +678,26 @@ def test_sqlite_store_reads_the_edges_of_one_entity_through_the_endpoint_indexes
     for sql, params in reads:
         plan = " ".join(row[3] for row in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params))
         assert re.search(r"INDEX edges_(from|to) ", plan), (sql, plan)
+    run(g.close())
+
+
+def test_catalog_skips_malformed_and_non_string_types(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    run(g.initialize())
+    run(g.entities.create("Ada", "Person"))
+    run(g.entities.create("Bo", "Person"))
+    run(g.entities.create("Cy", "Drink"))
+    raw = sqlite3.connect(path)
+    numeric = json.loads(raw.execute("SELECT doc FROM nodes WHERE id = 'person:ada'").fetchone()[0])
+    numeric["type"] = 123
+    raw.execute("UPDATE nodes SET doc = ? WHERE id = 'person:ada'", (json.dumps(numeric),))
+    raw.execute("DROP INDEX IF EXISTS nodes_source_id")
+    raw.execute("DROP INDEX IF EXISTS nodes_target_id")
+    raw.execute("UPDATE nodes SET doc = '{' WHERE id = 'person:bo'")
+    raw.commit()
+    raw.close()
+    assert run(g.store.catalog("sq")) == (["Drink"], [])
     run(g.close())
 
 

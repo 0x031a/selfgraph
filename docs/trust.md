@@ -261,6 +261,8 @@ returns no rows. `warnings` names:
   `Big Co`: `match (n:Entity) and filter on n.type = 'Big Co'`.
 
 When the backend rejects the query instead (Kuzu does for an unknown label), the
-same notes are appended to the error. The notes read every entity and relation,
-so they run only for an empty or failed query. `graph.run_cypher` in the SDK
+same notes are appended to the error. On a store with a catalog read the notes
+take the stored types from it and look name literals up by their match keys;
+other stores read every entity and relation. Either way they run only for an
+empty or failed query. `graph.run_cypher` in the SDK
 does not add them.

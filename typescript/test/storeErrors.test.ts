@@ -1,8 +1,13 @@
+import { join } from "node:path";
+
 import { expect, it } from "vitest";
-import { type FactsInput, type SelfGraph, StoreError, ValidationError } from "../src/index.js";
+import { type FactsInput, KuzuStore, SelfGraph, SQLiteStore, StoreError, ValidationError } from "../src/index.js";
 import { checkedCypher } from "../src/runtime.js";
 import { decodeEntity } from "../src/serde.js";
-import { forEachStore, freshGraphs } from "./helpers.js";
+import { forEachStore, freshGraphs, tempDir } from "./helpers.js";
+
+const dir = tempDir("sg-store-errors-");
+const sqlite = process.getBuiltinModule?.("node:sqlite");
 
 async function stored(g: SelfGraph, label: string, id: string): Promise<Record<string, unknown> | null> {
   return g.store.getNode(g.namespace, label, id);
@@ -35,7 +40,7 @@ async function coded(run: () => Promise<unknown>, field: string, id: string, g: 
 
 await forEachStore("store errors", (spec) => {
   const open = freshGraphs(spec, "store_errors");
-  it.runIf(spec.name === "kuzu").each(["x", "{}", "[]", "null", "missing_fields"])(
+  it.runIf(spec.name === "kuzu").each(["x", "{}", "[]", "null", "missing_fields", "{", "numeric_type"])(
     "codes malformed stored document %s",
     async (doc) => {
       for (const edge of [false, true]) {
@@ -47,6 +52,12 @@ await forEachStore("store errors", (spec) => {
         const query = edge
           ? "MATCH ()-[r:R]->() WHERE r.ns = $ns AND r.sid = $id SET r.doc = $doc"
           : "MATCH (n:N) WHERE n.ns = $ns AND n.id = $id SET n.doc = $doc";
+        const stored =
+          doc === "missing_fields"
+            ? JSON.stringify({ id, ns: g.namespace })
+            : doc === "numeric_type"
+              ? JSON.stringify({ id, ns: g.namespace, type: 123, name: "Ada" })
+              : doc;
         const kept = edge
           ? "MATCH ()-[r:R]->() WHERE r.ns = $ns AND r.sid = $id RETURN r.doc AS doc"
           : "MATCH (n:N) WHERE n.ns = $ns AND n.id = $id RETURN n.doc AS doc";
@@ -54,12 +65,11 @@ await forEachStore("store errors", (spec) => {
         await g.runCypher(query, {
           ns: g.namespace,
           id,
-          doc: doc === "missing_fields" ? JSON.stringify({ id, ns: g.namespace }) : doc,
+          doc: stored,
         });
         const reads = edge
           ? [() => g.relations.get(id), () => g.relations.list(), () => g.relations.versions(id)]
           : [() => g.entities.get(id), () => g.entities.list()];
-        reads.push(() => checkedCypher(g, "MATCH (n:N) WHERE false RETURN n") as never);
         for (const read of reads) {
           await expect(read()).rejects.toBeInstanceOf(StoreError);
           await expect(read()).rejects.toMatchObject({
@@ -69,10 +79,42 @@ await forEachStore("store errors", (spec) => {
           });
           await expect(read()).rejects.toMatchObject({ message: expect.stringContaining(g.namespace) });
         }
+        expect((await checkedCypher(g, "MATCH (n:N) WHERE false RETURN n")).warnings).toEqual([]);
         await g.runCypher(query, { ns: g.namespace, id, doc: intact!.doc as string });
       }
     },
   );
+  it.runIf(spec.name === "kuzu")("keeps stale key rows on a read-only store", async () => {
+    const path = join(dir, "readonly-stale.kuzu");
+    const g = new SelfGraph(new KuzuStore(path), { namespace: "sq" });
+    await g.entities.create("Ann", "Person");
+    await g.runCypher("MATCH (n:N) WHERE n.id = 'person:ann' DELETE n");
+    await g.close();
+    const store = new KuzuStore(path, { read_only: true });
+    await store.initialize();
+    expect(await store.entitiesMatching("sq", ["form:ann"])).toEqual([]);
+    const ro = new SelfGraph(store, { namespace: "sq" });
+    const exc = await checkedCypher(ro, "MATCH (p:Persn {name: 'ann'}) RETURN p").catch((e: unknown) => e);
+    expect(exc).toBeInstanceOf(StoreError);
+    expect(String(exc)).toContain("Persn");
+    expect(String(exc)).not.toContain("refuses writes");
+    await store.close();
+  });
+  it.runIf(spec.name === "sqlite")("codes a malformed doc in the notes name lookup", async () => {
+    const path = join(dir, "notes-bad-doc.sqlite");
+    const g = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+    await g.entities.create("Ada", "Person");
+    const raw = new sqlite!.DatabaseSync(path);
+    raw.exec("DROP INDEX IF EXISTS nodes_source_id");
+    raw.exec("DROP INDEX IF EXISTS nodes_target_id");
+    raw.prepare("UPDATE nodes SET doc = '{' WHERE id = 'person:ada'").run();
+    raw.close();
+    await expect(checkedCypher(g, "MATCH (p:Persn {name: 'ann'}) RETURN p")).rejects.toMatchObject({
+      code: "invalid_stored_data",
+      field: "doc",
+    });
+    await g.close();
+  });
   it.runIf(["kuzu", "hydradb"].includes(spec.name))("codes certification surrogates without writing", async () => {
     const g = open();
     await g.entities.create("Ada", "Person");
