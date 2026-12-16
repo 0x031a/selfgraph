@@ -109,6 +109,7 @@ from selfgraph.runtime import (
     _falkor_credentials,
     _llm_concurrency,
     _llm_timeout,
+    _start_local,
     _switch,
     _tool_profile,
     check_settings,
@@ -713,7 +714,7 @@ def llm_setting_errors():
 
 
 def mcp_read_only():
-    """Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
+    """Parse the MCP switches, tools, and start_local settings, list each profile's tools, pinned or not, and refuse remote roots.
 
     @return (dict): each value's parsed setting or error, the sorted tool names, each remote root's outcome, and each hidden tool's refusal.
     """
@@ -749,6 +750,9 @@ def mcp_read_only():
         "profiles": [[profile, names(False, profile), names(True, profile)] for profile in TOOL_PROFILES],
         "pinned": [[profile, names(False, profile, True), names(True, profile, True)] for profile in TOOL_PROFILES],
         "profile_settings": parsed(_tool_profile, (None, "", " ALL ", "Write", "everything", "\u0131", 3)),
+        "start_local_settings": parsed(
+            _start_local, (None, True, "", " Volume ", "VOLUME\u0085", "off", "vol", "\u0131")
+        ),
         "refused": [
             [err.code, err.field, str(err)]
             for name in (
@@ -7207,14 +7211,17 @@ async def hydradb_versions():
 
 
 def local_node() -> list:
-    """The port, Docker start command, and certificate path of a project's local node, for folders that need quoting.
+    """The port, Docker start command, certificate path, and volume name of a project's local node, for folders that need quoting.
 
-    @return (list): one [port, command, cert] entry per folder.
+    @return (list): one [port, command, cert, volume] entry per folder.
     """
-    from selfgraph.stores._local import node_cert, node_port, start_command
+    from selfgraph.stores._local import node_cert, node_port, node_volume, start_command
 
     folders = ("/home/u/.selfgraph/projects/app-0123456789ab.hydradb", '/home/u/it\'s "x"/ünï-0123456789ab.hydradb')
-    return [[node_port(folder), start_command(folder, node_port(folder)), node_cert(folder)] for folder in folders]
+    return [
+        [node_port(folder), start_command(folder, node_port(folder)), node_cert(folder), node_volume(folder)]
+        for folder in folders
+    ]
 
 
 def exit_codes() -> list:

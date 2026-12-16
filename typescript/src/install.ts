@@ -1856,13 +1856,13 @@ function entryStore(env: Record<string, string>, args: string[] = []): string {
 }
 
 /**
- * Whether the project's local node folder holds a graph: the migrated marker, or anything in its store folder.
+ * Whether the project's local node holds a graph: the migrated or volume marker, or anything in its store folder.
  *
  * @return (boolean): true when the project already uses the node.
  */
 function nodeHoldsData(): boolean {
   const node = defaultStorePath("hydradb");
-  if (existsSync(join(node, "migrated"))) return true;
+  if (["migrated", "volume"].some((marker) => existsSync(join(node, marker)))) return true;
   try {
     return readdirSync(join(node, "store")).length > 0;
   } catch {

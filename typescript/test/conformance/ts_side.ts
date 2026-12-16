@@ -152,6 +152,7 @@ import {
   SYNC_GLOBS,
   scanFolder,
   settingsFromEnv,
+  startLocalSetting,
   switchSetting,
   syncFiles,
   TOOL_PROFILES,
@@ -163,7 +164,7 @@ import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
 import { scopedDatabase } from "../../src/stores/hydradb.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
-import { nodeCert, nodePort, startCommand } from "../../src/stores/localHydradb.js";
+import { nodeCert, nodePort, nodeVolume, startCommand } from "../../src/stores/localHydradb.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
 import { parseInterval, parseTime } from "../../src/validate.js";
 import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
@@ -823,9 +824,9 @@ function mcpToolBounds(): Record<string, Record<string, Record<string, unknown>>
 }
 
 /**
- * Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
+ * Parse the MCP switches, tools, and start_local settings, list each profile's tools, pinned or not, and refuse remote roots.
  *
- * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[]; refused: unknown[] }): each value's parsed setting or error, the sorted tool names, each remote root's outcome, and each hidden tool's refusal.
+ * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[]; start_local_settings: unknown[]; refused: unknown[] }): each value's parsed setting or error, the sorted tool names, each remote root's outcome, and each hidden tool's refusal.
  */
 function mcpReadOnly(): {
   settings: unknown[];
@@ -834,6 +835,7 @@ function mcpReadOnly(): {
   profiles: unknown[];
   pinned: unknown[];
   profile_settings: unknown[];
+  start_local_settings: unknown[];
   refused: unknown[];
 } {
   const parsed = <T>(parse: (value: T) => unknown, values: T[]) =>
@@ -880,6 +882,16 @@ function mcpReadOnly(): {
       "everything",
       "\u0131",
       3 as unknown as string,
+    ]),
+    start_local_settings: parsed(startLocalSetting, [
+      null,
+      true,
+      "",
+      " Volume ",
+      "VOLUME\u0085",
+      "off",
+      "vol",
+      "\u0131",
     ]),
     refused: [
       "insert_text",
@@ -1251,6 +1263,7 @@ export function schemaWarnings(): {
     remote: unknown[];
     profiles: unknown[];
     profile_settings: unknown[];
+    start_local_settings: unknown[];
   };
   mcp_tool_bounds: Record<string, Record<string, Record<string, unknown>>>;
   mcp_facts_schema: Record<string, unknown>;
@@ -2776,16 +2789,21 @@ export const TEXT =
   "Grace Hopper joined Remington Rand. Grace Hopper wrote COBOL. Zoë Ångström met Ada Lovelace in 北京.";
 
 /**
- * The port, Docker start command, and certificate path of a project's local node, for folders that need quoting.
+ * The port, Docker start command, certificate path, and volume name of a project's local node, for folders that need quoting.
  *
- * @return (Array<[number, string[], string]>): one [port, command, cert] entry per folder.
+ * @return (Array<[number, string[], string, string]>): one [port, command, cert, volume] entry per folder.
  */
-export function localNode(): Array<[number, string[], string]> {
+export function localNode(): Array<[number, string[], string, string]> {
   const folders = [
     "/home/u/.selfgraph/projects/app-0123456789ab.hydradb",
     '/home/u/it\'s "x"/ünï-0123456789ab.hydradb',
   ];
-  return folders.map((folder) => [nodePort(folder), startCommand(folder, nodePort(folder)), nodeCert(folder)]);
+  return folders.map((folder) => [
+    nodePort(folder),
+    startCommand(folder, nodePort(folder)),
+    nodeCert(folder),
+    nodeVolume(folder),
+  ]);
 }
 
 export async function hydradbVersions(): Promise<Array<object | string>> {

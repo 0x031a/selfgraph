@@ -1347,13 +1347,24 @@ def _switch(value: bool | str | None, field: str = "read_only") -> bool:
     return _READ_ONLY_WORDS[text]
 
 
-def _start_local(value: bool | str | None) -> bool:
-    """Parse start_local, which is on unless set off.
+def _start_local(value: bool | str | None) -> bool | str:
+    """Parse start_local, which is on unless set off, or "volume" to keep a new local store in a Docker volume.
 
     @param value (bool | str | None): the setting, or None for the default.
-    @return (bool): whether SelfGraph may start this project's local node.
+    @return (bool | str): whether SelfGraph may start this project's local node, or "volume".
     """
-    return True if value is None else _switch(value, "start_local")
+    if value is None:
+        return True
+    if isinstance(value, str) and value.strip().lower() == "volume":
+        return "volume"
+    try:
+        return _switch(value, "start_local")
+    except ValidationError:
+        raise ValidationError(
+            f"start_local must be true, false, or volume (1, true, yes, on, 0, false, no, off, volume), got {value!r}",
+            code="invalid_setting",
+            field="start_local",
+        ) from None
 
 
 def _pinned_namespace(settings: GraphSettings) -> bool:

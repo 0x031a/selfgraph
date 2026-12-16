@@ -91,8 +91,9 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   `hydradb` with no URI), install also writes `SELFGRAPH_START_LOCAL=1` into its
   `env`, unless the entry already sets `SELFGRAPH_START_LOCAL`, so a value such
   as `0` you wrote is kept. Moving the entry to another store drops it again.
-  When you name no store and neither `graph-node` nor `docker` is on `PATH`,
-  install writes `SELFGRAPH_STORE=sqlite` instead and prints one note that says
+  When you name no store, neither `graph-node` nor `docker` is on `PATH`, and
+  the project's node holds no store yet (nothing in its `store/` folder and no
+  `migrated` or `volume` mark), install writes `SELFGRAPH_STORE=sqlite` instead and prints one note that says
   so. To move to the node later, install Docker, then run
   `selfgraph migrate --start-local` and `selfgraph install --store hydradb`.
 - A credential (`--auth`, `--llm-api-key`, or a URI with a user or password) is

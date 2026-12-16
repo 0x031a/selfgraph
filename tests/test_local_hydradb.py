@@ -17,10 +17,18 @@ import pytest
 from helpers import run
 
 from selfgraph import runtime
-from selfgraph.errors import StoreError, pip_command
+from selfgraph.errors import StoreError, ValidationError, pip_command
 from selfgraph.runtime import GraphSettings, build_graph, check_settings, store_kind
 from selfgraph.stores import _local
-from selfgraph.stores._local import LocalHydraDBStore, ensure_node, node_cert, node_port, node_token, start_line
+from selfgraph.stores._local import (
+    LocalHydraDBStore,
+    ensure_node,
+    node_cert,
+    node_port,
+    node_token,
+    node_volume,
+    start_line,
+)
 from selfgraph.stores.hydradb import HydraDBStore
 
 OPENSSL = shutil.which("openssl")
@@ -353,6 +361,57 @@ def test_docker_pulls_a_missing_image_first_with_a_note_on_stderr_and_a_time_lim
     assert calls.read_text().split() == ["image", "run"] and capfd.readouterr() == ("", started)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake docker is a shell script")
+def test_start_local_volume_keeps_the_store_in_a_docker_volume_from_then_on(project):
+    calls = project / "calls"
+    for name in ("docker", "graph-node", "openssl"):
+        fake = project / name
+        fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "{name} $*" >> {calls}\nexit 0\n')
+        fake.chmod(0o755)
+    folder = runtime._default_store_path("hydradb")
+    settings = check_settings(GraphSettings(store="hydradb", start_local="volume"))
+    assert settings.start_local == "volume"
+    assert runtime._build_store(settings).start is True
+    port, volume = node_port(folder), node_volume(folder)
+    assert _local._launch(folder, port, os.path.join(folder, "node.log"))
+    inspect, prepare, start = calls.read_text().splitlines()
+    owner = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "10001:10001"
+    assert inspect.startswith("docker image inspect")
+    assert prepare.startswith(f"docker run --rm --user 0:0 --mount type=volume,src={volume},dst=/vol --entrypoint sh")
+    assert prepare.endswith(
+        f'mkdir -p /vol/store /vol/cache && chown "$0" /vol/store /vol/cache && rm -f '
+        f"/vol/store/graph/data/namespaces/*/graphs/*/_writer_leases/*/* {owner}"
+    )
+    mounts = f'--mount type=bind,"src={folder}",dst=/data --mount type=volume,src={volume},dst=/vol'
+    assert mounts in start and "-e LOCAL_PATH=/vol/store -e GRAPH_DATA_CACHE_DIR=/vol/cache" in start
+    runtime._build_store(check_settings(GraphSettings(store="hydradb", start_local="1")))
+    assert f"type=volume,src={volume},dst=/vol" in start_line(folder, port)
+
+
+def test_start_local_volume_refuses_a_project_whose_store_is_in_its_folder(project):
+    folder = runtime._default_store_path("hydradb")
+    node_token(folder)
+    with open(os.path.join(folder, "store", "manifest"), "w") as out:
+        out.write("data")
+    with pytest.raises(ValidationError) as raised:
+        runtime._build_store(check_settings(GraphSettings(store="hydradb", start_local="volume")))
+    store = os.path.join(folder, "store")
+    assert (raised.value.code, raised.value.field, str(raised.value)) == (
+        "invalid_setting",
+        "start_local",
+        f"start_local volume keeps a new store in a Docker volume, but this project's HydraDB store is already in "
+        f"{store!r}; leave start_local on without volume to keep using it, or export a snapshot, move that folder "
+        "away, and import the snapshot with start_local volume",
+    )
+    assert "type=volume" not in start_line(folder, node_port(folder))
+    with pytest.raises(ValidationError) as raised:
+        check_settings(GraphSettings(store="hydradb", start_local="vol"))
+    assert (raised.value.field, str(raised.value)) == (
+        "start_local",
+        "start_local must be true, false, or volume (1, true, yes, on, 0, false, no, off, volume), got 'vol'",
+    )
+
+
 @needs_openssl
 def test_a_missing_node_drops_the_write_leases_a_killed_node_left_and_keeps_its_data(project):
     folder = _project_cert(runtime._default_store_path("hydradb"))
@@ -514,6 +573,13 @@ def test_a_node_that_fails_every_write_with_an_internal_error_names_the_leftover
         f"node SelfGraph started with docker stops with: docker stop selfgraph-hydradb-{port}), and SelfGraph "
         "deletes the lease and starts it again on the next call"
     )
+    run(store.close())
+    with open(os.path.join(folder, "volume"), "w") as marker:
+        marker.write(node_volume(folder) + "\n")
+    store = _probe_store(project, server.getsockname()[1])
+    with pytest.raises(StoreError) as raised:
+        run(store.initialize())
+    assert f"shutdown left in the Docker volume {node_volume(folder)}; for that" in str(raised.value)
     run(store.close())
 
     async def failed_read(self):
