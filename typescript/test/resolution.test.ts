@@ -1813,6 +1813,38 @@ function suite(spec: StoreSpec) {
     expect([dec!.actor_entity, dec!.alternative_entities]).toEqual([BOB, [ADA]]);
   });
 
+  it("brings back the survivor preference the merge superseded on unmerge", async () => {
+    const g = open({ resolver: "default" });
+    await seed(g, { type: "Person", name: "Robert", aliases: ["Bob"] }, { type: "Tool", name: "Hammer" });
+    const kept = await g.preferences.create(ROBERT, "tool", TOOL);
+    const pref = { subject_entity: BOB, stance: "disinterest" as const, key: "tool", value_entity: TOOL };
+    const res = await g.insert.facts({ entities: [{ type: "Person", name: "Bob" }], preferences: [pref] });
+    expect(res.warnings.map((w) => w.code)).toContain("preference_superseded");
+    expect(await g.preferences.get(kept.id)).toBeNull();
+
+    const manual = open({ contradiction: "supersede" });
+    await seed(
+      manual,
+      { type: "Person", name: "Ann" },
+      { type: "Person", name: "Annie" },
+      { type: "Tool", name: "Hammer" },
+    );
+    await manual.preferences.create("person:ann", "tool", TOOL, { event_time: "2020-01-01" });
+    await manual.preferences.create("person:annie", "tool", TOOL, { stance: "disinterest", event_time: "2021-01-01" });
+    await manual.entities.merge("person:ann", "person:annie");
+    expect((await manual.preferences.list("person:ann")).items.map((p) => p.stance)).toEqual(["disinterest"]);
+
+    await g.entities.unmerge(res.merges[0]!.id);
+
+    const back = await g.preferences.get(kept.id);
+    expect([back?.revision, back?.is_current, back?.invalidated_by]).toEqual([kept.revision, true, null]);
+    const current = (await g.preferences.list({ limit: 100 })).items.map((p) => [p.subject_entity, p.stance]);
+    expect(current.sort()).toEqual([
+      [BOB, "disinterest"],
+      [ROBERT, "preference"],
+    ]);
+  });
+
   it.each([
     [0, 1],
     [1, 0],
