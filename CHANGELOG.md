@@ -44,6 +44,7 @@ under Unreleased here.
 - The schema is stored per namespace and loaded by default (#884).
 - Provider reranking stays off at the default level (#943).
 - Node support matches the dependencies' engines (#822). **TypeScript**
+- On the Cypher stores, Kuzu, and SQLite, an empty `checked_cypher` reads its note types from a store catalog, so a malformed stored document reachable only through those notes no longer raises `invalid_stored_data`; direct entity and relation reads still do (#1518).
 
 ### Deprecated
 
