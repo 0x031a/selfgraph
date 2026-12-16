@@ -163,7 +163,9 @@ function suite(spec: StoreSpec): void {
     }
     for (const max_nodes of [2, 50]) {
       const result = await g.retrieve("Postgres", { as_of: cut, max_nodes });
-      expect(result.subgraph.decisions.map((d) => d.title).sort()).toEqual(["Far 0", "Far 1"]);
+      expect(result.subgraph.decisions.map((d) => d.title).sort()).toEqual(
+        max_nodes === 2 ? ["Near 0", "Near 1"] : ["Far 0", "Far 1", "Near 0", "Near 1", "Near 2"],
+      );
     }
   });
 

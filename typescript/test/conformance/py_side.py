@@ -6984,6 +6984,30 @@ async def dump(graph, ns):
     assert hidden_steps.subgraph.decisions == []
     visible_steps = await temporal.retrieve("Ada", k=1)
     assert [d.title for d in visible_steps.subgraph.decisions] == ["Choose supplier"]
+    decision_visibility = SelfGraph(store=store, namespace=f"{ns}_decision_visibility")
+    await decision_visibility.insert.facts(
+        {
+            "entities": [
+                {"type": "Person", "name": "Ana"},
+                {"type": "Tool", "name": "Postgres"},
+                {"type": "Tool", "name": "MySQL"},
+            ],
+            "decisions": [
+                {
+                    "title": "Use Postgres for billing",
+                    "actor_entity": "person:ana",
+                    "outcome_entity": "tool:postgres",
+                    "alternative_entities": ["tool:mysql"],
+                    "event_time": "2020-01-01",
+                }
+            ],
+        }
+    )
+    backdated_decision = await decision_visibility.retrieve("Ana Postgres", as_of="2021-01-01")
+    named_entities_visible = [
+        await decision_visibility.entities.get(eid, as_of="2021-01-01") is not None
+        for eid in ("person:ana", "tool:postgres", "tool:mysql")
+    ]
     pruned = await termed.maintenance.prune(older_than=datetime.now(timezone.utc), types=["User", "DATABASE"])
     schemed = SelfGraph(store=store, namespace=ns, schema=SCHEMA_SPEC)
     relations_alias = {
@@ -7039,6 +7063,10 @@ async def dump(graph, ns):
             "decision_step_visibility": [
                 [d.title for d in r.subgraph.decisions] for r in (hidden_steps, visible_steps)
             ],
+            "decision_named_entity_visibility": {
+                "decisions": [d.title for d in backdated_decision.subgraph.decisions],
+                "named_entities_visible": named_entities_visible,
+            },
             "tiers": termed.tiers,
             "entities": sorted(entities, key=lambda e: e.id),
             "relations": dict(sorted(relations.items())),

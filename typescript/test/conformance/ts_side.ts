@@ -7310,6 +7310,29 @@ export async function dump(graph: SelfGraph, ns: string): Promise<unknown> {
     visibleSteps.subgraph.decisions.map((d) => d.title),
     ["Choose supplier"],
   );
+  const decisionVisibility = new SelfGraph(store, { namespace: `${ns}_decision_visibility` });
+  await decisionVisibility.insert.facts({
+    entities: [
+      { type: "Person", name: "Ana" },
+      { type: "Tool", name: "Postgres" },
+      { type: "Tool", name: "MySQL" },
+    ],
+    decisions: [
+      {
+        title: "Use Postgres for billing",
+        actor_entity: "person:ana",
+        outcome_entity: "tool:postgres",
+        alternative_entities: ["tool:mysql"],
+        event_time: "2020-01-01",
+      },
+    ],
+  });
+  const backdatedDecision = await decisionVisibility.retrieve("Ana Postgres", { as_of: "2021-01-01" });
+  const namedEntitiesVisible = await Promise.all(
+    ["person:ana", "tool:postgres", "tool:mysql"].map(
+      async (eid) => (await decisionVisibility.entities.get(eid, { as_of: "2021-01-01" })) !== null,
+    ),
+  );
   const pruned = await termed.maintenance.prune({ older_than: new Date(), types: ["User", "DATABASE"] });
   const schemed = new SelfGraph(store, { namespace: ns, schema: SCHEMA_SPEC });
   const relationsAlias: Record<string, string[]> = {};
@@ -7371,6 +7394,10 @@ export async function dump(graph: SelfGraph, ns: string): Promise<unknown> {
     retrieval_seeded: seeded,
     retrieval_boundary: boundaryResults,
     decision_step_visibility: [hiddenSteps, visibleSteps].map((r) => r.subgraph.decisions.map((d) => d.title)),
+    decision_named_entity_visibility: {
+      decisions: backdatedDecision.subgraph.decisions.map((d) => d.title),
+      named_entities_visible: namedEntitiesVisible,
+    },
     tiers: termed.tiers,
     entities,
     relations,

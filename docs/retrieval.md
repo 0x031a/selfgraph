@@ -514,7 +514,7 @@ await graph.relations.list(from_entity="person:ann", as_of="2025-06-01")
 | Relations and preferences | Among the versions with an effective time at or before T, the highest revision wins. It is valid unless the first invalidation recorded on it, or a later revision, happened at or before T. With no version by T, it is left out. |
 | Preferences (also) | Left out when the subject or value entity no longer exists. |
 | Decisions | The trace's effective time is at or before T, and every entity it names is visible at T. |
-| Entities | First stored by T, or an endpoint, subject, value, or about entity of a relation or preference version valid at T. |
+| Entities | First stored by T, or named by a relation, preference, or decision valid at T. |
 | Entity properties | The properties stored at T. A property change takes effect when it is written, so it has no `event_time`. |
 | Passages | Their source version's effective time (the insert's `event_time`, else when it was stored) is at or before T, and no [replacing version](inserting.md#replacing-a-source) took effect by T. |
 
@@ -638,7 +638,7 @@ await graph.relations.list(valid_from="2024-07-01", valid_to="2024-10-01", valid
 |--------|--------------|
 | Relations and preferences (`overlaps`, the default) | A version is valid, by the `as_of` rules, at some time in the range: from its effective time to the first invalidation recorded on it or a later revision, or open while still valid. The last such version in the range is returned, one per id. |
 | Relations and preferences (`starts`) | A version took effect in the range: its effective time is in it, and it is the version valid at that time. The last one is returned. |
-| Entities, entity properties, decisions, and passages | Read as `as_of` at `valid_to`, or at `known_at` or now when the range has no end. An entity is also visible as an endpoint, subject, value, or about entity of a matched version. |
+| Entities, entity properties, decisions, and passages | Read as `as_of` at `valid_to`, or at `known_at` or now when the range has no end. An entity is also visible when named by a matched relation, preference, or decision. |
 
 `known_at` works with a range, so "what did the graph hold on 2024-10-15 about
 Q3" is one call. `at_commit` sets `known_at`, so it works with a range too.

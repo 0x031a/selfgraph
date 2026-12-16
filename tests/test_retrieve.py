@@ -126,7 +126,8 @@ def test_retrieve_caps_decisions_after_the_as_of_visibility_check():
         run(g.decisions.create(f"Far {i}", actor_entity="person:jane", outcome_entity="topic:x", event_time=cut))
     for max_nodes in (2, 50):
         res = run(g.retrieve("Postgres", as_of=cut, max_nodes=max_nodes))
-        assert sorted(d.title for d in res.subgraph.decisions) == ["Far 0", "Far 1"]
+        expected = ["Near 0", "Near 1"] if max_nodes == 2 else ["Far 0", "Far 1", "Near 0", "Near 1", "Near 2"]
+        assert sorted(d.title for d in res.subgraph.decisions) == expected
 
 
 def test_retrieve_strategies_and_depth_bound_traversal():

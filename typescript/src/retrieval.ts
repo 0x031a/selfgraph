@@ -1347,7 +1347,7 @@ async function seed(
 }
 
 /**
- * List the entities visible at a point in time on the valid-time axis. An entity is visible when it was stored by then (and by asOf.known when set), or when it is an endpoint of a relation version, or the subject, value, or about entity of a preference version, valid then.
+ * List the entities visible at a point in time on the valid-time axis. An entity is visible when it was stored by then (and by asOf.known when set), or when a relation, preference, or decision names it and is valid then.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
@@ -1379,6 +1379,20 @@ async function visibleAt(
     const chunk = late.slice(start, start + PAGE);
     for (const r of await ops.relationsAsOf(store, ns, asOf, { from_in: chunk })) visible.add(r.from_entity);
     for (const r of await ops.relationsAsOf(store, ns, asOf, { to_in: chunk })) visible.add(r.to_entity);
+    const traces = await ops.getTraces(
+      store,
+      ns,
+      [...(await ops.tracesNamingEntities(store, ns, chunk))].sort(comparePy),
+    );
+    for (const trace of traces) {
+      if (
+        epochMicros(ops.effectiveTime(trace)) > epochMicros(asOf.valid) ||
+        !ops.knownBy(trace.created_at, asOf.known)
+      ) {
+        continue;
+      }
+      for (const eid of decisionRefs(trace)) if (chunk.includes(eid)) visible.add(eid);
+    }
   }
   return visible;
 }
@@ -2699,7 +2713,7 @@ const RETRIEVE_KEYS = keysOf<RetrieveOptions>({
 });
 
 /**
- * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal, optionally ranked by PageRank. Seeding climbs a ladder: "bm25" scores entities lexically, and every chunk in the namespace by BM25, so a fact held only in passage text is quoted; "synonyms" first adds the name of each schema entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and fuses the two rankings. With entity_ids, those entities are the seeds at score 1, all of them whatever k is, and their names and aliases rank the passages. With as_of, the graph is read on the valid-time axis: each relation and preference at its version valid then, and an entity when it was stored by then or is an endpoint, subject, value, or about entity of one of those versions. Decisions effective by then are kept unless they name an entity not visible then, and passages come from source versions stored by then. With known_at, only what was written by that time counts: later versions, invalidations, certifications, entities, decisions, and source versions are left out, so the read shows what the graph held then.
+ * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal, optionally ranked by PageRank. Seeding climbs a ladder: "bm25" scores entities lexically, and every chunk in the namespace by BM25, so a fact held only in passage text is quoted; "synonyms" first adds the name of each schema entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and fuses the two rankings. With entity_ids, those entities are the seeds at score 1, all of them whatever k is, and their names and aliases rank the passages. With as_of, the graph is read on the valid-time axis: each relation and preference at its version valid then, and an entity when it was stored by then or is named by one of those versions or a decision effective then. Decisions effective by then are kept unless they name an entity not visible then, and passages come from source versions stored by then. With known_at, only what was written by that time counts: later versions, invalidations, certifications, entities, decisions, and source versions are left out, so the read shows what the graph held then.
  *
  * @param graph (GraphAccess): the graph to read.
  * @param query (string | null): the natural-language query to seed from, or null to seed from options.entity_ids.

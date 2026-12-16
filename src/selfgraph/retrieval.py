@@ -1669,8 +1669,8 @@ async def _visible_at(
 ) -> set[str]:
     """List the entities visible at a point in time on the valid-time axis.
 
-    An entity is visible when it was stored by then (and by as_of.known when set), or when it is an endpoint of a
-    relation version, or the subject, value, or about entity of a preference version, valid then.
+    An entity is visible when it was stored by then (and by as_of.known when set), or when it is named by a relation,
+    preference, or decision valid then.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to read.
@@ -1693,6 +1693,16 @@ async def _visible_at(
         chunk = late[start : start + _PAGE]
         visible.update(r.from_entity for r in await _ops.relations_as_of(graph.store, ns, as_of, from_in=chunk))
         visible.update(r.to_entity for r in await _ops.relations_as_of(graph.store, ns, as_of, to_in=chunk))
+        traces = await _ops.get_traces(
+            graph.store, ns, sorted(await _ops._traces_naming_entities(graph.store, ns, chunk))
+        )
+        visible.update(
+            eid
+            for trace in traces
+            if _ops.effective_time(trace) <= as_of.valid and _ops._known_by(trace.created_at, as_of.known)
+            for eid in _decision_refs(trace)
+            if eid in chunk
+        )
     return visible
 
 
@@ -2482,9 +2492,9 @@ async def retrieve(
     one that is not a seed is marked "(via hub)": a link through a hub is weak evidence of a real connection.
 
     With as_of, the graph is read on the valid-time axis: each relation and preference at its version valid then
-    (see version_as_of), and an entity when it was stored by then or is an endpoint, subject, value, or about
-    entity of one of those versions, so a backdated fact shows with its entities. Decisions effective by then are
-    kept unless they name an entity not visible then, and passages come from source versions stored by then. With
+    (see version_as_of), and an entity when it was stored by then or is named by one of those versions or a decision
+    effective then, so a backdated fact or decision shows with its entities. Decisions effective by then are kept
+    unless they name an entity not visible then, and passages come from source versions stored by then. With
     as_of.known, only what was written by that time counts: later versions, invalidations, certifications,
     entities, decisions, and source versions are left out, so the read shows what the graph held then.
 
