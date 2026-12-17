@@ -8071,40 +8071,44 @@ async function manualMergeSettlement(graph: SelfGraph): Promise<unknown[]> {
       schema,
       contradiction: "supersede",
     });
-    for (const [name, kind] of [
-      ["Ann", "Person"],
-      ["Annie", "Person"],
-      ["Anna", "Person"],
-      ["Acme", "Company"],
-      ["Globex", "Company"],
-      ["Initech", "Company"],
-      ["HydraDB", "Database"],
-    ])
-      await g.entities.create(name!, kind!);
-    for (const [person, company, year, stance] of [
-      ["ann", "acme", "2020", "preference"],
-      ["annie", "globex", "2021", "disinterest"],
-      ["anna", "initech", "2022", "preference"],
-    ] as const) {
-      await g.relations.create(`person:${person}`, "WORKS_AT", `company:${company}`, { event_time: `${year}-01-01` });
-      await g.preferences.create(`person:${person}`, "database", "database:hydradb", {
-        stance,
-        event_time: `${year}-01-01`,
+    try {
+      for (const [name, kind] of [
+        ["Ann", "Person"],
+        ["Annie", "Person"],
+        ["Anna", "Person"],
+        ["Acme", "Company"],
+        ["Globex", "Company"],
+        ["Initech", "Company"],
+        ["HydraDB", "Database"],
+      ])
+        await g.entities.create(name!, kind!);
+      for (const [person, company, year, stance] of [
+        ["ann", "acme", "2020", "preference"],
+        ["annie", "globex", "2021", "disinterest"],
+        ["anna", "initech", "2022", "preference"],
+      ] as const) {
+        await g.relations.create(`person:${person}`, "WORKS_AT", `company:${company}`, { event_time: `${year}-01-01` });
+        await g.preferences.create(`person:${person}`, "database", "database:hydradb", {
+          stance,
+          event_time: `${year}-01-01`,
+        });
+      }
+      const records = [];
+      for (const name of ["annie", "anna"])
+        records.push((await g.entities.merge("person:ann", `person:${name}`)).merges[0]!.id);
+      const snapshot = async () => ({
+        relations: (await g.relations.list()).items.map((r) => [r.from_entity, r.to_entity]).sort(),
+        preferences: (await g.preferences.list()).items.map((p) => [p.subject_entity, p.stance]).sort(),
       });
+      const states = [await snapshot()];
+      for (const index of order) {
+        await g.entities.unmerge(records[index]!);
+        states.push(await snapshot());
+      }
+      result.push(states);
+    } finally {
+      await g.close();
     }
-    const records = [];
-    for (const name of ["annie", "anna"])
-      records.push((await g.entities.merge("person:ann", `person:${name}`)).merges[0]!.id);
-    const snapshot = async () => ({
-      relations: (await g.relations.list()).items.map((r) => [r.from_entity, r.to_entity]).sort(),
-      preferences: (await g.preferences.list()).items.map((p) => [p.subject_entity, p.stance]).sort(),
-    });
-    const states = [await snapshot()];
-    for (const index of order) {
-      await g.entities.unmerge(records[index]!);
-      states.push(await snapshot());
-    }
-    result.push(states);
   }
   return result;
 }

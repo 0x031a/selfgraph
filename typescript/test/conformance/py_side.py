@@ -5354,38 +5354,45 @@ async def manual_merge_settlement(graph):
             schema=schema,
             contradiction="supersede",
         )
-        for name, kind in (
-            ("Ann", "Person"),
-            ("Annie", "Person"),
-            ("Anna", "Person"),
-            ("Acme", "Company"),
-            ("Globex", "Company"),
-            ("Initech", "Company"),
-            ("HydraDB", "Database"),
-        ):
-            await g.entities.create(name, kind)
-        for person, company, year, stance in (
-            ("ann", "acme", 2020, "preference"),
-            ("annie", "globex", 2021, "disinterest"),
-            ("anna", "initech", 2022, "preference"),
-        ):
-            await g.relations.create(f"person:{person}", "WORKS_AT", f"company:{company}", event_time=f"{year}-01-01")
-            await g.preferences.create(
-                f"person:{person}", "database", "database:hydradb", stance=stance, event_time=f"{year}-01-01"
-            )
-        records = [(await g.entities.merge("person:ann", f"person:{name}")).merges[0].id for name in ("annie", "anna")]
+        try:
+            for name, kind in (
+                ("Ann", "Person"),
+                ("Annie", "Person"),
+                ("Anna", "Person"),
+                ("Acme", "Company"),
+                ("Globex", "Company"),
+                ("Initech", "Company"),
+                ("HydraDB", "Database"),
+            ):
+                await g.entities.create(name, kind)
+            for person, company, year, stance in (
+                ("ann", "acme", 2020, "preference"),
+                ("annie", "globex", 2021, "disinterest"),
+                ("anna", "initech", 2022, "preference"),
+            ):
+                await g.relations.create(
+                    f"person:{person}", "WORKS_AT", f"company:{company}", event_time=f"{year}-01-01"
+                )
+                await g.preferences.create(
+                    f"person:{person}", "database", "database:hydradb", stance=stance, event_time=f"{year}-01-01"
+                )
+            records = [
+                (await g.entities.merge("person:ann", f"person:{name}")).merges[0].id for name in ("annie", "anna")
+            ]
 
-        async def snapshot(g=g):
-            return {
-                "relations": sorted([r.from_entity, r.to_entity] for r in (await g.relations.list()).items),
-                "preferences": sorted([p.subject_entity, p.stance] for p in (await g.preferences.list()).items),
-            }
+            async def snapshot(g=g):
+                return {
+                    "relations": sorted([r.from_entity, r.to_entity] for r in (await g.relations.list()).items),
+                    "preferences": sorted([p.subject_entity, p.stance] for p in (await g.preferences.list()).items),
+                }
 
-        states = [await snapshot()]
-        for index in order:
-            await g.entities.unmerge(records[index])
-            states.append(await snapshot())
-        result.append(states)
+            states = [await snapshot()]
+            for index in order:
+                await g.entities.unmerge(records[index])
+                states.append(await snapshot())
+            result.append(states)
+        finally:
+            await g.close()
     return result
 
 
