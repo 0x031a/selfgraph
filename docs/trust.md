@@ -29,7 +29,7 @@ report = await graph.readiness()
 | `reachable`, `error` | Whether the store answered, and its error when it did not. An unreachable store is reported, not raised. A store that refuses to read every item (`unsupported_read`) is reported ready and reachable, with that error, no counts, and only the `missing_trgm_index` lint. |
 | `store`, `namespace`, `has_schema` | The store class, the namespace, and whether a schema is set. |
 | `counts` | Entities, current relations, current preferences, decisions, and sources that still have a version not replaced or removed, then `entity_types` and `relation_types`: each type with its count of entities and of current relations, in type order. A placeholder counts under its type. |
-| `lint` | Each problem found, as `{code, count, sample}`, with up to five ids in id order (for `missing_trgm_index`, up to five statements). |
+| `lint` | Each problem found, as `{code, count, sample}`, with up to five ids in id order (for `missing_trgm_index`, up to five statements, and for `similar_namespace`, up to five namespace names). |
 
 | Lint code | Means |
 |-----------|-------|
@@ -43,6 +43,7 @@ report = await graph.readiness()
 | `cardinality_violation` | With a schema, an entity has more current relations of a type than its `max_count`. The sample holds the entity. `min_count` is not checked. |
 | `unresolved_placeholder` | A [placeholder](inserting.md#references-to-entities-not-yet-inserted) that no insert has filled in yet. |
 | `missing_trgm_index` | A display column that a [Postgres store](backends.md#postgres-tables-read-only) finds names in has no pg_trgm index, so each name lookup scans its table. The sample holds the `CREATE INDEX` to run for each column, naming the table and the column. |
+| `similar_namespace` | The namespace holds no entities, and the sample names the namespaces holding data whose names differ from it only by case or by `-`, `_`, `.`, and spaces, such as `Project-A` for `project_a`. |
 
 The four schema codes use the names of the [insert warnings](errors.md#warning-codes) and check
 what is already stored, so you can see what to clean up before you set
@@ -129,6 +130,11 @@ matches only `TREATS`, and with `chief executive` on `LEADS`, "Who is the execut
 of Ford?" does not match `LEADS`. When some term matches an entity, a relation type covers a term only
 when a walk of at most `depth` hops from a matched entity crosses a relation of
 that type, so "Where does Smith live?" stays `partial` when only Tim has a `LIVES_IN`.
+When the namespace has a decision visible at the time of the query, the words
+`decide`, `decided`, and `decision` also match the type `Decision`. For example,
+in "What did we decide about billing?", the decision title "Use Postgres for
+billing" covers `billing` and the record's type covers `decide`.
+
 A term that no entity, type, definition, relation type, or key covers is then
 looked for in the source passages `retrieve` can quote (the current version of
 each source, or the one in effect at `as_of`). A passage covers the term when it
@@ -136,10 +142,12 @@ holds every word of it as a whole word, ignoring a plain plural ending, and ever
 number in it with `.` or `,` between digits whole (`$2.1 billion` is not covered by
 `$1.2 billion`). A number's sign, currency mark, and percent mark count as they do
 in [`check_citations`](retrieval.md#citing-the-context), so `-1.2 million`,
-`$1.2 million`, and `5%` are not covered by `1.2 million` and `5`. A term split
-from the question keeps such a number as one word too, so "Did Acme have 250,1
-employees?" is not covered by "1,250 employees" when `terms` is left out, and
-"Was revenue €1.2 million?" lists `€1.2` as missing against `$1.2 million`. So after
+`$1.2 million`, and `5%` are not covered by `1.2 million` and `5`. The title,
+summary, and rationale of each decision `retrieve` can show count as one such passage, with the
+decision id as its match. A term split from the question keeps such a number as one
+word too, so "Did Acme have 250,1 employees?" is not covered by "1,250 employees"
+when `terms` is left out, and "Was revenue €1.2 million?" lists `€1.2` as missing
+against `$1.2 million`. So after
 inserting "Backups run nightly at 02:00 UTC." the question "When do backups
 run?" is `answerable` with both terms covered by that passage. When some term
 matches an entity, only a passage that names a matched entity in the words of

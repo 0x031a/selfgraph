@@ -765,6 +765,60 @@ describe.skipIf(!openssl)("a started node accepting writes", () => {
     return store;
   };
 
+  it("waits for a local write lease before applying a write", async () => {
+    const store = probeStore(1);
+    const internal = store as unknown as {
+      lease: () => Promise<{ fence: number; holder: string } | null>;
+      setLease: () => Promise<boolean>;
+      freeLease: () => Promise<void>;
+    };
+    const lease = vi
+      .spyOn(internal, "lease")
+      .mockRejectedValueOnce(new StoreError("No write service available for pool 0", { code: "store_unreachable" }))
+      .mockResolvedValue(null);
+    vi.spyOn(internal, "setLease").mockResolvedValue(true);
+    vi.spyOn(internal, "freeLease").mockResolvedValue();
+    const writes: string[] = [];
+    await store.holdWriters(async () => {
+      writes.push("applied");
+    });
+    expect([lease.mock.calls.length, writes]).toEqual([2, ["applied"]]);
+    await store.close();
+  });
+
+  it("returns a retryable error when local write startup exceeds its wait", async () => {
+    const store = probeStore(1);
+    const internal = store as unknown as { lease: () => Promise<{ fence: number; holder: string } | null> };
+    let clock = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => (clock += 61_000));
+    vi.spyOn(internal, "lease").mockRejectedValue(
+      new StoreError("No write service available for pool 0", { code: "store_unreachable" }),
+    );
+    const raised = await store.holdWriters(async () => undefined).catch((exc: unknown) => exc);
+    vi.restoreAllMocks();
+    expect(raised).toBeInstanceOf(StoreError);
+    expect([(raised as StoreError).code, (raised as StoreError).retryable, (raised as Error).message]).toEqual([
+      "connection_lost",
+      true,
+      "the local HydraDB node for this project at bolt://127.0.0.1:1 is still recovering after an unclean stop " +
+        "and did not accept its write lease within 60 seconds; retry the write",
+    ]);
+    await store.close();
+  });
+
+  it("waits only the contention deadline when a live writer holds the local lease", async () => {
+    const store = probeStore(1);
+    const internal = store as unknown as { lease: () => Promise<{ fence: number; holder: string } | null> };
+    let clock = 0;
+    let fence = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => (clock += 1_000));
+    vi.spyOn(internal, "lease").mockImplementation(async () => ({ fence: ++fence, holder: "other" }));
+    const raised = await store.holdWriters(async () => undefined).catch((exc: unknown) => exc);
+    vi.restoreAllMocks();
+    expect([(raised as StoreError).code, clock < 10_000]).toEqual(["write_conflict", true]);
+    await store.close();
+  });
+
   const spyExec = () =>
     vi.spyOn(
       HydraDBStore.prototype as unknown as {

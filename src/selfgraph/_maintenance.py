@@ -1184,6 +1184,16 @@ async def index_lint(runner: Any) -> list[LintIssue]:
     return _issues({"missing_trgm_index": statements})
 
 
+async def namespace_lint(runner: Any, ns: str) -> list[LintIssue]:
+    """Lint an empty namespace: the namespaces holding data whose names differ from it only by case or separators.
+
+    @param runner (Any): graph runner.
+    @param ns (str): the namespace.
+    @return (list[LintIssue]): a similar_namespace issue whose sample holds their names, or none.
+    """
+    return _issues({"similar_namespace": _ops.similar_namespaces(ns, await _ops.list_namespaces(runner))})
+
+
 async def migrate_attributes(
     runner: Any,
     ns: str,

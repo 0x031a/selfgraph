@@ -20,7 +20,7 @@ from typing import Any, NoReturn, get_args
 
 from . import _ops
 from ._context import CONTEXT_FORMATS
-from ._diagram import DIAGRAM_FORMATS, neighbors_dot, neighbors_mermaid
+from ._diagram import DIAGRAM_FORMATS, graph_html, neighbors_dot, neighbors_mermaid, subgraph_dot, subgraph_mermaid
 from ._diff import timeline_view
 from ._human import COLORS, OUTPUTS, color_on, output_mode, paint, summary
 from ._install import (
@@ -57,9 +57,19 @@ from .extraction.chunking import CHUNKINGS
 from .ids import _has_surrogate
 from .llm.base import summarize_error
 from .mcp.server import bounded_sync
-from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent, did_you_mean, suggest_key
+from .models import (
+    CodeLimits,
+    SourceDiff,
+    Stance,
+    Status,
+    Subgraph,
+    SyncResult,
+    TimelineEvent,
+    did_you_mean,
+    suggest_key,
+)
 from .resolution import ResolverMode
-from .resources._common import DEFAULT_PAGE_LIMIT
+from .resources._common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
 from .retrieval import DIRECTIONS, KINDS, MAX_DEPTH, STRATEGIES
 from .runtime import (
     DECISION_CLEARABLE,
@@ -671,6 +681,99 @@ _WRITE_ERRORS = {
 }
 
 
+def _check_diagram_bounds(args) -> None:
+    """Reject a negative --depth or a --max-nodes below 1.
+
+    @param args (argparse.Namespace): diagram export or view arguments.
+    @return (None): nothing.
+    """
+    if args.depth < 0:
+        raise ValidationError(f"depth must be >= 0, got {args.depth}", field="depth")
+    if args.max_nodes < 1:
+        raise ValidationError(f"--max-nodes must be >= 1, got {args.max_nodes}", field="max_nodes")
+
+
+def _write_cli_file(path: str, content: str, label: str, field: str) -> None:
+    """Write text to path, turning OSError into a ValidationError.
+
+    @param path (str): destination file path.
+    @param content (str): text to write.
+    @param label (str): noun phrase for the error message.
+    @param field (str): CLI field name for the error.
+    @return (None): nothing.
+    """
+    try:
+        Path(path).write_text(content, encoding="utf-8")
+    except OSError as exc:
+        kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
+        raise ValidationError(f"cannot write the {label} to {path!r}: {kind}", field=field) from exc
+
+
+async def _select_diagram_entities(
+    graph, max_nodes: int, *, entity_type: str | None = None, as_of: Any = None, known_at: Any = None
+) -> list[str]:
+    """Page through entities up to max_nodes, filtering historical reads before capping.
+
+    @param graph (SelfGraph): the open graph.
+    @param max_nodes (int): maximum number of seed entities to return.
+    @param entity_type (str | None): optional entity type filter.
+    @param as_of (Any): optional valid-time filter.
+    @param known_at (Any): optional known-time filter.
+    @return (list[str]): selected entity ids.
+    """
+    historical = as_of is not None or known_at is not None
+    selected: list[str] = []
+    cursor: str | None = None
+    while len(selected) < max_nodes:
+        limit = MAX_PAGE_LIMIT if historical else min(MAX_PAGE_LIMIT, max_nodes - len(selected))
+        page = await graph.entities.list(type=entity_type, cursor=cursor, limit=limit)
+        if not historical:
+            selected.extend(entity.id for entity in page.items)
+        else:
+            checks = await asyncio.gather(
+                *(graph.entities.get(e.id, as_of=as_of, known_at=known_at) for e in page.items)
+            )
+            selected.extend(v.id for v in checks if v is not None)
+        if page.next_cursor is None or not page.items:
+            break
+        cursor = page.next_cursor
+    return selected[:max_nodes]
+
+
+async def _collect_view_evidence(graph, result, *, historical: bool) -> dict[str, list[dict[str, Any]]]:
+    """Fetch evidence quotes and source ids for entities and relations in a view.
+
+    @param graph (SelfGraph): the open graph.
+    @param result (RetrievalResult): the retrieved subgraph and context records.
+    @param historical (bool): whether the view is filtered by as_of or known_at.
+    @return (dict[str, list[dict[str, Any]]]): serialized evidence records keyed by target id.
+    """
+    allowed: dict[str, set[str]] = {}
+    if historical:
+        for rec in result.context_records:
+            allowed.setdefault(rec.id, set()).update(s for s in (rec.source_id, *rec.source_ids) if s)
+    targets = [
+        (kind, rec.id)
+        for kind, recs in (("entity", result.subgraph.entities), ("relation", result.subgraph.relations))
+        for rec in recs
+        if rec.source_count > 0 and (not historical or allowed.get(rec.id))
+    ]
+    out: dict[str, list[dict[str, Any]]] = {}
+    for start in range(0, len(targets), 16):
+        batch = targets[start : start + 16]
+        pages = await asyncio.gather(
+            *(
+                graph.entities.evidence(tid, limit=20) if k == "entity" else graph.relations.evidence(tid, limit=20)
+                for k, tid in batch
+            )
+        )
+        for (_, tid), page in zip(batch, pages, strict=True):
+            items = [ev for ev in page.items if not historical or ev.source_id in allowed.get(tid, ())]
+            if items:
+                out[tid] = [ev.model_dump(mode="json") for ev in items]
+    return out
+
+
 async def _export_facts(graph, args):
     """Export the namespace as insert facts JSON, printed for no file or '-', else written to the file.
 
@@ -681,12 +784,84 @@ async def _export_facts(graph, args):
     facts = await graph.export_facts()
     if args.file in (None, "-"):
         return facts
-    try:
-        Path(args.file).write_text(f"{dumps(facts)}\n", encoding="utf-8")
-    except OSError as exc:
-        kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
-        raise ValidationError(f"cannot write the facts to {args.file!r}: {kind}", field="file") from exc
+    _write_cli_file(args.file, f"{dumps(facts)}\n", "facts", "file")
     return {"file": args.file, **{key: len(items) for key, items in facts}}
+
+
+async def _diagram_export(graph, args):
+    """Export a namespace, type neighborhood, or retrieval subgraph as Mermaid or DOT.
+
+    @param graph (SelfGraph): the graph.
+    @param args (argparse.Namespace): diagram export arguments.
+    @return (Any): diagram text or output metadata.
+    """
+    _check_diagram_bounds(args)
+    ids = (
+        None if args.query is not None else await _select_diagram_entities(graph, args.max_nodes, entity_type=args.type)
+    )
+    subgraph = (
+        Subgraph()
+        if ids == []
+        else (
+            await graph.retrieve(
+                args.query, entity_ids=ids, depth=args.depth, k=args.max_nodes, max_nodes=args.max_nodes
+            )
+        ).subgraph
+    )
+    text = subgraph_mermaid(subgraph) if args.format == "mermaid" else subgraph_dot(subgraph)
+    if args.file in (None, "-"):
+        return _Text(text)
+    _write_cli_file(args.file, text + "\n", "diagram", "file")
+    return {"file": args.file, "entities": len(subgraph.entities), "relations": len(subgraph.relations)}
+
+
+async def _view_graph(graph, args):
+    """Write a self-contained interactive HTML view of a graph slice.
+
+    @param graph (SelfGraph): the graph.
+    @param args (argparse.Namespace): view arguments.
+    @return (dict): the output file and record counts.
+    """
+    _check_diagram_bounds(args)
+    historical = args.as_of is not None or args.known_at is not None
+    ids: list[str] | None = None
+    if args.query is None:
+        if args.entity is not None:
+            ent = (
+                await graph.entities.get(args.entity, as_of=args.as_of, known_at=args.known_at) if historical else None
+            )
+            ids = ([ent.id] if ent is not None else []) if historical else [args.entity]
+        else:
+            ids = await _select_diagram_entities(graph, args.max_nodes, as_of=args.as_of, known_at=args.known_at)
+    if args.query is None and not ids:
+        payload = {
+            **Subgraph().model_dump(mode="json"),
+            "context_records": [],
+            "evidence": [],
+            "record_evidence": {},
+            "hubs": [],
+            "conflicts": [],
+        }
+    else:
+        res = await graph.retrieve(
+            args.query,
+            entity_ids=ids,
+            depth=args.depth,
+            max_nodes=args.max_nodes,
+            as_of=args.as_of,
+            known_at=args.known_at,
+            numbered=True,
+        )
+        payload = {
+            **res.subgraph.model_dump(mode="json"),
+            "context_records": [r.model_dump(mode="json") for r in res.context_records],
+            "evidence": [i.model_dump(mode="json") for i in res.evidence or []],
+            "record_evidence": await _collect_view_evidence(graph, res, historical=historical),
+            "hubs": res.hubs,
+            "conflicts": [c.model_dump(mode="json") for c in res.conflicts],
+        }
+    _write_cli_file(args.out, graph_html(payload), "graph view", "out")
+    return {"file": args.out, "entities": len(payload["entities"]), "relations": len(payload["relations"])}
 
 
 async def _export_snapshot(graph, args):
@@ -1560,6 +1735,14 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
     ex = sub.add_parser("export", help="export the graph").add_subparsers(dest="target", required=True)
+    for diagram_format in ("mermaid", "dot"):
+        diagram = ex.add_parser(diagram_format, help=f"export a namespace or subgraph as {diagram_format}")
+        diagram.add_argument("file", nargs="?")
+        diagram.add_argument("--type", help="include entities of this type and their depth-hop neighbors")
+        diagram.add_argument("--query", help="retrieve a subgraph for this question")
+        diagram.add_argument("--depth", type=int, default=1)
+        diagram.add_argument("--max-nodes", type=int, default=200, help="node cap (default 200)")
+        diagram.set_defaults(func=_diagram_export, format=diagram_format)
     eo = ex.add_parser("obsidian", help="write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
     eo.add_argument("directory")
     eo.add_argument(
@@ -1569,6 +1752,15 @@ def build_parser() -> argparse.ArgumentParser:
         "an earlier export wrote that this one does not",
     )
     eo.set_defaults(func=_export_obsidian)
+    view = sub.add_parser("view", help="write a self-contained interactive HTML graph view")
+    view.add_argument("--out", default="graph.html")
+    view.add_argument("--query")
+    view.add_argument("--entity")
+    view.add_argument("--depth", type=int, default=2)
+    view.add_argument("--max-nodes", type=int, default=200, help="node cap (default 200)")
+    view.add_argument("--as-of", type=_time("as_of"), help=f"read the graph as of this time ({_ISO})")
+    view.add_argument("--known-at", type=_time("known_at"), help=f"read only what the graph held at this time ({_ISO})")
+    view.set_defaults(func=_view_graph)
     ef = ex.add_parser(
         "facts", help="write the namespace's current state as insert facts JSON to FILE, or '-' or none for stdout"
     )

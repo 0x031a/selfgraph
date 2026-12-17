@@ -40,6 +40,7 @@ from selfgraph import (
     neighbors_dot,
     neighbors_mermaid,
 )
+from selfgraph._diagram import subgraph_dot, subgraph_mermaid
 from selfgraph._human import summary
 from selfgraph._install import _merge_toml, apply_changes, hook_block, merge_hook, plan_install
 from selfgraph._ops import parse_interval, parse_time, store_schema, stored_schema
@@ -2396,6 +2397,8 @@ async def answerable_passages():
         reports.append(await g.check_answerable("x", terms=["backup run", "back"]))
         await g.insert.text("Restores are tested weekly.", source_id="ops", facts=none, replace_source=True)
         reports.append(await g.check_answerable("When do backups run?"))
+        await g.decisions.create("Use Postgres for billing")
+        reports.append(await g.check_answerable("What did we decide about billing?"))
     return to_jsonable(reports)
 
 
@@ -3963,6 +3966,39 @@ async def rows_folded(graph):
     }
 
 
+async def quotes_located(graph):
+    """Insert texts with evidence quotes they hold in other case and spacing, more than once, or not at all.
+
+    @param graph (SelfGraph): the graph whose store hosts the isolated cases.
+    @return (dict): per case, the warnings and the stored quote, chunk, and offsets.
+    """
+    ann, acme = {"type": "Person", "name": "Ann Lee"}, {"type": "Company", "name": "Acme"}
+    cases = {
+        "invented": ("The heap dump shows the cache at 3.1 GB.", "The heap dump proves a leak.", 5000, None),
+        "folded": ("Ann Lee works at Acme today.", "ann lee  WORKS\nat acme", None, None),
+        "repeated": ("Ann Lee works at Acme. Later, Ann Lee works at Acme.", "Ann Lee works at Acme", 20, None),
+        "end_only": ("Ann Lee works at Acme. Later, Ann Lee works at Acme.", "Ann Lee works at Acme", None, 52),
+        "emoji_strasse": ("\U0001f680 Ann Lee works at Acme on Hauptstra\u00dfe.", "acme on HAUPTSTRASSE", None, None),
+        "nel_space": ("Ann\x85Lee works at Acme.", "Ann Lee works", None, None),
+        "bom_not_space": ("Ann\ufeffLee works at Acme.", "Ann Lee works", None, None),
+    }
+    out = {}
+    for case, (text, quote, start, end) in cases.items():
+        g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_quotes_{case}")
+        rel = {"from_entity": "person:ann-lee", "type": "WORKS_AT", "to_entity": "company:acme"}
+        facts = {
+            "entities": [ann, acme],
+            "relations": [{**rel, "evidence": [{"quote": quote, "start_offset": start, "end_offset": end}]}],
+        }
+        result = await g.insert.text(text, source_id=case, facts=facts)
+        [ev] = (await g.relations.evidence(result.relations[0].id)).items
+        out[case] = {
+            "warnings": [[w.code, w.source_id, w.message] for w in result.warnings],
+            "evidence": [ev.quote, ev.chunk_id, ev.start_offset, ev.end_offset],
+        }
+    return out
+
+
 async def canonical_fact_ids(graph):
     """Read inserted facts through helpers given noncanonical entity references.
 
@@ -4086,6 +4122,11 @@ async def write(graph):
     out["near_miss_text"] = to_jsonable(
         await graph.insert.text(
             "Apollo 13 met Apollo 17. Stroustrup made C++20, C++ and C#. 马云 founded Alibaba.", source_id="near-miss"
+        )
+    )
+    out["possessive_text"] = to_jsonable(
+        await graph.insert.text(
+            "Ada Wong's board removed Ada Wong. Initrode's 2023 plan failed.", source_id="possessive"
         )
     )
     openers = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_openers", extraction="regex")
@@ -4739,6 +4780,10 @@ async def write(graph):
         result = await backfill.search("Ann lives", kinds=["passage"], as_of=date)
         out["backfilled_source"].append([hit.passage.text for hit in result.hits])
     assert out["backfilled_source"] == [[versions[0]], [versions[1]], [versions[2]], [versions[2]]]
+    out["backfilled_relations"] = []
+    for date in ("2001-01-01T00:00:00Z", "2002-01-01T00:00:00Z", "2004-01-01T00:00:00Z", None):
+        result = await backfill.retrieve("Ann lives", as_of=date)
+        out["backfilled_relations"].append(sorted(r.to_entity for r in result.subgraph.relations))
     out["source_restore_boundaries"] = await _source_restore_boundaries(graph)
     synced = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_sync", extraction="regex")
     folder = {"a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin."}
@@ -5042,6 +5087,7 @@ async def write(graph):
     out["deleted_relation_history"] = await deleted_relation_history(graph)
     out["repeated_id_replays"] = await repeated_id_replays(graph)
     out["rows_folded"] = await rows_folded(graph)
+    out["quotes_located"] = await quotes_located(graph)
     out["placeholders"] = await placeholders(graph)
     out["stored_schema_lint"] = await stored_schema_lint(graph)
     out["markdown_chunking"] = await markdown_chunking(graph)
@@ -5053,11 +5099,11 @@ async def write(graph):
 
 
 async def namespace_list(graph):
-    """List two sibling namespaces written through the same store, as the CLI and MCP print them, with the run's
-    namespace masked.
+    """List two sibling namespaces written through the same store, as the CLI and MCP print them, and the hint an
+    empty namespace differing from one only by case gets, with the run's namespace masked.
 
     @param graph (SelfGraph): the conformance graph with a shared store.
-    @return (dict): the active namespace and the siblings with their counts.
+    @return (dict): the active namespace, the siblings with their counts, and the empty namespace's hints.
     """
     prefix = f"{graph.namespace}:listed"
     first = SelfGraph(store=graph.store, namespace=f"{prefix}:a")
@@ -5070,6 +5116,8 @@ async def namespace_list(graph):
     await first.relations.update("relation:ab", set_properties={"w": 1})
     await SelfGraph(store=graph.store, namespace=f"{prefix}:b").decisions.create("Only a decision")
     listing = await namespace_listing(first)
+    empty = SelfGraph(store=graph.store, namespace=f"{prefix}:A")
+    found = to_jsonable(await empty.retrieve("A"))
     return {
         "active": listing["active"].replace(graph.namespace, "<ns>"),
         "namespaces": [
@@ -5077,6 +5125,14 @@ async def namespace_list(graph):
             for n in listing["namespaces"]
             if n["namespace"].startswith(prefix)
         ],
+        "similar": json.loads(
+            json.dumps(
+                {
+                    "lint": to_jsonable((await empty.readiness()).lint),
+                    "retrieve": [found["reason"], found.get("similar")],
+                }
+            ).replace(graph.namespace, "<ns>")
+        ),
     }
 
 
@@ -5919,10 +5975,29 @@ async def context_conflicts(graph):
     )
     for name in "abc":
         await g.relations.create("person:ann", "USES", f"tool:{name}")
+    for name, day in (("a", "2026-11-01"), ("b", "2026-12-01")):
+        await g.preferences.create("person:ann", "editor", f"tool:{name}", event_time=day)
     out = {}
     for format in ("prompt", "compact", "markdown", "json"):
         result = await g.retrieve("Ann", numbered=True, context_format=format)
         out[format] = to_jsonable([result.context, result.context_records, result.conflicts])
+    note = {"subject_entity": "person:ann", "key": "shell", "value_entity": "tool:a"}
+    await g.insert.text("note one", source_id="note:ann", facts={"preferences": [note]})
+    changed = await g.insert.text(
+        "note two",
+        source_id="note:ann",
+        facts={"preferences": [{**note, "value_entity": "tool:b"}]},
+        replace_source=True,
+    )
+    out["replaced_value"] = [w.code for w in changed.warnings]
+    decision = {"title": "Use c for billing", "rationale": "The billing team runs it.", "outcome_entity": "tool:c"}
+    await g.insert.facts({"decisions": [decision]})
+    for question in ("what did we decide for billing", "which editor"):
+        result = await g.retrieve(question)
+        report = await g.check_answerable(question)
+        out[question] = to_jsonable(
+            [[[s.id, s.score] for s in result.seeds], result.context, report.verdict, report.terms]
+        )
     return out
 
 
@@ -7649,6 +7724,9 @@ CLI_USAGE_ARGV = [
     [],
     ["schema", "frobnicate"],
     ["--bogus", "frobnicate"],
+    ["--store", "sqlite", "--uri", ":memory:", "export", "mermaid", "--max-nodes", "0"],
+    ["--store", "sqlite", "--uri", ":memory:", "export", "dot", "--query", ""],
+    ["--store", "sqlite", "--uri", ":memory:", "view", "--query", ""],
 ]
 
 
@@ -7665,6 +7743,30 @@ def cli_usage_errors() -> list:
         err.flush()
         lines = err.buffer.getvalue().decode().splitlines()
         results.append([argv, code, [line for line in lines if not line.startswith(("docs: ", "agent guide: "))]])
+    return results
+
+
+VIEW_FACTS = {**EXPORT_FACTS, "entities": [*EXPORT_FACTS["entities"], {"type": "Person", "name": "Ada <!--<script>"}]}
+VIEW_ARGV = [[], ["--entity", "person:bo", "--depth", "1"], ["--query", "Acme"], ["--as-of", "2020-06-01"]]
+
+
+def graph_views(db: str, out_dir: str) -> list:
+    """Insert the view fixture into a SQLite file through the CLI, then write each graph view with the CLI.
+
+    @param db (str): the SQLite database file.
+    @param out_dir (str): the folder for the HTML files.
+    @return (list): [view argv, HTML text] per view.
+    """
+    facts = Path(out_dir) / "view-facts.json"
+    facts.write_text(json.dumps(VIEW_FACTS), encoding="utf-8")
+    base = ["--store", "sqlite", "--uri", db]
+    results = []
+    with patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding="utf-8")):
+        cli_main([*base, "insert", "facts", str(facts), "--source-id", "hr", "--placeholders"])
+        for i, argv in enumerate(VIEW_ARGV):
+            out = Path(out_dir) / f"py-view-{i}.html"
+            cli_main([*base, "view", "--out", str(out), *argv])
+            results.append([argv, out.read_text(encoding="utf-8")])
     return results
 
 
@@ -8105,6 +8207,8 @@ async def determinism():
             "write_feedback": feedback,
             "result_entities": [item.entity.id for item in items],
             "context": context,
+            "subgraph_mermaid": subgraph_mermaid(retrieved.subgraph),
+            "subgraph_dot": subgraph_dot(retrieved.subgraph),
             "embedding_seeds": [[seed.id, seed.score] for seed in scores],
             "embedding_texts": embedder.texts,
             "provider": await provider_capabilities(graph.store),
@@ -8164,8 +8268,11 @@ async def main():
     if cmd == "local_node":
         json.dump(local_node(), sys.stdout, ensure_ascii=False)
         return
+    if cmd == "graph_views":
+        json.dump(await asyncio.to_thread(graph_views, sys.argv[2], sys.argv[3]), sys.stdout, ensure_ascii=False)
+        return
     if cmd == "cli_usage_errors":
-        json.dump(cli_usage_errors(), sys.stdout)
+        json.dump(await asyncio.to_thread(cli_usage_errors), sys.stdout)
         return
     if cmd == "code_hooks":
         json.dump(code_hooks(), sys.stdout, ensure_ascii=False)

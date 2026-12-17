@@ -21,6 +21,7 @@ export function py(
     | "kuzu_isolation"
     | "exit_codes"
     | "cli_usage_errors"
+    | "graph_views"
     | "hydradb_versions"
     | "local_node"
     | "code_hooks"

@@ -17,8 +17,9 @@ print(result.context)
 | `context` | The rendered source passages and graph records. Defaults to the prompt format. |
 | `context_records` | The ordered, complete context records as `{kind, id, text, labels, n, source_id, source_version, source_ids}`. Passage IDs are chunk IDs and `n` is null when unnumbered. See [citing the context](#citing-the-context) for the source fields. |
 | `hubs` | The hubs the walk reached: entities with 50 or more current relations. |
-| `conflicts` | Each endpoint of a collected relation that holds more relations of a type than the schema's `max_count` allows, as `{endpoint, side, type, relations}`, with every such relation id, collected or not. See [conflicting facts](#conflicting-facts). |
+| `conflicts` | Each endpoint of a collected relation that holds more relations of a type than the schema's `max_count` allows, as `{endpoint, side, type, relations}`, with every such relation id, collected or not, and each subject of collected preferences whose key holds more than one value with the same stance. See [conflicting facts](#conflicting-facts). |
 | `evidence` | Only with `numbered`: each numbered record as `{n, kind, id, text, source_id, source_version, source_ids}`. See [citing the context](#citing-the-context). |
+| `similar` | Only with `reason="empty_graph"` and a match: the namespaces holding data whose names differ from this one only by case or by `-`, `_`, `.`, and spaces, in name order. |
 
 Passages come only from `insert.text` calls made with a `source_id`. A graph
 built with `insert.facts` returns relation and entity lines but no passages.
@@ -29,7 +30,10 @@ From the CLI, run `selfgraph retrieve QUERY` (`--context-only` prints just the
 context). The MCP tool is `retrieve`. To walk from an entity you already know
 instead of a query, see [Navigating the graph](#navigating-the-graph).
 
-An empty namespace returns `reason="empty_graph"`. A populated namespace whose
+An empty namespace returns `reason="empty_graph"`, and `similar` names any
+namespace holding data that differs from it only by case or separators, such as
+`Project-A` for `project_a`. Reads and writes still match the name exactly. A
+populated namespace whose
 entities did not match the query returns `reason="no_seeds_matched"`.
 `no_visible_context` means seeds were selected but no context survived the read's
 visibility and context limits. `search` also returns a nullable `reason`: it uses
@@ -104,8 +108,8 @@ GRAPH | Ann [Person] (aka Annie) {title=CTO}
 
 An entity record names the entity and its type, then its aliases after `aka`
 and its properties in braces, as a relation record shows its properties.
-A decision record reads `Decision: <title>`, then its outcome, alternatives, and
-rationale, separated by `; `. A reversed decision carries the `[reversed]` header
+A decision record reads `Decision: <title>`, then its summary, outcome,
+alternatives, and rationale, separated by `; `. A reversed decision carries the `[reversed]` header
 mark, as in `GRAPH [reversed] | Decision: Pick the database; outcome MySQL`, so a
 title that contains `status reversed` cannot pass for one. An `active` or
 `completed` decision shows no status. A reversed decision stays
@@ -183,6 +187,17 @@ GRAPH [conflict] | Ann -[WORKS_AT]-> Acme
     "relations": ["relation:a4b698967fceb2c72cc81f83", "relation:e67c4dd3e99c5d9097f4be29"]
   }
 ]
+```
+
+Current preferences of one subject and key with the same stance but different
+values conflict too. Over a range of time, only values in effect at the same
+time conflict, so a value that replaced another does not. Each gets the `conflict` label and shows when it took
+effect, the newest first, and `conflicts` lists the subject on the `from` side
+with the stance edge and key as the type, such as `PREFERS:package_manager`:
+
+```text
+GRAPH [conflict] | Ana prefers bun (package_manager, since 2026-12-01)
+GRAPH [conflict] | Ana prefers pnpm (package_manager, since 2026-11-01)
 ```
 
 `conflicts` is sorted by endpoint, type, then side, and each `relations` list
@@ -669,7 +684,10 @@ cursor carries the range as given, so pass the same range on every page.
 
 1. **Seed.** Score entities against the query and take the top `k`, or start
    from the supplied entity ids. A query also scores every source passage, so
-   a fact held only in passage text is quoted even when no entity names it.
+   a fact held only in passage text is quoted even when no entity names it,
+   and a preference key or a decision's title, summary, or rationale that holds
+   a query word seeds the entities that record names. Such a decision is
+   collected too.
 2. **Traverse.** Follow relations up to `depth` hops with BFS, DFS, or
    PageRank ranking. Return up to `max_nodes` entities in the subgraph.
 3. **Assemble.** Order source passages by relevance and graph records by

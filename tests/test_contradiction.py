@@ -1190,15 +1190,15 @@ def test_source_restating_a_relation_before_its_retirement_leaves_it_retired(sch
     _note(g, "globex", 1, event_time=utc(2020, 6))
     res = _note(g, "acme", 2, event_time=utc(2019, 1))
     assert [(r.id, r.is_current) for r in res.relations] == [(ACME, False)]
-    assert _current(g) == []
+    assert _current(g) == [GLOBEX]
 
 
 def test_replaced_source_brings_back_only_the_displaced_relations_it_states():
     g = fresh_graph("contra", schema=SPEC, contradiction="supersede")
     _note(g, "acme", 0, event_time=utc(2020, 3))
     res = _note(g, "globex", 1, event_time=utc(2020, 1))
-    assert [(r.id, r.is_current) for r in res.relations] == [(GLOBEX, True)]
-    assert _current(g) == [GLOBEX]
+    assert [(r.id, r.is_current) for r in res.relations] == [(GLOBEX, False)]
+    assert _current(g) == [ACME]
 
     g = fresh_graph("contra", schema=SPEC, contradiction="supersede")
     _note(g, "acme", 0)

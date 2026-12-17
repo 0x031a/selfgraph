@@ -462,10 +462,16 @@ def test_rerun_keeps_edited_skill_files_unless_forced(capsys, dirs):
     memory.write_text(memory.read_text() + "my note\n")
     kept = f"{rel}, edited since install; pass --force to overwrite it"
     code, out, _ = install(capsys, "claude", "--tools", "write", "--dry-run")
-    assert out == ["claude: unchanged .mcp.json", f"claude: would keep {kept}", "Dry run: nothing was written."]
+    assert out == [
+        "claude: unchanged .mcp.json",
+        f"claude: would keep {kept}",
+        "claude: unchanged CLAUDE.md",
+        "Dry run: nothing was written.",
+    ]
     assert install(capsys, "claude", "--dry-run")[1][0] == "claude: would write .mcp.json"
     assert install(capsys, "claude", "--tools", "core")[1][1:] == [
         f"claude: kept {kept}",
+        "claude: wrote CLAUDE.md",
         "Restart or reload the agent to pick up the change.",
     ]
     assert memory.read_text().endswith("my note\n")
@@ -483,8 +489,9 @@ def test_rerun_updates_a_skill_installed_without_a_record(capsys, dirs):
     (folder / ".selfgraph-install.json").unlink()
     (folder / "references/time.md").write_text("old release\n")
     out = install(capsys, "claude")[1]
-    assert out[1:3] == [
+    assert out[1:4] == [
         "claude: wrote .claude/skills/selfgraph/references/time.md",
+        "claude: unchanged CLAUDE.md",
         "Restart or reload the agent to pick up the change.",
     ]
     assert (folder / ".selfgraph-install.json").is_file()
@@ -1083,6 +1090,7 @@ def test_writes_each_agents_file_shape(capsys, dirs):
     assert out == [
         "claude: wrote .mcp.json",
         *[f"claude: wrote {f}" for f in SKILL_FILES],
+        "claude: wrote CLAUDE.md",
         "cursor: wrote .cursor/mcp.json",
         "cursor: wrote .cursor/rules/selfgraph.mdc",
         "vscode: wrote .vscode/mcp.json",
@@ -1116,7 +1124,9 @@ def test_global_writes_user_files(capsys, dirs):
     code, out, _ = install(capsys, "claude", "--global")
     assert code == 0
     assert out[:2] == ["claude: wrote ~/.claude.json", "claude: wrote ~/.claude/skills/selfgraph/SKILL.md"]
+    assert out[-2] == "claude: wrote ~/.claude/CLAUDE.md"
     assert json.loads((home / ".claude.json").read_text())["mcpServers"]["selfgraph"]["command"] == "selfgraph"
+    assert (home / ".claude/CLAUDE.md").read_text() == f"{NOTES[0]}\n{MEMORY}{NOTES[1]}\n"
     assert not list(project.iterdir())
 
 
@@ -1373,6 +1383,20 @@ def test_memory_instructions_keep_the_users_text(capsys, dirs, agent, rel, head)
     assert (project / rel).read_text() == mine + "\nMore rules.\n"
 
 
+def test_claude_memory_block_goes_in_claude_md(capsys, dirs):
+    project, _ = dirs
+    path = project / "CLAUDE.md"
+    mine = "# Rules\n\nUse tabs.\n"
+    path.write_text(mine)
+    assert install(capsys, "claude")[0] == 0
+    assert path.read_text() == f"{mine}{NOTES[0]}\n{MEMORY}{NOTES[1]}\n"
+    assert "claude: unchanged CLAUDE.md" in install(capsys, "claude")[1]
+    assert install(capsys, "claude", "--read-only")[0] == 0
+    assert path.read_text() == f"{mine}{NOTES[0]}\n{READ_ONLY_MEMORY}{NOTES[1]}\n"
+    assert install(capsys, "claude", "--remove")[0] == 0
+    assert path.read_text() == mine
+
+
 def test_dry_run_writes_nothing(capsys, dirs):
     project, home = dirs
     (project / ".gemini").mkdir()
@@ -1382,6 +1406,7 @@ def test_dry_run_writes_nothing(capsys, dirs):
     assert [line for line in out if ": would " in line or line.startswith("Dry run:")] == [
         "claude: would write .mcp.json",
         *[f"claude: would write {f}" for f in SKILL_FILES],
+        "claude: would write CLAUDE.md",
         "gemini: would write .gemini/settings.json",
         "gemini: would write GEMINI.md",
         "Dry run: nothing was written.",
@@ -1403,7 +1428,7 @@ def test_detects_agents_by_config_folder(capsys, dirs):
     assert "+++ b/.vscode/mcp.json" in out
     assert [line.split(":")[0] for line in out if ": would " in line] == [
         "claude",
-        *["claude"] * len(SKILL_FILES),
+        *["claude"] * (len(SKILL_FILES) + 1),
         "vscode",
         "vscode",
     ]
