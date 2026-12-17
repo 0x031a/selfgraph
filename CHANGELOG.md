@@ -67,6 +67,7 @@ None.
 - Merge and unmerge keep the facts another merge or statement still backs, including chained merges (#1022, #1139, #1169, #1179, #1221).
 - Sync re-extracts partly extracted sources, keeps going past a failing source, and keeps same-named files of different folders apart (#873, #877, #1094, #1211).
 - Concurrent writers on FalkorDB, HydraDB, and Neo4j keep one current version per relation (#1015, #1049, #1183).
+- A write to the local HydraDB node waits up to 60 seconds while the node recovers from an unclean stop, then fails with a retryable `connection_lost` error (#1725).
 - `close()` waits for running writes (#1233).
 - Code index fixes for stdlib imports, decorators, Express receivers, C# file-scoped namespaces, and Windows file URLs (#952, #1031, #1060).
 - `retrieve` keeps context within `budget_tokens` in every format (#953).
