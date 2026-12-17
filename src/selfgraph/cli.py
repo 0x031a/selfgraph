@@ -40,7 +40,7 @@ from ._install import (
 )
 from .citations import check_citations
 from .code._changes import git_diff
-from .code._files import SKIPPED_RULES, check_roots, ignore_rules, is_directory
+from .code._files import SKIPPED_RULES, check_roots, ignore_rules, is_directory, outer_rules
 from .code._ignore import ignored, parse_rules
 from .code._remote import _inside, remote_name
 from .errors import (
@@ -1007,20 +1007,33 @@ def _code_stamps(roots: list[str], patterns: list[str]) -> dict[str, tuple[int, 
     @return (dict[str, tuple[int, int]]): each file's path and its mtime and size.
     """
     found: dict[str, tuple[int, int]] = {}
-    extra = parse_rules("\n".join(patterns), "")
+    pending = []
     real, _ = check_roots(roots)
-    pending = [(root, "", list(SKIPPED_RULES)) for root in real]
+    for root in real:
+        try:
+            lead, outer, excluded, _unread, depends = outer_rules(root)
+        except OSError:
+            lead, outer, excluded, depends = "", [], False, []
+        for path in depends:
+            try:
+                info = os.stat(path)
+                found[os.path.abspath(path)] = (info.st_mtime_ns, info.st_size)
+            except OSError:
+                found[os.path.abspath(path)] = (-1, -1)
+        if not excluded:
+            extra = parse_rules("\n".join(patterns), lead)
+            pending.append((root, "", [*SKIPPED_RULES, *outer], lead + "/" if lead else "", extra))
     while pending:
-        directory, rel, rules = pending.pop()
+        directory, rel, rules, at, extra = pending.pop()
         try:
             with os.scandir(directory) as listing:
                 entries = list(listing)
-            local = [*rules, *ignore_rules(directory, rel, [entry.name for entry in entries])[0]]
+            local = [*rules, *ignore_rules(directory, (at + rel).rstrip("/"), [entry.name for entry in entries])[0]]
             for entry in entries:
                 child = f"{rel}/{entry.name}" if rel else entry.name
                 if is_directory(entry):
-                    if not entry.name.startswith(".") and not ignored([*local, *extra], child, True):
-                        pending.append((entry.path, child, local))
+                    if not entry.name.startswith(".") and not ignored([*local, *extra], at + child, True):
+                        pending.append((entry.path, child, local, at, extra))
                 elif entry.is_file(follow_symlinks=False):
                     stat = entry.stat(follow_symlinks=False)
                     found[entry.path] = (stat.st_mtime_ns, stat.st_size)

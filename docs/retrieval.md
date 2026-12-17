@@ -912,8 +912,9 @@ for moving a namespace to another store.
   extraction, merging, or schema checks. The namespace must hold no data, and
   may differ from the one in the header. Every edge row's endpoints must be
   node rows in the same snapshot, or nothing is written.
-- Edge keys (`EdgeKey` nodes, Kuzu table `E`) are not exported; `import_snapshot`
-  writes them again as it writes the edges.
+- Edge keys (`EdgeKey` nodes, Kuzu table `E`) and entity keys (`EntityKey`
+  nodes) are not exported; `import_snapshot` writes them again as it writes the
+  edges and entities.
 - The namespace's write tokens (`WriteGeneration` nodes, which the seed index
   checks) are not exported either; every write stores a new one, and
   `drop_namespace` deletes them. The same holds for `SourceCountWitness` nodes
