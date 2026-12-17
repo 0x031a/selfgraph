@@ -2320,9 +2320,8 @@ async def merge_entities(
             if current_pref is not None:
                 _, warnings = await _ops._settle_preference(runner, ns, current_pref)
                 settlement_warnings.extend(warnings)
-    preferences = [
-        _ops._preference_of(await _ops._newest_edge(runner, ns, p.id, _ops._is_preference_type)) for p in preferences
-    ]
+    newest = [await _ops._newest_edge(runner, ns, p.id, _ops._is_preference_type) for p in preferences]
+    preferences = [_ops._preference_of(edge) for edge in newest if edge is not None]
     decisions = [
         await _ops.upsert_trace(
             runner,
