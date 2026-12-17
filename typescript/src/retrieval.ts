@@ -353,6 +353,17 @@ function stemSet(words: Iterable<string>): Set<string> {
 }
 
 /**
+ * Whether the query names a relation type, as use names USES.
+ *
+ * @param relType (string): the relation type.
+ * @param terms (ReadonlySet<string>): the query's stems.
+ * @return (boolean): true when a stem of the type is among the terms.
+ */
+function named(relType: string, terms: ReadonlySet<string>): boolean {
+  return [...stemSet(tokens(relType))].some((t) => terms.has(t));
+}
+
+/**
  * The content runs of a text that carry accents, as written but casefolded, for stores that match names as stored.
  *
  * @param text (string): the text to tokenize.
@@ -1617,7 +1628,7 @@ const distanceIn = (dist: Map<string, number>): ((id: string) => number) => {
 /**
  * Walk the current-relation graph out from the seeds in BFS or DFS order over a per-hop prefetched adjacency cache.
  *
- * A hub is an entity with at least HUB_DEGREE relations. With skipHubs, a hub reached from a seed is kept but not expanded, so the walk never passes through one.
+ * A hub is an entity with at least HUB_DEGREE relations. With skipHubs, a hub reached from a seed is kept but not expanded, so the walk never passes through one. An entity's relations whose type the query names are followed first, so maxNodes never cuts them for a hub's other relations.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to traverse.
@@ -1629,6 +1640,7 @@ const distanceIn = (dist: Map<string, number>): ((id: string) => number) => {
  * @param asOf (AsOf | null): walk the relations valid at this time instead of the current ones.
  * @param skipHubs (boolean): do not expand hubs other than the seeds.
  * @param detectHubs (boolean): probe the degree of boundary entities whose adjacency was never loaded.
+ * @param terms (ReadonlySet<string>): the query's stems.
  * @return ([Map<string, number>, Relation[], Set<string>]): visited entity ids with distance, the relations among them, and the visited hubs.
  */
 async function traverse(
@@ -1642,6 +1654,7 @@ async function traverse(
   asOf: ops.AsOf | null = null,
   skipHubs = false,
   detectHubs = true,
+  terms: ReadonlySet<string> = new Set(),
 ): Promise<[Map<string, number>, Relation[], Set<string>]> {
   const bfs = strategy === "bfs";
   const adjacency = await prefetch(store, ns, seedIds, depth, prefetchLimit, asOf);
@@ -1665,7 +1678,12 @@ async function traverse(
       for (const [n, rels] of await neighbors(store, ns, batch, asOf)) adjacency.set(n, rels);
     }
     if (skipHubs && d > 0 && (adjacency.get(node)?.length ?? 0) >= HUB_DEGREE) continue;
-    for (const rel of adjacency.get(node) ?? []) {
+    let adjacent = adjacency.get(node) ?? [];
+    if (terms.size) {
+      const late = (r: Relation): number => (named(r.type, terms) !== bfs ? 1 : 0);
+      adjacent = [...adjacent].sort((x, y) => late(x) - late(y));
+    }
+    for (const rel of adjacent) {
       relations.set(rel.id, rel);
       const other = otherEnd(rel, node);
       if ((dist.get(other) ?? depth + 1) > d + 1) frontier.push([other, d + 1]);
@@ -2673,6 +2691,7 @@ async function rerankRecords(
  * @param seedIds (readonly string[]): the seed entity ids, best first; they break ties between equally close relations.
  * @param conflicted (ReadonlySet<string>): the relation ids at an endpoint over a schema max_count, and the preference ids whose subject and key hold another value with the same stance, to mark; marked preferences of a subject come first, newest first, and show when they took effect.
  * @param unsourced (ReadonlySet<string>): the relation, preference, and decision ids with no evidence, to mark and to put after the records they tie with.
+ * @param terms (ReadonlySet<string>): the query's stems; relations whose type they name come before the newer relations they tie with.
  * @return ([string, ContextRecord[]]): the budgeted prompt and its complete records.
  */
 async function assemble(
@@ -2688,6 +2707,7 @@ async function assemble(
   seedIds: readonly string[],
   conflicted: ReadonlySet<string>,
   unsourced: ReadonlySet<string>,
+  terms: ReadonlySet<string> = new Set(),
 ): Promise<[string, ContextRecord[]]> {
   const { entities, relations, preferences, decisions } = subgraph;
   const nameOf = (id: string): string => names.get(id) ?? id;
@@ -2734,17 +2754,18 @@ async function assemble(
   const seedRank = new Map(seedIds.map((id, i) => [id, i]));
   const rankOf = (id: string): number => seedRank.get(id) ?? seedRank.size;
   const lacking = (id: string): number => (unsourced.has(id) ? 1 : 0);
-  const relRank = (r: Relation): [number, number, number, number, number, number] => {
+  const relRank = (r: Relation): [number, number, number, number, number, number, number] => {
     const a = distOf(r.from_entity);
     const b = distOf(r.to_entity);
     const seed = Math.min(rankOf(r.from_entity), rankOf(r.to_entity));
     const uncertified = r.certified_at === null ? 1 : 0;
-    return [Math.min(a, b), Math.max(a, b), seed, uncertified, lacking(r.id), -epochMicros(r.created_at)];
+    const unnamed = named(r.type, terms) ? 0 : 1;
+    return [Math.min(a, b), Math.max(a, b), seed, uncertified, lacking(r.id), unnamed, -epochMicros(r.created_at)];
   };
   const ordered = [...relations].sort((x, y) => {
-    const [a0, a1, a2, a3, a4, a5] = relRank(x);
-    const [b0, b1, b2, b3, b4, b5] = relRank(y);
-    return a0 - b0 || a1 - b1 || a2 - b2 || a3 - b3 || a4 - b4 || a5 - b5;
+    const [a0, a1, a2, a3, a4, a5, a6] = relRank(x);
+    const [b0, b1, b2, b3, b4, b5, b6] = relRank(y);
+    return a0 - b0 || a1 - b1 || a2 - b2 || a3 - b3 || a4 - b4 || a5 - b5 || a6 - b6;
   });
   for (const r of ordered) {
     let line = `${nameOf(r.from_entity)} -[${r.type}]-> ${nameOf(r.to_entity)}`;
@@ -3129,7 +3150,20 @@ async function run(
   const pool = Math.max(maxNodes, Math.min(MAX_POOL, maxNodes * POOL_FACTOR));
   const cap = strategy === "ppr" ? pool : maxNodes;
   const prefetchLimit = walk === "bfs" ? cap : pool;
-  let [dist, relations, hubs] = await traverse(store, ns, seedIds, walk, depth, cap, prefetchLimit, asOf, skipHubs);
+  const terms = stemSet(queryTokens);
+  let [dist, relations, hubs] = await traverse(
+    store,
+    ns,
+    seedIds,
+    walk,
+    depth,
+    cap,
+    prefetchLimit,
+    asOf,
+    skipHubs,
+    true,
+    terms,
+  );
   if (strategy === "ppr") {
     const seedSet = new Set(seedIds);
     const blocked = new Set(skipHubs ? [...hubs].filter((h) => !seedSet.has(h)) : []);
@@ -3202,6 +3236,7 @@ async function run(
     seedIds,
     new Set(conflicts.flatMap((c) => c.relations)),
     new Set([...relations, ...preferences, ...decisions].map((x) => x.id).filter((id) => !sources.has(id))),
+    terms,
   );
   await attachSources(store, ns, admitted, sources, read);
   const [context, records] = fitContext(format, { subgraph, records: admitted }, prompt, budgetTokens, countTokens);

@@ -5884,6 +5884,22 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   const entityDetails: string[] = [];
   for (const b of [12, 20, 40]) entityDetails.push((await propertyOrder.retrieve("Ada", { budget_tokens: b })).context);
   out.retrieval_entity_details = entityDetails;
+  const namedType = new SelfGraph(graph.store, { namespace: `${graph.namespace}_named_type` });
+  const hub = { id: "project:atlas", type: "Project", name: "Atlas" };
+  await namedType.insert.facts({
+    entities: [hub, { id: "tool:npm", type: "Tool", name: "npm" }],
+    relations: [{ from_entity: "project:atlas", type: "USES", to_entity: "tool:npm" }],
+  });
+  const features = [0, 1, 2, 3].map((i) => ({ id: `feature:f${i}`, type: "Feature", name: `Feature ${i}` }));
+  await namedType.insert.facts({
+    entities: [hub, ...features],
+    relations: features.map((f) => ({ from_entity: "project:atlas", type: "HAS_FEATURE", to_entity: f.id })),
+  });
+  const namedContexts: string[] = [];
+  for (const n of [2, 200]) {
+    namedContexts.push((await namedType.retrieve("Which package manager does Atlas use?", { max_nodes: n })).context);
+  }
+  out.retrieval_named_type = namedContexts;
   out.vault_names = await vaultNames(graph);
   out.export_facts = await exportRoundTrip(graph);
   out.snapshot = await snapshotCase(graph);

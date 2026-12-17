@@ -1775,6 +1775,41 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it("keeps the relation the question names on a hub", async () => {
+    const g = fresh();
+    const atlas = { id: "project:atlas", type: "Project", name: "Atlas" };
+    await g.insert.facts({
+      entities: [
+        atlas,
+        { id: "tool:npm", type: "Tool", name: "npm" },
+        { id: "person:carol", type: "Person", name: "Carol" },
+      ],
+      relations: [
+        { from_entity: "project:atlas", type: "USES", to_entity: "tool:npm" },
+        { from_entity: "person:carol", type: "ON_CALL_FOR", to_entity: "project:atlas" },
+      ],
+    });
+    const features = Array.from({ length: 250 }, (_, i) => ({
+      id: `feature:f${i}`,
+      type: "Feature",
+      name: `Feature ${i}`,
+    }));
+    const has = features.map((f) => ({ from_entity: "project:atlas", type: "HAS_FEATURE", to_entity: f.id }));
+    await g.insert.facts({ entities: [atlas, ...features], relations: has });
+    const asked = [
+      ["Which package manager does Atlas use?", "Atlas -[USES]-> npm"],
+      ["Who is on call for Atlas?", "Carol -[ON_CALL_FOR]-> Atlas"],
+    ];
+    for (const strategy of ["bfs", "dfs"] as const) {
+      for (const [question, answer] of asked) {
+        for (const limits of [{}, { max_nodes: 1000 }]) {
+          const found = await g.retrieve(question, { strategy, ...limits });
+          expect(found.context.split("\n")[0]).toContain(answer);
+        }
+      }
+    }
+  });
+
   describe("retrieval context", () => {
     const ENTITIES = [
       { type: "Person", name: "Ann" },

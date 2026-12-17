@@ -4850,6 +4850,26 @@ async def write(graph):
     out["retrieval_entity_details"] = [
         (await property_order.retrieve("Ada", budget_tokens=b)).context for b in (12, 20, 40)
     ]
+    named_type = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_named_type")
+    hub = {"id": "project:atlas", "type": "Project", "name": "Atlas"}
+    await named_type.insert.facts(
+        {
+            "entities": [hub, {"id": "tool:npm", "type": "Tool", "name": "npm"}],
+            "relations": [{"from_entity": "project:atlas", "type": "USES", "to_entity": "tool:npm"}],
+        }
+    )
+    features = [{"id": f"feature:f{i}", "type": "Feature", "name": f"Feature {i}"} for i in range(4)]
+    await named_type.insert.facts(
+        {
+            "entities": [hub, *features],
+            "relations": [
+                {"from_entity": "project:atlas", "type": "HAS_FEATURE", "to_entity": f["id"]} for f in features
+            ],
+        }
+    )
+    out["retrieval_named_type"] = [
+        (await named_type.retrieve("Which package manager does Atlas use?", max_nodes=n)).context for n in (2, 200)
+    ]
     out["vault_names"] = await vault_names(graph)
     out["export_facts"] = await export_round_trip(graph)
     out["snapshot"] = await snapshot_case(graph)
