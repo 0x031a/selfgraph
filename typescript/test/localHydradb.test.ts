@@ -454,6 +454,44 @@ describe.skipIf(!openssl)("a started node accepting writes", () => {
     return store;
   };
 
+  it("waits for a local write lease before applying a write", async () => {
+    const store = probeStore(1);
+    const internal = store as unknown as {
+      lease: () => Promise<{ fence: number; holder: string } | null>;
+      setLease: () => Promise<boolean>;
+      freeLease: () => Promise<void>;
+    };
+    const lease = vi
+      .spyOn(internal, "lease")
+      .mockRejectedValueOnce(new StoreError("No write service available for pool 0", { code: "store_unreachable" }))
+      .mockResolvedValue(null);
+    vi.spyOn(internal, "setLease").mockResolvedValue(true);
+    vi.spyOn(internal, "freeLease").mockResolvedValue();
+    const writes: string[] = [];
+    await store.holdWriters(async () => {
+      writes.push("applied");
+    });
+    expect([lease.mock.calls.length, writes]).toEqual([2, ["applied"]]);
+    await store.close();
+  });
+
+  it("returns a retryable error when local write startup exceeds its wait", async () => {
+    const store = probeStore(1);
+    const internal = store as unknown as {
+      lease: () => Promise<{ fence: number; holder: string } | null>;
+      startupWriteWaitMs: number;
+    };
+    internal.startupWriteWaitMs = 1;
+    vi.spyOn(internal, "lease").mockRejectedValue(
+      new StoreError("No write service available for pool 0", { code: "store_unreachable" }),
+    );
+    const raised = await store.holdWriters(async () => undefined).catch((exc: unknown) => exc);
+    expect(raised).toBeInstanceOf(StoreError);
+    expect([(raised as StoreError).code, (raised as StoreError).retryable]).toEqual(["connection_lost", true]);
+    expect((raised as Error).message).toContain("local HydraDB node is still recovering");
+    await store.close();
+  });
+
   const spyExec = () =>
     vi.spyOn(
       HydraDBStore.prototype as unknown as {

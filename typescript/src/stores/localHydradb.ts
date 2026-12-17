@@ -631,6 +631,13 @@ export class LocalHydraDBStore extends HydraDBStore {
     this.folder = folder;
     this.port = port;
     this.start = start !== false;
+    this.startupWriteWaitMs = START_SECONDS * 1000;
+    this.startupWritePollMs = POLL_MS;
+  }
+
+  /** Whether the lease failure matches a local node startup error. */
+  protected override isStartingWriteError(exc: StoreError): boolean {
+    return startingUp(exc);
   }
 
   /**

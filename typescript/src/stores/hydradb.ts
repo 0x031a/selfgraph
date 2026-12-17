@@ -720,6 +720,8 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   readonly typeMatch = "match (n:Entity) and filter on n.type = '{}'";
   readonly typeLabel = LABEL_KEY;
   protected driver: Driver;
+  protected startupWriteWaitMs = 0;
+  protected startupWritePollMs = 20;
   private readonly uri: SecretStr;
   private readonly database: string;
   private readonly hasAuth: boolean;
@@ -943,6 +945,11 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     return now - seen.since >= this.leaseMs;
   }
 
+  /** Whether this store may retry a lease failure while its server starts. */
+  protected isStartingWriteError(_exc: StoreError): boolean {
+    return false;
+  }
+
   /**
    * Hold the database's write lease for one write, so writers in other processes or store objects wait their turn.
    *
@@ -951,14 +958,27 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    */
   override async holdWriters<T>(fn: () => Promise<T>): Promise<T> {
     const token = randomBytes(16).toString("hex");
-    const deadline = performance.now() + WRITE_WAIT_MS;
+    const deadline = performance.now() + (this.startupWriteWaitMs || WRITE_WAIT_MS);
     this.leaseLost = false;
     for (;;) {
       const started = performance.now();
-      const lease = await this.lease();
-      if (this.leaseFree(lease, performance.now()) && (await this.setLease((lease?.fence ?? 0) + 1, token))) {
-        this.leaseUntil = started + this.leaseMs;
-        break;
+      try {
+        const lease = await this.lease();
+        if (this.leaseFree(lease, performance.now()) && (await this.setLease((lease?.fence ?? 0) + 1, token))) {
+          this.leaseUntil = started + this.leaseMs;
+          break;
+        }
+      } catch (exc) {
+        if (!(exc instanceof StoreError) || !this.isStartingWriteError(exc)) throw exc;
+        if (performance.now() >= deadline) {
+          throw new TransientError(
+            `the local HydraDB node is still recovering after an unclean stop and did not accept its write lease ` +
+              `within ${Math.round(this.startupWriteWaitMs / 1000)} seconds; retry the write`,
+            { cause: exc, code: "connection_lost" },
+          );
+        }
+        await sleep(this.startupWritePollMs);
+        continue;
       }
       if (performance.now() >= deadline) {
         throw new TransientError(`HydraDB database ${this.database} is locked by another writer`, {

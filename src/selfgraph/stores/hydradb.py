@@ -501,6 +501,8 @@ _INIT_ID = _sk("", "selfgraph:init")
 
 
 class HydraDBStore(AutoCommitStore):
+    _write_wait_seconds = _WRITE_WAIT
+    _write_poll_seconds = 0.02
     isolates_processes = True
     parallel_reads = 4
     query_labels = (_EDGE,)
@@ -704,6 +706,22 @@ class HydraDBStore(AutoCommitStore):
         """
         await self._exec(_INIT_WRITE, {"rows": [{"id": _INIT_ID}]})
 
+    def _is_starting_write_error(self, exc: StoreError) -> bool:
+        """Report whether this store may retry a lease failure while its server starts.
+
+        @param exc (StoreError): the lease failure.
+        @return (bool): whether the failure can clear during startup.
+        """
+        return False
+
+    def _starting_write_timeout(self, exc: StoreError) -> StoreError:
+        """Return the error raised when a startup-related lease retry reaches its deadline.
+
+        @param exc (StoreError): the last lease failure.
+        @return (StoreError): the timeout error.
+        """
+        return TransientError(f"HydraDB database {self._database} is locked by another writer", code="write_conflict")
+
     async def _pass_lease(self, token: str, holder: str) -> bool:
         """Renew or free the lease this write holds, unless another writer has taken it over.
 
@@ -741,15 +759,23 @@ class HydraDBStore(AutoCommitStore):
         @return (AsyncIterator[None]): held, and renewed, until the write finishes.
         """
         token, loop = secrets.token_hex(16), asyncio.get_running_loop()
-        deadline = loop.time() + _WRITE_WAIT
+        deadline = loop.time() + self._write_wait_seconds
         self._lease_lost = False
         while True:
             started = loop.time()
-            lease = await self._lease()
-            if self._lease_free(lease, loop.time()) and await self._set_lease(
-                (lease["fence"] if lease else 0) + 1, token
-            ):
-                break
+            try:
+                lease = await self._lease()
+                if self._lease_free(lease, loop.time()) and await self._set_lease(
+                    (lease["fence"] if lease else 0) + 1, token
+                ):
+                    break
+            except StoreError as exc:
+                if not self._is_starting_write_error(exc):
+                    raise
+                if loop.time() >= deadline:
+                    raise self._starting_write_timeout(exc) from exc
+                await asyncio.sleep(self._write_poll_seconds)
+                continue
             if loop.time() >= deadline:
                 raise TransientError(
                     f"HydraDB database {self._database} is locked by another writer", code="write_conflict"

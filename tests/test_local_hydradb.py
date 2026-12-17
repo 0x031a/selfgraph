@@ -17,7 +17,7 @@ import pytest
 from helpers import run
 
 from selfgraph import runtime
-from selfgraph.errors import StoreError, ValidationError, pip_command
+from selfgraph.errors import StoreError, TransientError, ValidationError, pip_command
 from selfgraph.runtime import GraphSettings, build_graph, check_settings, store_kind
 from selfgraph.stores import _local
 from selfgraph.stores._local import (
@@ -448,6 +448,56 @@ def _handshake_server():
     @return (socket.socket): the listening server socket.
     """
     return _bolt_server(_project_cert(runtime._default_store_path("hydradb")))[0]
+
+
+def test_local_write_waits_for_the_node_to_recover_before_running_the_write(project, monkeypatch):
+    store = _probe_store(project, 1)
+    attempts, writes = 0, []
+
+    async def lease():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise StoreError("No write service available for pool 0", code="store_unreachable")
+        return None
+
+    async def set_lease(fence, holder):
+        return True
+
+    async def free_lease():
+        return None
+
+    monkeypatch.setattr(store, "_lease", lease)
+    monkeypatch.setattr(store, "_set_lease", set_lease)
+    monkeypatch.setattr(store, "_free_lease", free_lease)
+
+    async def write():
+        async with store._hold_writers():
+            writes.append("applied")
+
+    run(write())
+    run(store.close())
+    assert (attempts, writes) == (2, ["applied"])
+
+
+def test_local_write_startup_timeout_is_retryable(project, monkeypatch):
+    store = _probe_store(project, 1)
+    store._write_wait_seconds = 0
+
+    async def lease():
+        raise StoreError("No write service available for pool 0", code="store_unreachable")
+
+    monkeypatch.setattr(store, "_lease", lease)
+
+    async def write():
+        async with store._hold_writers():
+            pytest.fail("the write must not run without a lease")
+
+    with pytest.raises(TransientError) as raised:
+        run(write())
+    run(store.close())
+    assert (raised.value.code, raised.value.retryable) == ("connection_lost", True)
+    assert "local HydraDB node" in str(raised.value) and "recovering" in str(raised.value)
 
 
 @needs_openssl
