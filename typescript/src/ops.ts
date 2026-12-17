@@ -7950,7 +7950,11 @@ export async function preferenceExists(runner: Runner, ns: string, pid: string):
  * @param pref (Preference): the version just written.
  * @return ([Preference, InsertWarning[]]): the written version, retired when an opposite stance that took effect later stays current, with a "preference_superseded" warning per retired preference, and one "preference_value_changed" warning when the subject and key hold other values with the same stance.
  */
-export async function settlePreference(runner: Runner, ns: string, pref: Preference): Promise<[Preference, InsertWarning[]]> {
+export async function settlePreference(
+  runner: Runner,
+  ns: string,
+  pref: Preference,
+): Promise<[Preference, InsertWarning[]]> {
   const rivals = await keyRivals(runner, ns, pref);
   const warnings: InsertWarning[] = [];
   for (const old of rivals) {
