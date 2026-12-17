@@ -634,6 +634,26 @@ export class LocalHydraDBStore extends HydraDBStore {
   }
 
   /**
+   * Wait before retrying a lease failure while the node recovers, up to START_SECONDS from the first failure.
+   *
+   * @param exc (unknown): the lease failure.
+   * @param since (number): the monotonic time in milliseconds of this write's first lease failure.
+   * @return (Promise<void>): resolves after a poll interval; throws exc when the node is not starting, or a
+   *   retryable TransientError once the node has not taken the lease for START_SECONDS.
+   */
+  protected override async waitForStart(exc: unknown, since: number): Promise<void> {
+    if (!(exc instanceof StoreError) || !startingUp(exc)) throw exc;
+    if (performance.now() - since >= START_SECONDS * 1000) {
+      throw new TransientError(
+        `the local HydraDB node for this project at bolt://127.0.0.1:${this.port} is still recovering after ` +
+          `an unclean stop and did not accept its write lease within ${START_SECONDS} seconds; retry the write`,
+        { cause: exc, code: "connection_lost" },
+      );
+    }
+    await new Promise((done) => setTimeout(done, POLL_MS));
+  }
+
+  /**
    * Find or start the project's node, check it as HydraDBStore does, and wait until it accepts writes.
    *
    * @return (Promise<void>): resolves once the node accepts writes; throws StoreError when no node is found or
