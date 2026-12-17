@@ -162,7 +162,7 @@ class Change:
     settings: Mapping[str, str] | None = None
     cwd: str | None = None
     kept: tuple[str, ...] = ()
-    trust: str | None = None
+    trust: tuple[str, str] | None = None
 
 
 HYDRADB_INSTALL_WARNING = "HydraDB needs a token. Set SELFGRAPH_AUTH in the environment that starts the MCP server."
@@ -732,11 +732,14 @@ def _trust_path() -> Path:
     return Path(os.path.expanduser(os.path.join(*_TRUST)))
 
 
-def _env_digest(path: Path, text: str | None, key: str | None) -> str | None:
-    """Digest a project entry's env, tied to the config file's path, for the record of entries install wrote.
+def _trust_key(path: Path) -> str:
+    return os.path.abspath(path)
 
-    @param path (Path): the config file.
-    @param text (str | None): its text, or None when install removes it.
+
+def _env_digest(text: str | None, key: str | None) -> str | None:
+    """Digest a project entry's env for the record of entries install wrote.
+
+    @param text (str | None): the config text, or None when install removes it.
     @param key (str | None): the object that holds the servers, or None for a TOML file.
     @return (str | None): the digest, or None when there is no entry.
     """
@@ -747,8 +750,20 @@ def _env_digest(path: Path, text: str | None, key: str | None) -> str | None:
     except ValidationError:
         return None
     # The TypeScript CLI writes the same digest to the same record: keep the two encodings equal.
-    raw = json.dumps([os.path.abspath(path), sorted(env.items())], ensure_ascii=False, separators=(",", ":"))
+    raw = json.dumps(sorted(env.items()), ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _trust_record() -> dict[str, str]:
+    """Read the record of project entries install wrote: each config file's path and the digest of its latest env.
+
+    @return (dict[str, str]): the record, empty when it is missing or not valid.
+    """
+    try:
+        record = json.loads(_trust_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in record.items() if isinstance(v, str)} if isinstance(record, dict) else {}
 
 
 def _trusted(path: Path, text: str | None, key: str | None) -> bool:
@@ -757,30 +772,33 @@ def _trusted(path: Path, text: str | None, key: str | None) -> bool:
     @param path (Path): the config file.
     @param text (str | None): its text.
     @param key (str | None): the object that holds the servers, or None for a TOML file.
-    @return (bool): True when the digest of its env is in the record.
+    @return (bool): True when the digest of its env is the one install last wrote to this file.
     """
-    digest = _env_digest(path, text, key)
-    try:
-        record = json.loads(_trust_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return digest is not None and isinstance(record, list) and digest in record
+    digest = _env_digest(text, key)
+    return digest is not None and _trust_record().get(_trust_key(path)) == digest
 
 
-def _remember_trust(digests: Sequence[str]) -> None:
-    """Add digests of project entries install wrote to the record in the user's home folder.
+def _pending_trust(changes: Sequence[Change]) -> dict[str, str]:
+    """The record entries the changes write: every project entry install writes, so each moves to the newest place.
 
-    @param digests (Sequence[str]): the digests to add.
+    @param changes (Sequence[Change]): the planned changes.
+    @return (dict[str, str]): each config file's path and its new digest.
     """
+    return dict(c.trust for c in changes if c.trust)
+
+
+def _remember_trust(pending: Mapping[str, str]) -> None:
+    """Record the latest digest of each project entry install wrote, newest last, keeping the newest 1000 files.
+
+    @param pending (Mapping[str, str]): each config file's path and its new digest.
+    """
+    if not pending:
+        return
+    record = {k: v for k, v in _trust_record().items() if k not in pending}
+    record = dict(list({**record, **pending}.items())[-1000:])
     path = _trust_path()
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        record = []
-    record = [d for d in record if isinstance(d, str)] if isinstance(record, list) else []
-    record = list(dict.fromkeys([*record, *digests]))[-500:]
     path.parent.mkdir(parents=True, exist_ok=True)
-    _write_private(path, (json.dumps(record) + "\n").encode("utf-8"))
+    _write_private(path, (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
 
 
 def _entry_names(text: str, key: str | None) -> tuple[list[str], list[str]]:
@@ -1385,7 +1403,8 @@ def plan_install(
                 if entry is not None and new is not None and project and old:
                     dropped += _dropped(old, new, agent.key, shown, mode)
                 if project:
-                    trust = _env_digest(path, new, agent.key)
+                    digest = _env_digest(new, agent.key)
+                    trust = None if digest is None else (_trust_key(path), digest)
                 if entry is not None and new is not None:
                     store = _entry_store(new, agent.key)
                     memory = _entry_memory(new, agent.key)
@@ -1579,6 +1598,11 @@ def _check_writable(changes: Sequence[Change]) -> None:
                 raise ValidationError(
                     f"cannot {verb} {shown!r}: permission denied; make it and its folder writable and try again"
                 )
+    if _pending_trust(changes) and not _writable(_trust_path(), False):
+        shown = "~/" + "/".join(_TRUST[1:])
+        raise ValidationError(
+            f"cannot write {shown!r}: permission denied; make it and its folder writable and try again"
+        )
 
 
 def _write_skill(folder: Path, files: Mapping[str, str], writes: Mapping[str, str], kept: Sequence[str]) -> None:
@@ -1660,7 +1684,7 @@ def apply_changes(changes: Sequence[Change], *, dry_run: bool) -> list[str]:
                     c.shown,
                 )
     if not dry_run:
-        _remember_trust([c.trust for c in changes if c.trust])
+        _remember_trust(_pending_trust(changes))
     if dry_run:
         lines.append("Dry run: nothing was written.")
     elif any(c.changed for c in changes):

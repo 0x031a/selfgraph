@@ -113,9 +113,11 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   letters, digits, and underscores (a TOML key with an escape such as `\u0054`
   is dropped). Which variables it keeps depends on who wrote the entry last:
   - An entry install wrote last keeps every such variable other than
-    `SELFGRAPH_TOOLS` and `SELFGRAPH_ALLOW_REMOTE_CODE`. Install records a
-    digest of each project entry it writes in `~/.selfgraph/install-trust.json`,
-    which a repository cannot change.
+    `SELFGRAPH_TOOLS` and `SELFGRAPH_ALLOW_REMOTE_CODE`. For each project
+    config file, install records a digest of the env it wrote last in
+    `~/.selfgraph/install-trust.json`, which a repository cannot change. An env
+    that a later install replaced is unknown again. When that file is not
+    writable, a project install stops before it writes anything.
   - Any other entry, such as one a cloned repository holds or one changed after
     install wrote it, keeps only variables that cannot send data or keys to
     another server: `SELFGRAPH_STORE`, `SELFGRAPH_START_LOCAL`,

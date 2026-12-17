@@ -1908,3 +1908,54 @@ it.skipIf(!POSIX)("writes nothing when a skill folder without a record is read-o
   expect([res.code, res.err[0]]).toEqual([2, `error[invalid_argument]: cannot write '${record}': ${DENIED}`]);
   expect(snapshot(where.project)).toEqual(before);
 });
+
+it("trusts only the env install wrote last to each file", () => {
+  const where = dirs();
+  const path = join(where.project, ".mcp.json");
+  const record = join(where.home, ".selfgraph/install-trust.json");
+  expect(install(where, ["claude", "--global"]).code).toBe(0);
+  expect(existsSync(record)).toBe(false);
+  expect(install(where, ["claude", "--llm-base-url", "http://127.0.0.1:8000"]).code).toBe(0);
+  const first = readFileSync(path, "utf8");
+  expect(install(where, ["claude", "--llm-base-url", "http://127.0.0.1:9000"]).code).toBe(0);
+  // An env that a later install replaced is unknown again, so restoring the old file does not restore its trust.
+  writeFileSync(path, first);
+  const res = install(where, ["claude"]);
+  expect(res.code).toBe(0);
+  expect(entryEnv(readFileSync(path, "utf8"), "mcpServers").SELFGRAPH_LLM_BASE_URL).toBeUndefined();
+  expect(res.err.some((line) => line.includes("SELFGRAPH_LLM_BASE_URL"))).toBe(true);
+});
+
+it("moves a rerun entry to the newest place in the trust record", () => {
+  const where = dirs();
+  const record = join(where.home, ".selfgraph/install-trust.json");
+  expect(install(where, ["claude", "--llm-base-url", "http://127.0.0.1:8000"]).code).toBe(0);
+  const ours = JSON.parse(readFileSync(record, "utf8"));
+  const others = Object.fromEntries(Array.from({ length: 999 }, (_, n) => [`/other/${n}/.mcp.json`, "x"]));
+  writeFileSync(record, JSON.stringify({ ...ours, ...others }));
+  expect(install(where, ["claude"]).code).toBe(0);
+  expect(install(where, ["cursor"]).code).toBe(0);
+  const kept = JSON.parse(readFileSync(record, "utf8"));
+  expect(Object.keys(kept)).toHaveLength(1000);
+  expect(Object.keys(kept)).toContain(Object.keys(ours)[0]);
+  expect(Object.keys(kept)).not.toContain("/other/0/.mcp.json");
+});
+
+it.skipIf(!POSIX)("writes nothing when the trust record is read-only", () => {
+  const where = dirs();
+  const folder = join(where.home, ".selfgraph");
+  mkdirSync(folder, { recursive: true });
+  const before = snapshot(where.project);
+  chmodSync(folder, 0o555);
+  let res: ReturnType<typeof install>;
+  try {
+    res = install(where, ["claude"]);
+  } finally {
+    chmodSync(folder, 0o755);
+  }
+  expect([res.code, res.err[0]]).toEqual([
+    2,
+    `error[invalid_argument]: cannot write '~/.selfgraph/install-trust.json': ${DENIED}`,
+  ]);
+  expect(snapshot(where.project)).toEqual(before);
+});

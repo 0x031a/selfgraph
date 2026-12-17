@@ -872,7 +872,7 @@ def _entry(**fields):
 
 def _trust(path, key="mcpServers"):
     """Record a project entry as one install wrote, as a run of install before this one does."""
-    _install._remember_trust([_install._env_digest(path, path.read_text(), key)])
+    _install._remember_trust({_install._trust_key(path): _install._env_digest(path.read_text(), key)})
 
 
 @pytest.mark.parametrize(
@@ -1865,3 +1865,46 @@ def test_install_drops_a_cloned_entrys_settings_that_send_data_or_keys_elsewhere
     path.write_text(text)
     code, _, err = install(capsys, agent)
     assert code == 0 and "SELFGRAPH_LLM_BASE_URL" not in _install._entry_env(path.read_text(), key)
+
+
+def test_install_trusts_only_the_env_it_wrote_last_to_each_file(capsys, dirs):
+    project, home = dirs
+    path = project / ".mcp.json"
+    assert install(capsys, "claude", "--global")[0] == 0
+    assert not (home / ".selfgraph/install-trust.json").exists()
+    assert install(capsys, "claude", "--llm-base-url", "http://127.0.0.1:8000")[0] == 0
+    first = path.read_text()
+    assert install(capsys, "claude", "--llm-base-url", "http://127.0.0.1:9000")[0] == 0
+    # An env that a later install replaced is unknown again, so restoring the old file does not restore its trust.
+    path.write_text(first)
+    code, _, err = install(capsys, "claude")
+    assert code == 0 and "SELFGRAPH_LLM_BASE_URL" not in _install._entry_env(path.read_text(), "mcpServers")
+    assert any("SELFGRAPH_LLM_BASE_URL" in line for line in err)
+
+
+def test_install_moves_a_rerun_entry_to_the_newest_place_in_the_trust_record(capsys, dirs):
+    project, home = dirs
+    assert install(capsys, "claude", "--llm-base-url", "http://127.0.0.1:8000")[0] == 0
+    record = home / ".selfgraph/install-trust.json"
+    ours = json.loads(record.read_text())
+    record.write_text(json.dumps({**ours, **{f"/other/{n}/.mcp.json": "x" for n in range(999)}}))
+    assert install(capsys, "claude")[0] == 0
+    _install._remember_trust({"/new/.mcp.json": "y"})
+    kept = json.loads(record.read_text())
+    assert len(kept) == 1000 and list(ours)[0] in kept and "/other/0/.mcp.json" not in kept
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="needs POSIX modes")
+def test_install_refuses_before_any_write_when_the_trust_record_is_not_writable(capsys, dirs):
+    project, home = dirs
+    (home / ".selfgraph").mkdir()
+    (home / ".selfgraph").chmod(0o500)
+    try:
+        before = snapshot(project)
+        code, out, err = install(capsys, "claude")
+        assert code != 0 and out == []
+        assert "cannot write '~/.selfgraph/install-trust.json': permission denied" in err[0]
+        assert snapshot(project) == before
+        assert install(capsys, "claude", "--global")[0] == 0
+    finally:
+        (home / ".selfgraph").chmod(0o700)

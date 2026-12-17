@@ -214,7 +214,7 @@ export type Change = {
   secret?: boolean;
   kept?: string[];
   packages?: string[];
-  trust?: [file: string, digest: string];
+  trust?: [file: string, path: string, digest: string];
 };
 
 /**
@@ -541,14 +541,13 @@ function keptEnv(name: string, project: boolean | null): boolean {
 }
 
 /**
- * Digest a project entry's env, tied to the config file's path, for the record of entries install wrote.
+ * Digest a project entry's env for the record of entries install wrote.
  *
- * @param path (string): the config file.
  * @param text (string | null): its text, or null when install removes it.
  * @param key (string | null): the object that holds the servers, or null for a TOML file.
  * @return (string | null): the digest, or null when there is no entry.
  */
-function envDigest(path: string, text: string | null, key: string | null): string | null {
+function envDigest(text: string | null, key: string | null): string | null {
   if (!text?.trim()) return null;
   let env: Record<string, string>;
   try {
@@ -559,9 +558,7 @@ function envDigest(path: string, text: string | null, key: string | null): strin
   }
   // The Python CLI writes the same digest to the same record: keep the two encodings equal.
   const items = Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return createHash("sha256")
-    .update(JSON.stringify([resolve(path), items]))
-    .digest("hex");
+  return createHash("sha256").update(JSON.stringify(items)).digest("hex");
 }
 
 /**
@@ -583,8 +580,8 @@ function entryMode(
   key: string | null,
 ): boolean | null {
   if (!project) return false;
-  const digest = envDigest(path, old, key);
-  return digest !== null && trustRecord(file).includes(digest) ? true : null;
+  const digest = envDigest(old, key);
+  return digest !== null && trustRecord(file).get(resolve(path)) === digest ? true : null;
 }
 
 /**
@@ -595,7 +592,8 @@ function entryMode(
  * @param path (string): the config file.
  * @param text (string | null): its new text.
  * @param key (string | null): the object that holds the servers, or null for a TOML file.
- * @return (Change["trust"]): the record file and the digest, or undefined for a user config or no entry.
+ * @return (Change["trust"]): the record file, the config file's path, and the digest, or undefined for a user config
+ *   or no entry.
  */
 function entryTrust(
   project: boolean,
@@ -604,30 +602,59 @@ function entryTrust(
   text: string | null,
   key: string | null,
 ): Change["trust"] {
-  const digest = project ? envDigest(path, text, key) : null;
-  return digest === null ? undefined : [file, digest];
+  const digest = project ? envDigest(text, key) : null;
+  return digest === null ? undefined : [file, resolve(path), digest];
 }
 
-/** Read the record of project entries install wrote. @param file (string): the record. @return (string[]): digests. */
-function trustRecord(file: string): string[] {
+/**
+ * Read the record of project entries install wrote: each config file's path and the digest of its latest env.
+ *
+ * @param file (string): the record.
+ * @return (Map<string, string>): the record, empty when it is missing or not valid.
+ */
+function trustRecord(file: string): Map<string, string> {
   try {
     const record: unknown = JSON.parse(readFileSync(file, "utf8"));
-    return Array.isArray(record) ? record.filter((d): d is string => typeof d === "string") : [];
+    if (!isPlainObject(record)) return new Map();
+    return new Map(Object.entries(record).filter((pair): pair is [string, string] => typeof pair[1] === "string"));
   } catch {
-    return [];
+    return new Map();
   }
 }
 
 /**
- * Add digests of project entries install wrote to the record in the user's home folder.
+ * The record entries the changes write: every project entry install writes, so each moves to the newest place.
+ *
+ * @param changes (Change[]): the planned changes.
+ * @return ([string | null, Map<string, string>]): the record file, or null when there is none, and each config file's
+ *   path with its new digest.
+ */
+function pendingTrust(changes: Change[]): [string | null, Map<string, string>] {
+  const pending = new Map<string, string>();
+  let file: string | null = null;
+  for (const c of changes)
+    if (c.trust) {
+      file = c.trust[0];
+      pending.set(c.trust[1], c.trust[2]);
+    }
+  return [file, pending];
+}
+
+/**
+ * Record the latest digest of each project entry install wrote, newest last, keeping the newest 1000 files.
  *
  * @param file (string): the record.
- * @param digests (string[]): the digests to add.
+ * @param pending (Map<string, string>): each config file's path and its new digest.
  */
-function rememberTrust(file: string, digests: string[]): void {
-  const record = [...new Set([...trustRecord(file), ...digests])].slice(-500);
+function rememberTrust(file: string, pending: Map<string, string>): void {
+  if (!pending.size) return;
+  const record = trustRecord(file);
+  for (const [path, digest] of pending) {
+    record.delete(path);
+    record.set(path, digest);
+  }
   mkdirSync(dirname(file), { recursive: true });
-  writePrivate(file, `${JSON.stringify(record)}\n`);
+  writePrivate(file, `${JSON.stringify(Object.fromEntries([...record].slice(-1000)))}\n`);
 }
 
 /**
@@ -1445,6 +1472,11 @@ function checkWritable(changes: Change[]): void {
       );
     }
   }
+  const [trustFile, pending] = pendingTrust(changes);
+  if (trustFile && pending.size && !writable(trustFile, false))
+    throw new ValidationError(
+      `cannot write '~/${TRUST.join("/")}': permission denied; make it and its folder writable and try again`,
+    );
 }
 
 /**
@@ -1528,8 +1560,8 @@ export function applyChanges(changes: Change[], dryRun: boolean): string[] {
         );
     }
   }
-  if (!dryRun)
-    for (const [file, digest] of changes.flatMap((c) => (c.trust ? [c.trust] : []))) rememberTrust(file, [digest]);
+  const [trustFile, pending] = pendingTrust(changes);
+  if (!dryRun && trustFile) rememberTrust(trustFile, pending);
   if (dryRun) lines.push("Dry run: nothing was written.");
   else if (changes.some((c) => c.changed)) lines.push("Restart or reload the agent to pick up the change.");
   return lines;
