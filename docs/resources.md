@@ -601,6 +601,8 @@ await graph.sources.erase("crm-export-2024")
   `dry_run=True` it fills `erased` and those three counts and writes nothing.
   An unknown `source_id` raises `NotFoundError`. Tombstones of the deleted
   entities and relations stay, as for any delete, with each relation's versions.
+  On SQLite the erased text also leaves the database file once the graph is
+  closed; see [backends](backends.md).
 - TypeScript takes the same calls: `graph.sources.list({ limit })`,
   `graph.sources.get(id)`, `graph.sources.retire(id, { at })`, and
   `graph.sources.erase(id, { dry_run })`.

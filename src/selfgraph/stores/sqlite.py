@@ -201,7 +201,7 @@ def _connect(path: str, read_only: bool = False, busy_ms: int = 5000) -> sqlite3
     @param path (str): the database file, or ":memory:".
     @param read_only (bool): open an existing file read-only, so SQLite refuses every write.
     @param busy_ms (int): how long a writer waits for the file lock, in milliseconds.
-    @return (sqlite3.Connection): the connection, in WAL mode with synchronous NORMAL for a file opened to write.
+    @return (sqlite3.Connection): the connection; a file opened to write uses WAL, synchronous NORMAL, secure_delete.
     """
     target = pathlib.Path(path).as_uri() + "?mode=ro" if read_only else path
     conn = sqlite3.connect(target, isolation_level=None, check_same_thread=False, uri=read_only)
@@ -209,6 +209,7 @@ def _connect(path: str, read_only: bool = False, busy_ms: int = 5000) -> sqlite3
     if path != ":memory:" and not read_only:
         _while_locked(lambda: conn.execute("PRAGMA journal_mode = WAL"), busy_ms)
         conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA secure_delete = ON")
     conn.row_factory = sqlite3.Row
     return conn
 
