@@ -33,7 +33,7 @@ import {
 } from "../protocols.js";
 import { lookupKeys } from "../resolution.js";
 import { decodeEntity } from "../serde.js";
-import { hasSurrogate } from "../validate.js";
+import { hasSurrogate, requireArgStr } from "../validate.js";
 import {
   type BoltStoreOptions,
   boltFailure,
@@ -744,6 +744,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    */
   constructor(uri: string, options: HydraDBStoreOptions = {}) {
     super();
+    requireArgStr(new.target.name, "uri", uri);
     const { auth, database, tenant, sub_tenant, ...config } = options;
     this.database = tenantDatabase(database, tenant, sub_tenant) || "default";
     this.driver = hiddenDriver(this, uri, auth, config);
