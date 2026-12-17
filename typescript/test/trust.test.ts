@@ -180,6 +180,24 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("reads a currency mark spaced from its number", async () => {
+    const facts = { entities: [{ name: "Acme", type: "Company" }] };
+    for (const [record, term, missing] of [
+      ["Acme charges € 25.", "$ 25", ["$ 25"]],
+      ["Acme charges €25.", "$ 25", ["$ 25"]],
+      ["Acme charges $ 25.", "$25", []],
+      ["Acme charges $ 25.", "USD 25", []],
+      ["Acme charges € 25.", "25", []],
+      ["Acme charges £ 25.", "¥ 25", ["¥ 25"]],
+    ] as const) {
+      const g = open();
+      await g.insert.text(record, { source_id: "d1", facts });
+      expect((await g.checkAnswerable("Acme", { terms: ["Acme", term] })).missing, `${record} ${term}`).toEqual(
+        missing,
+      );
+    }
+  });
+
   it("keeps a number whole in a question without terms", async () => {
     const g = open();
     const none = { entities: [], relations: [] };
