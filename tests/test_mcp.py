@@ -425,6 +425,13 @@ def test_call_tool_arguments_results_and_errors(server):
         **error_links("unknown_key"),
         "tool": "update_relation",
     }
+    query = tool_failure(server, "find_entities", {"query": "Priya"})
+    assert (query["error"], query["code"], query["field"]) == (
+        "unknown option 'query' for find_entities; did you mean 'name'? "
+        "(valid options: name, external_id, type, fuzzy, limit)",
+        "unknown_key",
+        "query",
+    )
     for tool, args, message in (
         ("get_schema", {"format": "bogus"}, "invalid arguments: format: expected 'selfgraph', 'neo4j' or 'ossie'"),
         ("create_entity", {"name": "a"}, "invalid arguments: type: field required"),
