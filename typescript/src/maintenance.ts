@@ -1318,6 +1318,17 @@ export async function indexLint(runner: GraphPrimitives): Promise<LintIssue[]> {
 }
 
 /**
+ * Lint an empty namespace: the namespaces holding data whose names differ from it only by case or separators.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @return (LintIssue[]): a similar_namespace issue whose sample holds their names, or none.
+ */
+export async function namespaceLint(runner: GraphPrimitives, ns: string): Promise<LintIssue[]> {
+  return issues([["similar_namespace", ops.similarNamespaces(ns, await ops.listNamespaces(runner))]]);
+}
+
+/**
  * Count items by type, keys sorted.
  *
  * @param items (Array<{ type: string }>): the entities or relations.

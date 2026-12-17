@@ -98,6 +98,7 @@ from .models import (
 
 _RESERVED_LABELS = frozenset(lower(t) for t in LABELS)
 _SCHEDULE_MONTH = re.compile(r"m[0-9]{6}")
+_NAMESPACE_SEPARATORS = re.compile(r"[-_. ]+")
 _SCHEDULE_BUCKET = 32
 _ALNUM = LazyPattern(f"[{ALNUM_CLASS}]")
 _NO_DELETES = {
@@ -8160,3 +8161,17 @@ async def list_namespaces(runner: Any) -> list[NamespaceInfo]:
     return [
         NamespaceInfo(namespace=ns, entities=entities.get(ns, 0), relations=relations.get(ns, 0)) for ns in sorted(held)
     ]
+
+
+def similar_namespaces(ns: str, held: Iterable[NamespaceInfo]) -> list[str]:
+    """List the namespaces holding data whose names differ from an empty one only by case or separators.
+
+    @param ns (str): the namespace.
+    @param held (Iterable[NamespaceInfo]): the namespaces that hold data, in name order.
+    @return (list[str]): their names in name order, or none when ns holds data itself.
+    """
+    names = [n.namespace for n in held]
+    if ns in names:
+        return []
+    folded = _NAMESPACE_SEPARATORS.sub("-", lower(ns))
+    return [n for n in names if _NAMESPACE_SEPARATORS.sub("-", lower(n)) == folded]

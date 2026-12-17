@@ -150,6 +150,10 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
               { namespace: "<ns>:listed:a", entities: 2, relations: 1 },
               { namespace: "<ns>:listed:b", entities: 0, relations: 0 },
             ],
+            similar: {
+              lint: [{ code: "similar_namespace", count: 1, sample: ["<ns>:listed:a"] }],
+              retrieve: ["empty_graph", ["<ns>:listed:a"]],
+            },
           });
         }
         for (const ops of [pyOps, tsOps]) {

@@ -29,7 +29,7 @@ from pydantic_core import PydanticCustomError, core_schema
 from .._context import ContextFormat
 from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits
 from .._diff import timeline_view
-from .._ops import parse_interval
+from .._ops import parse_interval, similar_namespaces
 from ..citations import check_citations as _check_citations
 from ..client import SelfGraph, release_store
 from ..errors import SelfGraphError, ValidationError, install_command, internal_error, mcp_warning_hints, surface_hint
@@ -503,8 +503,9 @@ async def list_namespaces() -> dict[str, Any]:
 async def use_namespace(namespace: str) -> dict[str, Any]:
     """Switch the namespace every other tool reads and writes for the rest of the session, on the same store
     connection. A namespace with no data is allowed, which is how a new graph starts; empty is then true. Returns the
-    namespace, the previous one, and its entity and current relation counts. It clears the evidence check_citations
-    checks against."""
+    namespace, the previous one, and its entity and current relation counts. When it is empty, similar lists the
+    namespaces holding data whose names differ from it only by case or separators; switch to one of them when it is
+    the same project. It clears the evidence check_citations checks against."""
     global _graph, _settings
     _require_namespace(namespace)
     g = await _graph_handle()
@@ -516,13 +517,16 @@ async def use_namespace(namespace: str) -> dict[str, Any]:
     else:
         selected[0] = switched
     _session_evidence.get(_evidence).clear()
-    held = {n.namespace: n for n in await switched.namespaces()}.get(namespace)
+    listed = await switched.namespaces()
+    held = {n.namespace: n for n in listed}.get(namespace)
+    similar = similar_namespaces(namespace, listed)
     return {
         "namespace": namespace,
         "previous": g.namespace,
         "entities": held.entities if held else 0,
         "relations": held.relations if held else 0,
         "empty": held is None,
+        **({"similar": similar} if similar else {}),
     }
 
 

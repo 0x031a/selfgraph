@@ -2862,6 +2862,7 @@ async def retrieve(
             reason = await _empty_reason(graph.store, ns, "no_seeds_matched")
         else:
             reason = "no_visible_context"
+    similar = _ops.similar_namespaces(ns, await _ops.list_namespaces(graph.store)) if reason == "empty_graph" else []
     return RetrievalResult(
         reason=reason,
         query=query or "",
@@ -2874,6 +2875,7 @@ async def retrieve(
         evidence=evidence,
         context_records=records,
         conflicts=conflicts,
+        similar=similar,
     )
 
 

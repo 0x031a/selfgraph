@@ -5073,11 +5073,11 @@ async def write(graph):
 
 
 async def namespace_list(graph):
-    """List two sibling namespaces written through the same store, as the CLI and MCP print them, with the run's
-    namespace masked.
+    """List two sibling namespaces written through the same store, as the CLI and MCP print them, and the hint an
+    empty namespace differing from one only by case gets, with the run's namespace masked.
 
     @param graph (SelfGraph): the conformance graph with a shared store.
-    @return (dict): the active namespace and the siblings with their counts.
+    @return (dict): the active namespace, the siblings with their counts, and the empty namespace's hints.
     """
     prefix = f"{graph.namespace}:listed"
     first = SelfGraph(store=graph.store, namespace=f"{prefix}:a")
@@ -5090,6 +5090,8 @@ async def namespace_list(graph):
     await first.relations.update("relation:ab", set_properties={"w": 1})
     await SelfGraph(store=graph.store, namespace=f"{prefix}:b").decisions.create("Only a decision")
     listing = await namespace_listing(first)
+    empty = SelfGraph(store=graph.store, namespace=f"{prefix}:A")
+    found = to_jsonable(await empty.retrieve("A"))
     return {
         "active": listing["active"].replace(graph.namespace, "<ns>"),
         "namespaces": [
@@ -5097,6 +5099,14 @@ async def namespace_list(graph):
             for n in listing["namespaces"]
             if n["namespace"].startswith(prefix)
         ],
+        "similar": json.loads(
+            json.dumps(
+                {
+                    "lint": to_jsonable((await empty.readiness()).lint),
+                    "retrieve": [found["reason"], found.get("similar")],
+                }
+            ).replace(graph.namespace, "<ns>")
+        ),
     }
 
 

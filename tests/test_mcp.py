@@ -87,6 +87,28 @@ def test_namespace_tools_list_switch_and_scope_every_tool():
         assert run(srv.list_namespaces())["active"] == first
 
 
+def test_an_empty_namespace_names_one_that_differs_only_by_case_or_separators():
+    with mcp_session(prefix="Proj-A"):
+        held = run(srv.list_namespaces())["active"]
+        run(srv.insert_facts(AB_FACTS))
+        other = held.lower().replace("-", "_")
+        switched = run(srv.use_namespace(other))
+        assert switched == {
+            "namespace": other,
+            "previous": held,
+            "entities": 0,
+            "relations": 0,
+            "empty": True,
+            "similar": [held],
+        }
+        assert run(srv.check_readiness())["lint"] == [{"code": "similar_namespace", "count": 1, "sample": [held]}]
+        empty = run(srv.retrieve("A"))
+        assert (empty["reason"], empty["similar"]) == ("empty_graph", [held])
+        assert "similar" not in run(srv.use_namespace(held))
+        assert "similar_namespace" not in [issue["code"] for issue in run(srv.check_readiness())["lint"]]
+        assert "similar" not in run(srv.retrieve("nobody"))
+
+
 @needs_mcp
 def test_namespace_tools_through_the_server(server):
     assert (

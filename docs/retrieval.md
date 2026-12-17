@@ -19,6 +19,7 @@ print(result.context)
 | `hubs` | The hubs the walk reached: entities with 50 or more current relations. |
 | `conflicts` | Each endpoint of a collected relation that holds more relations of a type than the schema's `max_count` allows, as `{endpoint, side, type, relations}`, with every such relation id, collected or not, and each subject of collected preferences whose key holds more than one value with the same stance. See [conflicting facts](#conflicting-facts). |
 | `evidence` | Only with `numbered`: each numbered record as `{n, kind, id, text, source_id, source_version, source_ids}`. See [citing the context](#citing-the-context). |
+| `similar` | Only with `reason="empty_graph"` and a match: the namespaces holding data whose names differ from this one only by case or by `-`, `_`, `.`, and spaces, in name order. |
 
 Passages come only from `insert.text` calls made with a `source_id`. A graph
 built with `insert.facts` returns relation and entity lines but no passages.
@@ -29,7 +30,10 @@ From the CLI, run `selfgraph retrieve QUERY` (`--context-only` prints just the
 context). The MCP tool is `retrieve`. To walk from an entity you already know
 instead of a query, see [Navigating the graph](#navigating-the-graph).
 
-An empty namespace returns `reason="empty_graph"`. A populated namespace whose
+An empty namespace returns `reason="empty_graph"`, and `similar` names any
+namespace holding data that differs from it only by case or separators, such as
+`Project-A` for `project_a`. Reads and writes still match the name exactly. A
+populated namespace whose
 entities did not match the query returns `reason="no_seeds_matched"`.
 `no_visible_context` means seeds were selected but no context survived the read's
 visibility and context limits. `search` also returns a nullable `reason`: it uses
