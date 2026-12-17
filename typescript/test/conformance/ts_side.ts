@@ -5000,6 +5000,11 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
       source_id: "near-miss",
     }),
   );
+  out.possessive_text = toJsonable(
+    await graph.insert.text("Ada Wong's board removed Ada Wong. Initrode's 2023 plan failed.", {
+      source_id: "possessive",
+    }),
+  );
   const openers = new SelfGraph(graph.store, { namespace: `${graph.namespace}_openers`, extraction: "regex" });
   out.opener_text = toJsonable(
     await openers.insert.text(

@@ -519,6 +519,23 @@ def test_regex_extraction_keeps_names_that_differ_by_a_number_or_symbol_apart():
         assert [e.id for e in run(g.insert.text(text)).entities] == ids, text
 
 
+def test_regex_extraction_resolves_a_possessive_name_to_the_plain_name():
+    g = fresh_graph("possessive", extraction="regex")
+    for text, ids in [
+        (
+            "Sam Altman's board removed Sam Altman. OpenAI's staff backed OpenAI. The Verge's reporters called The Verge.",
+            ["thing:sam-altman", "thing:openai", "thing:the-verge"],
+        ),
+        (
+            "Sam Altman\u2019s board met. Altman's. Globex hired Altman.",
+            ["thing:sam-altman", "thing:altman", "thing:globex"],
+        ),
+        ("OpenAI's 2023 plan named OpenAI 2023. It's late.", ["thing:openai-2023"]),
+        ("Sam Altman's Board met James' team.", ["thing:sam-altman-s-board", "thing:james"]),
+    ]:
+        assert [e.id for e in run(g.insert.text(text)).entities] == ids, text
+
+
 _OPENER_CASES = [
     ("However, Bob Stone left Globex.", ["Bob Stone", "Globex"]),
     ("In March, Alice Brown joined Acme.", ["Alice Brown", "Acme"]),
