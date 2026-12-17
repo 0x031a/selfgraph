@@ -75,6 +75,11 @@ links, and an [MCP error result](mcp.md#errors) carries them as fields.
 
 An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range.
 
+For entity content errors in `insert.facts` and the `facts` argument of
+`insert.text`, `field` identifies the zero-based batch entry, for example
+`entities[13]`. The message includes a short preview of its type and name.
+Shape errors can point to a more specific key such as `entities[13].bogus`.
+
 A time takes an ISO 8601 value such as `2024-01-02T03:04:05Z`, `2024-01-02`,
 `2024-01`, or `2024` within years 1 to 9999, and the message says so when a time is at fault.
 
@@ -412,6 +417,10 @@ applied before the retry runs it again.
 
 A stored node or edge is malformed. Repair the document identified by the message in its namespace before reading it again.
 
+A persisted field that holds JSON (a name ending in `_json`) is never read as empty when it does not parse or
+holds the wrong shape: the error names that field, and a write that would replace it fails before touching the
+record. A missing field still takes its default.
+
 #### `graph_closed`
 
 This graph instance has been closed and cannot be reused. Create a new store and graph instance before making another call.
@@ -586,7 +595,8 @@ need exclusive access to the store.
 ## Warning codes
 
 An insert reports a warning with a code instead of failing. The first paragraph
-of each section is the hint the CLI and MCP server show with the warning.
+of each section is the hint the CLI shows with the warning. The MCP server
+adjusts a hint to the tool profile it serves, as [its page](mcp.md) describes.
 
 #### `unknown_entity_type`
 
@@ -712,6 +722,13 @@ apart, or merge the rows yourself.
 `insert.facts` adds one per shared id. Rows that are exactly equal fold without
 a warning. A relation's derived id comes from its endpoints and type, so two
 stints at one company need their own ids.
+
+`insert.text` adds one per relation id whose extracted rows give it two
+different `event_time` values or two values for one property. The relation
+keeps the last of each. The id uses the schema's names, so rows written with
+a type alias fold with rows that use the type name. Rows that repeat a
+relation, leave out its `event_time`, or add other properties fold without
+one, since nothing is lost.
 
 #### `extraction_partial_failure`
 

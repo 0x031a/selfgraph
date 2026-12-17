@@ -280,6 +280,11 @@ export class SelfGraph {
       options.cypher_max_rows ?? CYPHER_MAX_ROWS,
     ] as const;
     checkRunLimits(...cypherLimits, "cypher_");
+    if (store == null) {
+      throw new ValidationError("SelfGraph needs a store; use SelfGraph.fromEnv() to open the project's local graph", {
+        field: "store",
+      });
+    }
     const missing = STORE_METHODS.find((name) => typeof (store as Partial<GraphStore> | null)?.[name] !== "function");
     if (missing !== undefined) {
       throw new ValidationError(`store must have a ${missing} method, got ${typeName(store)}`, { field: "store" });
@@ -395,6 +400,7 @@ export class SelfGraph {
       prompts,
       extractor,
       redact,
+      stored: (names) => this.storedNames(names),
     });
     this.content = this.insert;
     this.code = new Code(this.graph, this.insert, redact);
@@ -446,6 +452,24 @@ export class SelfGraph {
   static connect(settings: Partial<GraphSettings> = {}): SelfGraph {
     checkOptions("connect", settings, SETTING_KEYS);
     return buildGraph({ ...DEFAULT_SETTINGS, ...settings });
+  }
+
+  /**
+   * Keep the names a stored entity has as its name or an alias, folded the way a Thing merges into it.
+   *
+   * @param names (string[]): the names to look up.
+   * @return (Promise<string[]>): the names some stored entity matches.
+   */
+  private async storedNames(names: string[]): Promise<string[]> {
+    const found: string[] = [];
+    for (const name of names) {
+      try {
+        if ((await this.entities.find(name, { limit: 1 })).some((m) => m.score === 1)) found.push(name);
+      } catch (error) {
+        if (!(error instanceof ValidationError)) throw error;
+      }
+    }
+    return found;
   }
 
   /**
@@ -531,7 +555,7 @@ export class SelfGraph {
    * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
    * See also search for ranked hits without context, and neighbors for a filtered walk from one entity.
    *
-   * @param query - Text to seed retrieval, or null to start from `options.entity_ids`.
+   * @param query - Supply exactly one of query and `options.entity_ids`. Pass null for query when using ids.
    * @param options - Traversal, time filters, ranking, context budget, and `context_format`, a named or caller-supplied renderer.
    * @returns Ranked seeds, the collected subgraph, assembled context, and hubs reached.
    */
@@ -610,6 +634,7 @@ export class SelfGraph {
 
   /**
    * Rank the entities and source passages that match a query, without walking the graph or building context.
+   * Decisions, preferences, and relations are not hits; retrieve returns them.
    * See also entities.find for identity lookup, retrieve for context, and checkAnswerable for coverage rather than ranked relevance.
    *
    * @param query (string): the query.
@@ -627,6 +652,7 @@ export class SelfGraph {
 
   /**
    * List the entities within depth hops of one entity, nearest first, with the relations walked to them.
+   * The types filter takes relation names like FILED, even when the entity it reaches is a Filing.
    * See also retrieve(null, { entity_ids }) for budgeted context; this walks from a known entity with direction and relation filters.
    *
    * @param entityId (string): the entity to start from.

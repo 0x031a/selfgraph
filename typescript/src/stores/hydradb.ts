@@ -4,7 +4,15 @@ import { randomBytes } from "node:crypto";
 import { blake2b } from "@noble/hashes/blake2.js";
 import type { Driver, Session } from "neo4j-driver";
 
-import { errorMessage, OTHER_ENGINE_HINT, SelfGraphError, StoreError, TOKEN_HINT, TransientError } from "../errors.js";
+import {
+  errorMessage,
+  OTHER_ENGINE_HINT,
+  SelfGraphError,
+  StoreError,
+  TOKEN_HINT,
+  TransientError,
+  ValidationError,
+} from "../errors.js";
 import { comparePy, pyJsonDumps, pyRepr, pyStr, utf8 } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
 import { L_ENTITY, L_EVIDENCE, L_MERGE, LABELS } from "../labels.js";
@@ -25,7 +33,7 @@ import {
 } from "../protocols.js";
 import { lookupKeys } from "../resolution.js";
 import { decodeEntity } from "../serde.js";
-import { hasSurrogate } from "../validate.js";
+import { hasSurrogate, requireArgStr } from "../validate.js";
 import {
   type BoltStoreOptions,
   boltFailure,
@@ -74,6 +82,7 @@ const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 const MAX_WRITE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024;
 const WRITE_BATCH = 1000;
 const DELETE_BATCH = 1024;
+const COUNT_PAGE = 4096;
 const DROP_LABEL_BATCH = 4;
 const TRANSIENT_MARKERS = ["snapshot", "epoch", "transient", "serializ", "conflict", "lock"];
 const OTHER_ENGINE_MARKERS = [
@@ -578,7 +587,72 @@ interface Lease {
   holder: string;
 }
 
-export type HydraDBStoreOptions = BoltStoreOptions;
+export type HydraDBStoreOptions = BoltStoreOptions & { tenant?: string | null; sub_tenant?: string | null };
+
+const MAX_DATABASE_BYTES = 255;
+
+/**
+ * Encode one tenant id as HydraDB spells it in a scoped database name.
+ *
+ * @param value (string): the tenant or sub-tenant id.
+ * @param field (string): the option that holds it, named in the error.
+ * @return (string): the id as URL-safe base64 without padding.
+ */
+function scopeSegment(value: string, field: string): string {
+  const control = (ch: string): boolean => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code < 0x20 || (code >= 0x7f && code <= 0x9f) || (code >= 0xd800 && code <= 0xdfff);
+  };
+  if (!value || [...value].some(control)) {
+    throw new ValidationError(
+      `HydraDB ${field} must be a nonempty string with no control characters or lone surrogates`,
+      {
+        code: "invalid_setting",
+        field,
+      },
+    );
+  }
+  return Buffer.from(value, "utf8").toString("base64url");
+}
+
+/**
+ * Check the tenant settings and name the database a HydraDB store connects to, without opening a driver.
+ *
+ * @param database (string | null | undefined): the base database; null for "default".
+ * @param tenant (string | null | undefined): the tenant that scopes it, or null for no scope.
+ * @param sub_tenant (string | null | undefined): the sub-tenant within the tenant, or null.
+ * @return (string | null | undefined): the scoped database name with a tenant, else the database as given.
+ */
+export function tenantDatabase(
+  database: string | null | undefined,
+  tenant: string | null | undefined,
+  sub_tenant: string | null | undefined,
+): string | null | undefined {
+  if (sub_tenant && !tenant)
+    throw new ValidationError("HydraDB sub_tenant needs a tenant", { code: "invalid_setting", field: "sub_tenant" });
+  return tenant != null ? scopedDatabase(tenant, sub_tenant, database) : database;
+}
+
+/**
+ * Build the Bolt database name of a HydraDB tenant scope, `{base}.scope1.{tenant}.{sub_tenant}`.
+ *
+ * @param tenant (string): the tenant id.
+ * @param sub_tenant (string | null): the sub-tenant id; null or empty for none.
+ * @param base (string | null): the base database; null for "default".
+ * @return (string): the scoped database name.
+ */
+export function scopedDatabase(tenant: string, sub_tenant?: string | null, base?: string | null): string {
+  const sub = sub_tenant ? scopeSegment(sub_tenant, "sub_tenant") : "_";
+  const name = `${base || "default"}.scope1.${scopeSegment(tenant, "tenant")}.${sub}`;
+  const size = utf8(name).length;
+  if (size > MAX_DATABASE_BYTES) {
+    throw new ValidationError(
+      `HydraDB scoped database name is ${size} bytes, over the ${MAX_DATABASE_BYTES}-byte limit; use a shorter tenant or sub_tenant`,
+      { code: "invalid_setting", field: "tenant" },
+    );
+  }
+  return name;
+}
 
 /**
  * Whether a match_edges list filter can match nothing, so the call skips its query.
@@ -666,14 +740,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    * A store for HydraDB over Bolt, using integer surrogate keys and auto-commit writes.
    *
    * @param uri (string): the Bolt URI of the server.
-   * @param options (HydraDBStoreOptions): auth as [user, token] or a driver token, the database (default "default"), and driver config.
+   * @param options (HydraDBStoreOptions): auth as [user, token] or a driver token, the database (default "default"), a tenant and sub_tenant that scope it, and driver config.
    */
   constructor(uri: string, options: HydraDBStoreOptions = {}) {
     super();
-    const { auth, database, ...config } = options;
+    requireArgStr(new.target.name, "uri", uri);
+    const { auth, database, tenant, sub_tenant, ...config } = options;
+    this.database = tenantDatabase(database, tenant, sub_tenant) || "default";
     this.driver = hiddenDriver(this, uri, auth, config);
     this.uri = new SecretStr(uri);
-    this.database = database || "default";
     this.hasAuth = Boolean(auth);
   }
 
@@ -1446,7 +1521,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Count the edges between two node labels in each namespace with one grouped count.
+   * Count the edges between two node labels in each namespace, walking the edge id index a page at a time.
    *
    * @param fromLabel (string): the source node label.
    * @param toLabel (string): the destination node label.
@@ -1458,17 +1533,21 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     toLabel: string,
     options: CountEdgesOptions = {},
   ): Promise<Map<string, number>> {
-    const where = [same("r", "fl", "from_label"), same("r", "tl", "to_label")];
-    const params: Props = { from_label: fromLabel, to_label: toLabel };
-    if (options.current_only) {
-      where.push(same("r", "is_current", "current"));
-      params.current = true;
+    const counts = new Map<string, number>();
+    let after: unknown = -1;
+    while (true) {
+      const res = await this._run(
+        `MATCH ()-[r:${EDGE}]->() WHERE r.id > $after RETURN r.id AS iid, r.ns AS ns, r.fl AS fl, r.tl AS tl, ` +
+          "r.is_current AS active ORDER BY r.id LIMIT $limit",
+        { after, limit: COUNT_PAGE },
+      );
+      for (const { ns, fl, tl, active } of res.rows) {
+        if (ns == null || fl !== fromLabel || tl !== toLabel) continue;
+        if (!options.current_only || active === true) counts.set(ns as string, (counts.get(ns as string) ?? 0) + 1);
+      }
+      if (res.rows.length < COUNT_PAGE) return counts;
+      after = res.rows.at(-1)!.iid;
     }
-    const res = await this._run(
-      `MATCH (:${fromLabel})-[r:${EDGE}]->(:${toLabel}) WHERE ${where.join(" AND ")} RETURN r.ns AS ns, count(*) AS c`,
-      params,
-    );
-    return perNamespace(res.rows);
   }
 
   /** Count nodes of one label in a namespace. */

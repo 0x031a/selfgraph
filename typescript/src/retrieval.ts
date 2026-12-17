@@ -8,7 +8,7 @@ import { type ContextFormat, type ContextRenderer, fitContext, promptLine, valid
 import { ValidationError } from "./errors.js";
 import { canonicalEntityId, contentHash, embeddingKey, FORMAT, normalizeText, profileId, wordRuns } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
-import { loads } from "./internal/json.js";
+import { loads, loadsStored } from "./internal/json.js";
 import { MARK_CLASS } from "./internal/marks.js";
 import { comparePy, cpLen, NON_ASCII, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, fromIso } from "./internal/time.js";
@@ -118,8 +118,8 @@ const SEA =
   "\\u{17dc}-\\u{17dd}\\u{a9e0}-\\u{a9ef}\\u{a9fa}-\\u{a9fe}\\u{aa60}-\\u{aa7f}";
 const PAIRED_PART = new RegExp(`([${CJK}${SEA}]+)|[^${CJK}${SEA}]+`, "gu");
 const SEA_CHAR = new RegExp(`^[${SEA}]$`, "u");
-const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
-const UNSPACED = new RegExp(
+export const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
+export const UNSPACED = new RegExp(
   "[\\u{3005}\\u{3007}\\u{3021}-\\u{3029}\\u{3038}-\\u{303b}\\u{3041}-\\u{30ff}\\u{31f0}-\\u{31ff}\\u{3400}-\\u{4dbf}\\u{4e00}-\\u{9fff}\\u{f900}-\\u{faff}" +
     `\\u{ff66}-\\u{ff9f}\\u{20000}-\\u{323af}${SEA}]`,
   "u",
@@ -135,7 +135,7 @@ const CURRENCY =
   "\\u{fe69}\\u{ff04}\\u{ffe0}\\u{ffe1}\\u{ffe5}\\u{ffe6}";
 const NUMBER = new RegExp(
   `(?:(?<![${WORD_CLASS}${MARK_CLASS}])|(?<=${UNSPACED.source}))(?<![${DECIMAL_CLASS}][.,/:])` +
-    `(-?)((?:(?:us\\$|usd|eur|gbp) ?|[${CURRENCY}])?)` +
+    `(-?)((?:(?:us\\$|usd|eur|gbp|[${CURRENCY}]) ?)?)` +
     `([${DECIMAL_CLASS}]+(?:[-/:][${DECIMAL_CLASS}]+)+|[${DECIMAL_CLASS}]+(?:[.,][${DECIMAL_CLASS}]+)*)` +
     `(?:( ?(?:%|percent|usd|eur|gbp)| ?[${CURRENCY}])(?:(?![${WORD_CLASS}])|(?=${UNSPACED.source})))?`,
   "gu",
@@ -1359,7 +1359,7 @@ async function seed(
 }
 
 /**
- * List the entities visible at a point in time on the valid-time axis. An entity is visible when it was stored by then (and by asOf.known when set), or when it is an endpoint of a relation version, or the subject, value, or about entity of a preference version, valid then.
+ * List the entities visible at a point in time on the valid-time axis. An entity is visible when it was stored by then (and by asOf.known when set), or when a relation, preference, or decision names it and is valid then.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
@@ -1381,7 +1381,9 @@ async function visibleAt(
   }
   const visible = new Set<string>();
   const late: string[] = [];
-  for (const entity of entities) {
+  const byId = new Map<string, Entity>();
+  for (const entity of entities) byId.set(entity.id, entity);
+  for (const entity of byId.values()) {
     const stored =
       epochMicros(entity.created_at) <= epochMicros(asOf.valid) && ops.knownBy(entity.created_at, asOf.known);
     if (stored || referenced.has(entity.id)) visible.add(entity.id);
@@ -1391,6 +1393,24 @@ async function visibleAt(
     const chunk = late.slice(start, start + PAGE);
     for (const r of await ops.relationsAsOf(store, ns, asOf, { from_in: chunk })) visible.add(r.from_entity);
     for (const r of await ops.relationsAsOf(store, ns, asOf, { to_in: chunk })) visible.add(r.to_entity);
+    const traces = await ops.getTraces(
+      store,
+      ns,
+      [...(await ops.tracesNamingEntities(store, ns, chunk))].sort(comparePy),
+    );
+    for (const trace of traces) {
+      if (
+        epochMicros(ops.effectiveTime(trace)) > epochMicros(asOf.valid) ||
+        !ops.knownBy(trace.created_at, asOf.known)
+      ) {
+        continue;
+      }
+      for (const eid of [trace.actor_entity, trace.outcome_entity, ...trace.alternative_entities]) {
+        if (!eid) continue;
+        const entity = byId.get(eid);
+        if (entity && chunk.includes(eid) && ops.knownBy(entity.created_at, asOf.known)) visible.add(eid);
+      }
+    }
   }
   return visible;
 }
@@ -2058,7 +2078,8 @@ async function collectDecisions(
       (t) =>
         asOf === null ||
         (epochMicros(ops.effectiveTime(t)) <= epochMicros(asOf.valid) && ops.knownBy(t.created_at, asOf.known)),
-    );
+    )
+    .map((t) => (asOf === null ? t : ops.traceAsOf(t, asOf)));
   return [traces, new Set(stepped.keys())];
 }
 
@@ -2110,7 +2131,8 @@ export async function entityAt(
  * @param ns (string): the namespace to read.
  * @param trace (DecisionTrace): the trace.
  * @param asOf (AsOf): the valid time, and the time the graph knew it by.
- * @return (DecisionTrace | null): the trace, or null when it took effect later or names an entity not visible then.
+ * @return (DecisionTrace | null): the trace with the status it had then, or null when it took effect later or names
+ *   an entity not visible then.
  */
 export async function decisionAt(
   store: GraphPrimitives,
@@ -2124,7 +2146,7 @@ export async function decisionAt(
   const known = new Map<string, Entity>();
   await load(store, ns, known, decisionRefs(trace));
   const visible = await visibleIds(store, ns, [...known.values()], asOf);
-  return decisionRefs(trace).every((r) => visible.has(r)) ? trace : null;
+  return decisionRefs(trace).every((r) => visible.has(r)) ? ops.traceAsOf(trace, asOf) : null;
 }
 
 /**
@@ -2145,7 +2167,7 @@ function quotable(version: Props | undefined, asOf: ops.AsOf | null): boolean {
   }
   if (asOf === null) return version.replaced_at == null;
   const valid = epochMicros(asOf.valid);
-  return !loads<Array<Record<string, string | null>>>(version.replacements_json, []).some(
+  return !loadsStored<Array<Record<string, string | null>>>(version, "replacements_json", [], "array").some(
     (r) =>
       epochMicros(fromIso(r.at)!) <= valid &&
       ops.knownBy(fromIso(r.known_at), asOf.known) &&
@@ -2159,19 +2181,22 @@ function quotable(version: Props | undefined, asOf: ops.AsOf | null): boolean {
  * @param store (GraphPrimitives): the graph store.
  * @param ns (string): the namespace.
  * @param versions (string[]): the source version ids.
+ * @param held (Map<string, Array<[string, string, string]>>): chunk texts already read by version, not read again.
  * @return (Map<string, Array<[string, string, string]>>): each source version's chunk sections, texts, and chunk ids, in chunk order.
  */
 async function chunkTexts(
   store: GraphPrimitives,
   ns: string,
   versions: string[],
+  held: Map<string, Array<[string, string, string]>> = new Map(),
 ): Promise<Map<string, Array<[string, string, string]>>> {
+  const unread = versions.filter((sv) => !held.has(sv));
   const edges = await ops.edgesAt(
     store,
     ns,
     { from_label: L_SOURCE_VERSION, to_label: L_CHUNK, type: R_HAS_CHUNK },
     "from_in",
-    versions,
+    unread,
   );
   const chunks = await ops.nodesById(
     store,
@@ -2179,7 +2204,7 @@ async function chunkTexts(
     L_CHUNK,
     edges.map((edge) => edge.to_id),
   );
-  const ordered = new Map<string, Array<[number, string, string, string]>>(versions.map((sv) => [sv, []]));
+  const ordered = new Map<string, Array<[number, string, string, string]>>(unread.map((sv) => [sv, []]));
   for (const edge of edges) {
     const chunk = chunks.get(edge.to_id)!;
     const text = typeof chunk.text === "string" ? pyStrip(chunk.text) : "";
@@ -2188,7 +2213,38 @@ async function chunkTexts(
   }
   const triples = (found: Array<[number, string, string, string]>) =>
     found.sort((a, b) => a[0] - b[0]).map(([, ...p]) => p);
-  return new Map([...ordered].map(([sv, found]) => [sv, triples(found)]));
+  return new Map(versions.map((sv) => [sv, held.get(sv) ?? triples(ordered.get(sv)!)]));
+}
+
+/** The evidence records by target and the source versions by id (null for one not stored) that one retrieve read. */
+interface EvidenceRead {
+  rows: Map<string, Props[]>;
+  versions: Map<string, Props | null>;
+}
+
+/**
+ * An empty record of what one retrieve read.
+ *
+ * @return (EvidenceRead): no rows and no versions.
+ */
+function newEvidenceRead(): EvidenceRead {
+  return { rows: new Map(), versions: new Map() };
+}
+
+/**
+ * Take the stored source versions a retrieve already read from the wanted ids.
+ *
+ * @param read (EvidenceRead): what the retrieve read.
+ * @param wanted (string[]): the source version ids.
+ * @return (Map<string, Props>): each wanted version that is held and stored.
+ */
+function heldVersions(read: EvidenceRead, wanted: string[]): Map<string, Props> {
+  const versions = new Map<string, Props>();
+  for (const sv of wanted) {
+    const held = read.versions.get(sv);
+    if (held) versions.set(sv, held);
+  }
+  return versions;
 }
 
 /**
@@ -2201,6 +2257,8 @@ async function chunkTexts(
  * @param queryTokens (Set<string>): the content tokens from the query.
  * @param asOf (ops.AsOf | null): skip source versions that took effect after its valid time or were written after its known time.
  * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs, for the phrase bonus.
+ * @param read (EvidenceRead): filled with the evidence records read by target and the source versions read by id (null for one not stored), so evidenceSources and attachSources read them once.
+ * @param textsRead (Map<string, Array<[string, string, string]>>): filled with the chunk texts read by source version, so passageHits reads them once.
  * @return (Map<string, string>): passage texts and their chunk ids, most query-relevant first; a version replaced by a newer one of its source (insert.text with replace_source) by then is skipped.
  */
 async function collectPassages(
@@ -2211,6 +2269,8 @@ async function collectPassages(
   queryTokens: Set<string>,
   asOf: ops.AsOf | null = null,
   pairs: Array<[string, string]> = [],
+  read: EvidenceRead = newEvidenceRead(),
+  textsRead: Map<string, Array<[string, string, string]>> = new Map(),
 ): Promise<Map<string, string>> {
   const distOf = distanceIn(dist);
   const terms = stemSet(queryTokens);
@@ -2222,13 +2282,18 @@ async function collectPassages(
   const seen = new Map<string, number>();
   for (const batch of ops.batches(ordered.map((e) => e.id))) {
     const fetch = ops.nodeListing(store, ns, L_EVIDENCE, { any_of: { target_id: batch } });
+    for (const eid of batch) read.rows.set(eid, []);
     for (let skip = 0; ; ) {
       const rows = await fetch(skip, PAGE);
       const unseen = [...new Set(rows.map((r) => r.source_version as string).filter((sv) => !usable.has(sv)))];
       const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, unseen);
-      for (const sv of unseen) usable.set(sv, quotable(versions.get(sv), asOf));
+      for (const sv of unseen) {
+        read.versions.set(sv, versions.get(sv) ?? null);
+        usable.set(sv, quotable(versions.get(sv), asOf));
+      }
       for (const row of rows) {
         const target = row.target_id as string;
+        read.rows.get(target)!.push(row);
         const pos = seen.get(target) ?? 0;
         seen.set(target, pos + 1);
         const sv = row.source_version as string;
@@ -2251,6 +2316,7 @@ async function collectPassages(
   for (const batch of ops.batches([...svDist.keys()])) {
     const textsByVersion = await chunkTexts(store, ns, batch);
     retained.push(textsByVersion);
+    for (const [sv, texts] of textsByVersion) textsRead.set(sv, texts);
     const docs: PassageDoc[] = [];
     for (const texts of textsByVersion.values()) {
       for (const [section, text] of texts) {
@@ -2579,6 +2645,7 @@ async function assemble(
  * @param ns (string): the namespace to read.
  * @param ids (string[]): the entity, relation, preference, and decision ids.
  * @param asOf (AsOf | null): the point in time read, or null for now.
+ * @param read (EvidenceRead): the evidence records and source versions this read already holds (see collectPassages); only the rest are read.
  * @return (Promise<Map<string, Set<string>>>): the source ids of each id that has such evidence.
  */
 async function evidenceSources(
@@ -2586,10 +2653,15 @@ async function evidenceSources(
   ns: string,
   ids: string[],
   asOf: ops.AsOf | null,
+  read: EvidenceRead = newEvidenceRead(),
 ): Promise<Map<string, Set<string>>> {
-  const rows = ids.length ? await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", ids) : [];
+  const unread = ids.filter((id) => !read.rows.has(id));
+  const rows = ids.flatMap((id) => read.rows.get(id) ?? []);
+  if (unread.length) rows.push(...(await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", unread)));
   const wanted = [...new Set(rows.map((row) => row.source_version as string))];
-  const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, wanted);
+  const versions = heldVersions(read, wanted);
+  const missing = wanted.filter((sv) => !read.versions.has(sv));
+  for (const [sv, version] of await ops.nodesById(store, ns, L_SOURCE_VERSION, missing)) versions.set(sv, version);
   const sources = new Map<string, Set<string>>();
   for (const row of rows) {
     const version = versions.get(row.source_version as string);
@@ -2611,6 +2683,7 @@ async function evidenceSources(
  * @param ns (string): the namespace to read.
  * @param records (ContextRecord[]): the admitted records, updated in place.
  * @param sources (ReadonlyMap<string, ReadonlySet<string>>): the source ids of each fact with evidence, from evidenceSources.
+ * @param read (EvidenceRead): the source versions this read already holds (see collectPassages); only the rest are read.
  * @return (Promise<void>): the records carry source_id, source_version, and source_ids.
  */
 async function attachSources(
@@ -2618,10 +2691,13 @@ async function attachSources(
   ns: string,
   records: ContextRecord[],
   sources: ReadonlyMap<string, ReadonlySet<string>>,
+  read: EvidenceRead = newEvidenceRead(),
 ): Promise<void> {
   const versionOf = (id: string): string => id.slice(0, id.lastIndexOf(":chunk:"));
   const chunked = [...new Set(records.filter((r) => r.kind === "passage").map((r) => versionOf(r.id)))];
-  const versions = await ops.nodesById(store, ns, L_SOURCE_VERSION, chunked);
+  const versions = heldVersions(read, chunked);
+  const missing = chunked.filter((sv) => !read.versions.has(sv));
+  for (const [sv, version] of await ops.nodesById(store, ns, L_SOURCE_VERSION, missing)) versions.set(sv, version);
   for (const record of records) {
     if (record.kind === "passage") {
       record.source_version = versionOf(record.id);
@@ -2713,7 +2789,7 @@ const RETRIEVE_KEYS = keysOf<RetrieveOptions>({
 });
 
 /**
- * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal, optionally ranked by PageRank. Seeding climbs a ladder: "bm25" scores entities lexically, and every chunk in the namespace by BM25, so a fact held only in passage text is quoted; "synonyms" first adds the name of each schema entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and fuses the two rankings. With entity_ids, those entities are the seeds at score 1, all of them whatever k is, and their names and aliases rank the passages. With as_of, the graph is read on the valid-time axis: each relation and preference at its version valid then, and an entity when it was stored by then or is an endpoint, subject, value, or about entity of one of those versions. Decisions effective by then are kept unless they name an entity not visible then, and passages come from source versions stored by then. With known_at, only what was written by that time counts: later versions, invalidations, certifications, entities, decisions, and source versions are left out, so the read shows what the graph held then.
+ * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal, optionally ranked by PageRank. Seeding climbs a ladder: "bm25" scores entities lexically, and every chunk in the namespace by BM25, so a fact held only in passage text is quoted; "synonyms" first adds the name of each schema entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and fuses the two rankings. With entity_ids, those entities are the seeds at score 1, all of them whatever k is, and their names and aliases rank the passages. With as_of, the graph is read on the valid-time axis: each relation and preference at its version valid then, and an entity when it was stored by then or is named by one of those versions or a decision effective then. Decisions effective by then are kept unless they name an entity not visible then, and passages come from source versions stored by then. With known_at, only what was written by that time counts: later versions, invalidations, certifications, entities, decisions, and source versions are left out, so the read shows what the graph held then.
  *
  * @param graph (GraphAccess): the graph to read.
  * @param query (string | null): the natural-language query to seed from, or null to seed from options.entity_ids.
@@ -2914,9 +2990,11 @@ async function run(
   decisions = decisions.filter((d) => capped.has(d.id));
   const shown = new Map(entities.map((e) => [e.id, e]));
   const pairs = query !== null ? queryPairs(query, stemSet(queryTokens)) : [];
-  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf, pairs);
+  const read = newEvidenceRead();
+  const textsRead = new Map<string, Array<[string, string, string]>>();
+  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf, pairs, read, textsRead);
   if (query !== null) {
-    const namespaceHits = await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf, false, pairs);
+    const namespaceHits = await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf, false, pairs, textsRead);
     passages = fusePassages(passages, namespaceHits);
   }
   const names = new Map(entities.map((e) => [e.id, displayName(e)]));
@@ -2942,7 +3020,7 @@ async function run(
   const facts = [...entities, ...relations, ...preferences, ...decisions].map((x) => x.id);
   const [conflicts, sources] = await Promise.all([
     conflictsAt(store, ns, graph.caps(), relations, asOf),
-    evidenceSources(store, ns, facts, asOf),
+    evidenceSources(store, ns, facts, asOf, read),
   ]);
   const [prompt, admitted] = await assemble(
     passages,
@@ -2958,7 +3036,7 @@ async function run(
     new Set(conflicts.flatMap((c) => c.relations)),
     new Set([...relations, ...preferences, ...decisions].map((x) => x.id).filter((id) => !sources.has(id))),
   );
-  await attachSources(store, ns, admitted, sources);
+  await attachSources(store, ns, admitted, sources, read);
   const [context, records] = fitContext(format, { subgraph, records: admitted }, prompt, budgetTokens, countTokens);
   const evidence = records.flatMap(({ labels: _, n, ...rest }) => (n === null ? [] : [{ n, ...rest }]));
 
@@ -3032,6 +3110,7 @@ function matched(found: Set<string>, folded: string, stems: Set<string> | Map<st
  * @param asOf (AsOf | null): read only the source versions quotable at this time, as retrieve does.
  * @param lone (boolean): also keep a chunk when it holds a lone unspaced-script query character.
  * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs, for the phrase bonus.
+ * @param held (Map<string, Array<[string, string, string]>>): chunk texts already read by version, not read again.
  * @return (SearchHit[]): the best k passage hits, ties by chunk id.
  */
 async function passageHits(
@@ -3042,6 +3121,7 @@ async function passageHits(
   asOf: ops.AsOf | null,
   lone = false,
   pairs: Array<[string, string]> = [],
+  held: Map<string, Array<[string, string, string]>> = new Map(),
 ): Promise<SearchHit[]> {
   const terms = stemSet(queryTokens);
   let stats: CorpusStats | null = null;
@@ -3050,7 +3130,7 @@ async function passageHits(
   for await (const page of ops.scanNodes(store, ns, L_SOURCE_VERSION)) {
     const versions = new Map(page.filter((v) => quotable(v, asOf)).map((v) => [v.id as string, v]));
     const docs: PassageDoc[] = [];
-    for (const [sv, chunks] of await chunkTexts(store, ns, [...versions.keys()])) {
+    for (const [sv, chunks] of await chunkTexts(store, ns, [...versions.keys()], held)) {
       for (const [section, text, cid] of chunks) {
         const doc = passageDoc(section, text);
         const identity = `${section}\n${text}`;
@@ -3285,11 +3365,26 @@ function* steps(
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
  * @param eid (string): the canonical entity id.
- * @return (Entity): the entity; throws NotFoundError when it does not exist.
+ * @param asOf (AsOf | null): when explicit, require the entity to be visible at that point in time.
+ * @return (Entity): the entity; throws NotFoundError when it does not exist or is not visible at asOf.
  */
-async function endpoint(store: GraphPrimitives, ns: string, eid: string): Promise<Entity> {
+async function endpoint(
+  store: GraphPrimitives,
+  ns: string,
+  eid: string,
+  asOf: ops.AsOf | null = null,
+): Promise<Entity> {
   const entity = await ops.getEntity(store, ns, eid);
   if (entity === null) throw await ops.missingEntity(store, ns, eid);
+  const asked = ops.explicit(asOf);
+  const hidden =
+    asked !== null &&
+    (asked.window
+      ? !ops.knownBy(entity.created_at, asked.known)
+      : !(await visibleIds(store, ns, [entity], asked)).has(eid));
+  if (hidden) {
+    throw await ops.missingEntity(store, ns, eid);
+  }
   return entity;
 }
 
@@ -3442,7 +3537,7 @@ export async function listNeighbors(
   return flagsPartial(() =>
     graph.read(async (store, ns) => {
       const asOf = await readAtCommit(store, ns, given, options, graph.heldSchedule());
-      const start = await endpoint(store, ns, eid);
+      const start = await endpoint(store, ns, eid, asOf);
       const { entities, dist, walked, truncated } = await walk(
         store,
         ns,
@@ -3464,7 +3559,7 @@ export async function listNeighbors(
   );
 }
 
-const IMPACT_TYPES = ["CALLS", "CONSTRUCTS"] as const;
+const IMPACT_TYPES = ["CALLS", "CONSTRUCTS", "REFERENCES"] as const;
 
 export const IMPACT_DEFAULTS = { direction: "in", limit: 500 } as const;
 
@@ -3493,7 +3588,7 @@ const IMPACT_KEYS = keysOf<CodeImpactOptions>({
  *
  * @param graph (GraphAccess): the graph to read.
  * @param entityId (string): the declaration or file to start from.
- * @param options (CodeImpactOptions): direction ("in", the default, for the callers that reach it, or "out" for what it reaches), types (the relation types to follow; null follows CALLS and CONSTRUCTS), max_depth (the most hops, or null to follow until nothing new is reached), limit (default 500), as_of, known_at, and at_commit, a git commit whose indexed code sets known_at, or its nearest indexed ancestor's.
+ * @param options (CodeImpactOptions): direction ("in", the default, for the callers that reach it, or "out" for what it reaches), types (the relation types to follow; null follows CALLS, CONSTRUCTS, and REFERENCES), max_depth (the most hops, or null to follow until nothing new is reached), limit (default 500), as_of, known_at, and at_commit, a git commit whose indexed code sets known_at, or its nearest indexed ancestor's.
  * @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached it, and whether limit cut the list; throws NotFoundError when the entity does not exist.
  */
 export async function codeImpact(
@@ -3745,8 +3840,8 @@ export async function findPath(
   return flagsPartial<PathResult>(() =>
     graph.read(async (store, ns) => {
       const asOf = await ops.readAtHeld(store, ns, given, graph.heldSchedule());
-      const start = await endpoint(store, ns, source);
-      const end = await endpoint(store, ns, target);
+      const start = await endpoint(store, ns, source, asOf);
+      const end = await endpoint(store, ns, target, asOf);
       const path = await shortest(store, ns, start.id, end.id, maxDepth, direction, types, asOf);
       const known = new Map([
         [start.id, start],

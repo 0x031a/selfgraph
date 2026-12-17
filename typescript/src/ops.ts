@@ -5,13 +5,14 @@ import { ConflictError, NotFoundError, RETYPE_HINT, StoreError, TransientError, 
 import * as ids from "./ids.js";
 import { casefold, unfold } from "./internal/casefold.js";
 import { warnSchema } from "./internal/execution.js";
-import { dumps, loads } from "./internal/json.js";
+import { dumps, loads, loadsStored } from "./internal/json.js";
 import { comparePy, deepEqual, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
 import { endOfMilli, epochMicros, fromIso, jsonIso, now, toIso } from "./internal/time.js";
 import { ALNUM_CLASS, lower } from "./internal/unicode.js";
 import {
   childEdgeId,
   EDGE_TYPES,
+  L_CHUNK,
   L_EMBEDDING,
   L_ENTITY,
   L_EVIDENCE,
@@ -21,6 +22,7 @@ import {
   L_SCHEDULE,
   L_SCHEMA,
   L_SOURCE,
+  L_SOURCE_COUNT,
   L_SOURCE_VERSION,
   L_STEP,
   L_TOMBSTONE,
@@ -32,6 +34,7 @@ import {
   preferenceStanceOf,
   R_CONSIDERED,
   R_FROM,
+  R_HAS_CHUNK,
   R_HAS_PROFILE,
   R_HAS_STEP,
   R_HAS_VERSION,
@@ -49,6 +52,7 @@ import {
   type DeleteResult,
   type Entity,
   type Evidence,
+  entityError,
   type InsertResult,
   type InsertWarning,
   insertWarning,
@@ -62,9 +66,11 @@ import {
   type ParsedRelationInput,
   type Preference,
   type Relation,
+  type SourceEraseResult,
   type SourceInfo,
   Stance,
   Status,
+  type StatusChange,
   type Tombstone,
 } from "./models.js";
 import type {
@@ -521,6 +527,7 @@ export const PAGE = 500;
 const BATCH = 1000;
 const TYPE_PREFIXES = 64;
 const LIVE_SLACK = 16;
+const LIVE_PAGE = 256;
 const RELATION_ID_BATCH = 256;
 const EXISTS_BATCH = 256;
 const WRITE_GENERATION_SLOTS = 16;
@@ -773,6 +780,7 @@ export async function liveSources(
  * @return (Promise<void>): nothing.
  */
 async function writeSourceCounts(runner: Runner, ns: string, counts: ReadonlyMap<string, number>): Promise<void> {
+  await dropWitnesses(runner, ns, [...counts.keys()]);
   const entities = await nodesById(runner, ns, L_ENTITY, [...counts.keys()]);
   const byType = new Map<string, NodeRow[]>();
   for (const [eid, props] of entities) {
@@ -847,13 +855,116 @@ export function movedVia(row: Props, statements: readonly string[]): string[] {
   return dedupList(evidenceVia(row).flatMap((held) => statements.map((s) => viaOf([...words(held), ...words(s)]))));
 }
 
+const WITNESS_FROM = 16;
+const WITNESS_EVIDENCE = 256;
+
+/**
+ * The id of a target's source count witness (see witnessed).
+ *
+ * @param target (string): the entity or relation id.
+ * @return (string): the witness id.
+ */
+function witnessId(target: string): string {
+  return `${L_SOURCE_COUNT}:${target}`;
+}
+
+/**
+ * Delete the source count witnesses of targets whose live sources change outside an insert, so the next insert
+ * recounts them; a retired relation keeps its count and would otherwise pass the witness check.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targets (readonly string[]): the entity and relation ids.
+ * @return (Promise<void>): nothing.
+ */
+export async function dropWitnesses(runner: Runner, ns: string, targets: readonly string[]): Promise<void> {
+  for (const batch of batches(targets.map(witnessId))) await runner.deleteNodes(ns, L_SOURCE_COUNT, batch);
+}
+
+/**
+ * List the targets whose stored source count the write that last raised it finished, so it can be added to.
+ *
+ * A write that raises a target's count first stores a witness with the new count and the evidence it adds; one that
+ * adds more than WITNESS_EVIDENCE records stores none, so the old witness no longer matches the count. The
+ * count can be added to when it still equals the witness's and that evidence is all stored; a write stopped before
+ * its evidence, or a count changed since by another path, sends the target back to a full recount.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param held (ReadonlyMap<string, number>): each target's stored source count.
+ * @return (Promise<Set<string>>): the targets whose stored count is whole.
+ */
+async function witnessed(runner: Runner, ns: string, held: ReadonlyMap<string, number>): Promise<Set<string>> {
+  const stored = await nodesById(runner, ns, L_SOURCE_COUNT, [...held.keys()].map(witnessId));
+  const marks = new Map<string, string[]>();
+  for (const [target, count] of held) {
+    const mark = stored.get(witnessId(target));
+    if (mark !== undefined && mark.count === count) marks.set(target, mark.evidence as string[]);
+  }
+  const found = await nodesById(runner, ns, L_EVIDENCE, dedupList([...marks.values()].flat()));
+  return new Set([...marks].filter(([, evids]) => evids.every((e) => found.has(e))).map(([target]) => target));
+}
+
+/**
+ * Read what the targets' counts start from: the live sources of a target with a whole stored count among the
+ * given sources only, and every live source of any other target.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targets (readonly string[]): the targets that gain an evidence record.
+ * @param sources (readonly string[]): the sources of the records they gain.
+ * @param held (ReadonlyMap<string, number>): the stored source count of each target the caller read.
+ * @return (Promise<[Map<string, Set<string>>, Map<string, number>]>): each target's live sources read, and the
+ *   count of its live sources left unread.
+ */
+async function heldSources(
+  runner: Runner,
+  ns: string,
+  targets: readonly string[],
+  sources: readonly string[],
+  held: ReadonlyMap<string, number>,
+): Promise<[Map<string, Set<string>>, Map<string, number>]> {
+  const big = new Map(targets.filter((t) => (held.get(t) ?? 0) >= WITNESS_FROM).map((t) => [t, held.get(t)!]));
+  const whole = await witnessed(runner, ns, big);
+  const rest = targets.filter((t) => !whole.has(t));
+  const sourcesOf = await liveSources(runner, ns, await nodesWhere(runner, ns, L_EVIDENCE, "target_id", rest));
+  const rows: Props[] = [];
+  for (const batch of batches([...whole])) {
+    for (const of of batches(sources)) {
+      const listing = nodeListing(runner, ns, L_EVIDENCE, { any_of: { target_id: batch, source_id: of } });
+      rows.push(...(await scan(listing, Infinity, BATCH)));
+    }
+  }
+  const live = await liveSources(runner, ns, rows);
+  const unread = new Map<string, number>();
+  for (const target of whole) {
+    const found = live.get(target) ?? new Set<string>();
+    sourcesOf.set(target, found);
+    unread.set(target, held.get(target)! - found.size);
+  }
+  return [sourcesOf, unread];
+}
+
+/** How planEvidence counts sources. */
+interface PlanOptions {
+  /** Each item's statements, as viaOf gives them; omitted for all direct. */
+  via?: ReadonlyArray<readonly string[]> | null;
+  /** The stored source count of targets the caller read under its lock. */
+  held?: ReadonlyMap<string, number>;
+  /** Count sources; false skips the reads for a caller that stores no count. */
+  count?: boolean;
+}
+
 /**
  * Find which evidence records are not stored yet and how many distinct sources each target then holds.
  *
  * Records are looked up by id first; only a target missing a record is then read for the sources it already has.
- * The count is the distinct sources the target's evidence will hold, not an increment on the stored count, so a
- * write retried after one that stopped between the count and the evidence ends on the same number. A target with
- * no stored version has no stored evidence, so targets in newTargets skip both lookups.
+ * Evidence from a replaced source version does not count, so a removed source stops counting.
+ * The count is the distinct sources the target's evidence will hold, not an increment on a count read before a
+ * write that may have stopped, so a write retried after one that stopped between the count and the evidence ends
+ * on the same number. A target with a whole stored count in held (see witnessed) reads only its evidence from the
+ * records' sources and adds the new ones to that count; any other target reads all its evidence. A target with no
+ * stored version has no stored evidence, so targets in newTargets skip both lookups.
  * Each record also lists the statements that wrote it (see evidenceVia), so an unmerge moves exactly the rows a
  * merge carried; a stored record that gains a statement is rewritten with its original created_at.
  *
@@ -861,7 +972,7 @@ export function movedVia(row: Props, statements: readonly string[]): string[] {
  * @param ns (string): the namespace.
  * @param items (ReadonlyArray<readonly [string, Evidence]>): (target id, evidence) pairs to record.
  * @param newTargets (ReadonlySet<string>): targets known to have no stored evidence.
- * @param via (ReadonlyArray<readonly string[]> | null): each item's statements, as viaOf gives them; null for all direct.
+ * @param options (PlanOptions): the statements of each item, the stored counts, and whether to count.
  * @return ([NodeRow[], Map<string, number>]): the records to write, and the source count of each target that gains a
  *   source.
  */
@@ -870,7 +981,7 @@ async function planEvidence(
   ns: string,
   items: ReadonlyArray<readonly [string, Evidence]>,
   newTargets: ReadonlySet<string>,
-  via: ReadonlyArray<readonly string[]> | null = null,
+  { via = null, held = new Map(), count = true }: PlanOptions = {},
 ): Promise<[NodeRow[], Map<string, number>]> {
   const pending = new Map<string, readonly [string, Evidence, Set<string>]>();
   items.forEach(([target, ev], i) => {
@@ -881,28 +992,43 @@ async function planEvidence(
   });
   const known = [...pending].filter(([, [target]]) => !newTargets.has(target)).map(([evid]) => evid);
   const stored = await nodesById(runner, ns, L_EVIDENCE, known);
-  const unstored = dedupList(known.filter((evid) => !stored.has(evid)).map((evid) => pending.get(evid)![0]));
-  const sourcesOf = await liveSources(runner, ns, await nodesWhere(runner, ns, L_EVIDENCE, "target_id", unstored));
+  const unstored = known.filter((evid) => !stored.has(evid)).map((evid) => pending.get(evid)!);
+  const [sourcesOf, unread] =
+    count && unstored.length
+      ? await heldSources(
+          runner,
+          ns,
+          dedupList(unstored.map(([target]) => target)),
+          dedupList(unstored.map(([, ev]) => ev.source_id)),
+          held,
+        )
+      : [new Map<string, Set<string>>(), new Map<string, number>()];
   const records: NodeRow[] = [];
   const counts = new Map<string, number>();
+  const added = new Map<string, string[]>();
   for (const [evid, [target, ev, statements]] of pending) {
     const prior = stored.get(evid);
     if (prior !== undefined) {
-      const held = evidenceVia(prior);
-      const added = [...statements].filter((s) => !held.includes(s));
-      if (added.length) records.push([evid, { ...prior, via: [...held, ...added] }]);
+      const heldVia = evidenceVia(prior);
+      const newVia = [...statements].filter((s) => !heldVia.includes(s));
+      if (newVia.length) records.push([evid, { ...prior, via: [...heldVia, ...newVia] }]);
       continue;
     }
     const props = encodeEvidenceProps({ ns, id: evid, target_id: target, evidence: ev });
     if (statements.size !== 1 || !statements.has(DIRECT)) props.via = [...statements];
     records.push([evid, props]);
+    added.set(target, [...(added.get(target) ?? []), evid]);
     const sources = sourcesOf.get(target) ?? new Set<string>();
     sourcesOf.set(target, sources);
-    if (!sources.has(ev.source_id)) {
+    if (count && !sources.has(ev.source_id)) {
       sources.add(ev.source_id);
-      counts.set(target, sources.size);
+      counts.set(target, (unread.get(target) ?? 0) + sources.size);
     }
   }
+  const marks: NodeRow[] = [...counts]
+    .filter(([t, n]) => n >= WITNESS_FROM && added.get(t)!.length <= WITNESS_EVIDENCE && !newTargets.has(t))
+    .map(([t, n]) => [witnessId(t), { id: witnessId(t), ns, target_id: t, count: n, evidence: added.get(t)! }]);
+  for (const batch of batches(marks)) await runner.upsertNodes(ns, L_SOURCE_COUNT, batch);
   return [records, counts];
 }
 
@@ -925,7 +1051,7 @@ export async function recordEvidence(
   known: Date,
 ): Promise<void> {
   const items = [...targets].flatMap((t) => evidence.map((ev) => [t, ev] as const));
-  const [records] = await planEvidence(runner, ns, items, new Set());
+  const [records] = await planEvidence(runner, ns, items, new Set(), { count: false });
   await writeEvidence(runner, ns, records, known);
 }
 
@@ -1254,14 +1380,27 @@ export async function validateFacts(
   placeholders?: string[],
 ): Promise<ParsedExtraction> {
   let facts = canonicalRefs(given);
-  const idsOf = (o: ParsedExtraction) => o.entities.map((e) => e.id || ids.entityId(e.type, e.name));
-  let entityIds = idsOf(facts);
-  for (const [i, ent] of facts.entities.entries()) validateEntityIdentity(entityIds[i], ent.type, ent.name);
+  let entityIds: string[] = [];
+  for (const [i, ent] of facts.entities.entries()) {
+    try {
+      const eid = ent.id || ids.entityId(ent.type, ent.name);
+      validateEntityIdentity(eid, ent.type, ent.name);
+      entityIds.push(eid);
+    } catch (error) {
+      throw entityError(error, i, ent);
+    }
+  }
   if (rewrite) {
     facts = await rewrite(facts);
-    entityIds = idsOf(facts);
+    entityIds = facts.entities.map((e) => e.id || ids.entityId(e.type, e.name));
   }
-  for (const [i, ent] of facts.entities.entries()) requireIdMatchesType(entityIds[i]!, ent.type);
+  for (const [i, ent] of facts.entities.entries()) {
+    try {
+      requireIdMatchesType(entityIds[i]!, ent.type);
+    } catch (error) {
+      throw entityError(error, i, ent);
+    }
+  }
   const entities = new Set(entityIds);
   const relations = new Set(facts.relations.map((r) => r.id || ids.relationId(r.from_entity, r.type, r.to_entity)));
 
@@ -1370,7 +1509,7 @@ export async function preserveEntityWrites(
         ["external_ids", Object.keys(fields.external_ids ?? {})],
       ] as const) {
         const column = `added_${key}_json`;
-        props[column] = dumps(loads<string[]>(props[column], []).filter((v) => !values.includes(v)));
+        props[column] = dumps(loadsStored<string[]>(props, column, [], "array").filter((v) => !values.includes(v)));
       }
     }
     if (!deepEqual(props, row)) {
@@ -1450,7 +1589,10 @@ export async function upsertEntities(
     ns,
     eids.flatMap((eid) => evidence.map((ev) => [eid, ev] as const)),
     new Set(eids.filter((eid) => !stored.has(eid))),
-    via === null ? null : eids.flatMap((eid) => evidence.map((_, i) => [...(via.get(eid)?.[i] ?? [DIRECT])])),
+    {
+      via: via === null ? null : eids.flatMap((eid) => evidence.map((_, i) => [...(via.get(eid)?.[i] ?? [DIRECT])])),
+      held: new Map([...stored].map(([eid, e]) => [eid, e.source_count])),
+    },
   );
 
   const current = new Map(stored);
@@ -1549,6 +1691,23 @@ export function placeholderWarning(entity: Entity): InsertWarning {
   );
 }
 
+const FOLD_ADVICE = { entity: "later properties win", relation: "give each row its own id to keep them apart" };
+
+/**
+ * The insert warning that reports rows of one call that share an id and were stored as one.
+ *
+ * @param kind ("entity" | "relation"): the kind of row.
+ * @param key (string): the shared id.
+ * @param count (number): how many rows share it.
+ * @return (InsertWarning): a "rows_folded" warning naming the row count, the id, and how such rows are kept apart.
+ */
+export function foldWarning(kind: keyof typeof FOLD_ADVICE, key: string, count: number): InsertWarning {
+  return insertWarning(
+    "rows_folded",
+    `${count} ${kind} rows share id ${pyRepr(key)} and were stored as one; ${FOLD_ADVICE[kind]}`,
+  );
+}
+
 /**
  * The insert warnings that report differing entity or relation rows of one call that share an id.
  *
@@ -1556,26 +1715,17 @@ export function placeholderWarning(entity: Entity): InsertWarning {
  * @return (InsertWarning[]): a "rows_folded" warning per shared id whose rows differ in more than their evidence, which is joined, with booleans distinct from numbers, entities first, in first-appearance order.
  */
 export function foldedWarnings(facts: ParsedExtraction): InsertWarning[] {
-  const kinds: [string, [string, object][], string][] = [
-    ["entity", facts.entities.map((e) => [e.id || ids.entityId(e.type, e.name), e]), "later properties win"],
-    [
-      "relation",
-      facts.relations.map((r) => [r.id || ids.relationId(r.from_entity, r.type, r.to_entity), r]),
-      "give each row its own id to keep them apart",
-    ],
+  const kinds: [keyof typeof FOLD_ADVICE, [string, object][]][] = [
+    ["entity", facts.entities.map((e) => [e.id || ids.entityId(e.type, e.name), e])],
+    ["relation", facts.relations.map((r) => [r.id || ids.relationId(r.from_entity, r.type, r.to_entity), r])],
   ];
-  return kinds.flatMap(([kind, keyed, advice]) => {
+  return kinds.flatMap(([kind, keyed]) => {
     const groups = new Map<string, unknown[]>();
     for (const [key, row] of keyed)
       groups.set(key, [...(groups.get(key) ?? []), { ...row, id: key, evidence: undefined }]);
     return [...groups]
       .filter(([, rows]) => rows.some((row) => !deepEqual(row, rows[0])))
-      .map(([key, rows]) =>
-        insertWarning(
-          "rows_folded",
-          `${rows.length} ${kind} rows share id ${pyRepr(key)} and were stored as one; ${advice}`,
-        ),
-      );
+      .map(([key, rows]) => foldWarning(kind, key, rows.length));
   });
 }
 
@@ -1680,6 +1830,7 @@ export async function createEntity(
     relevance: held?.relevance ?? null,
     relevance_at: held?.relevance_at ?? null,
   });
+  props.manual = true;
   if (held !== null) {
     props.placeholder = null;
     precheckNodes(runner, ns, L_ENTITY, [[eid, props]]);
@@ -2244,6 +2395,7 @@ async function pruneTraceAlternatives(
     event_time: trace.event_time,
     created_at: trace.created_at,
     updated_at: now(),
+    status_history: trace.status_history,
   });
   await runner.upsertNode(ns, L_TRACE, tid, props);
 }
@@ -3087,7 +3239,9 @@ function requireSameEnds(
  * @return (string): the description.
  */
 export const invalidatedNote = (rel: Relation | Preference): string =>
-  `${"stance" in rel ? "preference" : "relation"} ${rel.id} was invalidated by ${rel.invalidated_by} at ${jsonIso(rel.invalidated_at as Date)}`;
+  rel.invalidated_by == null
+    ? `${"stance" in rel ? "preference" : "relation"} ${rel.id} ended at ${jsonIso(rel.invalidated_at as Date)}`
+    : `${"stance" in rel ? "preference" : "relation"} ${rel.id} was invalidated by ${rel.invalidated_by} at ${jsonIso(rel.invalidated_at as Date)}`;
 
 /**
  * Return the highest revision of a relation, current or not.
@@ -3237,14 +3391,16 @@ type Slot = readonly [string, string, string];
 type Rank = readonly number[];
 
 /**
- * Order a relation among others at one endpoint: by effective time, then a current version by when it was written.
+ * Order a relation among others at one endpoint: by effective time, then write time when current or restoring.
  *
  * @param rel (Relation): the relation version.
+ * @param restored (boolean): whether a retired version is being restored as current.
+ * @param written (Date): stored write time used when the version is current or restoring.
  * @return (Rank): the sort key, newer last.
  */
-const rankOf = (rel: Relation): Rank => [
+const rankOf = (rel: Relation, restored: boolean, written: Date): Rank => [
   epochMicros(effectiveTime(rel)),
-  rel.is_current ? epochMicros(rel.created_at) : Number.NEGATIVE_INFINITY,
+  rel.is_current || restored ? epochMicros(written) : Number.NEGATIVE_INFINITY,
 ];
 
 /**
@@ -3369,16 +3525,26 @@ export class Contradictions {
   }
 
   /**
-   * Order a relation by effective time, then a current version by write time, and record when it began.
+   * Order a relation by effective time, then a current or restoring version by write time, and record when it began.
+   *
+   * A restored version ranks by its earliest stored write time, so a pointer revision added when its retirer is
+   * deleted does not move it ahead of a relation written later.
    *
    * @param version (Relation): the relation version.
+   * @param restored (boolean): whether a retired version is being restored as current.
    * @return (Rank): the sort key, newer last.
    */
-  rank(version: Relation): Rank {
+  rank(version: Relation, restored = false): Rank {
     const found = [...(this.versions.get(version.id) ?? []).filter((v) => v.revision < version.revision), version];
     this.versions.set(version.id, found);
     this.starts.set(version.id, runStart(found));
-    return rankOf(version);
+    const written = restored
+      ? found.reduce(
+          (min, v) => (epochMicros(v.created_at) < epochMicros(min) ? v.created_at : min),
+          version.created_at,
+        )
+      : version.created_at;
+    return rankOf(version, restored, written);
   }
 
   /**
@@ -3582,6 +3748,7 @@ export class Contradictions {
    * @param effective (Date): the relation's effective time.
    * @param certified (boolean): whether the version becoming current is certified, which spares it in settle.
    * @param recheck (boolean): check limits even when the relation is already current.
+   * @param restored (boolean): whether a retired version is being restored, which keeps its stored write time.
    * @return (InsertWarning[]): the warn-mode contradiction warnings.
    */
   admit(
@@ -3593,6 +3760,7 @@ export class Contradictions {
     effective: Date,
     certified = false,
     recheck = false,
+    restored = false,
   ): InsertWarning[] {
     if (certified) this.certified.add(rid);
     else this.certified.delete(rid);
@@ -3625,7 +3793,7 @@ export class Contradictions {
       );
     }
     if (!this.order.has(rid)) this.order.set(rid, this.order.size + 1);
-    for (const [slot] of slots) this.seat(slot, rid, [...rank, this.order.get(rid)!], effective);
+    for (const [slot] of slots) this.seat(slot, rid, [...rank, restored ? 0 : this.order.get(rid)!], effective);
     return warnings;
   }
 
@@ -3883,13 +4051,13 @@ export async function requireMaxCount(
  * Mark a relation version as no longer current because a newer relation superseded it.
  *
  * @param edge (EdgeRow): the edge row, current or already retired.
- * @param by (string): the id of the relation that superseded it.
+ * @param by (string | null): the id of the relation that superseded it, or null when relations.end ended it.
  * @param at (Date): the superseding relation's effective time.
  * @param known (Date): when the retirement is written, for reads with known_at.
  * @param inPlace (boolean): rewrite an already retired version under its own revision instead of adding one.
  * @return (EdgeRow): the edge row with its version retired.
  */
-function retiredEdge(edge: EdgeRow, by: string, at: Date, known: Date, inPlace = false): EdgeRow {
+function retiredEdge(edge: EdgeRow, by: string | null, at: Date, known: Date, inPlace = false): EdgeRow {
   const props: Record<string, unknown> = {
     ...edge.props,
     is_current: false,
@@ -4004,15 +4172,15 @@ export async function rivalRelations(
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param retirements (Iterable<readonly [EdgeRow, string, Date]>): each current edge row with what retired it (a
- * relation or source version id) and when.
+ * @param retirements (Iterable<readonly [EdgeRow, string | null, Date]>): each current edge row with what retired it
+ * (a relation or source version id, or null for an end) and when.
  * @param known (Date): the timestamp of the write that retires them.
  * @return (Relation[]): the retired versions.
  */
 export async function retireRelations(
   runner: Runner,
   ns: string,
-  retirements: Iterable<readonly [EdgeRow, string, Date]>,
+  retirements: Iterable<readonly [EdgeRow, string | null, Date]>,
   known: Date,
 ): Promise<Relation[]> {
   const gone = new Map<string, EdgeRow>();
@@ -4121,7 +4289,17 @@ export async function resettleEndpoints(
   );
   for (const edge of tracker ? stale : []) {
     const rel = relationOf(edge);
-    tracker!.admit(rel.id, rel.type, rel.from_entity, rel.to_entity, tracker!.rank(rel), effectiveTime(rel));
+    tracker!.admit(
+      rel.id,
+      rel.type,
+      rel.from_entity,
+      rel.to_entity,
+      tracker!.rank(rel, true),
+      effectiveTime(rel),
+      false,
+      false,
+      true,
+    );
   }
   const [ended] = tracker ? tracker.settle() : [new Map<string, [string, Date]>()];
   const until = new Map<string, Date>();
@@ -4442,7 +4620,10 @@ export async function upsertRelations(
     ns,
     keyed.flatMap((k) => k.evidence.map((ev) => [k.rid, ev] as const)),
     new Set(rids.filter((rid) => !stored.has(rid))),
-    options.via === undefined ? null : keyed.flatMap((k) => k.via!),
+    {
+      via: options.via === undefined ? null : keyed.flatMap((k) => k.via!),
+      held: new Map([...stored].map(([rid, edge]) => [rid, relationOf(edge).source_count])),
+    },
   );
   const [tracker, existing] = await contradictionCheck(
     runner,
@@ -4664,6 +4845,7 @@ export async function createRelation(
     ns,
     args.evidence.map((ev) => [rid, ev] as const),
     prior === null ? new Set([rid]) : new Set(),
+    { held: prior === null ? new Map() : new Map([[rid, prior.source_count]]) },
   );
   const createdAt = now();
   const props = encodeRelationProps({
@@ -5374,6 +5556,20 @@ export function knownBy(stamp: Date | null, known: Date | null): boolean {
 }
 
 /**
+ * Show a decision with the status stored at a point in time, undoing the status changes written after it.
+ *
+ * @param trace (DecisionTrace): the decision as stored now.
+ * @param asOf (AsOf): the valid time, and the time the graph knew it by.
+ * @return (DecisionTrace): the decision with the status stored at the earlier of asOf.valid and asOf.known.
+ */
+export function traceAsOf(trace: DecisionTrace, asOf: AsOf): DecisionTrace {
+  const cutoff = asOf.known !== null && asOf.known < asOf.valid ? asOf.known : asOf.valid;
+  const kept = trace.status_history.filter((c) => epochMicros(c.at) <= epochMicros(cutoff));
+  if (kept.length === trace.status_history.length) return trace;
+  return { ...trace, status: trace.status_history[kept.length]!.status, status_history: kept };
+}
+
+/**
  * Show a version with the event time it had at a known time, undoing the corrections written after it.
  *
  * @param version (T): the version.
@@ -5860,7 +6056,7 @@ export async function relationsAsOf(
  */
 function replacedBy(version: Props | undefined, known: Date): boolean {
   if (version === undefined) return false;
-  return loads<Array<Record<string, string | null>>>(version.replacements_json, []).some(
+  return loadsStored<Array<Record<string, string | null>>>(version, "replacements_json", [], "array").some(
     (r) => knownBy(fromIso(r.known_at!), known) && !(r.until && knownBy(fromIso(r.until), known)),
   );
 }
@@ -5904,12 +6100,14 @@ export async function withKnownSources<T extends Entity | Relation>(
 export type PropertyVersion = { properties: JsonObject; until: string };
 
 /**
- * The history_json field to write with an entity, adding its stored properties when the write replaces them.
+ * The history_json field and manual mark to write with an entity, adding its stored properties when the write
+ * replaces them.
  *
  * @param stored (Props | undefined): the entity as stored, or undefined when it is new.
  * @param properties (JsonObject | null): the properties written, or null to carry the history unchanged.
  * @param at (Date | null): when the write happens, which ends the stored properties.
- * @return (Props): history_json with each earlier set of properties and when it ended, or nothing.
+ * @return (Props): history_json with each earlier set of properties and when it ended, and manual when
+ * entities.create made the entity, or nothing.
  */
 export function propertyHistory(
   stored: Props | undefined,
@@ -5917,11 +6115,11 @@ export function propertyHistory(
   at: Date | null = null,
 ): Props {
   if (stored === undefined) return {};
-  const history = loads<PropertyVersion[]>(stored.history_json, []);
-  const old = loads<JsonObject>(stored.properties_json, {});
+  const history = loadsStored<PropertyVersion[]>(stored, "history_json", [], "array");
+  const old = loadsStored<JsonObject>(stored, "properties_json", {}, "object");
   if (properties !== null && at !== null && !deepEqual(old, properties))
     history.push({ properties: old, until: toIso(at)! });
-  return history.length ? { history_json: dumps(history) } : {};
+  return { ...(history.length ? { history_json: dumps(history) } : {}), ...(stored.manual ? { manual: true } : {}) };
 }
 
 /**
@@ -5944,7 +6142,9 @@ export async function entitiesAsOf(runner: Runner, ns: string, entities: Entity[
     L_ENTITY,
     entities.map((e) => e.id),
   );
-  const out = entities.map((e) => entityAt(e, loads<PropertyVersion[]>(stored.get(e.id)?.history_json, []), asOf));
+  const out = entities.map((e) =>
+    entityAt(e, loadsStored<PropertyVersion[]>(stored.get(e.id) ?? {}, "history_json", [], "array"), asOf),
+  );
   return withKnownSources(runner, ns, out, asOf.known);
 }
 
@@ -6247,6 +6447,49 @@ async function writeCorrection(
 }
 
 /**
+ * Retire the current version of a relation at a time, with nothing replacing it, keeping its history.
+ *
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @param rid (string): relation id.
+ * @param at (unknown): when the relation stopped being true, or null for now.
+ * @param evidence (Evidence[] | null): evidence for the end, recorded on the relation as update records it.
+ * @return (Relation): the ended version; throws ValidationError for a retired relation or a time at or before its start.
+ */
+export async function endRelation(
+  runner: Runner,
+  ns: string,
+  rid: string,
+  at: unknown = null,
+  evidence: readonly Evidence[] | null = null,
+): Promise<Relation> {
+  const known = now();
+  const when = parseTime(at, "at") ?? known;
+  const current = await lockCurrent(runner, ns, rid, "relation", getRelationCurrent, newestRelation, (r) => [
+    L_ENTITY,
+    r.from_entity,
+  ]);
+  const start = current.event_time ?? current.created_at;
+  if (when.getTime() <= start.getTime()) {
+    throw new ValidationError(`relation ${rid} took effect at ${jsonIso(start)}, so it can only end after that`, {
+      field: "at",
+    });
+  }
+  const [records, counts] = await planEvidence(
+    runner,
+    ns,
+    (evidence ?? []).map((ev) => [rid, ev] as const),
+    new Set(),
+  );
+  const newest = newestEdge(await typedEdgeVersions(runner, ns, rid, isRelationType))!;
+  const count = counts.get(rid);
+  const edge = count === undefined ? newest : { ...newest, props: { ...newest.props, source_count: count } };
+  const [ended] = await retireRelations(runner, ns, [[edge, null, when]], known);
+  await writeEvidence(runner, ns, records, known);
+  return ended!;
+}
+
+/**
  * Move when a revision of a relation took effect, in place, settling its max_count endpoints again under supersede.
  *
  * The old event time stays in the revision's corrections, so a read with known_at before the correction still sees
@@ -6381,14 +6624,25 @@ const versionsOf = (runner: Runner, ns: string, sourceId: string): Promise<Props
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param sourceId (string): the source id.
+ * @param only (string | null): a version of the source, to list only the targets no other unreplaced version supports.
  * @return (Set<string>): the evidence target ids.
  */
-export async function sourceTargets(runner: Runner, ns: string, sourceId: string): Promise<Set<string>> {
+export async function sourceTargets(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  only: string | null = null,
+): Promise<Set<string>> {
   const versions = await versionsOf(runner, ns, sourceId);
   const replaced = new Set(versions.filter((row) => (row.replaced_by ?? null) !== null).map((row) => row.id as string));
-  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const listed = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const rows = listed.filter((row) => !replaced.has(row.source_version as string));
+  if (only === null) return new Set(rows.map((row) => row.target_id as string));
+  const others = new Set(rows.filter((row) => row.source_version !== only).map((row) => row.target_id as string));
   return new Set(
-    rows.filter((row) => !replaced.has(row.source_version as string)).map((row) => row.target_id as string),
+    rows
+      .filter((row) => row.source_version === only && !others.has(row.target_id as string))
+      .map((row) => row.target_id as string),
   );
 }
 
@@ -6466,7 +6720,9 @@ const unreplaced = (rows: Props[]): string[] =>
 /**
  * List the entities with evidence only from replaced source versions and no current relation, as a removed file's.
  *
- * An entity with no evidence, such as one written by hand, is never retired.
+ * An entity with no evidence, such as one written by hand, is never retired. Reading an entity's evidence stops at
+ * its first record from a version not replaced, so an entity named by many sources costs about one page; the read
+ * resumes after the last record id, so no record is read twice.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -6474,22 +6730,35 @@ const unreplaced = (rows: Props[]): string[] =>
  * @return (Set<string>): the retired entity ids.
  */
 export async function retiredEntities(runner: Runner, ns: string, entityIds: readonly string[]): Promise<Set<string>> {
-  const support = new Map<string, Array<string | null>>();
-  for (const row of await nodesWhere(runner, ns, L_EVIDENCE, "target_id", entityIds)) {
-    const held = support.get(row.target_id as string) ?? [];
-    held.push((row.source_version as string | undefined) ?? null);
-    support.set(row.target_id as string, held);
+  const held = new Set<string>();
+  const live = new Set<string>();
+  const replaced = new Map<string, boolean>();
+  for (const batch of batches(dedupList(entityIds))) {
+    let open = batch;
+    let after: string | null = null;
+    while (open.length) {
+      const rows = await runner.matchNodes(ns, L_EVIDENCE, {
+        any_of: { target_id: open },
+        limit: LIVE_PAGE,
+        id_gt: after,
+      });
+      const unseen = dedupList(
+        rows
+          .map((row) => (row.source_version as string | null | undefined) ?? "")
+          .filter((sv) => sv && !replaced.has(sv)),
+      );
+      const found = await nodesById(runner, ns, L_SOURCE_VERSION, unseen);
+      for (const sv of unseen) replaced.set(sv, (found.get(sv)?.replaced_by ?? null) !== null);
+      for (const row of rows) {
+        held.add(row.target_id as string);
+        if (!replaced.get((row.source_version as string | null | undefined) ?? "")) live.add(row.target_id as string);
+      }
+      if (rows.length < LIVE_PAGE) break;
+      open = open.filter((eid) => !live.has(eid));
+      after = rows.at(-1)!.id as string;
+    }
   }
-  const versions = [...new Set([...support.values()].flat().filter((v): v is string => !!v))];
-  const replaced = new Set(
-    [...(await nodesById(runner, ns, L_SOURCE_VERSION, versions))]
-      .filter(([, row]) => (row.replaced_by ?? null) !== null)
-      .map(([sv]) => sv),
-  );
-  const stale = [...support]
-    .filter(([, held]) => held.every((v) => v !== null && replaced.has(v)))
-    .map(([eid]) => eid)
-    .sort(comparePy);
+  const stale = [...held].filter((eid) => !live.has(eid)).sort(comparePy);
   const linked = new Set<string>();
   const page = (filter: { from_in?: string[]; to_in?: string[] }) => (skip: number, limit: number) =>
     listRelations(runner, ns, { skip, limit, ...filter });
@@ -6577,7 +6846,7 @@ export async function markSynced(
  */
 export async function storedSchema(runner: Runner, ns: string): Promise<JsonObject | null> {
   const props = await runner.getNode(ns, L_SCHEMA, L_SCHEMA);
-  return props === null ? null : loads<JsonObject | null>(props.schema_json, null);
+  return props === null ? null : loadsStored<JsonObject | null>(props, "schema_json", null, "object");
 }
 
 /**
@@ -6656,7 +6925,10 @@ export async function replaceSource(
 ): Promise<[string[], InsertWarning[], NodeRow[]]> {
   const stored = restated ? null : await runner.getNode(ns, L_SOURCE_VERSION, version);
   if (stored !== null && (stored.replaced_by ?? null) === null) {
-    at = sourceVersionStart(stored);
+    at = sourceVersionStart(
+      stored,
+      loadsStored<Array<Record<string, string | null>>>(stored, "replacements_json", [], "array"),
+    );
   }
   return supersedeSource(runner, ns, sourceId, version, version, stale, at, known, restated, wasCurrent);
 }
@@ -6774,6 +7046,189 @@ export async function retireSource(
     throw new NotFoundError("Source", sourceId, undefined, { namespace: ns });
   }
   return removeSource(runner, ns, sourceId, at, known, caps);
+}
+
+type DeleteCount = Exclude<keyof DeleteResult, "warnings">;
+export type SourceErased = Omit<SourceEraseResult, "source_id" | "dry_run">;
+
+/**
+ * List the entities to keep: those entities.create made, and those a relation, preference, or decision outside
+ * some ids still references.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param eids (readonly string[]): the entity ids.
+ * @param gone (ReadonlySet<string>): the relation, preference, and decision ids that do not count.
+ * @return (Set<string>): the entity ids to keep.
+ */
+async function entitiesHeld(
+  runner: Runner,
+  ns: string,
+  eids: readonly string[],
+  gone: ReadonlySet<string>,
+): Promise<Set<string>> {
+  if (!eids.length) return new Set();
+  const wanted = new Set(eids);
+  const owners = new Map(eids.map((eid) => [ids.profileId(eid), eid]));
+  const [stored, outgoing, incoming, valued, authored, considered, about] = await independentReads(
+    runner,
+    () => nodesById(runner, ns, L_ENTITY, eids),
+    () => edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, "from_in", eids),
+    () => edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, "to_in", eids),
+    () => edgesAt(runner, ns, { from_label: L_PROFILE, to_label: L_ENTITY }, "to_in", eids),
+    () => edgesAt(runner, ns, { from_label: L_PROFILE }, "from_in", [...owners.keys()]),
+    () => edgesAt(runner, ns, { from_label: L_TRACE, to_label: L_ENTITY, type: R_CONSIDERED }, "to_in", eids),
+    () => preferencesAbout(runner, ns, wanted),
+  );
+  const held = new Set([...stored].filter(([, props]) => props.manual).map(([eid]) => eid));
+  for (const edge of [...outgoing, ...incoming, ...valued, ...authored]) {
+    if (!(isRelationType(edge.type) || isPreferenceType(edge.type)) || gone.has(idOf(edge.props))) continue;
+    for (const eid of [owners.get(edge.from_id) ?? edge.from_id, edge.to_id]) if (wanted.has(eid)) held.add(eid);
+  }
+  for (const edge of considered) if (!gone.has(edge.from_id)) held.add(edge.to_id);
+  for (const edge of about) if (!gone.has(idOf(edge.props))) held.add(edge.props.about_entity as string);
+  for (const key of ["actor_entity", "outcome_entity"]) {
+    for (const row of await nodesWhere(runner, ns, L_TRACE, key, eids)) {
+      if (!gone.has(idOf(row))) held.add(row[key] as string);
+    }
+  }
+  return held;
+}
+
+/**
+ * Delete merge records with their entries, so none can be undone, and take their ids off the evidence they moved.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param merges (readonly string[]): the merge record ids.
+ * @param skip (ReadonlySet<string>): evidence ids about to be deleted, left as they are.
+ * @return (void): nothing.
+ */
+async function dropMerges(
+  runner: Runner,
+  ns: string,
+  merges: readonly string[],
+  skip: ReadonlySet<string>,
+): Promise<void> {
+  const [records, entries] = await independentReads(
+    runner,
+    () => nodesById(runner, ns, L_MERGE, merges),
+    () => nodesWhere(runner, ns, L_MERGE_ENTRY, "merge_id", merges),
+  );
+  const moved = entries
+    .filter((row) => row.kind === "rewrite")
+    .map((row) => loadsStored<Props>(row, "value_json", {}, "object"));
+  const targets = dedupList([
+    ...[...records.values()].map((row) => row.survivor_id as string),
+    ...moved.map((rw) => rw.id as string),
+  ]);
+  const doomed = new Set(merges);
+  const changed: Array<[string, Props]> = [];
+  for (const row of await nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets)) {
+    const via = evidenceVia(row);
+    const kept = dedupList(via.map((entry) => viaOf(entry.split(" ").filter((m) => m && !doomed.has(m)))));
+    if (!skip.has(idOf(row)) && (kept.length !== via.length || kept.some((entry, i) => entry !== via[i]))) {
+      changed.push([idOf(row), { ...row, via: kept }]);
+    }
+  }
+  for (const batch of batches(changed)) await runner.upsertNodes(ns, L_EVIDENCE, batch);
+  for (const batch of batches(entries.map(idOf))) await runner.deleteNodes(ns, L_MERGE_ENTRY, batch);
+  for (const batch of batches([...records.keys()])) await runner.deleteNodes(ns, L_MERGE, batch);
+}
+
+/**
+ * Erase a stored source for good: retire it, delete the facts no other source backs and the merges that moved its
+ * evidence, then its evidence, passages, versions, and node. An entity that entities.create made or that a kept fact
+ * still references is kept.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param caps (ReadonlyMap<string, RelationCap> | null): the schema's max_count limits, or null without a schema.
+ * @param dryRun (boolean): only count what would go and write nothing.
+ * @return (SourceErased): the delete counts, the erased fact ids, and the counts of versions, passages, and evidence records removed.
+ */
+export async function eraseSource(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  caps: ReadonlyMap<string, RelationCap> | null = null,
+  dryRun = false,
+): Promise<SourceErased> {
+  const nodeId = ids.sourceNodeId(sourceId);
+  if ((await runner.getNode(ns, L_SOURCE, nodeId)) === null) {
+    throw new NotFoundError("Source", sourceId, undefined, { namespace: ns });
+  }
+  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const evidence = rows.map(idOf);
+  const targets = dedupList(rows.map((row) => row.target_id as string));
+  const shared = new Set(
+    (await nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets))
+      .filter((row) => (row.source_id ?? null) !== sourceId)
+      .map((row) => row.target_id as string),
+  );
+  const kinds = new Map<string, string[]>([
+    ["relation", []],
+    ["preference", []],
+    ["decision", []],
+    ["entity", []],
+  ]);
+  for (const target of targets) {
+    if (shared.has(target)) continue;
+    const kind = lower(target.split(":", 1)[0]!);
+    kinds.get(kinds.has(kind) ? kind : "entity")!.push(target);
+  }
+  const stepped = await tracesTouchingRelations(runner, ns, kinds.get("relation")!);
+  const decisions = dedupList([...kinds.get("decision")!, ...[...stepped.keys()].sort(comparePy)]);
+  const gone = new Set([...kinds.get("relation")!, ...kinds.get("preference")!, ...decisions]);
+  const held = await entitiesHeld(runner, ns, kinds.get("entity")!, gone);
+  const entities = kinds.get("entity")!.filter((eid) => !held.has(eid));
+  const merges = dedupList(
+    rows.flatMap((row) => evidenceVia(row).flatMap((entry) => entry.split(" ").filter(Boolean))),
+  );
+  const versions = (await versionNodes(runner, ns, sourceId)).map(idOf);
+  const chunks = await edgesAt(
+    runner,
+    ns,
+    { from_label: L_SOURCE_VERSION, to_label: L_CHUNK, type: R_HAS_CHUNK },
+    "from_in",
+    versions,
+  );
+  const counts: SourceErased = {
+    ...NO_DELETES,
+    warnings: [],
+    erased: [...gone, ...entities].sort(comparePy),
+    source_versions: versions.length,
+    passages: chunks.length,
+    evidence: evidence.length,
+  };
+  if (dryRun) return counts;
+  const known = now();
+  await removeSource(runner, ns, sourceId, known, known, caps);
+  const deleted = [await deleteRelations(runner, ns, kinds.get("relation")!, caps)];
+  for (const pid of kinds.get("preference")!) {
+    if ((await typedEdgeVersions(runner, ns, pid, isPreferenceType)).length) {
+      deleted.push(await deletePreference(runner, ns, pid));
+    }
+  }
+  for (const tid of decisions) if (await deleteTraceQuietly(runner, ns, tid)) counts.deleted_decisions += 1;
+  deleted.push(await deleteEntities(runner, ns, entities, caps));
+  for (const result of deleted) {
+    for (const key of Object.keys(NO_DELETES).filter((k) => k !== "warnings") as DeleteCount[]) {
+      counts[key] += result[key];
+    }
+    counts.warnings.push(...result.warnings);
+  }
+  await dropMerges(runner, ns, merges, new Set(evidence));
+  const doomed: Array<[string, string[]]> = [
+    [L_EVIDENCE, evidence],
+    [L_CHUNK, chunks.map((edge) => edge.to_id)],
+    [L_SOURCE_VERSION, versions],
+  ];
+  for (const [label, list] of doomed) for (const batch of batches(list)) await runner.deleteNodes(ns, label, batch);
+  await dropWitnesses(runner, ns, [...new Set([...shared, ...held])].sort(comparePy));
+  await runner.deleteNode(ns, L_SOURCE, nodeId);
+  return counts;
 }
 
 /**
@@ -7049,12 +7504,12 @@ async function restoreStances(
 /**
  * Read the effective start of a source version's most recent activation.
  * @param row (Props): the stored source version.
+ * @param history (Array<Record<string, string | null>>): its decoded replacements_json.
  * @return (Date): its most recent restore time or its first effective time.
  */
-function sourceVersionStart(row: Props): Date {
-  const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+function sourceVersionStart(row: Props, history: Array<Record<string, string | null>>): Date {
   let following: Record<string, string | null> | undefined;
-  for (const replacement of history.reverse()) {
+  for (const replacement of [...history].reverse()) {
     const restored = fromIso(replacement.valid_until);
     const shortened =
       restored !== null &&
@@ -7074,11 +7529,22 @@ function sourceVersionStart(row: Props): Date {
  * @param keep (string): the version being added or restored.
  * @param at (Date): when the version takes effect.
  * @param known (Date): when the graph learned about the write.
+ * @param histories (Map<string, Array<Record<string, string | null>>>): each version's decoded replacements_json, by id.
  * @return (NodeRow[] | null): the changed rows, or null for a write at the end of the timeline.
  */
-function sourceBackfillMarks(rows: Props[], keep: string, at: Date, known: Date): NodeRow[] | null {
+function sourceBackfillMarks(
+  rows: Props[],
+  keep: string,
+  at: Date,
+  known: Date,
+  histories: Map<string, Array<Record<string, string | null>>>,
+): NodeRow[] | null {
   const atMicros = epochMicros(at);
-  const starts = rows.map((row) => ({ row, id: idOf(row), start: sourceVersionStart(row) }));
+  const starts = rows.map((row) => ({
+    row,
+    id: idOf(row),
+    start: sourceVersionStart(row, histories.get(idOf(row))!),
+  }));
   const later = starts
     .filter(({ id, start }) => id !== keep && epochMicros(start) > atMicros)
     .sort((a, b) => epochMicros(a.start) - epochMicros(b.start) || comparePy(a.id, b.id))[0];
@@ -7092,7 +7558,7 @@ function sourceBackfillMarks(rows: Props[], keep: string, at: Date, known: Date)
     const successor = id === keep ? later.id : keep;
     if (end !== null && epochMicros(end) === epochMicros(boundary) && row.replaced_by === successor) continue;
     const newEnd = toIso(boundary);
-    const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+    const history = histories.get(id)!;
     if (end !== null) {
       history.at(-1)!.until = knownAt;
       history.at(-1)!.valid_until = id === keep ? toIso(at) : (row.replaced_at as string);
@@ -7137,9 +7603,16 @@ async function supersedeSource(
   wasCurrent = false,
 ): Promise<[string[], InsertWarning[], NodeRow[]]> {
   const rows = await versionNodes(runner, ns, sourceId);
+  const histories = new Map(
+    rows.map(
+      (row) =>
+        [idOf(row), loadsStored<Array<Record<string, string | null>>>(row, "replacements_json", [], "array")] as const,
+    ),
+  );
   const knownAt = toIso(known);
-  const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known);
+  const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known, histories);
   const candidates = [...new Set(stale)].sort(comparePy);
+  await dropWitnesses(runner, ns, candidates);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
     keep === null
@@ -7160,7 +7633,10 @@ async function supersedeSource(
     const trace = traces.get(rid);
     if (trace !== undefined) {
       if (trace.status !== "reversed") {
-        await runner.upsertNode(ns, L_TRACE, rid, { ...trace, status: "reversed", updated_at: toIso(known) });
+        const was = { status: trace.status, at: toIso(known) };
+        const history = dumps([...loadsStored<unknown[]>(trace, "status_history_json", [], "array"), was]);
+        const props = { ...trace, status: "reversed", updated_at: toIso(known), status_history_json: history };
+        await runner.upsertNode(ns, L_TRACE, rid, props);
         warnings.push(insertWarning("fact_retired_by_source", `decision ${rid} was marked reversed: ${reason}`));
       }
       continue;
@@ -7219,7 +7695,7 @@ async function supersedeSource(
   const marks = historicalMarks ?? [];
   for (const row of historicalMarks === null ? rows : []) {
     const replacedBy = row.replaced_by ?? null;
-    const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+    const history = histories.get(row.id as string)!;
     if (row.id === keep && replacedBy !== null) {
       history.at(-1)!.until = knownAt;
       history.at(-1)!.valid_until = toIso(at);
@@ -7240,9 +7716,9 @@ async function supersedeSource(
   if (rows.some((row) => row.id === keep && (row.replaced_by ?? null) !== null)) {
     const equals = { source_id: sourceId, source_version: keep };
     const kept = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), Infinity, BATCH);
-    const restored = [...new Set(kept.map((row) => row.target_id as string))]
-      .filter((t) => !counts.has(t))
-      .sort(comparePy);
+    const revived = [...new Set(kept.map((row) => row.target_id as string))].sort(comparePy);
+    await dropWitnesses(runner, ns, revived);
+    const restored = revived.filter((t) => !counts.has(t));
     const live = await liveSources(
       runner,
       ns,
@@ -8188,6 +8664,9 @@ export async function upsertTrace(runner: Runner, ns: string, given: UpsertTrace
   ) {
     return existing;
   }
+  const stamp = args.updated_at ?? args.created_at;
+  const history: StatusChange[] = existing === null ? [] : [...existing.status_history];
+  if (existing !== null && existing.status !== args.status) history.push({ status: existing.status, at: stamp });
   const props = encodeTraceProps({
     ns,
     id: tid,
@@ -8200,7 +8679,8 @@ export async function upsertTrace(runner: Runner, ns: string, given: UpsertTrace
     alternative_entities: alternatives,
     event_time: args.event_time,
     created_at: existing !== null ? existing.created_at : args.created_at,
-    updated_at: args.updated_at ?? args.created_at,
+    updated_at: stamp,
+    status_history: history,
   });
   precheckNodes(runner, ns, L_TRACE, [[tid, props]]);
   const keepSteps =

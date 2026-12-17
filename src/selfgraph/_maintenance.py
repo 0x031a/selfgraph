@@ -21,7 +21,7 @@ from ._serde import (
     L_TRACE,
     R_CONSIDERED,
     _dumps,
-    _loads,
+    _stored_json,
     aware,
     decode_entity,
     decode_evidence,
@@ -46,7 +46,7 @@ from .models import (
     RenameTypeResult,
     RetypeResult,
 )
-from .schema import Schema, _relation_index, canonical_entity_type, canonical_relation_type
+from .schema import Schema, _relation_index, canonical_entity_type, canonical_relation_type, schema_violations
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _MS = timedelta(milliseconds=1)
@@ -977,7 +977,7 @@ async def _move_merge_rewrites(
     ]
     rows = []
     for row in (await _ops._nodes_by_id(runner, ns, L_MERGE_ENTRY, wanted)).values():
-        value = _dumps(_moved_rewrite(_loads(row["value_json"], {}), ents, ids))
+        value = _dumps(_moved_rewrite(_stored_json(row, "value_json", {}, dict), ents, ids))
         if value != row["value_json"]:
             rows.append((row["id"], {**row, "value_json": value}))
     await _ops._precheck_nodes(runner, ns, L_MERGE_ENTRY, rows)
@@ -1080,14 +1080,17 @@ def lint(
     survivor is kept off it, since deleting it would delete the merge and lose its unmerge. unsupported_fact: a current
     relation with no evidence record. stale_decision_step: a decision with a step whose relation is no longer
     current. type_off_schema: with a schema, an entity other than a placeholder, or a relation, whose type it does not
-    declare. unresolved_placeholder: a placeholder entity that no insert has filled in yet.
+    declare. missing_required_property, property_type_mismatch, endpoint_type_violation, and cardinality_violation:
+    with a schema, a stored entity or current relation that the insert warning of that code would name, counting
+    current relations against max_count only. unresolved_placeholder: a placeholder entity that no insert has filled in
+    yet.
 
     @param entities (list[Entity]): every entity.
     @param relations (list[Relation]): every current relation.
     @param preferences (list[Preference]): every current preference.
     @param decisions (list[DecisionTrace]): every decision.
     @param supported (set[str]): the ids that have at least one evidence record.
-    @param schema (Schema | None): the schema, or None to skip the type check.
+    @param schema (Schema | None): the schema, or None to skip the schema checks.
     @param merged (Iterable[str]): the entity ids a live merge record references.
     @return (list[LintIssue]): each problem found, with its count and the first ids in id order.
     """
@@ -1106,6 +1109,7 @@ def lint(
             *(e.id for e in entities if not e.placeholder and canonical_entity_type(e.type, schema) not in names),
             *(r.id for r in relations if normalize_rel_type(canonical_relation_type(r.type, schema)) not in declared),
         ]
+        found.update(schema_violations(entities, relations, schema))
     found["unresolved_placeholder"] = [e.id for e in entities if e.placeholder]
     return _issues(found)
 
@@ -1145,6 +1149,12 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
     relations = await scan_relations(runner, ns, at)
     preferences = await _ops.preferences_as_of(runner, ns, at)
     decisions = await _ops._paged(partial(_ops.list_traces, runner, ns, actor_entity=None, status=None))
+    cutoff = at.valid if at is not None else _ops.now()
+    in_effect = [
+        d
+        for d in decisions
+        if _ops.effective_time(d) <= cutoff and (at is None or _ops._known_by(d.created_at, at.known))
+    ]
     sources = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE, order_by="id"))
     versions = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE_VERSION, order_by="id"))
     live = {row["source_id"] for row in versions if row.get("replaced_by") is None}
@@ -1153,7 +1163,7 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
         "entities": len(entities),
         "relations": len(relations),
         "preferences": len(preferences),
-        "decisions": len(decisions),
+        "decisions": len(in_effect),
         "sources": sum(row["source_id"] in live for row in sources),
         "entity_types": _by_type(entities),
         "relation_types": _by_type(relations),

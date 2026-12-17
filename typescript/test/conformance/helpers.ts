@@ -103,6 +103,7 @@ const MASKED: Record<string, string> = {
   invalidated_known_at: "<ts>",
   reverted_at: "<ts>",
   deleted_at: "<ts>",
+  at: "<ts>",
   since: "<ts>",
   until: "<ts>",
   ns: "<ns>",

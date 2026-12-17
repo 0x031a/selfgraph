@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import re
@@ -12,7 +13,7 @@ from typing import Any
 
 from .._ops import _batches
 from .._serde import L_ENTITY, L_EVIDENCE, L_MERGE, LABELS, decode_entity
-from ..errors import OTHER_ENGINE_HINT, TOKEN_HINT, SelfGraphError, StoreError, TransientError
+from ..errors import OTHER_ENGINE_HINT, TOKEN_HINT, SelfGraphError, StoreError, TransientError, ValidationError
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult
 from ..resolution import lookup_keys
@@ -44,6 +45,7 @@ _MAX_MESSAGE_BYTES = 2 * 1024 * 1024
 _MAX_WRITE_BYTES = _MAX_MESSAGE_BYTES - 64 * 1024
 _WRITE_BATCH = 1000
 _DELETE_BATCH = 1024
+_COUNT_PAGE = 4096
 _DROP_LABEL_BATCH = 4
 _TRANSIENT_MARKERS = ("snapshot", "epoch", "transient", "serializ", "conflict", "lock")
 _PROTOCOL_MARKERS = ("protocol version", "unsupported protocol")
@@ -441,6 +443,59 @@ def _engine_label(label: str | None) -> str | None:
     return label if label is not None and _LABEL_KEY.fullmatch(label) else None
 
 
+_MAX_DATABASE_BYTES = 255
+
+
+def _scope_segment(value: str, field: str) -> str:
+    """Encode one tenant id as HydraDB spells it in a scoped database name.
+
+    @param value (str): the tenant or sub-tenant id.
+    @param field (str): the option that holds it, named in the error.
+    @return (str): the id as URL-safe base64 without padding.
+    """
+    if not value or any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or 0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        raise ValidationError(
+            f"HydraDB {field} must be a nonempty string with no control characters or lone surrogates",
+            code="invalid_setting",
+            field=field,
+        )
+    return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
+
+
+def tenant_database(database: str | None, tenant: str | None, sub_tenant: str | None) -> str | None:
+    """Check the tenant settings and name the database a HydraDB store connects to, without opening a driver.
+
+    @param database (str | None): the base database; None for "default".
+    @param tenant (str | None): the tenant that scopes it, or None for no scope.
+    @param sub_tenant (str | None): the sub-tenant within the tenant, or None.
+    @return (str | None): the scoped database name with a tenant, else the database as given.
+    """
+    if sub_tenant and not tenant:
+        raise ValidationError("HydraDB sub_tenant needs a tenant", code="invalid_setting", field="sub_tenant")
+    return database if tenant is None else _scoped_database(tenant, sub_tenant, database)
+
+
+def _scoped_database(tenant: str, sub_tenant: str | None = None, base: str | None = None) -> str:
+    """Build the Bolt database name of a HydraDB tenant scope, `{base}.scope1.{tenant}.{sub_tenant}`.
+
+    @param tenant (str): the tenant id.
+    @param sub_tenant (str | None): the sub-tenant id; None or empty for none.
+    @param base (str | None): the base database; None for "default".
+    @return (str): the scoped database name.
+    """
+    sub = _scope_segment(sub_tenant, "sub_tenant") if sub_tenant else "_"
+    name = f"{base or 'default'}.scope1.{_scope_segment(tenant, 'tenant')}.{sub}"
+    size = len(name.encode())
+    if size > _MAX_DATABASE_BYTES:
+        raise ValidationError(
+            f"HydraDB scoped database name is {size} bytes, over the {_MAX_DATABASE_BYTES}-byte limit; "
+            "use a shorter tenant or sub_tenant",
+            code="invalid_setting",
+            field="tenant",
+        )
+    return name
+
+
 _LEASE_ID = _sk("", "selfgraph:write-lock")
 _INIT_ID = _sk("", "selfgraph:init")
 
@@ -459,8 +514,11 @@ class HydraDBStore(AutoCommitStore):
         *,
         auth: str | tuple[str, str] | None = None,
         database: str | None = None,
+        tenant: str | None = None,
+        sub_tenant: str | None = None,
         **driver_kwargs: Any,
     ) -> None:
+        database = tenant_database(database, tenant, sub_tenant)
         auth = bolt_auth(auth)
         self._driver = bolt_driver(uri, auth, store=type(self).__name__, **driver_kwargs)
         self._uri = uri
@@ -1147,24 +1205,29 @@ class HydraDBStore(AutoCommitStore):
         return {r["ns"]: r["c"] for r in res.rows if r["ns"] is not None}
 
     async def count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]:
-        """Count the edges between two node labels in each namespace with one grouped count.
+        """Count the edges between two node labels in each namespace, walking the edge id index a page at a time.
 
         @param from_label (str): source node label.
         @param to_label (str): destination node label.
         @param current_only (bool): count only current versions.
         @return (dict[str, int]): the count per namespace, for namespaces holding any.
         """
-        where = [_same("r", "fl", "from_label"), _same("r", "tl", "to_label")]
-        params: dict[str, Any] = {"from_label": from_label, "to_label": to_label}
-        if current_only:
-            where.append(_same("r", "is_current", "current"))
-            params["current"] = True
-        res = await self._run(
-            f"MATCH (:{from_label})-[r:{_EDGE}]->(:{to_label}) WHERE {' AND '.join(where)}"
-            " RETURN r.ns AS ns, count(*) AS c",
-            params,
-        )
-        return {r["ns"]: r["c"] for r in res.rows if r["ns"] is not None}
+        counts: dict[str, int] = {}
+        after = -1
+        while True:
+            res = await self._run(
+                f"MATCH ()-[r:{_EDGE}]->() WHERE r.id > $after RETURN r.id AS iid, r.ns AS ns, r.fl AS fl, r.tl AS tl, "
+                "r.is_current AS active ORDER BY r.id LIMIT $limit",
+                {"after": after, "limit": _COUNT_PAGE},
+            )
+            for row in res.rows:
+                if row["ns"] is None or (row["fl"], row["tl"]) != (from_label, to_label):
+                    continue
+                if not current_only or row["active"] is True:
+                    counts[row["ns"]] = counts.get(row["ns"], 0) + 1
+            if len(res.rows) < _COUNT_PAGE:
+                return counts
+            after = res.rows[-1]["iid"]
 
     async def delete_node(self, ns: str, label: str, id: str) -> None:
         await self._run(f"MATCH (n:{label} {{id: $iid}}) DETACH DELETE n", {"iid": _sk(ns, id)})
