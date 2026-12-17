@@ -52,15 +52,16 @@ with context.wrap_socket(conn, server_side=True) as tls:
 """
 
 
-def _bolt_server(folder=None):
+def _bolt_server(folder=None, port=0):
     """A server on a free port that answers every Bolt handshake, over TLS with the project's key when folder is set,
     else in plain Bolt with a version and a SUCCESS.
 
     @param folder (str | None): the project's HydraDB folder whose certificate and key it presents, or None for
         plain TCP.
+    @param port (int): the port to listen on, or 0 for a free one.
     @return (tuple[socket.socket, list[bytes]]): the listening socket, and the first bytes each client sent.
     """
-    server, seen = socket.create_server(("127.0.0.1", 0)), []
+    server, seen = socket.create_server(("127.0.0.1", port)), []
     context = None
     if folder is not None:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -428,7 +429,7 @@ def test_two_threads_starting_one_projects_node_launch_it_once(project, monkeypa
     serving.start()
     with ThreadPoolExecutor(2) as pool:
         calls = [pool.submit(ensure_node, folder, port, True) for _ in range(2)]
-        assert sorted(call.result() for call in calls) == [False, True]
+        assert sorted(call.result() for call in calls) == [(False, port), (True, port)]
     stop.set()
     serving.join(timeout=5)
     with open(tries) as out:
@@ -670,8 +671,7 @@ def test_a_started_node_fails_at_once_on_a_real_error_or_a_rejected_token(projec
 
     monkeypatch.setattr(HydraDBStore, "initialize", rejected)
     calls.clear()
-    store = runtime._build_store(check_settings(GraphSettings(store="hydradb")))
-    store.port = server.getsockname()[1]
+    store = _probe_store(project, server.getsockname()[1])
     with pytest.raises(StoreError) as raised:
         run(store.initialize())
     server.close()
@@ -764,20 +764,20 @@ def test_a_slow_launch_does_not_eat_the_listen_or_write_budget(project, monkeypa
     assert len(calls) == 2 and all("MERGE" in query and "_SgInit" in query for query in calls)
 
 
+@needs_openssl
 @pytest.mark.skipif(sys.platform == "win32", reason="the fake docker is a shebang script")
 def test_racing_processes_start_one_projects_node_once(project, monkeypatch, tmp_path):
     for round_no in range(4):
-        folder = str(tmp_path / f"round{round_no}.hydradb")
+        folder = _project_cert(str(tmp_path / f"round{round_no}.hydradb"))
         port = node_port(folder)
-        node_token(folder)
         tries, launches = _fake_docker(project, monkeypatch, folder, port)
         stop = threading.Event()
         serving = threading.Thread(target=_serve, args=(port, tries, stop, 0.5), daemon=True)
         serving.start()
         children = _race(folder, port, 8)
-        for child in children:
-            assert child.communicate(timeout=90) == ("", "")
-            assert child.returncode == 0
+        outputs = [child.communicate(timeout=90) for child in children]
+        assert [(child.returncode, out) for child, (out, _) in zip(children, outputs, strict=True)] == [(0, "")] * 8
+        assert "".join(err for _, err in outputs).count("selfgraph: starting this project's HydraDB node") == 1
         stop.set()
         serving.join(timeout=5)
         with open(tries) as out:
@@ -787,11 +787,11 @@ def test_racing_processes_start_one_projects_node_once(project, monkeypatch, tmp
         assert not os.path.exists(os.path.join(folder, "node.lock"))
 
 
+@needs_openssl
 @pytest.mark.skipif(sys.platform == "win32", reason="the fake docker is a shebang script")
 def test_a_docker_name_conflict_waits_for_the_node_to_listen(project, monkeypatch):
-    folder = runtime._default_store_path("hydradb")
+    folder = _project_cert(runtime._default_store_path("hydradb"))
     port = node_port(folder)
-    node_token(folder)
     tries, launches = _fake_docker(project, monkeypatch, folder, port)
     with open(launches, "w") as out:
         out.write("launched\n")
@@ -873,48 +873,62 @@ def test_a_lock_with_a_dead_pid_is_taken_over(project):
     assert not os.path.exists(lock)
 
 
-def test_the_next_free_port_skips_a_port_a_non_bolt_service_holds(project):
+def _hold(port):
+    """A socket bound to a port on 127.0.0.1 that accepts no connection.
+
+    @param port (int): the port.
+    @return (socket.socket): the bound socket.
+    """
+    held = socket.socket()
+    held.bind(("127.0.0.1", port))
+    return held
+
+
+def _probe_ok(monkeypatch):
+    """Let every store open and accept writes without a real node behind it.
+
+    @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @return (None): nothing.
+    """
+
+    async def healthy(self, *args, **kwargs):
+        return None
+
+    monkeypatch.setattr(HydraDBStore, "initialize", healthy)
+    monkeypatch.setattr(HydraDBStore, "_exec", healthy)
+
+
+def test_the_next_free_port_skips_a_port_another_server_holds(project):
     folder = runtime._default_store_path("hydradb")
     port = node_port(folder)
     node_token(folder)
-    stop = threading.Event()
-    foreign = socket.create_server(("127.0.0.1", port))
-    threading.Thread(target=_answer, args=(foreign, stop), daemon=True).start()
-    held = socket.create_server(("127.0.0.1", port + 1))
+    foreign, _ = _bolt_server(port=port + 1)
+    held = _hold(port + 2)
     try:
-        assert _local._free_port(folder, port) == port + 2
+        assert _local._free_port(folder, port) == port + 3
         with open(os.path.join(folder, "node.json")) as saved:
-            assert json.load(saved)["port"] == port + 2
+            assert json.load(saved)["port"] == port + 3
     finally:
-        stop.set()
         foreign.close()
         held.close()
 
 
+@needs_openssl
 @pytest.mark.skipif(sys.platform == "win32", reason="the fake docker is a shebang script")
-def test_a_project_whose_port_another_node_holds_starts_on_the_next_free_port(project, monkeypatch):
-    folder = runtime._default_store_path("hydradb")
+def test_a_project_whose_port_another_server_holds_starts_on_the_next_free_port(project, monkeypatch):
+    folder = _project_cert(runtime._default_store_path("hydradb"))
     port = node_port(folder)
-    node_token(folder)
-    launches = _fake_docker(project, monkeypatch, folder, port)[1]
+    tries, launches = _fake_docker(project, monkeypatch, folder, port + 2)
+    foreign, seen = _bolt_server(port=port)
+    held = _hold(port + 1)
     stop = threading.Event()
-    foreign = socket.create_server(("127.0.0.1", port))
-    threading.Thread(target=_answer, args=(foreign, stop), daemon=True).start()
-    held = socket.create_server(("127.0.0.1", port + 1))
-    serving = threading.Thread(target=_serve, args=(port + 2, os.path.join(folder, "tries"), stop, 0.0), daemon=True)
+    serving = threading.Thread(target=_serve, args=(port + 2, tries, stop, 0.0), daemon=True)
     serving.start()
-    rejections = []
-
-    async def rejected(self):
-        rejections.append(self._uri)
-        if len(rejections) == 1:
-            raise StoreError("authentication failed", code="store_auth_failed")
-
-    monkeypatch.setattr(HydraDBStore, "initialize", rejected)
+    _probe_ok(monkeypatch)
     store = runtime._build_store(check_settings(GraphSettings(store="hydradb", start_local="1")))
     try:
         run(store.initialize())
-        assert store.port == port + 2
+        assert (store.port, store._uri) == (port + 2, f"bolt://127.0.0.1:{port + 2}")
         with open(os.path.join(folder, "node.json")) as saved:
             record = json.load(saved)
         assert (record["port"], record["pid"], record["container"]) == (port + 2, None, f"selfgraph-hydradb-{port + 2}")
@@ -926,6 +940,7 @@ def test_a_project_whose_port_another_node_holds_starts_on_the_next_free_port(pr
         assert fresh.stdout.strip() == str(port + 2)
         with open(launches) as out:
             assert out.read().split() == ["launched"]
+        assert all(not first.startswith(b"\x60\x60\xb0\x17") for first in seen)
     finally:
         stop.set()
         serving.join(timeout=5)
@@ -934,11 +949,40 @@ def test_a_project_whose_port_another_node_holds_starts_on_the_next_free_port(pr
         run(store.close())
 
 
+@needs_openssl
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake docker is a shebang script")
+def test_stores_of_one_project_opened_in_turn_move_off_a_taken_port_to_one_node(project, monkeypatch):
+    folder = _project_cert(runtime._default_store_path("hydradb"))
+    port = node_port(folder)
+    tries, launches = _fake_docker(project, monkeypatch, folder, port + 1)
+    foreign, _ = _bolt_server(port=port)
+    stop = threading.Event()
+    serving = threading.Thread(target=_serve, args=(port + 1, tries, stop, 0.0), daemon=True)
+    serving.start()
+    _probe_ok(monkeypatch)
+    stores = [runtime._build_store(check_settings(GraphSettings(store="hydradb", start_local="1"))) for _ in range(2)]
+    try:
+        for store in stores:
+            run(store.initialize())
+        assert [store.port for store in stores] == [port + 1, port + 1]
+        assert _local._node_record(folder)["port"] == port + 1
+        with open(launches) as out:
+            assert out.read().split() == ["launched"]
+    finally:
+        stop.set()
+        serving.join(timeout=5)
+        foreign.close()
+        for store in stores:
+            run(store.close())
+
+
+@needs_openssl
 @pytest.mark.skipif(sys.platform == "win32", reason="the fake docker is a shebang script")
 def test_a_started_container_is_recorded_in_node_json_without_its_token(project, monkeypatch):
-    folder = runtime._default_store_path("hydradb")
+    folder = _project_cert(runtime._default_store_path("hydradb"))
     port = node_port(folder)
-    token = node_token(folder)
+    with open(os.path.join(folder, "auth-token")) as saved:
+        token = saved.read().strip()
     tries = _fake_docker(project, monkeypatch, folder, port)[0]
     stop = threading.Event()
     serving = threading.Thread(target=_serve, args=(port, tries, stop, 0.0), daemon=True)
@@ -956,8 +1000,10 @@ def test_a_started_container_is_recorded_in_node_json_without_its_token(project,
     assert token not in written
 
 
+@needs_openssl
 @pytest.mark.skipif(sys.platform == "win32", reason="the fake graph-node is a shebang script")
 def test_a_started_graph_node_is_recorded_in_node_json_without_its_token(project):
+    (project / "openssl").symlink_to(OPENSSL)
     fake = project / "graph-node"
     fake.write_text(FAKE_NODE.format(python=sys.executable))
     fake.chmod(0o755)
@@ -972,15 +1018,14 @@ def test_a_started_graph_node_is_recorded_in_node_json_without_its_token(project
     assert not os.path.exists(os.path.join(folder, "node.lock"))
 
 
+@needs_openssl
 def test_the_rejected_token_error_names_the_node_selfgraph_started(project, monkeypatch):
     async def rejected(self):
         raise StoreError("authentication failed", code="store_auth_failed")
 
     monkeypatch.setattr(HydraDBStore, "initialize", rejected)
-    server = socket.create_server(("127.0.0.1", 0))
-    stop = threading.Event()
-    threading.Thread(target=_answer, args=(server, stop), daemon=True).start()
-    folder = runtime._default_store_path("hydradb")
+    folder = _project_cert(runtime._default_store_path("hydradb"))
+    server, _ = _bolt_server(folder)
     store = runtime._build_store(check_settings(GraphSettings(store="hydradb")))
     store.port = port = server.getsockname()[1]
     _local._write_node(folder, port, pid=4242)
@@ -995,7 +1040,6 @@ def test_the_rejected_token_error_names_the_node_selfgraph_started(project, monk
     with pytest.raises(StoreError) as raised:
         run(store.initialize())
     assert str(raised.value).count("a node SelfGraph started with docker is the container ") == 1
-    stop.set()
     server.close()
     run(store.close())
 
@@ -1025,7 +1069,7 @@ def test_a_server_without_the_projects_certificate_never_gets_a_bolt_message(pro
         server, seen = _bolt_server(server_folder)
         port = server.getsockname()[1]
         with pytest.raises(StoreError) as raised:
-            ensure_node(folder, port, start=True)
+            ensure_node(folder, port)
         server.close()
         assert (raised.value.code, raised.value.field, str(raised.value)) == (
             "store_not_started",

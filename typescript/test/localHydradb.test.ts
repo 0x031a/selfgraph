@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { connect, createServer, type Server } from "node:net";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { createServer as createTlsServer } from "node:tls";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildGraph } from "../src/client.js";
@@ -88,10 +88,14 @@ function projectCert(folder: string): string {
  * else in plain Bolt with a version and a SUCCESS.
  *
  * @param folder (string | null): the project's HydraDB folder whose certificate and key it presents, or null.
+ * @param port (number): the port to listen on, or 0 for a free one.
  * @return (Promise<{ server: Server; port: number; seen: Buffer[] }>): the server, its port, and the first bytes
  *   each client sent.
  */
-async function boltServer(folder: string | null = null): Promise<{ server: Server; port: number; seen: Buffer[] }> {
+async function boltServer(
+  folder: string | null = null,
+  port = 0,
+): Promise<{ server: Server; port: number; seen: Buffer[] }> {
   const seen: Buffer[] = [];
   const answer = (reply: Buffer) => (socket: import("node:net").Socket) =>
     socket.once("data", (chunk: Buffer) => {
@@ -105,7 +109,7 @@ async function boltServer(folder: string | null = null): Promise<{ server: Serve
           { key: readFileSync(join(folder, "tls", "node.key")), cert: readFileSync(nodeCert(folder)) },
           answer(Buffer.alloc(4)),
         );
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  await new Promise<void>((done) => server.listen(port, "127.0.0.1", done));
   return { server, port: (server.address() as { port: number }).port, seen };
 }
 
@@ -350,10 +354,11 @@ function exited(child: ChildProcess): Promise<[number | null, string, string]> {
 }
 
 /**
- * Answer Bolt handshakes on a port, about a delay after the fake docker records its first run.
+ * Answer Bolt handshakes over TLS with the project's key on a port, about a delay after the fake docker records its
+ * first run.
  *
  * @param port (number): the port to serve.
- * @param tries (string): the file that holds a line per docker run.
+ * @param tries (string): the file that holds a line per docker run, in the project's HydraDB folder.
  * @param delay (number): the milliseconds between the run and the node listening.
  * @return ({ ready: Promise<void>; stop: () => void }): when it listens, and how to stop it.
  */
@@ -364,8 +369,7 @@ function serveNode(port: number, tries: string, delay: number): { ready: Promise
     while (!existsSync(tries) && !stopped) await new Promise((done) => setTimeout(done, 20));
     if (stopped) return;
     await new Promise((done) => setTimeout(done, delay));
-    server = createServer((socket) => socket.once("data", () => socket.end(Buffer.alloc(4))));
-    await new Promise<void>((done) => server!.listen(port, "127.0.0.1", done));
+    server = (await boltServer(dirname(tries), port)).server;
   })();
   return {
     ready,
@@ -394,6 +398,7 @@ function fakeDocker(folder: string, port: number): { tries: string; launches: st
   writeFileSync(
     join(bin, "docker"),
     "#!/bin/sh\n" +
+      '[ "$1" = image ] && exit 0\n' +
       'echo tried >> "$SG_TRIES"\n' +
       'if [ -e "$SG_LAUNCHES" ]; then\n' +
       `  printf '${conflict}' >&2\n` +
@@ -416,14 +421,17 @@ function lines(path: string): string[] {
   return existsSync(path) ? readFileSync(path, "utf8").split(/\s+/).filter(Boolean) : [];
 }
 
-it.skipIf(process.platform === "win32")("launches one node when two callers start it at once", async () => {
-  const folder = defaultStorePath("hydradb");
+it.skipIf(process.platform === "win32" || !openssl)("launches one node when two callers start it at once", async () => {
+  const folder = projectCert(defaultStorePath("hydradb"));
   const port = nodePort(folder);
-  nodeToken(folder);
   const { tries, launches } = fakeDocker(folder, port);
   const serving = serveNode(port, tries, 1000);
   try {
-    await Promise.all([ensureNode(folder, port, true), ensureNode(folder, port, true)]);
+    const results = await Promise.all([ensureNode(folder, port, true), ensureNode(folder, port, true)]);
+    expect(results.sort()).toEqual([
+      [false, port],
+      [true, port],
+    ]);
   } finally {
     serving.stop();
     await serving.ready;
@@ -432,22 +440,19 @@ it.skipIf(process.platform === "win32")("launches one node when two callers star
   expect(existsSync(join(folder, "node.lock"))).toBe(false);
 });
 
-it.skipIf(process.platform === "win32" || !existsSync(DIST))(
+it.skipIf(process.platform === "win32" || !existsSync(DIST) || !openssl)(
   "launches one node when several processes start it at once",
   async () => {
-    const folder = defaultStorePath("hydradb");
+    const folder = projectCert(defaultStorePath("hydradb"));
     const port = nodePort(folder);
-    nodeToken(folder);
     const { tries, launches } = fakeDocker(folder, port);
     const serving = serveNode(port, tries, 500);
     const children = await race(folder, 4);
     try {
-      expect(await Promise.all(children.map(exited))).toEqual([
-        [0, "", ""],
-        [0, "", ""],
-        [0, "", ""],
-        [0, "", ""],
-      ]);
+      const results = await Promise.all(children.map(exited));
+      expect(results.map(([code, out]) => [code, out])).toEqual(Array(4).fill([0, ""]));
+      const errors = results.map(([, , err]) => err).join("");
+      expect(errors.split("selfgraph: starting this project's HydraDB node").length).toBe(2);
     } finally {
       serving.stop();
       await serving.ready;
@@ -481,23 +486,25 @@ it("waits for the lock another process holds", async () => {
   expect((raised as StoreError).message).toContain("neither graph-node nor docker is on PATH");
 });
 
-it.skipIf(process.platform === "win32")("takes over a lock that cannot be parsed only once it is old", async () => {
-  const folder = defaultStorePath("hydradb");
-  const port = nodePort(folder);
-  nodeToken(folder);
-  const { tries } = fakeDocker(folder, port);
-  const lock = join(folder, "node.lock");
-  writeFileSync(lock, "");
-  const started = ensureNode(folder, port, true);
-  await new Promise((done) => setTimeout(done, 1000));
-  expect(lines(tries)).toEqual([]);
-  unlinkSync(lock);
-  const serving = serveNode(port, tries, 0);
-  await started;
-  serving.stop();
-  await serving.ready;
-  expect(lines(tries)).toEqual(["tried"]);
-});
+it.skipIf(process.platform === "win32" || !openssl)(
+  "takes over a lock that cannot be parsed only once it is old",
+  async () => {
+    const folder = projectCert(defaultStorePath("hydradb"));
+    const port = nodePort(folder);
+    const { tries } = fakeDocker(folder, port);
+    const lock = join(folder, "node.lock");
+    writeFileSync(lock, "");
+    const started = ensureNode(folder, port, true);
+    await new Promise((done) => setTimeout(done, 1000));
+    expect(lines(tries)).toEqual([]);
+    unlinkSync(lock);
+    const serving = serveNode(port, tries, 0);
+    await started;
+    serving.stop();
+    await serving.ready;
+    expect(lines(tries)).toEqual(["tried"]);
+  },
+);
 
 it("takes over a lock past its age limit", async () => {
   const folder = defaultStorePath("hydradb");
@@ -882,111 +889,160 @@ describe.skipIf(!openssl)("a started node accepting writes", () => {
   });
 });
 
-it("skips a port a non-Bolt service holds when it moves a project", async () => {
+/**
+ * A server bound to a port on 127.0.0.1 that accepts no connection.
+ *
+ * @param port (number): the port.
+ * @return (Promise<Server>): the server.
+ */
+async function hold(port: number): Promise<Server> {
+  const held = createServer();
+  held.maxConnections = 0;
+  await new Promise<void>((done) => held.listen(port, "127.0.0.1", done));
+  return held;
+}
+
+/**
+ * Let every store open and accept writes without a real node behind it.
+ *
+ * @return (void): nothing.
+ */
+function probeOk(): void {
+  vi.spyOn(HydraDBStore.prototype, "initialize").mockResolvedValue(undefined);
+  vi.spyOn(
+    HydraDBStore.prototype as unknown as { exec: (query: string) => Promise<unknown> },
+    "exec",
+  ).mockResolvedValue([]);
+}
+
+it("skips a port another server holds when it moves a project", async () => {
   const folder = defaultStorePath("hydradb");
   const port = nodePort(folder);
   nodeToken(folder);
-  const foreign = createServer((socket) => socket.once("data", () => socket.end(Buffer.alloc(4))));
-  await new Promise<void>((done) => foreign.listen(port, "127.0.0.1", done));
-  const held = createServer();
-  await new Promise<void>((done) => held.listen(port + 1, "127.0.0.1", done));
+  const foreign = (await boltServer(null, port + 1)).server;
+  const held = await hold(port + 2);
   try {
-    expect(await freePort(folder, port)).toBe(port + 2);
-    expect(JSON.parse(readFileSync(join(folder, "node.json"), "utf8")).port).toBe(port + 2);
+    expect(await freePort(folder, port)).toBe(port + 3);
+    expect(JSON.parse(readFileSync(join(folder, "node.json"), "utf8")).port).toBe(port + 3);
   } finally {
     foreign.close();
     held.close();
   }
 });
 
-it.skipIf(process.platform === "win32")("starts on the next free port when another node holds its port", async () => {
-  const folder = defaultStorePath("hydradb");
-  const port = nodePort(folder);
-  nodeToken(folder);
-  const { tries, launches } = fakeDocker(folder, port);
-  const foreign = createServer((socket) => socket.once("data", () => socket.end(Buffer.alloc(4))));
-  await new Promise<void>((done) => foreign.listen(port, "127.0.0.1", done));
-  const held = createServer();
-  await new Promise<void>((done) => held.listen(port + 1, "127.0.0.1", done));
-  const serving = serveNode(port + 2, tries, 0);
-  let rejections = 0;
-  vi.spyOn(HydraDBStore.prototype, "initialize").mockImplementation(() => {
-    rejections += 1;
-    return rejections === 1
-      ? Promise.reject(new StoreError("authentication failed", { code: "store_auth_failed" }))
-      : Promise.resolve();
-  });
-  const store = buildStore(
-    checkSettings({ ...DEFAULT_SETTINGS, store: "hydradb", start_local: "1" }),
-  ) as LocalHydraDBStore;
-  try {
-    await store.initialize();
-    expect(store.port).toBe(port + 2);
-    expect(JSON.parse(readFileSync(join(folder, "node.json"), "utf8"))).toEqual({
-      port: port + 2,
-      pid: null,
-      container: `selfgraph-hydradb-${port + 2}`,
-      started_at: expect.any(Number),
-    });
-    if (existsSync(DIST)) {
-      const fresh = exited(
-        spawn(process.execPath, ["--input-type=module", "-e", PORT_READER, folder], {
-          cwd: app,
-          env: { ...process.env },
-          stdio: ["ignore", "pipe", "pipe"],
-        }),
-      );
-      expect(await fresh).toEqual([0, `${port + 2}\n`, ""]);
+it.skipIf(process.platform === "win32" || !openssl)(
+  "starts on the next free port when another server holds its port",
+  async () => {
+    const folder = projectCert(defaultStorePath("hydradb"));
+    const port = nodePort(folder);
+    const { tries, launches } = fakeDocker(folder, port + 2);
+    const { server: foreign, seen } = await boltServer(null, port);
+    const held = await hold(port + 1);
+    const serving = serveNode(port + 2, tries, 0);
+    probeOk();
+    const store = buildStore(
+      checkSettings({ ...DEFAULT_SETTINGS, store: "hydradb", start_local: "1" }),
+    ) as LocalHydraDBStore;
+    try {
+      await store.initialize();
+      expect(store.port).toBe(port + 2);
+      expect(JSON.parse(readFileSync(join(folder, "node.json"), "utf8"))).toEqual({
+        port: port + 2,
+        pid: null,
+        container: `selfgraph-hydradb-${port + 2}`,
+        started_at: expect.any(Number),
+      });
+      if (existsSync(DIST)) {
+        const fresh = exited(
+          spawn(process.execPath, ["--input-type=module", "-e", PORT_READER, folder], {
+            cwd: app,
+            env: { ...process.env },
+            stdio: ["ignore", "pipe", "pipe"],
+          }),
+        );
+        expect(await fresh).toEqual([0, `${port + 2}\n`, ""]);
+      }
+      expect(seen.some((first) => first.subarray(0, 4).toString("hex") === "6060b017")).toBe(false);
+    } finally {
+      serving.stop();
+      await serving.ready;
+      foreign.close();
+      held.close();
+      await store.close();
     }
-  } finally {
-    serving.stop();
-    await serving.ready;
-    foreign.close();
-    held.close();
-    await store.close();
-  }
-  expect([lines(tries), lines(launches)]).toEqual([["tried"], ["launched"]]);
-});
+    expect([lines(tries), lines(launches)]).toEqual([["tried"], ["launched"]]);
+  },
+);
 
-it.skipIf(process.platform === "win32")("records the container in node.json without the token", async () => {
-  const folder = defaultStorePath("hydradb");
-  const port = nodePort(folder);
-  const token = nodeToken(folder);
-  const { tries } = fakeDocker(folder, port);
-  const serving = serveNode(port, tries, 0);
-  try {
+it.skipIf(process.platform === "win32" || !openssl)(
+  "moves stores of one project opened in turn off a taken port to one node",
+  async () => {
+    const folder = projectCert(defaultStorePath("hydradb"));
+    const port = nodePort(folder);
+    const { tries, launches } = fakeDocker(folder, port + 1);
+    const foreign = (await boltServer(null, port)).server;
+    const serving = serveNode(port + 1, tries, 0);
+    probeOk();
+    const settings = checkSettings({ ...DEFAULT_SETTINGS, store: "hydradb", start_local: "1" });
+    const stores = [buildStore(settings), buildStore(settings)] as LocalHydraDBStore[];
+    try {
+      for (const store of stores) await store.initialize();
+      expect(stores.map((store) => store.port)).toEqual([port + 1, port + 1]);
+      expect(JSON.parse(readFileSync(join(folder, "node.json"), "utf8")).port).toBe(port + 1);
+    } finally {
+      serving.stop();
+      await serving.ready;
+      foreign.close();
+      for (const store of stores) await store.close();
+    }
+    expect(lines(launches)).toEqual(["launched"]);
+  },
+);
+
+it.skipIf(process.platform === "win32" || !openssl)(
+  "records the container in node.json without the token",
+  async () => {
+    const folder = projectCert(defaultStorePath("hydradb"));
+    const port = nodePort(folder);
+    const token = nodeToken(folder);
+    const { tries } = fakeDocker(folder, port);
+    const serving = serveNode(port, tries, 0);
+    try {
+      await ensureNode(folder, port, true);
+    } finally {
+      serving.stop();
+      await serving.ready;
+    }
+    const written = readFileSync(join(folder, "node.json"), "utf8");
+    expect(written).toMatch(
+      new RegExp(`^\\{"port":${port},"pid":null,"container":"selfgraph-hydradb-${port}","started_at":\\d+\\}$`),
+    );
+    expect(written).not.toContain(token);
+  },
+);
+
+it.skipIf(process.platform === "win32" || !openssl)(
+  "records the graph-node pid in node.json without the token",
+  async () => {
+    symlinkSync(openssl!, join(bin, "openssl"));
+    writeFileSync(join(bin, "graph-node"), FAKE_NODE);
+    chmodSync(join(bin, "graph-node"), 0o755);
+    const folder = defaultStorePath("hydradb");
+    const port = nodePort(folder);
+    const token = nodeToken(folder);
     await ensureNode(folder, port, true);
-  } finally {
-    serving.stop();
-    await serving.ready;
-  }
-  const written = readFileSync(join(folder, "node.json"), "utf8");
-  expect(written).toMatch(
-    new RegExp(`^\\{"port":${port},"pid":null,"container":"selfgraph-hydradb-${port}","started_at":\\d+\\}$`),
-  );
-  expect(written).not.toContain(token);
-});
+    const written = readFileSync(join(folder, "node.json"), "utf8");
+    expect(written).toMatch(new RegExp(`^\\{"port":${port},"pid":\\d+,"container":null,"started_at":\\d+\\}$`));
+    expect(written).not.toContain(token);
+    expect(existsSync(join(folder, "node.lock"))).toBe(false);
+  },
+);
 
-it.skipIf(process.platform === "win32")("records the graph-node pid in node.json without the token", async () => {
-  writeFileSync(join(bin, "graph-node"), FAKE_NODE);
-  chmodSync(join(bin, "graph-node"), 0o755);
-  const folder = defaultStorePath("hydradb");
-  const port = nodePort(folder);
-  const token = nodeToken(folder);
-  await ensureNode(folder, port, true);
-  const written = readFileSync(join(folder, "node.json"), "utf8");
-  expect(written).toMatch(new RegExp(`^\\{"port":${port},"pid":\\d+,"container":null,"started_at":\\d+\\}$`));
-  expect(written).not.toContain(token);
-  expect(existsSync(join(folder, "node.lock"))).toBe(false);
-});
-
-it("names the started node in the error for a node that rejects the token", async () => {
+it.skipIf(!openssl)("names the started node in the error for a node that rejects the token", async () => {
   vi.spyOn(HydraDBStore.prototype, "initialize").mockRejectedValue(
     new StoreError("authentication failed", { code: "store_auth_failed" }),
   );
-  const server = createServer((socket) => socket.once("data", () => socket.end(Buffer.alloc(4))));
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  const port = (server.address() as { port: number }).port;
+  const { server, port } = await boltServer(projectCert(defaultStorePath("hydradb")));
   const store = buildStore(checkSettings({ ...DEFAULT_SETTINGS, store: "hydradb" })) as LocalHydraDBStore;
   store.port = port;
   writeNode(store.folder, port, 4242);
@@ -1030,7 +1086,7 @@ it.skipIf(!openssl)("never sends a Bolt message to a server without the project'
   ] as const) {
     if (makeCert) projectCert(folder);
     const { server, port, seen } = await boltServer(serverFolder);
-    const raised = await ensureNode(folder, port, true).catch((exc: unknown) => exc);
+    const raised = await ensureNode(folder, port).catch((exc: unknown) => exc);
     server.close();
     expect([(raised as StoreError).code, (raised as StoreError).field, (raised as StoreError).message]).toEqual([
       "store_not_started",

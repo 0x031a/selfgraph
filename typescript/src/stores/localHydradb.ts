@@ -120,15 +120,27 @@ export function writeNode(
 }
 
 /**
+ * The port the project's node.json records.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @return (number | null): the port, or null when node.json holds none.
+ */
+function recordedPort(folder: string): number | null {
+  const saved = nodeRecord(folder).port;
+  return typeof saved === "number" ? saved : null;
+}
+
+/**
  * The Bolt port of a project's local HydraDB node: the one node.json holds, else derived from its folder.
  *
  * @param folder (string): the project's HydraDB folder.
  * @return (number): a port from 21000 to 29999.
  */
 export function nodePort(folder: string): number {
-  const saved = nodeRecord(folder).port;
-  if (typeof saved === "number") return saved;
-  return PORT_MIN + (Number.parseInt(createHash("sha256").update(folder).digest("hex").slice(0, 8), 16) % PORT_COUNT);
+  return (
+    recordedPort(folder) ??
+    PORT_MIN + (Number.parseInt(createHash("sha256").update(folder).digest("hex").slice(0, 8), 16) % PORT_COUNT)
+  );
 }
 
 /**
@@ -328,13 +340,35 @@ async function listening(port: number, folder: string): Promise<boolean> {
     socket.once("timeout", () => finish(false));
   });
   if (answer !== null) return answer;
-  throw new StoreError(
+  throw notThisNode(port);
+}
+
+/**
+ * The error for a server on the project's port that does not prove the project's TLS certificate.
+ *
+ * @param port (number): the port on 127.0.0.1.
+ * @return (StoreError): the store_not_started error.
+ */
+function notThisNode(port: number): StoreError {
+  return new StoreError(
     `a server on bolt://127.0.0.1:${port} did not prove with this project's TLS certificate that it is this ` +
       `project's HydraDB node, so SelfGraph did not send it the project's token; another project's node or another ` +
       `service holds port ${port}: stop it (a node SelfGraph started with docker is the container ` +
-      `selfgraph-hydradb-${port}), then retry`,
+      `${containerName(port)}), then retry`,
     { code: "store_not_started", field: "store" },
   );
+}
+
+/**
+ * Whether this project's node answers on the port.
+ *
+ * @param port (number): the port on 127.0.0.1.
+ * @param folder (string): the project's HydraDB folder, holding the certificate.
+ * @return (Promise<boolean | null>): true when the node answers, false when nothing completes a TLS handshake,
+ *   null when another server holds the port.
+ */
+function answers(port: number, folder: string): Promise<boolean | null> {
+  return listening(port, folder).catch(() => null);
 }
 
 /**
@@ -419,7 +453,7 @@ async function openRelay(port: number, folder: string): Promise<Relay> {
  * @return (Promise<boolean>): true when the port is free.
  */
 async function free(port: number, folder: string): Promise<boolean> {
-  if (await listening(port, folder).catch(() => true)) return false;
+  if ((await answers(port, folder)) !== false) return false;
   return new Promise((done) => {
     const probe = createServer();
     probe.once("error", () => done(false));
@@ -685,6 +719,37 @@ async function runDocker(args: string[], out: number | "ignore", seconds: number
 }
 
 /**
+ * Start the project's node with Docker, pulling a missing image first, and record its container; a container name
+ * another process already took means that process started the node.
+ *
+ * @param docker (string): the docker executable.
+ * @param folder (string): the project's HydraDB folder.
+ * @param port (number): the node's Bolt port.
+ * @param out (number): the open log that takes docker's output.
+ * @return (Promise<void>): resolves once docker started the container; throws StoreError when docker fails or times
+ *   out.
+ */
+async function runContainer(docker: string, folder: string, port: number, out: number): Promise<void> {
+  const address = `127.0.0.1:${port}`;
+  if (await runDocker([docker, "image", "inspect", IMAGE], "ignore", DOCKER_LIMITS.other, address, false)) {
+    process.stderr.write("selfgraph: pulling HydraDB image (~180 MB), first run only\n");
+    await runDocker([docker, "pull", IMAGE], out, DOCKER_LIMITS.pull, address);
+  }
+  if (usesVolume(folder)) {
+    const owner = process.getuid && process.getgid ? `${process.getuid()}:${process.getgid()}` : IMAGE_USER;
+    const mount = `type=volume,src=${nodeVolume(folder)},dst=/vol`;
+    const prepare = ["run", "--rm", "--user", "0:0", "--mount", mount, "--entrypoint", "sh", IMAGE];
+    await runDocker([docker, ...prepare, "-c", VOLUME_SCRIPT, owner], out, DOCKER_LIMITS.other, address);
+  }
+  try {
+    await runDocker([docker, ...startCommand(folder, port).slice(1)], out, DOCKER_LIMITS.other, address);
+  } catch (exc) {
+    if (!(exc instanceof StoreError) || !exc.message.includes(NAME_IN_USE)) throw exc;
+  }
+  writeNode(folder, port, null, containerName(port));
+}
+
+/**
  * Start the project's node in the background with graph-node from PATH, else with Docker, and record it.
  *
  * @param folder (string): the project's HydraDB folder.
@@ -743,22 +808,7 @@ async function launch(folder: string, port: number, log: string): Promise<boolea
       started.unref();
       writeNode(folder, port, started.pid ?? null);
     } else {
-      if (await runDocker([docker!, "image", "inspect", IMAGE], "ignore", DOCKER_LIMITS.other, address, false)) {
-        process.stderr.write("selfgraph: pulling HydraDB image (~180 MB), first run only\n");
-        await runDocker([docker!, "pull", IMAGE], out, DOCKER_LIMITS.pull, address);
-      }
-      if (volume) {
-        const owner = process.getuid && process.getgid ? `${process.getuid()}:${process.getgid()}` : IMAGE_USER;
-        const mount = `type=volume,src=${nodeVolume(folder)},dst=/vol`;
-        const prepare = ["run", "--rm", "--user", "0:0", "--mount", mount, "--entrypoint", "sh", IMAGE];
-        await runDocker([docker!, ...prepare, "-c", VOLUME_SCRIPT, owner], out, DOCKER_LIMITS.other, address);
-      }
-      try {
-        await runDocker([docker!, ...startCommand(folder, port).slice(1)], out, DOCKER_LIMITS.other, address);
-      } catch (exc) {
-        if (!(exc instanceof StoreError) || !exc.message.includes(NAME_IN_USE)) throw exc;
-      }
-      writeNode(folder, port, null, containerName(port));
+      await runContainer(docker!, folder, port, out);
     }
   } finally {
     closeSync(out);
@@ -784,57 +834,96 @@ function startingUp(exc: StoreError): boolean {
 }
 
 /**
+ * The error for a node that did not listen on its port in time.
+ *
+ * @param port (number): the node's Bolt port.
+ * @param log (string): the node's log file.
+ * @return (StoreError): the store_not_started error.
+ */
+function notListening(port: number, log: string): StoreError {
+  return new StoreError(
+    `the HydraDB node for this project did not listen at bolt://127.0.0.1:${port} within ${START_SECONDS} ` +
+      `seconds; see ${pyRepr(log)}`,
+    { code: "store_not_started", field: "store" },
+  );
+}
+
+const pause = () => new Promise((done) => setTimeout(done, POLL_MS));
+
+/**
+ * Start the project's node while this process holds node.lock: on the port node.json records, else on the given
+ * one, moved to the next free port when another server holds it, then wait until it listens.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @param given (number): the port the caller looked on.
+ * @param deadline (number): the time, in ms since the epoch, the node must listen by.
+ * @return (Promise<[boolean, number]>): whether this call started the node, and the port it listens on.
+ */
+async function startHeld(folder: string, given: number, deadline: number): Promise<[boolean, number]> {
+  const log = join(folder, "node.log");
+  let port = recordedPort(folder) ?? given;
+  const answer = await answers(port, folder);
+  if (answer) return [false, port];
+  if (answer === null) {
+    const moved = await freePort(folder, port);
+    if (moved === null) throw notThisNode(port);
+    port = moved;
+  }
+  if (!(await launch(folder, port, log))) {
+    throw new StoreError(
+      `no HydraDB node is running for this project at bolt://127.0.0.1:${port}, and neither graph-node nor docker ` +
+        "is on PATH to start one; install Docker (https://docs.docker.com/get-docker/) and retry, or use a SQLite " +
+        `file instead: ${STORE_SQLITE_HINT}`,
+      { code: "store_not_started", field: "store" },
+    );
+  }
+  while (Date.now() < deadline) {
+    if (await listening(port, folder)) return [true, port];
+    await pause();
+  }
+  throw notListening(port, log);
+}
+
+/**
  * Find the project's node listening on its port, else, when allowed, start it and wait until it listens.
+ *
+ * Under the project's node.lock it reads the port node.json records, which another process may have moved the node
+ * to, and moves the node to the next free port, recorded in node.json, when another server holds its port.
  *
  * @param folder (string): the project's HydraDB folder.
  * @param port (number): the node's Bolt port.
  * @param start (boolean): start a missing node with graph-node or Docker, as the start_local setting asks.
- * @return (Promise<boolean>): true when this call started the node, false when it was already listening; throws
- *   StoreError with code store_not_started when no node can be found or started.
+ * @return (Promise<[boolean, number]>): whether this call started the node, and the port the node listens on;
+ *   throws StoreError with code store_not_started when no node can be found or started.
  */
-export async function ensureNode(folder: string, port: number, start = false): Promise<boolean> {
-  if (await listening(port, folder)) return false;
-  clearLeases(folder);
-  const uri = `bolt://127.0.0.1:${port}`;
+export async function ensureNode(folder: string, port: number, start = false): Promise<[boolean, number]> {
   const log = join(folder, "node.log");
-  const command = startLine(folder, port);
   if (!start) {
+    if (await listening(port, folder)) return [false, port];
+    clearLeases(folder);
     throw new StoreError(
-      `no HydraDB node is running for this project at ${uri} and start_local is off; start it with: ${command}, ` +
-        `or turn on ${settingHint("start_local")} to let SelfGraph start it with graph-node or docker`,
+      `no HydraDB node is running for this project at bolt://127.0.0.1:${port} and start_local is off; start it ` +
+        `with: ${startLine(folder, port)}, or turn on ${settingHint("start_local")} to let SelfGraph start it ` +
+        "with graph-node or docker",
       { code: "store_not_started", field: "store" },
     );
   }
+  if (await answers(port, folder)) return [false, port];
+  clearLeases(folder);
   const deadline = Date.now() + START_SECONDS * 1000;
   let held = takeLock(folder);
-  while (held === null && !(await listening(port, folder)) && Date.now() < deadline) {
-    await new Promise((done) => setTimeout(done, POLL_MS));
+  while (held === null) {
+    port = recordedPort(folder) ?? port;
+    if (await answers(port, folder)) return [false, port];
+    if (Date.now() >= deadline) throw notListening(port, log);
+    await pause();
     held = takeLock(folder);
   }
-  if (held !== null) {
-    try {
-      if (await listening(port, folder)) return false;
-      if (!(await launch(folder, port, log))) {
-        throw new StoreError(
-          `no HydraDB node is running for this project at ${uri}, and neither graph-node nor docker is on PATH ` +
-            "to start one; install Docker (https://docs.docker.com/get-docker/) and retry, or use a SQLite file " +
-            `instead: ${STORE_SQLITE_HINT}`,
-          { code: "store_not_started", field: "store" },
-        );
-      }
-      while (Date.now() < deadline) {
-        if (await listening(port, folder)) return true;
-        await new Promise((done) => setTimeout(done, POLL_MS));
-      }
-    } finally {
-      releaseLock(folder, held);
-    }
+  try {
+    return await startHeld(folder, port, deadline);
+  } finally {
+    releaseLock(folder, held);
   }
-  if (await listening(port, folder)) return false;
-  throw new StoreError(
-    `the HydraDB node for this project did not listen at ${uri} within ${START_SECONDS} seconds; see ${pyRepr(log)}`,
-    { code: "store_not_started", field: "store" },
-  );
 }
 
 export class LocalHydraDBStore extends HydraDBStore {
@@ -884,15 +973,14 @@ export class LocalHydraDBStore extends HydraDBStore {
    *   started, another node holds the port, or the node does not accept writes within START_SECONDS.
    */
   override async initialize(): Promise<void> {
-    let uri = `bolt://127.0.0.1:${this.port}`;
-    let log = join(this.folder, "node.log");
-    const started = await ensureNode(this.folder, this.port, this.start);
+    const started = await this.ensure();
+    const uri = `bolt://127.0.0.1:${this.port}`;
+    const log = join(this.folder, "node.log");
     this.relay ??= this.useRelay();
     await this.relay;
-    let deadline = Date.now() + START_SECONDS * 1000;
+    const deadline = Date.now() + START_SECONDS * 1000;
     const waitForWrites = started || this.start;
     let initialized = false;
-    let moved = false;
     for (;;) {
       try {
         if (!initialized) {
@@ -904,15 +992,7 @@ export class LocalHydraDBStore extends HydraDBStore {
         return;
       } catch (exc) {
         if (!(exc instanceof StoreError)) throw exc;
-        if (exc.code === "store_auth_failed") {
-          if (!(await this.moveOnce(moved))) throw this.rejected(exc);
-          moved = true;
-          uri = `bolt://127.0.0.1:${this.port}`;
-          log = join(this.folder, "node.log");
-          initialized = false;
-          deadline = Date.now() + START_SECONDS * 1000;
-          continue;
-        }
+        if (exc.code === "store_auth_failed") throw this.rejected(exc);
         if (initialized && exc.message.toLowerCase().includes(LEFTOVER_LEASE)) {
           throw new StoreError(
             `the HydraDB node for this project at ${uri} answers but fails every write with an internal error; ` +
@@ -937,16 +1017,6 @@ export class LocalHydraDBStore extends HydraDBStore {
   }
 
   /**
-   * Move the project once to a free port when a node on its port rejects the token.
-   *
-   * @param moved (boolean): whether this initialize already moved the project.
-   * @return (Promise<boolean>): true when the project moved and should be retried.
-   */
-  private async moveOnce(moved: boolean): Promise<boolean> {
-    return !moved && this.start && (await this.move());
-  }
-
-  /**
    * The error for a node on this project's port that rejects its token, naming the node SelfGraph started.
    *
    * @param exc (unknown): the store_auth_failed error the node raised.
@@ -967,20 +1037,19 @@ export class LocalHydraDBStore extends HydraDBStore {
   }
 
   /**
-   * Move to the next free port, record it, reconnect there, and start the node.
+   * Find or start the project's node, and point the store at the port it listens on, dropping a relay to another.
    *
-   * @return (Promise<boolean>): false when every port it tries is taken.
+   * @return (Promise<boolean>): whether this call started the node.
    */
-  private async move(): Promise<boolean> {
-    const port = await freePort(this.folder, this.port);
-    if (port === null) return false;
-    await this.driver.close();
-    const next = `bolt://127.0.0.1:${port}`;
+  private async ensure(): Promise<boolean> {
+    const [started, port] = await ensureNode(this.folder, this.port, this.start);
+    if (port === this.port) return started;
+    const relay = this.relay;
+    this.relay = null;
+    (await relay?.catch(() => null))?.close();
     this.port = port;
-    this.uri = new SecretStr(next);
-    this.driver = hiddenDriver(this, next, nodeToken(this.folder), {});
-    await ensureNode(this.folder, port, true);
-    return true;
+    this.uri = new SecretStr(`bolt://127.0.0.1:${port}`);
+    return started;
   }
 
   /**
