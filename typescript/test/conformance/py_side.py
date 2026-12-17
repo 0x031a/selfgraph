@@ -3697,6 +3697,8 @@ async def choice_errors(graph):
             await error_of(graph.insert.extract(123, redact="bad")),
             await error_of(graph.insert.extract("x\0", chunking="bad")),
             await error_of(graph.insert.extract(" ", chunking="bad")),
+            await error_of(graph.insert.extract(" ", chunk_size=0)),
+            await error_of(graph.insert.extract(" ", chunk_size=8, chunk_overlap=8)),
         ],
         "dec_create_status": await error_of(graph.decisions.create("Bad status", status="weird")),
         "dec_list_status": await error_of(graph.decisions.list(status="weird")),

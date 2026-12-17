@@ -785,9 +785,10 @@ for (const [i, [sid, text]] of docs.entries()) {
 ```
 
 `insert.extract` takes `source_id`, `instructions`, `prompts`, `schema`,
-`chunking`, and `redact`, as `insert.text` does. Pass the same text,
-`source_id`, and `chunking` to `insert.text`, since extracted evidence cites the
-chunks of that source version. A failed chunk is logged at WARNING and its
+`chunking`, `chunk_size`, `chunk_overlap`, and `redact`, as `insert.text` does.
+Pass the same text, `source_id`, `chunking`, `chunk_size`, and `chunk_overlap`
+to `insert.text`, since extracted evidence cites the chunks of that source
+version. A failed chunk is logged at WARNING and its
 facts are missing, and a failure of every call raises `ExtractionError`, as in
 [When extraction fails](#when-extraction-fails). Stored this way, the version
 records no extraction settings, so a later `insert.text` of the same text

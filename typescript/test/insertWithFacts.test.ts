@@ -126,6 +126,22 @@ await forEachStore("insert.text with facts", (spec) => {
     expect(await evidenceOf(g, stored.relations[0]!.id)).toEqual(await evidenceOf(direct, extracted.relations[0]!.id));
   });
 
+  it("1800 extract chunks at the sizes insert.text stores", async () => {
+    const llm = leadsLlm();
+    const text = Array(12).fill(TEXT).join(" ");
+    const sizes = { chunk_size: 32, chunk_overlap: 8 };
+    const g = open({ llm, extraction: "llm" });
+    const facts = await g.insert.extract(text, { source_id: "doc1", ...sizes });
+    const stored = await g.insert.text(text, { source_id: "doc1", facts, ...sizes });
+    const direct = open({ llm, extraction: "llm" });
+    const extracted = await direct.insert.text(text, { source_id: "doc1", ...sizes });
+    const cited = async (graph: SelfGraph, id: string) =>
+      (await graph.relations.evidence(id)).items.map((ev) => [ev.source_version, ev.chunk_id]).sort();
+    const chunks = await cited(g, stored.relations[0]!.id);
+    expect(chunks).toEqual(await cited(direct, extracted.relations[0]!.id));
+    expect(new Set(chunks.map(([, chunk]) => chunk!.split(":chunk:")[0]))).toEqual(new Set([stored.source_version]));
+  });
+
   it("stores the source without extracting", async () => {
     const g = open();
     const result = await g.insert.text(TEXT, { source_id: "doc1", facts: FACTS });

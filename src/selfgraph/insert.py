@@ -587,14 +587,16 @@ class Insert:
         prompts: ExtractionPrompts | Mapping[str, Any] | None = None,
         schema: Schema | Mapping[str, Any] | None = None,
         chunking: Chunking = "tokens",
+        chunk_size: int | None = None,
+        chunk_overlap: int | None = None,
         redact: Redact | None = None,
         **options: Unpack[_NoOptions],
     ) -> Extraction:
         """Extract the facts of a text as insert.text would, with the graph's extraction settings, and write nothing.
 
-        Pass the result with the same text, source_id, and chunking to insert.text as facts to store it, so the LLM
-        calls can run in parallel while one writer stores the results. A failed chunk is logged at WARNING and its facts
-        are missing; a failure of every call raises ExtractionError.
+        Pass the result with the same text, source_id, chunking, chunk_size, and chunk_overlap to insert.text as facts
+        to store it, so the LLM calls can run in parallel while one writer stores the results. A failed chunk is logged
+        at WARNING and its facts are missing; a failure of every call raises ExtractionError.
 
         Args:
             text: the text.
@@ -604,13 +606,17 @@ class Insert:
             prompts: Extraction template overrides, defaulting to the graph's templates.
             schema: The schema for this call, defaulting to the graph's schema.
             chunking: "tokens", or "markdown" to split on headings, as insert.text will store it.
+            chunk_size: the maximum tokens per chunk, as insert.text takes it.
+            chunk_overlap: the tokens consecutive chunks share, as insert.text takes it.
             redact: masks private blocks and secrets in the text before extraction, as insert.text takes it.
 
         Returns:
             the extracted entities, relations, preferences, and decisions.
         """
         check_options(
-            "insert.extract", options, ["source_id", "instructions", "prompts", "schema", "chunking", "redact"]
+            "insert.extract",
+            options,
+            ["source_id", "instructions", "prompts", "schema", "chunking", "chunk_size", "chunk_overlap", "redact"],
         )
         rules = self._rules(redact)
         if not isinstance(text, str):
@@ -619,6 +625,7 @@ class Insert:
             raise ValidationError("text cannot contain NUL or unpaired surrogate characters")
         _require_optional_text("source_id", source_id)
         require_chunking(chunking)
+        sizes = chunk_sizes(chunk_size, chunk_overlap)
         text = normalize_source_text(text)
         if not text.strip():
             raise ValidationError("text cannot be empty or whitespace")
@@ -633,6 +640,7 @@ class Insert:
             schema=as_schema(schema),
             source_id=source_id,
             chunking=chunking,
+            sizes=sizes,
         )
         document = ParsedDocument(text=text, media_type="text/plain", metadata={})
         facts = await self._extract(extractor, document)

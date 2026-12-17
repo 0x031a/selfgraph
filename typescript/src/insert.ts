@@ -128,6 +128,10 @@ export interface InsertExtractOptions {
   schema?: Schema | ParsedSchema | null;
   /** Split by token count or by heading, as insert.text will store it. */
   chunking?: Chunking;
+  /** The maximum tokens per chunk, as insert.text takes it. */
+  chunk_size?: number | null;
+  /** The tokens consecutive chunks share, as insert.text takes it. */
+  chunk_overlap?: number | null;
   /** Mask private blocks and secrets in the text before extraction, as insert.text takes it. */
   redact?: Redact | null;
 }
@@ -138,6 +142,8 @@ const EXTRACT_KEYS = keysOf<InsertExtractOptions>({
   prompts: true,
   schema: true,
   chunking: true,
+  chunk_size: true,
+  chunk_overlap: true,
   redact: true,
 });
 
@@ -803,12 +809,12 @@ export class Insert {
   /**
    * Extract the facts of a text as insert.text would, with the graph's extraction settings, and write nothing.
    *
-   * Pass the result with the same text, source_id, and chunking to insert.text as facts to store it, so the LLM calls
-   * can run in parallel while one writer stores the results. A failed chunk is logged at WARNING and its facts are
-   * missing; a failure of every call raises ExtractionError.
+   * Pass the result with the same text, source_id, chunking, chunk_size, and chunk_overlap to insert.text as facts to
+   * store it, so the LLM calls can run in parallel while one writer stores the results. A failed chunk is logged at
+   * WARNING and its facts are missing; a failure of every call raises ExtractionError.
    *
    * @param text - Text to extract facts from.
-   * @param options - The source id the text will be stored under, extraction and schema overrides, chunking, and redaction.
+   * @param options - The source id the text will be stored under, extraction and schema overrides, chunking, chunk sizes, and redaction.
    * @returns The extracted entities, relations, preferences, and decisions.
    */
   async extract(text: string, options: InsertExtractOptions = {}): Promise<ParsedExtraction> {
@@ -821,6 +827,7 @@ export class Insert {
     requireOptionalText("source_id", options.source_id);
     const chunking = options.chunking ?? "tokens";
     requireChunking(chunking);
+    const sizes = chunkSizes(options.chunk_size, options.chunk_overlap);
     let normalized = ids.normalizeSourceText(text);
     if (!pyStrip(normalized)) throw new ValidationError("text cannot be empty or whitespace");
     if (rules !== null) [normalized] = rules.mask(normalized);
@@ -832,6 +839,7 @@ export class Insert {
       asSchema(options.schema),
       sourceId,
       chunking,
+      sizes,
     );
     const facts = await this.runExtractor(extractor, { text: normalized, media_type: "text/plain", metadata: {} });
     extractor.popWarnings?.();
