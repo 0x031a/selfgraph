@@ -55,6 +55,7 @@ under Unreleased here.
 - `SourceCountWitness` is a reserved label, so it cannot be used as an entity type (#1707).
 - On Neo4j, Memgraph, and FalkorDB, entity resolution seeks indexed `EntityKey` nodes instead of scanning every entity of the namespace. The first writable open of an existing graph writes them once; an older version writing to it afterwards leaves them out of date. `EntityKey` is a reserved label, so it cannot be used as an entity type (#1517).
 - A stored field holding JSON (a name ending in `_json`) that is present but malformed raises `invalid_stored_data` naming that field, where it was decoded as empty or reported as another error (#1677).
+- `selfgraph install claude` writes the memory block to `CLAUDE.md`, or `~/.claude/CLAUDE.md` with `--global`, as it does for the other agents, so Claude Code saves to and recalls from SelfGraph (#1771).
 
 ### Deprecated
 
