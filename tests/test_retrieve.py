@@ -807,6 +807,32 @@ def test_relations_of_the_best_seed_come_first_whatever_the_write_order(strategy
         assert found.context.splitlines()[0] == "GRAPH [unsourced] | Wei Lee 123 -[LIVES_IN]-> Oslo"
 
 
+@pytest.mark.parametrize("strategy", ["bfs", "dfs"])
+def test_a_hub_keeps_the_relation_the_question_names(strategy):
+    g = fresh_graph("retrieve")
+    atlas = {"id": "project:atlas", "type": "Project", "name": "Atlas"}
+    tools = [
+        atlas,
+        {"id": "tool:npm", "type": "Tool", "name": "npm"},
+        {"id": "person:carol", "type": "Person", "name": "Carol"},
+    ]
+    named = [
+        {"from_entity": "project:atlas", "type": "USES", "to_entity": "tool:npm"},
+        {"from_entity": "person:carol", "type": "ON_CALL_FOR", "to_entity": "project:atlas"},
+    ]
+    run(g.insert.facts({"entities": tools, "relations": named}))
+    features = [{"id": f"feature:f{i}", "type": "Feature", "name": f"Feature {i}"} for i in range(250)]
+    has = [{"from_entity": "project:atlas", "type": "HAS_FEATURE", "to_entity": f["id"]} for f in features]
+    run(g.insert.facts({"entities": [atlas, *features], "relations": has}))
+    for question, answer in (
+        ("Which package manager does Atlas use?", "Atlas -[USES]-> npm"),
+        ("Who is on call for Atlas?", "Carol -[ON_CALL_FOR]-> Atlas"),
+    ):
+        for limits in ({}, {"max_nodes": 1000}):
+            found = run(g.retrieve(question, strategy=strategy, **limits))
+            assert answer in found.context.splitlines()[0]
+
+
 def test_retrieve_marks_a_reversed_decision_in_every_context_format():
     g = fresh_graph("reverseddecision")
     shop = {"type": "Team", "name": "Shop"}

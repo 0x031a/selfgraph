@@ -689,11 +689,14 @@ cursor carries the range as given, so pass the same range on every page.
    a query word seeds the entities that record names. Such a decision is
    collected too.
 2. **Traverse.** Follow relations up to `depth` hops with BFS, DFS, or
-   PageRank ranking. Return up to `max_nodes` entities in the subgraph.
+   PageRank ranking. Return up to `max_nodes` entities in the subgraph. An
+   entity's relations whose type a query word names (`use` names `USES`) are
+   followed first, so a hub's other relations never push them out.
 3. **Assemble.** Order source passages by relevance and graph records by
    distance from the seeds or by rank.
    Among equally close relations, those of the best-ranked seed come
-   first, then certified ones. The token
+   first, then certified ones, then sourced ones, then those whose type a
+   query word names, then the newest. The token
    budget trims the context text only. The first graph record that does
    not fit ends the context, with a prefix returned if even the first
    line is too long.

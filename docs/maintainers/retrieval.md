@@ -38,6 +38,9 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    collected, even when it names no entity.
 2. **Traverse.** Current relations are walked in BFS or DFS order up to `depth`
    hops. This collects up to `max_nodes` entities and the relations among them.
+   An entity's relations whose type shares a stem with a query word are
+   queued first, so a hub's other relations never crowd them out of
+   `max_nodes`.
    With `ppr`, BFS collects up to four times `max_nodes` candidates (at most
    5000). Personalized PageRank then ranks them, restarting at the seeds in
    proportion to their scores and weighting edges by their sources. The top
@@ -75,7 +78,8 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    `max_nodes`, which also caps the decisions collected only through an
    entity. Among relations equally close to the query (the same nearer
    and farther end distance), those of the best-ranked seed come first, then
-   certified ones, then the newest.
+   certified ones, then sourced ones, then those whose type shares a stem with
+   a query word, then the newest.
 
 **Cost.** Seeding scores every entity, with no cap. The first query reads every
 entity once and keeps each one's folded text, token count, and stem counts on the

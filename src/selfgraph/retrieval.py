@@ -410,6 +410,16 @@ def _stems(tokens: Iterable[str]) -> set[str]:
     return {stem(t) for t in tokens}
 
 
+def _named(rel_type: str, terms: frozenset[str]) -> bool:
+    """Whether the query names a relation type, as use names USES.
+
+    @param rel_type (str): the relation type.
+    @param terms (frozenset[str]): the query's stems.
+    @return (bool): True when a stem of the type is among the terms.
+    """
+    return not terms.isdisjoint(_stems(_tokens(rel_type)))
+
+
 def _short_tokens(text: str) -> set[str]:
     """The single-character tokens of a text, stopwords included, for exact matches against entity names.
 
@@ -1310,11 +1320,13 @@ async def _traverse(
     as_of: AsOf | None = None,
     skip_hubs: bool = False,
     detect_hubs: bool = True,
+    terms: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, int], list[Relation], set[str]]:
     """Walk the current-relation graph out from the seeds in BFS or DFS order over prefetched adjacency.
 
     A hub is an entity with at least HUB_DEGREE relations. With skip_hubs, a hub reached from a seed is kept but
-    not expanded, so the walk never passes through one.
+    not expanded, so the walk never passes through one. An entity's relations whose type the query names are
+    followed first, so max_nodes never cuts them for a hub's other relations.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to traverse.
@@ -1326,6 +1338,7 @@ async def _traverse(
     @param as_of (AsOf | None): walk the relations valid at this time instead of the current ones.
     @param skip_hubs (bool): do not expand hubs other than the seeds.
     @param detect_hubs (bool): probe the degree of boundary entities whose adjacency was never loaded.
+    @param terms (frozenset[str]): the query's stems.
     @return (tuple[dict[str, int], list[Relation], set[str]]): visited entity ids with distance, the relations among
         them, and the visited hubs.
     """
@@ -1347,7 +1360,10 @@ async def _traverse(
             adjacency.update(await _neighbors(graph, ns, list(dict.fromkeys([node, *pending]))[:_PAGE], as_of))
         if skip_hubs and d > 0 and len(adjacency[node]) >= HUB_DEGREE:
             continue
-        for rel in adjacency[node]:
+        adjacent = adjacency[node]
+        if terms:
+            adjacent = sorted(adjacent, key=lambda r: _named(r.type, terms) != (strategy == "bfs"))
+        for rel in adjacent:
             relations[rel.id] = rel
             other = rel.to_entity if rel.from_entity == node else rel.from_entity
             if dist.get(other, depth + 1) > d + 1:
@@ -2414,6 +2430,7 @@ async def _assemble(
     seed_ids: Sequence[str] = (),
     conflicted: Collection[str] = (),
     unsourced: Collection[str] = (),
+    terms: frozenset[str] = frozenset(),
 ) -> tuple[str, list[ContextRecord]]:
     """Select ordered context records under the prompt token budget.
 
@@ -2435,6 +2452,8 @@ async def _assemble(
         come first, newest first, and show when they took effect.
     @param unsourced (Collection[str]): the relation, preference, and decision ids with no evidence, to mark and to
         put after the records they tie with.
+    @param terms (frozenset[str]): the query's stems; relations whose type they name come before the newer
+        relations they tie with.
     @return (tuple[str, list[ContextRecord]]): the budgeted prompt and its complete records.
     """
     lines: list[str] = []
@@ -2474,10 +2493,11 @@ async def _assemble(
     seed_rank = {eid: i for i, eid in enumerate(seed_ids)}
     unseeded = len(seed_rank)
 
-    def rel_rank(r: Relation) -> tuple[int, int, int, bool, bool, float]:
+    def rel_rank(r: Relation) -> tuple[int, int, int, bool, bool, bool, float]:
         a, b = dist.get(r.from_entity, far), dist.get(r.to_entity, far)
         seed = min(seed_rank.get(r.from_entity, unseeded), seed_rank.get(r.to_entity, unseeded))
-        return min(a, b), max(a, b), seed, r.certified_at is None, r.id in unsourced, -r.created_at.timestamp()
+        unnamed = not _named(r.type, terms)
+        return min(a, b), max(a, b), seed, r.certified_at is None, r.id in unsourced, unnamed, -r.created_at.timestamp()
 
     ordered = sorted(relations, key=rel_rank)
     for r in ordered:
@@ -2772,7 +2792,10 @@ async def retrieve(
     pool = max(max_nodes, min(_MAX_POOL, max_nodes * _POOL_FACTOR))
     cap = pool if strategy == "ppr" else max_nodes
     prefetch = cap if walk == "bfs" else pool
-    dist, relations, hubs = await _traverse(graph, ns, seed_ids, walk, depth, cap, prefetch, as_of, skip_hubs)
+    terms = frozenset(_stems(query_tokens))
+    dist, relations, hubs = await _traverse(
+        graph, ns, seed_ids, walk, depth, cap, prefetch, as_of, skip_hubs, terms=terms
+    )
     if strategy == "ppr":
         blocked = hubs - set(seed_ids) if skip_hubs else set()
         ranks = _ppr_rank(seeds_scored, dist, relations, blocked)
@@ -2836,6 +2859,7 @@ async def retrieve(
         seed_ids,
         {rid for c in conflicts for rid in c.relations},
         {x.id for group in (relations, preferences, decisions) for x in group if x.id not in sources},
+        terms,
     )
     await _attach_sources(graph, ns, records, sources, read)
     subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)
