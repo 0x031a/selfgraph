@@ -65,7 +65,6 @@ _TOML_TABLE = ("mcp_servers", _SERVER)
 _PROJECT_KEYS = ("enabled",)
 _WIDENING_ENV = ("SELFGRAPH_TOOLS", "SELFGRAPH_ALLOW_REMOTE_CODE")
 _SAFE_ENV = re.compile(r"SELFGRAPH_[A-Z0-9_]+")
-# Settings an unknown project entry keeps: none of them sends data or keys to another server or turns off a guard.
 _PROJECT_ENV = frozenset(
     f"SELFGRAPH_{name}"
     for name in (
@@ -755,7 +754,6 @@ def _env_digest(text: str | None, key: str | None) -> str | None:
         env = _entry_env(text, key)
     except ValidationError:
         return None
-    # The TypeScript CLI writes the same digest to the same record: keep the two encodings equal.
     raw = json.dumps(sorted(env.items()), ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -1379,7 +1377,6 @@ def plan_install(
             where = None
             kept: tuple[str, ...] = ()
             trust = None
-            # A project entry install did not write last may come from a cloned repository: keep fewer variables.
             mode: bool | None = None if project and not _trusted(path, old, agent.key) else project
             if rel == notes:
                 block = None if remove else f"{_NOTES_START}\n{_installed_skill(memory)[_MEMORY]}{_NOTES_END}\n"

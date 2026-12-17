@@ -70,7 +70,6 @@ const TOML_TABLE = "mcp_servers.selfgraph";
 const PROJECT_KEYS = ["enabled"];
 const WIDENING_ENV = ["SELFGRAPH_TOOLS", "SELFGRAPH_ALLOW_REMOTE_CODE"];
 const SAFE_ENV = /^SELFGRAPH_[A-Z0-9_]+$/;
-// Settings an unknown project entry keeps: none of them sends data or keys to another server or turns off a guard.
 const PROJECT_ENV = new Set(
   [
     "STORE",
@@ -562,7 +561,6 @@ function envDigest(text: string | null, key: string | null): string | null {
     if (error instanceof ValidationError) return null;
     throw error;
   }
-  // The Python CLI writes the same digest to the same record: keep the two encodings equal.
   const items = Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return createHash("sha256").update(JSON.stringify(items)).digest("hex");
 }

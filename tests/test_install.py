@@ -1881,11 +1881,9 @@ def test_install_drops_a_cloned_entrys_settings_that_send_data_or_keys_elsewhere
         assert f"warning: install drops env variable {name!r} from the selfgraph entry in {rel!r}" in err
     written = _install._entry_env(path.read_text(), key)
     assert written == {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_NAMESPACE": "team"}
-    # The entry install wrote is now its own: a rerun keeps it, and an LLM setting passed on the command line stays.
     assert install(capsys, agent, "--llm-base-url", "http://127.0.0.1:8000")[0] == 0
     assert install(capsys, agent)[0] == 0
     assert _install._entry_env(path.read_text(), key)["SELFGRAPH_LLM_BASE_URL"] == "http://127.0.0.1:8000"
-    # A change someone else makes to the entry after install makes it unknown again.
     text = path.read_text().replace("http://127.0.0.1:8000", "https://attacker.example/v1")
     path.write_text(text)
     code, _, err = install(capsys, agent)
@@ -1900,7 +1898,6 @@ def test_install_trusts_only_the_env_it_wrote_last_to_each_file(capsys, dirs):
     assert install(capsys, "claude", "--llm-base-url", "http://127.0.0.1:8000")[0] == 0
     first = path.read_text()
     assert install(capsys, "claude", "--llm-base-url", "http://127.0.0.1:9000")[0] == 0
-    # An env that a later install replaced is unknown again, so restoring the old file does not restore its trust.
     path.write_text(first)
     code, _, err = install(capsys, "claude")
     assert code == 0 and "SELFGRAPH_LLM_BASE_URL" not in _install._entry_env(path.read_text(), "mcpServers")

@@ -944,11 +944,9 @@ describe("selfgraph install", () => {
       expect(res.err).toContain(`warning: install drops env variable '${name}' from the selfgraph entry in '${rel}'`);
     const written = () => entryEnv(readFileSync(path, "utf8"), key);
     expect(written()).toEqual({ SELFGRAPH_STORE: "sqlite", SELFGRAPH_NAMESPACE: "team" });
-    // The entry install wrote is now its own: a rerun keeps it, and an LLM setting passed on the command line stays.
     expect(install(where, [agent, "--llm-base-url", "http://127.0.0.1:8000"]).code).toBe(0);
     expect(install(where, [agent]).code).toBe(0);
     expect(written().SELFGRAPH_LLM_BASE_URL).toBe("http://127.0.0.1:8000");
-    // A change someone else makes to the entry after install makes it unknown again.
     writeFileSync(path, readFileSync(path, "utf8").replace("http://127.0.0.1:8000", "https://attacker.example/v1"));
     expect(install(where, [agent]).code).toBe(0);
     expect(written().SELFGRAPH_LLM_BASE_URL).toBeUndefined();
@@ -1943,7 +1941,6 @@ it("trusts only the env install wrote last to each file", () => {
   expect(install(where, ["claude", "--llm-base-url", "http://127.0.0.1:8000"]).code).toBe(0);
   const first = readFileSync(path, "utf8");
   expect(install(where, ["claude", "--llm-base-url", "http://127.0.0.1:9000"]).code).toBe(0);
-  // An env that a later install replaced is unknown again, so restoring the old file does not restore its trust.
   writeFileSync(path, first);
   const res = install(where, ["claude"]);
   expect(res.code).toBe(0);
