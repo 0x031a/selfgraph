@@ -676,7 +676,10 @@ graphs without a restart.
   session, including after `close()` reopens the graph. `configure()` resets it.
   It returns `namespace`, `previous`, `entities`, `relations`, and `empty`.
 - A namespace with nothing stored is allowed, which is how a new graph starts.
-  The result then has `empty: true`.
+  The result then has `empty: true`, and `similar` lists the namespaces holding
+  data whose names differ from it only by case or by `-`, `_`, `.`, and spaces,
+  such as `["Project-A"]` for `project-a`. Switch to one when it is the same
+  project.
 - The name is checked as `--namespace` is: not empty, no control characters, and
   no leading or trailing whitespace.
 - The switch reuses the open store connection, so it works on an embedded Kuzu

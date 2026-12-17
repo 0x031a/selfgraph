@@ -3045,6 +3045,7 @@ async function run(
     : !seedsScored.length
       ? await emptyReason(store, ns, "no_seeds_matched")
       : "no_visible_context";
+  const similar = reason === "empty_graph" ? ops.similarNamespaces(ns, await ops.listNamespaces(store)) : [];
   return {
     reason,
     query: query ?? "",
@@ -3057,6 +3058,7 @@ async function run(
     context_records: records,
     conflicts,
     ...(numbered ? { evidence } : {}),
+    ...(similar.length ? { similar } : {}),
   };
 }
 

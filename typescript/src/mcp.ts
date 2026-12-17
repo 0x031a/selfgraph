@@ -31,7 +31,7 @@ import {
   validationError,
 } from "./models.js";
 import { toNeo4jOntology } from "./neo4jSchema.js";
-import { DECISION_CLEARABLE, PREFERENCE_CLEARABLE, requireChanges, VALID_MODES } from "./ops.js";
+import { DECISION_CLEARABLE, PREFERENCE_CLEARABLE, requireChanges, similarNamespaces, VALID_MODES } from "./ops.js";
 import { toJsonable } from "./output.js";
 import { RESOLVER_MODES } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT } from "./resources/common.js";
@@ -576,8 +576,9 @@ export const TOOLS: Tool[] = [
     description:
       "Switch the namespace every other tool reads and writes for the rest of the session, on the same store " +
       "connection. A namespace with no data is allowed, which is how a new graph starts; empty is then true. Returns " +
-      "the namespace, the previous one, and its entity and current relation counts. It clears the evidence " +
-      "check_citations checks against.",
+      "the namespace, the previous one, and its entity and current relation counts. When it is empty, similar lists " +
+      "the namespaces holding data whose names differ from it only by case or separators; switch to one of them when " +
+      "it is the same project. It clears the evidence check_citations checks against.",
     input: { namespace: str },
     run: async (g, a) => {
       requireNamespace(a.namespace);
@@ -589,13 +590,16 @@ export const TOOLS: Tool[] = [
         graph.set(switched);
       } else selected.graph = switched;
       heldEvidence().length = 0;
-      const held = (await switched.namespaces()).find((n) => n.namespace === a.namespace);
+      const listed = await switched.namespaces();
+      const held = listed.find((n) => n.namespace === a.namespace);
+      const similar = similarNamespaces(a.namespace, listed);
       return {
         namespace: a.namespace,
         previous: g.namespace,
         entities: held?.entities ?? 0,
         relations: held?.relations ?? 0,
         empty: held === undefined,
+        ...(similar.length ? { similar } : {}),
       };
     },
   }),

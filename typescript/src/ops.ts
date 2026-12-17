@@ -8831,6 +8831,22 @@ export async function deleteTrace(runner: Runner, ns: string, tid: string): Prom
   return { ...NO_DELETES, warnings: [], deleted_decisions: 1 };
 }
 
+const NAMESPACE_SEPARATORS = /[-_. ]+/g;
+
+/**
+ * List the namespaces holding data whose names differ from an empty one only by case or separators.
+ *
+ * @param ns (string): the namespace.
+ * @param held (Iterable<NamespaceInfo>): the namespaces that hold data, in name order.
+ * @return (string[]): their names in name order, or none when ns holds data itself.
+ */
+export function similarNamespaces(ns: string, held: Iterable<NamespaceInfo>): string[] {
+  const names = [...held].map((n) => n.namespace);
+  if (names.includes(ns)) return [];
+  const fold = (name: string): string => lower(name).replace(NAMESPACE_SEPARATORS, "-");
+  return names.filter((n) => fold(n) === fold(ns));
+}
+
 /**
  * List the namespaces that hold entities, sources, or decisions, with their entity and current relation counts.
  *

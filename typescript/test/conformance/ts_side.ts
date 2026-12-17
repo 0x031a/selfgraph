@@ -6042,10 +6042,10 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
 }
 
 /**
- * List two sibling namespaces written through the same store, as the CLI and MCP print them, with the run's namespace masked.
+ * List two sibling namespaces written through the same store, as the CLI and MCP print them, and the hint an empty namespace differing from one only by case gets, with the run's namespace masked.
  *
  * @param graph (SelfGraph): the conformance graph with a shared store.
- * @return (Promise<Record<string, unknown>>): the active namespace and the siblings with their counts.
+ * @return (Promise<Record<string, unknown>>): the active namespace, the siblings with their counts, and the empty namespace's hints.
  */
 async function namespaceList(graph: SelfGraph): Promise<Record<string, unknown>> {
   const prefix = `${graph.namespace}:listed`;
@@ -6060,11 +6060,18 @@ async function namespaceList(graph: SelfGraph): Promise<Record<string, unknown>>
   await first.relations.update("relation:ab", { set_properties: { w: 1 } });
   await new SelfGraph(graph.store, { namespace: `${prefix}:b` }).decisions.create("Only a decision");
   const listing = await namespaceListing(first);
+  const empty = new SelfGraph(graph.store, { namespace: `${prefix}:A` });
+  const found = await empty.retrieve("A");
   return {
     active: listing.active.replace(graph.namespace, "<ns>"),
     namespaces: listing.namespaces
       .filter((n) => n.namespace.startsWith(prefix))
       .map((n) => ({ ...n, namespace: n.namespace.replace(graph.namespace, "<ns>") })),
+    similar: JSON.parse(
+      JSON.stringify({ lint: (await empty.readiness()).lint, retrieve: [found.reason, found.similar ?? null] })
+        .split(graph.namespace)
+        .join("<ns>"),
+    ),
   };
 }
 
