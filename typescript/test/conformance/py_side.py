@@ -7629,6 +7629,9 @@ CLI_USAGE_ARGV = [
     [],
     ["schema", "frobnicate"],
     ["--bogus", "frobnicate"],
+    ["--store", "sqlite", "--uri", ":memory:", "export", "mermaid", "--max-nodes", "0"],
+    ["--store", "sqlite", "--uri", ":memory:", "export", "dot", "--query", ""],
+    ["--store", "sqlite", "--uri", ":memory:", "view", "--query", ""],
 ]
 
 
@@ -7645,6 +7648,30 @@ def cli_usage_errors() -> list:
         err.flush()
         lines = err.buffer.getvalue().decode().splitlines()
         results.append([argv, code, [line for line in lines if not line.startswith(("docs: ", "agent guide: "))]])
+    return results
+
+
+VIEW_FACTS = {**EXPORT_FACTS, "entities": [*EXPORT_FACTS["entities"], {"type": "Person", "name": "Ada <!--<script>"}]}
+VIEW_ARGV = [[], ["--entity", "person:bo", "--depth", "1"], ["--query", "Acme"], ["--as-of", "2020-06-01"]]
+
+
+def graph_views(db: str, out_dir: str) -> list:
+    """Insert the view fixture into a SQLite file through the CLI, then write each graph view with the CLI.
+
+    @param db (str): the SQLite database file.
+    @param out_dir (str): the folder for the HTML files.
+    @return (list): [view argv, HTML text] per view.
+    """
+    facts = Path(out_dir) / "view-facts.json"
+    facts.write_text(json.dumps(VIEW_FACTS), encoding="utf-8")
+    base = ["--store", "sqlite", "--uri", db]
+    results = []
+    with patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding="utf-8")):
+        cli_main([*base, "insert", "facts", str(facts), "--source-id", "hr", "--placeholders"])
+        for i, argv in enumerate(VIEW_ARGV):
+            out = Path(out_dir) / f"py-view-{i}.html"
+            cli_main([*base, "view", "--out", str(out), *argv])
+            results.append([argv, out.read_text(encoding="utf-8")])
     return results
 
 
@@ -8146,8 +8173,11 @@ async def main():
     if cmd == "local_node":
         json.dump(local_node(), sys.stdout, ensure_ascii=False)
         return
+    if cmd == "graph_views":
+        json.dump(await asyncio.to_thread(graph_views, sys.argv[2], sys.argv[3]), sys.stdout, ensure_ascii=False)
+        return
     if cmd == "cli_usage_errors":
-        json.dump(cli_usage_errors(), sys.stdout)
+        json.dump(await asyncio.to_thread(cli_usage_errors), sys.stdout)
         return
     if cmd == "code_hooks":
         json.dump(code_hooks(), sys.stdout, ensure_ascii=False)

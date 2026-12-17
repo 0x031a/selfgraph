@@ -681,19 +681,16 @@ _WRITE_ERRORS = {
 }
 
 
-def _diagram_node_count(value: str) -> int:
-    """Parse a positive diagram node limit.
+def _check_diagram_bounds(args) -> None:
+    """Reject a negative --depth or a --max-nodes below 1.
 
-    @param value (str): the command-line value.
-    @return (int): the node limit (>= 1).
+    @param args (argparse.Namespace): diagram export or view arguments.
+    @return (None): nothing.
     """
-    try:
-        limit = int(value)
-    except ValueError:
-        raise ValidationError(f"--max-nodes expects an integer, got {value!r}", field="max_nodes") from None
-    if limit < 1:
-        raise ValidationError(f"--max-nodes must be >= 1, got {limit}", field="max_nodes")
-    return limit
+    if args.depth < 0:
+        raise ValidationError(f"depth must be >= 0, got {args.depth}", field="depth")
+    if args.max_nodes < 1:
+        raise ValidationError(f"--max-nodes must be >= 1, got {args.max_nodes}", field="max_nodes")
 
 
 def _write_cli_file(path: str, content: str, label: str, field: str) -> None:
@@ -756,8 +753,10 @@ async def _collect_view_evidence(graph, result, *, historical: bool) -> dict[str
         for rec in result.context_records:
             allowed.setdefault(rec.id, set()).update(s for s in (rec.source_id, *rec.source_ids) if s)
     targets = [
-        *[("entity", e.id) for e in result.subgraph.entities if e.source_count > 0],
-        *[("relation", r.id) for r in result.subgraph.relations if r.source_count > 0],
+        (kind, rec.id)
+        for kind, recs in (("entity", result.subgraph.entities), ("relation", result.subgraph.relations))
+        for rec in recs
+        if rec.source_count > 0 and (not historical or allowed.get(rec.id))
     ]
     out: dict[str, list[dict[str, Any]]] = {}
     for start in range(0, len(targets), 16):
@@ -769,7 +768,7 @@ async def _collect_view_evidence(graph, result, *, historical: bool) -> dict[str
             )
         )
         for (_, tid), page in zip(batch, pages, strict=True):
-            items = [ev for ev in page.items if not historical or tid not in allowed or ev.source_id in allowed[tid]]
+            items = [ev for ev in page.items if not historical or ev.source_id in allowed.get(tid, ())]
             if items:
                 out[tid] = [ev.model_dump(mode="json") for ev in items]
     return out
@@ -796,8 +795,7 @@ async def _diagram_export(graph, args):
     @param args (argparse.Namespace): diagram export arguments.
     @return (Any): diagram text or output metadata.
     """
-    if args.depth < 0:
-        raise ValidationError(f"depth must be >= 0, got {args.depth}", field="depth")
+    _check_diagram_bounds(args)
     ids = (
         None if args.query is not None else await _select_diagram_entities(graph, args.max_nodes, entity_type=args.type)
     )
@@ -824,8 +822,7 @@ async def _view_graph(graph, args):
     @param args (argparse.Namespace): view arguments.
     @return (dict): the output file and record counts.
     """
-    if args.depth < 0:
-        raise ValidationError(f"depth must be >= 0, got {args.depth}", field="depth")
+    _check_diagram_bounds(args)
     historical = args.as_of is not None or args.known_at is not None
     ids: list[str] | None = None
     if args.query is None:
@@ -1744,7 +1741,7 @@ def build_parser() -> argparse.ArgumentParser:
         diagram.add_argument("--type", help="include entities of this type and their depth-hop neighbors")
         diagram.add_argument("--query", help="retrieve a subgraph for this question")
         diagram.add_argument("--depth", type=int, default=1)
-        diagram.add_argument("--max-nodes", type=_diagram_node_count, default=200, help="node cap (default 200)")
+        diagram.add_argument("--max-nodes", type=int, default=200, help="node cap (default 200)")
         diagram.set_defaults(func=_diagram_export, format=diagram_format)
     eo = ex.add_parser("obsidian", help="write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
     eo.add_argument("directory")
@@ -1760,7 +1757,7 @@ def build_parser() -> argparse.ArgumentParser:
     view.add_argument("--query")
     view.add_argument("--entity")
     view.add_argument("--depth", type=int, default=2)
-    view.add_argument("--max-nodes", type=_diagram_node_count, default=200, help="node cap (default 200)")
+    view.add_argument("--max-nodes", type=int, default=200, help="node cap (default 200)")
     view.add_argument("--as-of", type=_time("as_of"), help=f"read the graph as of this time ({_ISO})")
     view.add_argument("--known-at", type=_time("known_at"), help=f"read only what the graph held at this time ({_ISO})")
     view.set_defaults(func=_view_graph)

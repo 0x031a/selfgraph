@@ -1,5 +1,6 @@
-import { comparePy } from "./internal/py.js";
+import { comparePy, pyJsonDumps } from "./internal/py.js";
 import type { Entity, Evidence, NeighborsResult, PathResult, Relation, RetrievalResult, Subgraph } from "./models.js";
+import { toJsonable } from "./output.js";
 
 export const DIAGRAM_FORMATS = ["json", "mermaid", "dot"] as const;
 export type DiagramFormat = (typeof DIAGRAM_FORMATS)[number];
@@ -147,12 +148,12 @@ export function subgraphDot(graph: Subgraph): string {
 /**
  * Render a graph subgraph as a standalone interactive HTML document.
  *
- * @param graph (GraphHtmlData | RetrievalResult): the collected graph and optional context/evidence data.
+ * @param graph (GraphHtmlData): the collected graph and optional context/evidence data.
  * @return (string): a self-contained HTML document.
  */
-export function graphHtml(graph: GraphHtmlData | RetrievalResult): string {
-  const payload = JSON.stringify(graph)
-    .replaceAll("</", "<\\/")
+export function graphHtml(graph: GraphHtmlData): string {
+  const payload = pyJsonDumps(toJsonable(graph), { sortKeys: true, ensureAscii: false })
+    .replaceAll("<", "\\u003c")
     .replaceAll("\u2028", "\\u2028")
     .replaceAll("\u2029", "\\u2029");
   return `<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>

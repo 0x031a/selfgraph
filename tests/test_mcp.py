@@ -27,6 +27,7 @@ from helpers import (
 
 import selfgraph
 import selfgraph.mcp.server as srv
+from selfgraph import neighbors_mermaid
 from selfgraph.errors import HINTS, WARNING_HINTS, ValidationError, mcp_warning_hints
 from selfgraph.models import CypherResult, DecisionTraceInput, EntityInput, PreferenceInput, RelationInput
 from selfgraph.runtime import check_settings
@@ -995,9 +996,15 @@ def test_retrieve_tool_sends_context_and_seed_ids_and_the_subgraph_only_on_reque
     )
     assert "diagram" in full_diagram.structured_content and "subgraph" in full_diagram.structured_content
     near = run(server.call_tool("neighbors", {"entity_id": "t:a", "format": "mermaid"}))
-    assert {"start", "neighbors", "relations", "truncated", "diagram"} <= near.structured_content.keys()
+    assert near.structured_content == {
+        "diagram": neighbors_mermaid(run(srv._graph.neighbors("t:a"))),
+        "truncated": False,
+    }
     path = run(server.call_tool("find_path", {"from_id": "t:a", "to_id": "t:b", "format": "mermaid"}))
-    assert {"start", "end", "found", "steps", "diagram"} <= path.structured_content.keys()
+    assert path.structured_content == {
+        "diagram": neighbors_mermaid(run(srv._graph.find_path("t:a", "t:b"))),
+        "truncated": False,
+    }
     full = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "include_subgraph": True}))
     assert full.structured_content == srv.compact(srv.to_jsonable(sdk))
     assert [r["id"] for r in full.structured_content["subgraph"]["relations"]] == ["relation:ab"]

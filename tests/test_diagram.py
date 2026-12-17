@@ -4,7 +4,8 @@ import pytest
 from helpers import fresh_graph, kuzu_main, run
 
 from selfgraph import Entity, NeighborsResult, PathResult, Relation, neighbors_dot, neighbors_mermaid
-from selfgraph.cli import build_parser, dispatch
+from selfgraph._diagram import graph_html
+from selfgraph.cli import build_parser, dispatch, main
 from selfgraph.errors import ValidationError
 
 T = datetime(2025, 1, 1, tzinfo=timezone.utc)
@@ -171,8 +172,19 @@ def test_cli_exports_bounded_type_and_query_diagrams_and_accepts_empty_graph(cap
     empty = fresh_graph("diagram-empty")
     assert printed(empty, ["export", "mermaid"], capsys) == "flowchart LR\n"
     assert printed(empty, ["export", "dot"], capsys) == "digraph {\n}\n"
-    with pytest.raises(ValidationError, match="--max-nodes must be >= 1"):
-        build_parser().parse_args(["view", "--max-nodes", "0"])
+
+
+def test_bad_max_nodes_and_empty_query_name_the_subcommand(capsys):
+    cases = [
+        (["export", "mermaid", "--max-nodes", "0"], "--max-nodes must be >= 1, got 0", "selfgraph export mermaid"),
+        (["view", "--max-nodes", "0"], "--max-nodes must be >= 1, got 0", "selfgraph view"),
+        (["export", "dot", "--query", ""], "query cannot be empty", "selfgraph export dot"),
+        (["view", "--query", ""], "query cannot be empty", "selfgraph view"),
+    ]
+    for argv, message, command in cases:
+        assert main(["--store", "sqlite", "--uri", ":memory:", *argv]) == 2
+        err = capsys.readouterr().err
+        assert err.startswith(f"error[invalid_argument]: {message}\n") and f"command: {command}\n" in err
 
 
 def test_python_diagram_file_error_is_a_validation_error(tmp_path):
@@ -214,7 +226,7 @@ def test_html_view_embeds_evidence_and_escapes_script_end_tags(tmp_path):
     out = tmp_path / "view.html"
     run(dispatch(g, build_parser().parse_args(["view", "--out", str(out)])))
     html = out.read_text(encoding="utf-8")
-    assert "</script><p>Engine" not in html and "Ada built <\\/script><p>Engine" in html
+    assert "</script><p>Engine" not in html and "Ada built \\u003c/script>\\u003cp>Engine" in html
     assert (
         "src:1" in html
         and "typeColor" in html
@@ -250,3 +262,47 @@ def test_view_excludes_entities_not_yet_known_at_the_requested_time(tmp_path):
     empty_ns = tmp_path / "empty-ns.html"
     run(dispatch(fresh_graph("diagram-view-empty"), build_parser().parse_args(["view", "--out", str(empty_ns)])))
     assert "viewBox" in empty_ns.read_text(encoding="utf-8")
+
+
+def test_html_view_escapes_every_less_than_sign_in_the_embedded_json():
+    html = graph_html({"entities": [{"id": "thing:a", "type": "Thing", "name": "see <!--<script> tag"}]})
+    data = html.split("const data=", 1)[1].split(",svg=document", 1)[0]
+    assert "<" not in data and '"name": "see \\u003c!--\\u003cscript> tag"' in data
+
+
+def test_historical_view_drops_evidence_its_context_records_do_not_cite(tmp_path):
+    import time
+
+    g = fresh_graph("diagram-history-evidence")
+    notes = " ".join(f"word{i}" for i in range(300))
+    facts = {"entities": [{"type": "Thing", "name": f"thing {i}", "properties": {"note": notes}} for i in range(30)]}
+    run(g.insert.facts(facts, source_id="src:early"))
+    time.sleep(0.02)
+    cutoff = datetime.now(timezone.utc).isoformat()
+    time.sleep(0.02)
+    run(g.insert.facts(facts, source_id="src:late"))
+    out = tmp_path / "known.html"
+    run(dispatch(g, build_parser().parse_args(["view", "--out", str(out), "--known-at", cutoff])))
+    html = out.read_text(encoding="utf-8")
+    assert "src:early" in html and "src:late" not in html
+
+    g = fresh_graph("diagram-as-of-evidence")
+    run(
+        g.insert.facts(
+            {
+                "entities": [{"type": "Person", "name": "Ada"}, {"type": "Machine", "name": "Engine"}],
+                "relations": [
+                    {
+                        "from_entity": "person:ada",
+                        "type": "BUILT",
+                        "to_entity": "machine:engine",
+                        "event_time": "2024-06-01T00:00:00Z",
+                    }
+                ],
+            },
+            source_id="src:now",
+        )
+    )
+    run(dispatch(g, build_parser().parse_args(["view", "--out", str(out), "--as-of", "2024-07-01"])))
+    html = out.read_text(encoding="utf-8")
+    assert "Ada" in html and "src:now" not in html

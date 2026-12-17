@@ -32,6 +32,7 @@ import { CONTEXT_FORMATS, type ContextFormat } from "./context.js";
 import {
   DIAGRAM_FORMATS,
   type DiagramFormat,
+  type GraphHtmlData,
   graphHtml,
   neighborsDot,
   neighborsMermaid,
@@ -312,23 +313,9 @@ const intArg = (flag: string) => (value: string) => {
   return Number.parseInt(value, 10);
 };
 
-/**
- * Validate a positive diagram node limit.
- *
- * @param value (string): raw flag value.
- * @return (number): node limit (>= 1).
- */
-const diagramNodeArg = (value: string): number => {
-  const limit = intArg("--max-nodes")(value);
-  if (limit < 1) {
-    throw new ValidationError(`--max-nodes must be >= 1, got ${limit}`, { field: "max_nodes" });
-  }
-  return limit;
-};
-
-function requireNonNegativeDepth(depth: number): number {
+function checkDiagramBounds(depth: number, maxNodes: number): void {
   if (depth < 0) throw new ValidationError(`depth must be >= 0, got ${depth}`, { field: "depth" });
-  return depth;
+  if (maxNodes < 1) throw new ValidationError(`--max-nodes must be >= 1, got ${maxNodes}`, { field: "max_nodes" });
 }
 
 function writeCliFile(path: string, content: string, label: string, field: string): void {
@@ -373,12 +360,14 @@ async function collectViewEvidence(
     for (const rec of result.context_records) {
       const held = allowed.get(rec.id) ?? new Set<string>();
       for (const s of [rec.source_id, ...rec.source_ids]) if (s) held.add(s);
-      if (held.size > 0) allowed.set(rec.id, held);
+      allowed.set(rec.id, held);
     }
   }
+  const kept = (rec: { id: string; source_count: number }): boolean =>
+    rec.source_count > 0 && (!historical || (allowed.get(rec.id)?.size ?? 0) > 0);
   const targets: [kind: "entity" | "relation", id: string][] = [
-    ...result.subgraph.entities.filter((e) => e.source_count > 0).map((e): ["entity", string] => ["entity", e.id]),
-    ...result.subgraph.relations.filter((r) => r.source_count > 0).map((r): ["relation", string] => ["relation", r.id]),
+    ...result.subgraph.entities.filter(kept).map((e): ["entity", string] => ["entity", e.id]),
+    ...result.subgraph.relations.filter(kept).map((r): ["relation", string] => ["relation", r.id]),
   ];
   const out: Record<string, Evidence[]> = {};
   for (let start = 0; start < targets.length; start += 16) {
@@ -390,8 +379,7 @@ async function collectViewEvidence(
     );
     for (let i = 0; i < batch.length; i++) {
       const tid = batch[i]![1];
-      const srcs = allowed.get(tid);
-      const items = pages[i]!.items.filter((ev) => !historical || !srcs || srcs.has(ev.source_id));
+      const items = pages[i]!.items.filter((ev) => !historical || allowed.get(tid)!.has(ev.source_id));
       if (items.length > 0) out[tid] = items;
     }
   }
@@ -2495,13 +2483,13 @@ export function buildParser(): Command<[], GlobalOptions> {
       .option("--type <type>", "include entities of this type and their depth-hop neighbors")
       .option("--query <query>", "retrieve a subgraph for this question")
       .option("--depth <n>", "most hops", intArg("--depth"), 1)
-      .option("--max-nodes <n>", "most nodes (default 200)", diagramNodeArg, 200)
+      .option("--max-nodes <n>", "most nodes (default 200)", intArg("--max-nodes"), 200)
       .action((file: string | undefined, o, cmd) =>
         emit(cmd, async (g) => {
-          requireNonNegativeDepth(o.depth);
-          const ids = o.query ? undefined : await selectDiagramEntities(g, o.maxNodes, { type: o.type });
+          checkDiagramBounds(o.depth, o.maxNodes);
+          const ids = o.query !== undefined ? undefined : await selectDiagramEntities(g, o.maxNodes, { type: o.type });
           const subgraph: Subgraph =
-            !o.query && ids?.length === 0
+            ids?.length === 0
               ? { entities: [], relations: [], preferences: [], decisions: [] }
               : (
                   await g.retrieve(o.query ?? null, {
@@ -2548,15 +2536,15 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--query <query>", "retrieve a subgraph for this question")
     .option("--entity <id>", "start from this entity id")
     .option("--depth <n>", "most hops", intArg("--depth"), 2)
-    .option("--max-nodes <n>", "most nodes (default 200)", diagramNodeArg, 200)
+    .option("--max-nodes <n>", "most nodes (default 200)", intArg("--max-nodes"), 200)
     .option("--as-of <iso>", `read the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `read only what the graph held at this time (${ISO})`, timeArg("known_at"))
     .action((o, cmd) =>
       emit(cmd, async (g) => {
-        requireNonNegativeDepth(o.depth);
+        checkDiagramBounds(o.depth, o.maxNodes);
         const historical = o.asOf !== undefined || o.knownAt !== undefined;
         let ids: string[] | undefined;
-        if (!o.query) {
+        if (o.query === undefined) {
           if (o.entity !== undefined) {
             const found = historical ? await g.entities.get(o.entity, { as_of: o.asOf, known_at: o.knownAt }) : null;
             ids = historical ? (found !== null ? [found.id] : []) : [o.entity];
@@ -2564,8 +2552,8 @@ export function buildParser(): Command<[], GlobalOptions> {
             ids = await selectDiagramEntities(g, o.maxNodes, { as_of: o.asOf, known_at: o.knownAt });
           }
         }
-        const retrieval: RetrievalResult | null =
-          !o.query && ids?.length === 0
+        const retrieval =
+          ids?.length === 0
             ? null
             : await g.retrieve(o.query ?? null, {
                 entity_ids: ids,
@@ -2575,13 +2563,16 @@ export function buildParser(): Command<[], GlobalOptions> {
                 known_at: o.knownAt,
                 numbered: true,
               });
-        const empty: Subgraph = { entities: [], relations: [], preferences: [], decisions: [] };
-        const payload = retrieval
-          ? { ...retrieval, record_evidence: await collectViewEvidence(g, retrieval, historical) }
-          : empty;
-        const subgraph = retrieval?.subgraph ?? empty;
+        const payload: GraphHtmlData = {
+          ...(retrieval?.subgraph ?? { entities: [], relations: [], preferences: [], decisions: [] }),
+          context_records: retrieval?.context_records ?? [],
+          evidence: retrieval?.evidence ?? [],
+          record_evidence: retrieval ? await collectViewEvidence(g, retrieval, historical) : {},
+          hubs: retrieval?.hubs ?? [],
+          conflicts: retrieval?.conflicts ?? [],
+        };
         writeCliFile(o.out, graphHtml(payload), "graph view", "out");
-        return { file: o.out, entities: subgraph.entities.length, relations: subgraph.relations.length };
+        return { file: o.out, entities: payload.entities.length, relations: payload.relations.length };
       }),
     );
   exporter

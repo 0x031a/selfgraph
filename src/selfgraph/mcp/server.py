@@ -28,7 +28,7 @@ from pydantic_core import PydanticCustomError, core_schema
 
 from .._context import ContextFormat
 from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits
-from .._diagram import subgraph_mermaid
+from .._diagram import neighbors_mermaid, subgraph_mermaid
 from .._diff import timeline_view
 from .._ops import parse_interval
 from ..citations import check_citations as _check_citations
@@ -1592,12 +1592,9 @@ async def neighbors(
         valid_mode=valid_mode,
         at_commit=at_commit,
     )
-    data = to_jsonable(result)
     if format == "mermaid":
-        from .._diagram import neighbors_mermaid
-
-        return {**data, "diagram": neighbors_mermaid(result)}
-    return data
+        return {"diagram": neighbors_mermaid(result), "truncated": result.truncated}
+    return to_jsonable(result)
 
 
 async def find_path(
@@ -1625,9 +1622,7 @@ async def find_path(
         known_at=known_at,
     )
     if format == "mermaid":
-        from .._diagram import neighbors_mermaid
-
-        return {**to_jsonable(result), "diagram": neighbors_mermaid(result)}
+        return {"diagram": neighbors_mermaid(result), "truncated": result.truncated}
     return to_jsonable(result)
 
 

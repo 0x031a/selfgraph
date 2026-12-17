@@ -171,6 +171,18 @@ describe("diagram labels", () => {
     expect(html).toContain("marksOf");
   });
 
+  it("escapes every less-than sign in the embedded JSON", () => {
+    const html = graphHtml({
+      entities: [entity("thing:a", "see <!--<script> tag")],
+      relations: [],
+      preferences: [],
+      decisions: [],
+    });
+    const data = html.split("const data=")[1]!.split(",svg=document")[0]!;
+    expect(data).not.toContain("<");
+    expect(data).toContain('"name": "see \\u003c!--\\u003cscript> tag"');
+  });
+
   it("escapes quotes, brackets, and newlines and keeps unicode", () => {
     const odd = entity("thing:odd", 'A "q" [b] (c) {d} | #1 <i> & `t` \\ x\ny\rz');
     const uni = entity("thing:uni", "Zoë 東京 🚀");
@@ -274,11 +286,47 @@ describe("built CLI --format", () => {
     expect(html).toContain("viewBox");
     expect(html).toContain("src:1");
     expect(html).not.toContain("</script><p>Engine");
-    expect(html).toContain("Ada built <\\/script><p>Engine");
+    expect(html).toContain("Ada built \\u003c/script>\\u003cp>Engine");
     expect(cli(["view", "--out", htmlPath, "--known-at", "2000-01-01"]).code).toBe(0);
     const histHtml = readFileSync(htmlPath, "utf8");
     expect(histHtml).not.toContain("Ada");
     expect(histHtml).toContain("viewBox");
+  });
+
+  it("drops evidence a historical view's context records do not cite", () => {
+    const history = (ns: string, args: string[], input?: string) =>
+      runCli(["--store", "kuzu", "--uri", join(dir, "history.kuzu"), "--namespace", ns, ...args], { input });
+    const notes = Array.from({ length: 300 }, (_, i) => `word${i}`).join(" ");
+    const many = JSON.stringify({
+      entities: Array.from({ length: 30 }, (_, i) => ({
+        type: "Thing",
+        name: `thing ${i}`,
+        properties: { note: notes },
+      })),
+    });
+    expect(history("known", ["insert", "facts", "-", "--source-id", "src:early"], many).code).toBe(0);
+    const cutoff = new Date().toISOString();
+    expect(history("known", ["insert", "facts", "-", "--source-id", "src:late"], many).code).toBe(0);
+    const out = join(dir, "history.html");
+    expect(history("known", ["view", "--out", out, "--known-at", cutoff]).code).toBe(0);
+    let html = readFileSync(out, "utf8");
+    expect(html).toContain("src:early");
+    expect(html).not.toContain("src:late");
+
+    const built = JSON.stringify({
+      entities: [
+        { type: "Person", name: "Ada" },
+        { type: "Machine", name: "Engine" },
+      ],
+      relations: [
+        { from_entity: "person:ada", type: "BUILT", to_entity: "machine:engine", event_time: "2024-06-01T00:00:00Z" },
+      ],
+    });
+    expect(history("as_of", ["insert", "facts", "-", "--source-id", "src:now"], built).code).toBe(0);
+    expect(history("as_of", ["view", "--out", out, "--as-of", "2024-07-01"]).code).toBe(0);
+    html = readFileSync(out, "utf8");
+    expect(html).toContain("Ada");
+    expect(html).not.toContain("src:now");
   });
 
   it("filters a walk with --relation-type and warns on the deprecated --type alias", () => {
@@ -324,7 +372,17 @@ describe("built CLI --format", () => {
       expect(res.err).toMatch(/^error\[invalid_argument\]: --format got 'svg'; choose from json, mermaid, dot\n/);
       expect(res.err).toContain("field: format");
     }
-    expect(cli(["export", "mermaid", "-", "--max-nodes", "0"]).code).toBe(2);
+    for (const [argv, message, command] of [
+      [["export", "mermaid", "--max-nodes", "0"], "--max-nodes must be >= 1, got 0", "selfgraph export mermaid"],
+      [["view", "--max-nodes", "0"], "--max-nodes must be >= 1, got 0", "selfgraph view"],
+      [["export", "dot", "--query", ""], "query cannot be empty", "selfgraph export dot"],
+      [["view", "--query", ""], "query cannot be empty", "selfgraph view"],
+    ] as const) {
+      const res = cli([...argv]);
+      expect(res.code).toBe(2);
+      expect(res.err.startsWith(`error[invalid_argument]: ${message}\n`)).toBe(true);
+      expect(res.err).toContain(`command: ${command}\n`);
+    }
     expect(cli(["export", "mermaid", dir]).err).toContain("cannot write the diagram");
     expect(cli(["view", "--out", dir]).err).toContain("cannot write the graph view");
   });

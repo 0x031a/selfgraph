@@ -229,8 +229,9 @@ The `env` block also keeps secrets out of `args`.
 ### Graph diagrams
 
 `neighbors`, `find_path`, and `retrieve` accept `format: "json" | "mermaid"`.
-Mermaid responses include the normal walk or retrieval fields plus a `diagram`
-string. For `retrieve`, pass `include_subgraph: true` to include the bounded
+With `mermaid`, `neighbors` and `find_path` return only `diagram` (the Mermaid
+text) and `truncated`, in place of the walk. `retrieve` returns its normal
+fields plus `diagram`; pass `include_subgraph: true` to also get the bounded
 subgraph and context records. Results remain bounded by `limit` or `max_nodes`.
 
 **Default store.** With no store and no URI from either, the server uses a

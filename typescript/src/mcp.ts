@@ -1502,7 +1502,7 @@ export const TOOLS: Tool[] = [
         valid_mode: a.valid_mode,
         at_commit: a.at_commit,
       });
-      return a.format === "mermaid" ? { ...result, diagram: neighborsMermaid(result) } : result;
+      return a.format === "mermaid" ? { diagram: neighborsMermaid(result), truncated: result.truncated } : result;
     },
   }),
   tool({
@@ -1530,7 +1530,9 @@ export const TOOLS: Tool[] = [
         as_of: a.as_of,
         known_at: a.known_at,
       });
-      return a.format === "mermaid" ? { ...result, diagram: neighborsMermaid(result) } : result;
+      return a.format === "mermaid"
+        ? { diagram: neighborsMermaid(result), truncated: result.truncated ?? false }
+        : result;
     },
   }),
   tool({
