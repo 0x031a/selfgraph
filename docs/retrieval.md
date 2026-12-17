@@ -440,7 +440,9 @@ Use `graph.entities.find` when you have a name, alias, or external id and want
 its identity matches. Name matching ignores case; `fuzzy=True` also allows
 similar names. Use `graph.search` for ranked relevance to a phrase such as
 `who leads payments`. Search hits cover entities and source passages only;
-relations, preferences, and decisions are not search hit kinds.
+relations, preferences, and decisions are not search hit kinds. A search with
+no hits does not mean the graph holds nothing on the topic, so call `retrieve`
+to find a decision or preference.
 
 ## Which one do I want: search or retrieve?
 

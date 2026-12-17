@@ -1403,8 +1403,9 @@ export const TOOLS: Tool[] = [
       "Rank the entities and source passages matching a query, best first, without walking the graph or building " +
       "context. Each hit has kind (entity or passage), id, score, matched (the query words it holds), and the entity " +
       "or passage. kinds limits the hit kinds and types the entity types. seeds and rerank are tiers as in retrieve. " +
-      "Use it to find ids for neighbors, find_path, or retrieve with entity_ids. as_of, known_at, valid_from, valid_to, " +
-      "and valid_mode work as in retrieve.",
+      "Use it to find ids for neighbors, find_path, or retrieve with entity_ids. Decisions, preferences, and relations " +
+      "are not hits, so no hits does not mean the graph holds nothing on the topic: call retrieve for them. as_of, " +
+      "known_at, valid_from, valid_to, and valid_mode work as in retrieve.",
     input: {
       query: str,
       types: optList,

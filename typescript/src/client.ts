@@ -634,6 +634,7 @@ export class SelfGraph {
 
   /**
    * Rank the entities and source passages that match a query, without walking the graph or building context.
+   * Decisions, preferences, and relations are not hits; retrieve returns them.
    * See also entities.find for identity lookup, retrieve for context, and checkAnswerable for coverage rather than ranked relevance.
    *
    * @param query (string): the query.

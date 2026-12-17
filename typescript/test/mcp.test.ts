@@ -664,6 +664,15 @@ describe("MCP tools over Kuzu", () => {
     expect(found.hits.map((h) => h.id)).toEqual(["function:billing.chargecard"]);
   });
 
+  it("skips a decision in search, and the search description points to retrieve", async () => {
+    await configure({ namespace: "mcp_search_decision" });
+    await mcpOk("insert_facts", { facts: { decisions: [{ title: "Use Postgres for billing" }] } });
+    expect((await mcpOk<{ hits: unknown[] }>("search", { query: "billing" })).hits).toEqual([]);
+    const description = mcpTool("search").description;
+    expect(description).toContain("Decisions, preferences, and relations are not hits");
+    expect(description).toContain("no hits does not mean the graph holds nothing on the topic: call retrieve for them");
+  });
+
   it("merges two stored entities with merge_entities and lists the manual record", async () => {
     await configure({ namespace: "mcp_merge" });
     const entities = [
