@@ -548,8 +548,8 @@ await graph.decisions.create(
 ## Sources
 
 Every `source_id` an insert or a sync wrote is a source. `graph.sources` lists
-them, reads one, and retires one, whether it came in as text, as facts, or as a
-synced file.
+them, reads one, retires one, and erases one, whether it came in as text, as
+facts, or as a synced file.
 
 ```python
 page = await graph.sources.list(limit=50)
@@ -558,6 +558,10 @@ print(crm.source_version, crm.entities, crm.relations)
 
 result = await graph.sources.retire("crm-export-2024")
 print(result.source_diff.retired, result.warnings)
+
+plan = await graph.sources.erase("crm-export-2024", dry_run=True)
+print(plan.erased, plan.passages)
+await graph.sources.erase("crm-export-2024")
 ```
 
 - A `SourceInfo` holds the source node `id`, the `source_id`, its
@@ -575,8 +579,31 @@ print(result.source_diff.retired, result.warnings)
   `warnings` carries one `fact_retired_by_source` per retired fact. Retiring a
   retired source changes nothing and returns an empty result. An unknown
   `source_id` raises `NotFoundError`.
+- `erase` removes a source for good. It retires the source first, so shared
+  facts drop it from `source_count`, then deletes every relation, preference,
+  and decision whose evidence all comes from this source, with all their
+  versions, and every entity whose evidence all comes from it and that no kept
+  relation, preference, or decision references. A decision that uses a deleted
+  relation as a step goes with it, as in `relations.delete`, and is listed in
+  `erased`. An entity made with `entities.create` is never deleted, even when
+  this source was its only mention: erase removes only what the source wrote,
+  so the entity stays with `source_count` 0. Merging a created entity into
+  another keeps the survivor the same way. Every merge record that moved this
+  source's evidence is deleted too, so a later `unmerge` of it raises
+  `NotFoundError` instead of bringing back what the source wrote; the merge
+  stays in place. Then it deletes the source's evidence, passages, versions,
+  and the source itself, so `as_of` and `search` no longer see them. The
+  `SourceEraseResult` carries the `DeleteResult` counts, `erased` (the ids of
+  the facts deleted), `source_versions`, `passages`, and `evidence`. With
+  `dry_run=True` it fills `erased` and those three counts and writes nothing.
+  An unknown `source_id` raises `NotFoundError`. Tombstones of the deleted
+  entities and relations stay, as for any delete, with each relation's versions.
 - TypeScript takes the same calls: `graph.sources.list({ limit })`,
-  `graph.sources.get(id)`, and `graph.sources.retire(id, { at })`.
+  `graph.sources.get(id)`, `graph.sources.retire(id, { at })`, and
+  `graph.sources.erase(id, { dry_run })`.
+- The CLI has `selfgraph source list`, `source get ID`, `source retire ID`, and
+  `source erase ID --yes` ([CLI](cli.md#commands)). The MCP server has
+  `list_sources`, `get_source`, and `forget_source` ([MCP](mcp.md#tools)).
 
 ## Listing and iterating
 

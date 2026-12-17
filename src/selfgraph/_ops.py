@@ -15,6 +15,7 @@ from . import ids as _ids
 from ._serde import (
     ABOUT_DROPPED,
     EDGE_TYPES,
+    L_CHUNK,
     L_EMBEDDING,
     L_ENTITY,
     L_EVIDENCE,
@@ -34,6 +35,7 @@ from ._serde import (
     PREFERENCE_EDGE_TYPES,
     R_CONSIDERED,
     R_FROM,
+    R_HAS_CHUNK,
     R_HAS_PROFILE,
     R_HAS_STEP,
     R_HAS_VERSION,
@@ -1931,6 +1933,7 @@ async def create_entity(
         relevance=None if held is None else held.relevance,
         relevance_at=None if held is None else held.relevance_at,
     )
+    props["manual"] = True
     if held is not None:
         props["placeholder"] = None
         await _precheck_nodes(runner, ns, L_ENTITY, [(eid, props)])
@@ -5652,12 +5655,14 @@ def _replaced_by(version: dict | None, known: datetime) -> bool:
 def property_history(
     stored: Mapping[str, Any] | None, properties: dict[str, Any] | None = None, at: datetime | None = None
 ) -> dict[str, Any]:
-    """The history_json field to write with an entity, adding its stored properties when the write replaces them.
+    """The history_json field and manual mark to write with an entity, adding its stored properties when the write
+    replaces them.
 
     @param stored (Mapping[str, Any] | None): the entity as stored, or None when it is new.
     @param properties (dict[str, Any] | None): the properties written, or None to carry the history unchanged.
     @param at (datetime | None): when the write happens, which ends the stored properties.
-    @return (dict[str, Any]): history_json with each earlier set of properties and when it ended, or nothing.
+    @return (dict[str, Any]): history_json with each earlier set of properties and when it ended, and manual when
+        entities.create made the entity, or nothing.
     """
     if stored is None:
         return {}
@@ -5665,7 +5670,10 @@ def property_history(
     old = _stored_json(stored, "properties_json", {}, dict)
     if properties is not None and at is not None and not _json_equal(old, properties):
         history.append({"properties": old, "until": to_iso(at)})
-    return {"history_json": _dumps(history)} if history else {}
+    return {
+        **({"history_json": _dumps(history)} if history else {}),
+        **({"manual": True} if stored.get("manual") else {}),
+    }
 
 
 async def entities_as_of(runner: Any, ns: str, entities: list[Entity], as_of: AsOf) -> list[Entity]:
@@ -6460,6 +6468,143 @@ async def retire_source(
     if await runner.get_node(ns, L_SOURCE, _ids.source_node_id(source_id)) is None:
         raise NotFoundError("Source", source_id, namespace=ns)
     return await remove_source(runner, ns, source_id, at, known, caps)
+
+
+async def _entities_held(runner: Any, ns: str, eids: list[str], gone: set[str]) -> set[str]:
+    """List the entities to keep: those entities.create made, and those a relation, preference, or decision outside
+    some ids still references.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param eids (list[str]): the entity ids.
+    @param gone (set[str]): the relation, preference, and decision ids that do not count.
+    @return (set[str]): the entity ids to keep.
+    """
+    if not eids:
+        return set()
+    wanted, owners = set(eids), {_ids.profile_id(eid): eid for eid in eids}
+    stored, outgoing, incoming, valued, authored, considered, about = await _reads(
+        runner,
+        lambda: _nodes_by_id(runner, ns, L_ENTITY, eids),
+        lambda: _edges_into(runner, ns, L_ENTITY, L_ENTITY, "from_in", eids),
+        lambda: _edges_into(runner, ns, L_ENTITY, L_ENTITY, "to_in", eids),
+        lambda: _edges_into(runner, ns, L_PROFILE, L_ENTITY, "to_in", eids),
+        lambda: _edges_into(runner, ns, L_PROFILE, None, "from_in", list(owners)),
+        lambda: _edges_into(runner, ns, L_TRACE, L_ENTITY, "to_in", eids, type=R_CONSIDERED),
+        lambda: _preferences_about(runner, ns, wanted),
+    )
+    held = {eid for eid, props in stored.items() if props.get("manual")}
+    for edge in (*outgoing, *incoming, *valued, *authored):
+        if (_is_relation_type(edge["type"]) or _is_preference_type(edge["type"])) and edge["props"]["id"] not in gone:
+            held.update({owners.get(edge["from_id"], edge["from_id"]), edge["to_id"]} & wanted)
+    held.update(edge["to_id"] for edge in considered if edge["from_id"] not in gone)
+    held.update(edge["props"]["about_entity"] for edge in about if edge["props"]["id"] not in gone)
+    for key in ("actor_entity", "outcome_entity"):
+        held.update(row[key] for row in await _nodes_where(runner, ns, L_TRACE, key, eids) if row["id"] not in gone)
+    return held
+
+
+async def _drop_merges(runner: Any, ns: str, merges: list[str], skip: set[str]) -> None:
+    """Delete merge records with their entries, so none can be undone, and take their ids off the evidence they moved.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param merges (list[str]): the merge record ids.
+    @param skip (set[str]): evidence ids about to be deleted, left as they are.
+    @return (None): nothing.
+    """
+    records, entries = await _reads(
+        runner,
+        lambda: _nodes_by_id(runner, ns, L_MERGE, merges),
+        lambda: _nodes_where(runner, ns, L_MERGE_ENTRY, "merge_id", merges),
+    )
+    moved = [_stored_json(row, "value_json", {}, dict) for row in entries if row.get("kind") == "rewrite"]
+    targets = _dedup_list([*(row["survivor_id"] for row in records.values()), *(rw["id"] for rw in moved)])
+    doomed, changed = set(merges), []
+    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", targets):
+        via = evidence_via(row)
+        kept = _dedup_list(via_of(m for m in entry.split() if m not in doomed) for entry in via)
+        if row["id"] not in skip and kept != via:
+            changed.append((row["id"], {**row, "via": kept}))
+    for batch in _batches(changed):
+        await runner.upsert_nodes(ns, L_EVIDENCE, batch)
+    for batch in _batches([row["id"] for row in entries]):
+        await runner.delete_nodes(ns, L_MERGE_ENTRY, batch)
+    for batch in _batches(list(records)):
+        await runner.delete_nodes(ns, L_MERGE, batch)
+
+
+async def erase_source(
+    runner: Any, ns: str, source_id: str, caps: Mapping[str, RelationCap] | None = None, dry_run: bool = False
+) -> dict[str, Any]:
+    """Erase a stored source for good: retire it, delete the facts no other source backs and the merges that moved
+    its evidence, then its evidence, passages, versions, and node. An entity that entities.create made or that a kept
+    fact still references is kept.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
+    @param dry_run (bool): only count what would go and write nothing.
+    @return (dict[str, Any]): the delete counts, the erased fact ids, and the counts of versions, passages, and
+        evidence records removed.
+    """
+    node_id = _ids.source_node_id(source_id)
+    if await runner.get_node(ns, L_SOURCE, node_id) is None:
+        raise NotFoundError("Source", source_id, namespace=ns)
+    fetch = partial(runner.match_nodes, ns, L_EVIDENCE, equals={"source_id": source_id}, order_by="id")
+    rows = await _paged(fetch, page=_BATCH)
+    evidence = [row["id"] for row in rows]
+    targets = _dedup_list(row["target_id"] for row in rows)
+    shared = {
+        row["target_id"]
+        for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", targets)
+        if row.get("source_id") != source_id
+    }
+    kinds: dict[str, list[str]] = {"relation": [], "preference": [], "decision": [], "entity": []}
+    for target in targets:
+        if target not in shared:
+            kind = lower(target.partition(":")[0])
+            kinds[kind if kind in kinds else "entity"].append(target)
+    stepped = await _traces_touching_relations(runner, ns, kinds["relation"])
+    kinds["decision"] = _dedup_list([*kinds["decision"], *sorted(stepped)])
+    gone = {*kinds["relation"], *kinds["preference"], *kinds["decision"]}
+    held = await _entities_held(runner, ns, kinds["entity"], gone)
+    kinds["entity"] = [eid for eid in kinds["entity"] if eid not in held]
+    merges = _dedup_list(m for row in rows for entry in evidence_via(row) for m in entry.split())
+    versions = [row["id"] for row in await _version_nodes(runner, ns, source_id)]
+    chunks = await _edges_into(runner, ns, L_SOURCE_VERSION, L_CHUNK, "from_in", versions, type=R_HAS_CHUNK)
+    counts: dict[str, Any] = {
+        **_NO_DELETES,
+        "warnings": [],
+        "erased": sorted(gone.union(kinds["entity"])),
+        "source_versions": len(versions),
+        "passages": len(chunks),
+        "evidence": len(evidence),
+    }
+    if dry_run:
+        return counts
+    known = now()
+    await remove_source(runner, ns, source_id, known, known, caps)
+    deleted = [await delete_relations(runner, ns, kinds["relation"], caps)]
+    for pid in kinds["preference"]:
+        if await _typed_edge_versions(runner, ns, pid, _is_preference_type):
+            deleted.append(await delete_preference(runner, ns, pid))
+    for tid in kinds["decision"]:
+        if await _delete_trace_quietly(runner, ns, tid):
+            counts["deleted_decisions"] += 1
+    deleted.append(await delete_entities(runner, ns, kinds["entity"], caps))
+    for result in deleted:
+        for key in _NO_DELETES:
+            counts[key] += result[key]
+        counts["warnings"] += result.get("warnings", [])
+    await _drop_merges(runner, ns, merges, set(evidence))
+    for label, ids in ((L_EVIDENCE, evidence), (L_CHUNK, [e["to_id"] for e in chunks]), (L_SOURCE_VERSION, versions)):
+        for batch in _batches(ids):
+            await runner.delete_nodes(ns, label, batch)
+    await _drop_witnesses(runner, ns, sorted(shared.union(held)))
+    await runner.delete_node(ns, L_SOURCE, node_id)
+    return counts
 
 
 async def _source_info(runner: Any, ns: str, row: dict) -> SourceInfo:

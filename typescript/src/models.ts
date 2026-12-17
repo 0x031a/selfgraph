@@ -648,6 +648,15 @@ export interface DeleteResult {
   restored_relations: number;
 }
 
+export interface SourceEraseResult extends DeleteResult {
+  source_id: string;
+  dry_run: boolean;
+  erased: string[];
+  source_versions: number;
+  passages: number;
+  evidence: number;
+}
+
 export interface DecayResult {
   dry_run: boolean;
   half_life_days: number;

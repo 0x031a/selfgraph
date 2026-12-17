@@ -125,6 +125,7 @@ class _SyncSources(_SyncResource):
     list = _sync(Sources.list)
     get = _sync(Sources.get)
     retire = _sync(Sources.retire)
+    erase = _sync(Sources.erase)
 
 
 class _SyncMaintenance(_SyncResource):

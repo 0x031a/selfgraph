@@ -67,6 +67,7 @@ import type {
   RetrievalResult,
   SearchOptions,
   SnapshotNode,
+  SourceEraseResult,
   SourceInfo,
 } from "../../src/index.js";
 import {
@@ -3617,6 +3618,7 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["insert_facts", { facts: {}, resolver: "bogus" }],
   ["insert_text", { text: "x", resolver: "bogus" }],
   ["insert_text", { text: "x", restate: "no" }],
+  ["forget_source", { source_id: "x", mode: "erase", dry_run: "no" }],
   ["sync_folder", { directory: "x", remove_missing: "yes" }],
   ["sync_folder", { directory: "x", globs: "*.md" }],
 ];
@@ -4038,6 +4040,55 @@ async function sourcesRetire(graph: SelfGraph): Promise<object> {
     warnings: result.warnings.map((w) => [w.code, w.source_id, w.message]),
     after: info((await g.sources.get("crm"))!),
     error,
+  };
+}
+
+/**
+ * Erase one of two sources after a dry run, as the Python side does.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<object>): the dry run and erase counts, the sources left, the shared relation's count, the created
+ * entity's count, and the errors.
+ */
+async function sourcesErase(graph: SelfGraph): Promise<object> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_erase` });
+  const people = [
+    { type: "Person", name: "Ann" },
+    { type: "Company", name: "Acme" },
+    { type: "Company", name: "Bo" },
+  ];
+  const works = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" };
+  const knows = { from_entity: "person:ann", type: "KNOWS", to_entity: "company:bo" };
+  const facts = { entities: people, relations: [works, knows] };
+  await g.entities.create("Bo", "Company");
+  await g.insert.text("Ann works at Acme and knows Bo.", { source_id: "crm", facts });
+  await g.insert.facts({ entities: people.slice(0, 2), relations: [works] }, { source_id: "wiki" });
+  const counts = (r: SourceEraseResult) => [
+    r.dry_run,
+    r.erased,
+    r.source_versions,
+    r.passages,
+    r.evidence,
+    r.deleted_entities,
+  ];
+  const plan = await g.sources.erase("crm", { dry_run: true });
+  const done = await g.sources.erase("crm");
+  const errors: unknown[] = [];
+  for (const call of [() => g.sources.erase("crm"), () => g.sources.erase("wiki", { dry_run: "yes" as never })]) {
+    try {
+      await call();
+    } catch (exc) {
+      if (!(exc instanceof SelfGraphError)) throw exc;
+      errors.push([exc.code, exc.field ?? null, exc.message.replace(g.namespace, "NS")]);
+    }
+  }
+  return {
+    plan: counts(plan),
+    done: [...counts(done), done.deleted_relation_versions],
+    left: (await g.sources.list()).items.map((s) => s.source_id),
+    shared: (await g.relations.get(ids.relationId(works.from_entity, works.type, works.to_entity)))!.source_count,
+    created: (await g.entities.get("company:bo"))!.source_count,
+    errors,
   };
 }
 
@@ -5007,6 +5058,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.failed_entities_retry = await failedEntitiesRetry(graph);
   out.line_ending_sync = await lineEndingSync(graph);
   out.sources_retire = await sourcesRetire(graph);
+  out.sources_erase = await sourcesErase(graph);
   out.unmerged_by_hand = await unmergedByHand(graph);
   out.merge_key_order = await mergeKeyOrder(graph);
   const externalIdErrors: unknown[] = [];

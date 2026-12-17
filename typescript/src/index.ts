@@ -147,6 +147,7 @@ export {
   type SearchResult,
   SecretStr,
   type SourceDiff,
+  type SourceEraseResult,
   type SourceInfo,
   type SourceRetireResult,
   type SourceVersion,
@@ -217,6 +218,7 @@ export type {
   RelationCreateOptions,
   RelationListOptions,
   RelationUpdateOptions,
+  SourceEraseOptions,
   SourceListOptions,
   SourceRetireOptions,
 } from "./resources/index.js";

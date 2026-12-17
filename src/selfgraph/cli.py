@@ -739,6 +739,33 @@ async def _drop_namespace(graph, args):
     return await graph.drop_namespace(dry_run=args.dry_run, confirm=confirm)
 
 
+async def _get_source(graph, args):
+    """Print one stored source, failing with not_found when the namespace never stored it.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed command, with id.
+    @return (SourceInfo): the source.
+    """
+    found = await graph.sources.get(args.id)
+    if found is None:
+        raise NotFoundError("Source", args.id, namespace=graph.namespace)
+    return found
+
+
+async def _erase_source(graph, args):
+    """Erase a source for good, or list what would go with --dry-run.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed command, with id, yes, and dry_run.
+    @return (SourceEraseResult): what was erased, or would be.
+    """
+    if not args.dry_run and not args.yes:
+        raise ValidationError(
+            "source erase needs --yes to erase the source, or --dry-run to list what it would delete", field="yes"
+        )
+    return await graph.sources.erase(args.id, dry_run=args.dry_run)
+
+
 _VAULT_MANIFEST = ".selfgraph-export.json"
 
 
@@ -2193,6 +2220,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_versions(pref, "preferences", "preference")
     _id_command(pref, "preferences", "delete", help="delete a preference and its versions")
+
+    src = sub.add_parser("source", help="list/get/retire/erase what one source wrote").add_subparsers(
+        dest="action", required=True
+    )
+    sl = src.add_parser("list", help="list stored sources with their versions and counts of what each backs")
+    _add_list_paging(sl)
+    sl.set_defaults(func=lambda g, a: g.sources.list(cursor=a.cursor, limit=a.limit))
+    sg = src.add_parser("get", help="print one source")
+    sg.add_argument("id")
+    sg.set_defaults(func=_get_source)
+    sr = src.add_parser("retire", help="retire a source: what only it states stops counting, history is kept")
+    sr.add_argument("id")
+    sr.add_argument("--at", type=_time("at"), help=f"when the source stopped stating its facts (default now; {_ISO})")
+    sr.set_defaults(func=lambda g, a: g.sources.retire(a.id, at=a.at))
+    se = src.add_parser("erase", help="erase a source, its passages, and the facts no other source backs, for good")
+    se.add_argument("id")
+    se.add_argument("--yes", action="store_true", help="confirm the erase, which cannot be undone")
+    se.add_argument("--dry-run", action="store_true", help="list what the erase would delete and write nothing")
+    se.set_defaults(func=_erase_source)
 
     dec = sub.add_parser("decision", help="create/get/list/update/delete decision traces").add_subparsers(
         dest="action", required=True

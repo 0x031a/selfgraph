@@ -12,6 +12,7 @@ import { ALNUM_CLASS, lower } from "./internal/unicode.js";
 import {
   childEdgeId,
   EDGE_TYPES,
+  L_CHUNK,
   L_EMBEDDING,
   L_ENTITY,
   L_EVIDENCE,
@@ -33,6 +34,7 @@ import {
   preferenceStanceOf,
   R_CONSIDERED,
   R_FROM,
+  R_HAS_CHUNK,
   R_HAS_PROFILE,
   R_HAS_STEP,
   R_HAS_VERSION,
@@ -64,6 +66,7 @@ import {
   type ParsedRelationInput,
   type Preference,
   type Relation,
+  type SourceEraseResult,
   type SourceInfo,
   Stance,
   Status,
@@ -1827,6 +1830,7 @@ export async function createEntity(
     relevance: held?.relevance ?? null,
     relevance_at: held?.relevance_at ?? null,
   });
+  props.manual = true;
   if (held !== null) {
     props.placeholder = null;
     precheckNodes(runner, ns, L_ENTITY, [[eid, props]]);
@@ -6096,12 +6100,14 @@ export async function withKnownSources<T extends Entity | Relation>(
 export type PropertyVersion = { properties: JsonObject; until: string };
 
 /**
- * The history_json field to write with an entity, adding its stored properties when the write replaces them.
+ * The history_json field and manual mark to write with an entity, adding its stored properties when the write
+ * replaces them.
  *
  * @param stored (Props | undefined): the entity as stored, or undefined when it is new.
  * @param properties (JsonObject | null): the properties written, or null to carry the history unchanged.
  * @param at (Date | null): when the write happens, which ends the stored properties.
- * @return (Props): history_json with each earlier set of properties and when it ended, or nothing.
+ * @return (Props): history_json with each earlier set of properties and when it ended, and manual when
+ * entities.create made the entity, or nothing.
  */
 export function propertyHistory(
   stored: Props | undefined,
@@ -6113,7 +6119,7 @@ export function propertyHistory(
   const old = loadsStored<JsonObject>(stored, "properties_json", {}, "object");
   if (properties !== null && at !== null && !deepEqual(old, properties))
     history.push({ properties: old, until: toIso(at)! });
-  return history.length ? { history_json: dumps(history) } : {};
+  return { ...(history.length ? { history_json: dumps(history) } : {}), ...(stored.manual ? { manual: true } : {}) };
 }
 
 /**
@@ -7040,6 +7046,189 @@ export async function retireSource(
     throw new NotFoundError("Source", sourceId, undefined, { namespace: ns });
   }
   return removeSource(runner, ns, sourceId, at, known, caps);
+}
+
+type DeleteCount = Exclude<keyof DeleteResult, "warnings">;
+export type SourceErased = Omit<SourceEraseResult, "source_id" | "dry_run">;
+
+/**
+ * List the entities to keep: those entities.create made, and those a relation, preference, or decision outside
+ * some ids still references.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param eids (readonly string[]): the entity ids.
+ * @param gone (ReadonlySet<string>): the relation, preference, and decision ids that do not count.
+ * @return (Set<string>): the entity ids to keep.
+ */
+async function entitiesHeld(
+  runner: Runner,
+  ns: string,
+  eids: readonly string[],
+  gone: ReadonlySet<string>,
+): Promise<Set<string>> {
+  if (!eids.length) return new Set();
+  const wanted = new Set(eids);
+  const owners = new Map(eids.map((eid) => [ids.profileId(eid), eid]));
+  const [stored, outgoing, incoming, valued, authored, considered, about] = await independentReads(
+    runner,
+    () => nodesById(runner, ns, L_ENTITY, eids),
+    () => edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, "from_in", eids),
+    () => edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, "to_in", eids),
+    () => edgesAt(runner, ns, { from_label: L_PROFILE, to_label: L_ENTITY }, "to_in", eids),
+    () => edgesAt(runner, ns, { from_label: L_PROFILE }, "from_in", [...owners.keys()]),
+    () => edgesAt(runner, ns, { from_label: L_TRACE, to_label: L_ENTITY, type: R_CONSIDERED }, "to_in", eids),
+    () => preferencesAbout(runner, ns, wanted),
+  );
+  const held = new Set([...stored].filter(([, props]) => props.manual).map(([eid]) => eid));
+  for (const edge of [...outgoing, ...incoming, ...valued, ...authored]) {
+    if (!(isRelationType(edge.type) || isPreferenceType(edge.type)) || gone.has(idOf(edge.props))) continue;
+    for (const eid of [owners.get(edge.from_id) ?? edge.from_id, edge.to_id]) if (wanted.has(eid)) held.add(eid);
+  }
+  for (const edge of considered) if (!gone.has(edge.from_id)) held.add(edge.to_id);
+  for (const edge of about) if (!gone.has(idOf(edge.props))) held.add(edge.props.about_entity as string);
+  for (const key of ["actor_entity", "outcome_entity"]) {
+    for (const row of await nodesWhere(runner, ns, L_TRACE, key, eids)) {
+      if (!gone.has(idOf(row))) held.add(row[key] as string);
+    }
+  }
+  return held;
+}
+
+/**
+ * Delete merge records with their entries, so none can be undone, and take their ids off the evidence they moved.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param merges (readonly string[]): the merge record ids.
+ * @param skip (ReadonlySet<string>): evidence ids about to be deleted, left as they are.
+ * @return (void): nothing.
+ */
+async function dropMerges(
+  runner: Runner,
+  ns: string,
+  merges: readonly string[],
+  skip: ReadonlySet<string>,
+): Promise<void> {
+  const [records, entries] = await independentReads(
+    runner,
+    () => nodesById(runner, ns, L_MERGE, merges),
+    () => nodesWhere(runner, ns, L_MERGE_ENTRY, "merge_id", merges),
+  );
+  const moved = entries
+    .filter((row) => row.kind === "rewrite")
+    .map((row) => loadsStored<Props>(row, "value_json", {}, "object"));
+  const targets = dedupList([
+    ...[...records.values()].map((row) => row.survivor_id as string),
+    ...moved.map((rw) => rw.id as string),
+  ]);
+  const doomed = new Set(merges);
+  const changed: Array<[string, Props]> = [];
+  for (const row of await nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets)) {
+    const via = evidenceVia(row);
+    const kept = dedupList(via.map((entry) => viaOf(entry.split(" ").filter((m) => m && !doomed.has(m)))));
+    if (!skip.has(idOf(row)) && (kept.length !== via.length || kept.some((entry, i) => entry !== via[i]))) {
+      changed.push([idOf(row), { ...row, via: kept }]);
+    }
+  }
+  for (const batch of batches(changed)) await runner.upsertNodes(ns, L_EVIDENCE, batch);
+  for (const batch of batches(entries.map(idOf))) await runner.deleteNodes(ns, L_MERGE_ENTRY, batch);
+  for (const batch of batches([...records.keys()])) await runner.deleteNodes(ns, L_MERGE, batch);
+}
+
+/**
+ * Erase a stored source for good: retire it, delete the facts no other source backs and the merges that moved its
+ * evidence, then its evidence, passages, versions, and node. An entity that entities.create made or that a kept fact
+ * still references is kept.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param caps (ReadonlyMap<string, RelationCap> | null): the schema's max_count limits, or null without a schema.
+ * @param dryRun (boolean): only count what would go and write nothing.
+ * @return (SourceErased): the delete counts, the erased fact ids, and the counts of versions, passages, and evidence records removed.
+ */
+export async function eraseSource(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  caps: ReadonlyMap<string, RelationCap> | null = null,
+  dryRun = false,
+): Promise<SourceErased> {
+  const nodeId = ids.sourceNodeId(sourceId);
+  if ((await runner.getNode(ns, L_SOURCE, nodeId)) === null) {
+    throw new NotFoundError("Source", sourceId, undefined, { namespace: ns });
+  }
+  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const evidence = rows.map(idOf);
+  const targets = dedupList(rows.map((row) => row.target_id as string));
+  const shared = new Set(
+    (await nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets))
+      .filter((row) => (row.source_id ?? null) !== sourceId)
+      .map((row) => row.target_id as string),
+  );
+  const kinds = new Map<string, string[]>([
+    ["relation", []],
+    ["preference", []],
+    ["decision", []],
+    ["entity", []],
+  ]);
+  for (const target of targets) {
+    if (shared.has(target)) continue;
+    const kind = lower(target.split(":", 1)[0]!);
+    kinds.get(kinds.has(kind) ? kind : "entity")!.push(target);
+  }
+  const stepped = await tracesTouchingRelations(runner, ns, kinds.get("relation")!);
+  const decisions = dedupList([...kinds.get("decision")!, ...[...stepped.keys()].sort(comparePy)]);
+  const gone = new Set([...kinds.get("relation")!, ...kinds.get("preference")!, ...decisions]);
+  const held = await entitiesHeld(runner, ns, kinds.get("entity")!, gone);
+  const entities = kinds.get("entity")!.filter((eid) => !held.has(eid));
+  const merges = dedupList(
+    rows.flatMap((row) => evidenceVia(row).flatMap((entry) => entry.split(" ").filter(Boolean))),
+  );
+  const versions = (await versionNodes(runner, ns, sourceId)).map(idOf);
+  const chunks = await edgesAt(
+    runner,
+    ns,
+    { from_label: L_SOURCE_VERSION, to_label: L_CHUNK, type: R_HAS_CHUNK },
+    "from_in",
+    versions,
+  );
+  const counts: SourceErased = {
+    ...NO_DELETES,
+    warnings: [],
+    erased: [...gone, ...entities].sort(comparePy),
+    source_versions: versions.length,
+    passages: chunks.length,
+    evidence: evidence.length,
+  };
+  if (dryRun) return counts;
+  const known = now();
+  await removeSource(runner, ns, sourceId, known, known, caps);
+  const deleted = [await deleteRelations(runner, ns, kinds.get("relation")!, caps)];
+  for (const pid of kinds.get("preference")!) {
+    if ((await typedEdgeVersions(runner, ns, pid, isPreferenceType)).length) {
+      deleted.push(await deletePreference(runner, ns, pid));
+    }
+  }
+  for (const tid of decisions) if (await deleteTraceQuietly(runner, ns, tid)) counts.deleted_decisions += 1;
+  deleted.push(await deleteEntities(runner, ns, entities, caps));
+  for (const result of deleted) {
+    for (const key of Object.keys(NO_DELETES).filter((k) => k !== "warnings") as DeleteCount[]) {
+      counts[key] += result[key];
+    }
+    counts.warnings.push(...result.warnings);
+  }
+  await dropMerges(runner, ns, merges, new Set(evidence));
+  const doomed: Array<[string, string[]]> = [
+    [L_EVIDENCE, evidence],
+    [L_CHUNK, chunks.map((edge) => edge.to_id)],
+    [L_SOURCE_VERSION, versions],
+  ];
+  for (const [label, list] of doomed) for (const batch of batches(list)) await runner.deleteNodes(ns, label, batch);
+  await dropWitnesses(runner, ns, [...new Set([...shared, ...held])].sort(comparePy));
+  await runner.deleteNode(ns, L_SOURCE, nodeId);
+  return counts;
 }
 
 /**
