@@ -745,7 +745,11 @@ for i, part in enumerate(parts):
 ```
 
 Relation evidence that names no `source_id` cites the call's `source_id`, in
-`insert.text` and `insert.facts`, so `{"quote": "..."}` is enough.
+`insert.text` and `insert.facts`, so `{"quote": "..."}` is enough. In
+`insert.text`, a quote that cites the text must be in it: case and whitespace
+may differ, and the stored quote and offsets are taken from the text. A quote
+the text does not hold is dropped, the relation is kept, and the insert returns
+a [`quote_not_in_source`](errors.md#quote_not_in_source) warning.
 
 ### Extracting without writing
 

@@ -369,7 +369,13 @@ export function mergeProps(
   return merged;
 }
 
-function requireCleanEvidence(ev: unknown): void {
+/**
+ * Validate one evidence input, since a caller's extractor can hand back objects the schema never parsed.
+ *
+ * @param ev (unknown): the evidence to validate.
+ * @return (void): nothing; throws ValidationError on a bad source id, quote, confidence, or offsets.
+ */
+export function requireCleanEvidence(ev: unknown): void {
   if (!isPlainObject(ev)) throw new ValidationError(`evidence must be EvidenceInput objects, got a ${typeName(ev)}`);
   requireStr("evidence source_id", ev.source_id);
   requireOptionalText("evidence chunk_id", ev.chunk_id);

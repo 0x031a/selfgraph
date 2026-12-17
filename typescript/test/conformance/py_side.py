@@ -3942,6 +3942,39 @@ async def rows_folded(graph):
     }
 
 
+async def quotes_located(graph):
+    """Insert texts with evidence quotes they hold in other case and spacing, more than once, or not at all.
+
+    @param graph (SelfGraph): the graph whose store hosts the isolated cases.
+    @return (dict): per case, the warnings and the stored quote, chunk, and offsets.
+    """
+    ann, acme = {"type": "Person", "name": "Ann Lee"}, {"type": "Company", "name": "Acme"}
+    cases = {
+        "invented": ("The heap dump shows the cache at 3.1 GB.", "The heap dump proves a leak.", 5000, None),
+        "folded": ("Ann Lee works at Acme today.", "ann lee  WORKS\nat acme", None, None),
+        "repeated": ("Ann Lee works at Acme. Later, Ann Lee works at Acme.", "Ann Lee works at Acme", 20, None),
+        "end_only": ("Ann Lee works at Acme. Later, Ann Lee works at Acme.", "Ann Lee works at Acme", None, 52),
+        "emoji_strasse": ("\U0001f680 Ann Lee works at Acme on Hauptstra\u00dfe.", "acme on HAUPTSTRASSE", None, None),
+        "nel_space": ("Ann\x85Lee works at Acme.", "Ann Lee works", None, None),
+        "bom_not_space": ("Ann\ufeffLee works at Acme.", "Ann Lee works", None, None),
+    }
+    out = {}
+    for case, (text, quote, start, end) in cases.items():
+        g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_quotes_{case}")
+        rel = {"from_entity": "person:ann-lee", "type": "WORKS_AT", "to_entity": "company:acme"}
+        facts = {
+            "entities": [ann, acme],
+            "relations": [{**rel, "evidence": [{"quote": quote, "start_offset": start, "end_offset": end}]}],
+        }
+        result = await g.insert.text(text, source_id=case, facts=facts)
+        [ev] = (await g.relations.evidence(result.relations[0].id)).items
+        out[case] = {
+            "warnings": [[w.code, w.source_id, w.message] for w in result.warnings],
+            "evidence": [ev.quote, ev.chunk_id, ev.start_offset, ev.end_offset],
+        }
+    return out
+
+
 async def canonical_fact_ids(graph):
     """Read inserted facts through helpers given noncanonical entity references.
 
@@ -5026,6 +5059,7 @@ async def write(graph):
     out["deleted_relation_history"] = await deleted_relation_history(graph)
     out["repeated_id_replays"] = await repeated_id_replays(graph)
     out["rows_folded"] = await rows_folded(graph)
+    out["quotes_located"] = await quotes_located(graph)
     out["placeholders"] = await placeholders(graph)
     out["stored_schema_lint"] = await stored_schema_lint(graph)
     out["markdown_chunking"] = await markdown_chunking(graph)

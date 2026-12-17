@@ -162,6 +162,26 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
           });
         }
         for (const ops of [pyOps, tsOps]) {
+          const located = (ops as { quotes_located: Record<string, { warnings: unknown[]; evidence: unknown[] }> })
+            .quotes_located;
+          expect(
+            Object.fromEntries(
+              Object.entries(located).map(([name, row]) => [
+                name,
+                [row.warnings.length, row.evidence[0], row.evidence[2], row.evidence[3]],
+              ]),
+            ),
+          ).toEqual({
+            invented: [1, null, null, null],
+            folded: [0, "Ann Lee works at Acme", 0, 21],
+            repeated: [0, "Ann Lee works at Acme", 30, 51],
+            end_only: [0, "Ann Lee works at Acme", 30, 51],
+            emoji_strasse: [0, "Acme on Hauptstraße", 19, 38],
+            nel_space: [0, "Ann\x85Lee works", 0, 13],
+            bom_not_space: [1, null, null, null],
+          });
+        }
+        for (const ops of [pyOps, tsOps]) {
           const exported = (ops as { export_facts: { first: unknown; second: unknown } }).export_facts;
           expect(exported.second, "an export inserts back to the same facts").toEqual(exported.first);
         }
