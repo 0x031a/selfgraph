@@ -55,7 +55,7 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   record, such as one from an older release, is overwritten like a fresh
   install. Every run that is not a dry run writes the record when it is missing
   or out of date. CRLF line endings do not count as an edit.
-- For the other agents, it adds a memory block to the agent's instructions file:
+- For each agent, it adds a memory block to the agent's instructions file:
   when to call `retrieve`, what to save with `insert_text`, and how to keep one
   namespace per project. The skill's `references/memory.md` and the memory block
   name only tools and arguments the entry's server serves. With the core
@@ -78,6 +78,7 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
 
   | Agent | Project file | User file (`--global`) |
   |-------|--------------|------------------------|
+  | `claude` | `CLAUDE.md` | `~/.claude/CLAUDE.md` |
   | `cursor` | `.cursor/rules/selfgraph.mdc` | none |
   | `vscode` | `.github/copilot-instructions.md` | none |
   | `gemini` | `GEMINI.md` | `~/.gemini/GEMINI.md` |
