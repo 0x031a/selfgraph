@@ -813,6 +813,29 @@ def _require_store_file(path: str, read_only: bool) -> None:
         raise missing_store(f"no store exists at {os.path.abspath(path)!r}", "uri")
 
 
+def _private_default(path: str, kind: str) -> None:
+    """Create the missing folders from ~/.selfgraph down to a default store 0700, and a new default SQLite file 0600.
+
+    @param path (str): the default store path, under ~/.selfgraph.
+    @param kind (str): hydradb when the path is the store's folder, else the embedded store kind it names a file for.
+    @return (None): nothing; leaves an existing folder or file as it is, and paths outside ~/.selfgraph alone.
+    """
+    top = os.path.join(os.path.expanduser("~"), ".selfgraph")
+    folder = path if kind == "hydradb" else os.path.dirname(path)
+    if os.path.commonpath([top, folder]) != top:
+        return
+    parts = os.path.relpath(folder, top).split(os.sep)
+    try:
+        for depth in range(len(parts) + 1):
+            step = os.path.normpath(os.path.join(top, *parts[:depth]))
+            with suppress(FileExistsError):
+                os.mkdir(step, 0o700)
+        if kind == "sqlite":
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except OSError:
+        pass
+
+
 def _build_store(settings: GraphSettings) -> GraphStore:
     kind = store_kind(settings)
     for key in ignored_settings(settings):
@@ -831,6 +854,8 @@ def _build_store(settings: GraphSettings) -> GraphStore:
                 path,
             )
         _require_store_file(path, read_only)
+        if not settings.uri and not read_only:
+            _private_default(path, kind)
         if read_only and path != ":memory:" and not _open_here(path):
             return embedded(path, read_only=True)
         return embedded(path)
@@ -839,6 +864,8 @@ def _build_store(settings: GraphSettings) -> GraphStore:
 
         path = settings.uri or _default_store_path(kind)
         _require_store_file(os.path.expanduser(path), read_only)
+        if not settings.uri and not read_only:
+            _private_default(path, kind)
         return SQLiteStore(path, read_only=read_only, busy_timeout=_sqlite_busy_timeout(settings.sqlite_busy_timeout))
     if kind == "hydradb" and not settings.uri:
         return _local_store(settings, read_only)
@@ -905,6 +932,8 @@ def _local_store(settings: GraphSettings, read_only: bool) -> GraphStore:
         )
     folder = _default_store_path("hydradb")
     _require_store_file(folder, read_only)
+    if not read_only:
+        _private_default(folder, "hydradb")
     local = LocalHydraDBStore(
         folder,
         database=settings.database,
@@ -1171,11 +1200,14 @@ async def migrate_graph(
     if to_store == "ladybug":
         reader = SQLiteStore(source) if sqlite else source
         open_target, sidecars = LadybugStore, ("", ".wal")
-        target = target or _default_store_path("ladybug")
+        if not target:
+            target = _default_store_path("ladybug")
+            _private_default(target, "ladybug")
     else:
         reader = SQLiteStore(source) if sqlite else KuzuStore(source)
         open_target, sidecars = SQLiteStore, ("", "-wal", "-shm")
     if target is None:
+        _private_default(_default_store_path("hydradb"), "hydradb")
         local = LocalHydraDBStore(
             _default_store_path("hydradb"),
             database=scope.database if scope else None,
@@ -1347,13 +1379,24 @@ def _switch(value: bool | str | None, field: str = "read_only") -> bool:
     return _READ_ONLY_WORDS[text]
 
 
-def _start_local(value: bool | str | None) -> bool:
-    """Parse start_local, which is on unless set off.
+def _start_local(value: bool | str | None) -> bool | str:
+    """Parse start_local, which is on unless set off, or "volume" to keep a new local store in a Docker volume.
 
     @param value (bool | str | None): the setting, or None for the default.
-    @return (bool): whether SelfGraph may start this project's local node.
+    @return (bool | str): whether SelfGraph may start this project's local node, or "volume".
     """
-    return True if value is None else _switch(value, "start_local")
+    if value is None:
+        return True
+    if isinstance(value, str) and value.strip().lower() == "volume":
+        return "volume"
+    try:
+        return _switch(value, "start_local")
+    except ValidationError:
+        raise ValidationError(
+            f"start_local must be true, false, or volume (1, true, yes, on, 0, false, no, off, volume), got {value!r}",
+            code="invalid_setting",
+            field="start_local",
+        ) from None
 
 
 def _pinned_namespace(settings: GraphSettings) -> bool:

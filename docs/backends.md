@@ -249,6 +249,22 @@ node:
   `store_not_started` when neither is on `PATH`, `docker run` fails, the node
   does not answer, or another node on the port rejects the token. The node keeps
   running after the process exits; stop it like any other process or container.
+- On Docker Desktop (macOS, Windows) every read and write of a store in the
+  project's folder crosses the host file sharing layer, which can make inserts
+  about 5 times slower than on a Docker volume. Measured on Docker Desktop for
+  Windows 11 with HydraDB 0.5.0, 40 `insert.text` calls took 33.1 s and 35.7 s
+  (1.2 and 1.1 per second) with the store in the folder, and 7.5 s and 6.4 s
+  (5.3 and 6.3 per second) with it on a Docker volume. Set `start_local="volume"`
+  (or `SELFGRAPH_START_LOCAL=volume`) on a project that has no store yet to keep
+  its store and cache in the Docker volume `selfgraph-hydradb-<hash>` instead,
+  named in the folder's `volume` file. The token, `tls/`, and `node.log` stay in
+  the folder. From then on the project's node always starts with Docker on that
+  volume, whatever `start_local` says, and SelfGraph clears leftover write
+  leases there too. A project whose `store/` already holds data refuses the
+  setting with [`invalid_setting`](errors.md#invalid_setting): export a
+  snapshot, move the folder away, and import it into the new node. Back up a
+  volume store with `export_snapshot`, and delete it with
+  `docker volume rm selfgraph-hydradb-<hash>` once the node is stopped.
 - A node killed without a clean shutdown (`docker kill`, an OOM kill, power
   loss) leaves its write lease in `store/`, and a new node cannot take it over,
   so it would fail every write. Whenever no node answers, SelfGraph first
@@ -394,6 +410,11 @@ HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"), tenant="acme") 
 # TypeScript: new HydraDBStore("bolt://127.0.0.1:7687", { auth: ["neo4j", "<token>"], tenant: "acme" })
 ```
 
+For large imports, split `insert.facts` into batches and record progress after
+each successful call. If HydraDB reports a query timeout, reduce the batch
+size and check the server's query time limit. The graph's `cypher_timeout`
+applies to `run_cypher` and does not extend an insert.
+
 Each node or edge row goes in one Bolt message, which HydraDB caps at 2 MiB, so a row
 may take at most 2 MiB minus 64 KiB. A larger row raises `StoreError` before
 it is written. Batches are split to stay under the cap.
@@ -473,7 +494,7 @@ SelfGraph.connect(store="neo4j", uri="bolt://localhost:7687", auth="neo4j:passwo
 | `uri` | HydraDB: the Bolt URI; unset means the project's local node, which ignores `auth`. Kuzu and SQLite: the file path. A path-like URI with a server store fails with a hint: `store="kuzu"` for a `.kuzu` path such as `graph.kuzu`, else `store="sqlite"` (a `.sqlite` or `.db` file, `:memory:`, or any path with a separator). FalkorDB: see below. An empty URI is a `ValidationError`. |
 | `auth` | FalkorDB: `user:password`, or a bare password for the default user. FalkorDB takes no tokens. It wins over credentials in the URI. |
 | `database` | FalkorDB: the graph name, default `selfgraph` (the `graph=` argument of `FalkorDBStore`). The graph is created on first use. Postgres: the pg_hydradb graph name, required. |
-| `start_local` | HydraDB with no URI: start the project's [local node](#the-local-hydradb-node) with `graph-node` or Docker when none answers. On by default. Takes a boolean, or `1`, `true`, `yes`, `on`, `0`, `false`, `no`, `off`. |
+| `start_local` | HydraDB with no URI: start the project's [local node](#the-local-hydradb-node) with `graph-node` or Docker when none answers. On by default. Takes a boolean, or `1`, `true`, `yes`, `on`, `0`, `false`, `no`, `off`, or `volume` to start it with Docker and keep a new store in a Docker volume. |
 | `namespace` | Unset means `default`. An empty or blank one is a `ValidationError`, as for `SelfGraph(namespace="")`. |
 
 The default file belongs to the project: the working directory, or the
@@ -494,6 +515,11 @@ writes raise `read_only_store` and a Kuzu file never blocks other readers. Read-
 local HydraDB folder that does not exist, or a FalkorDB graph that does not exist, fails with
 [`database_not_found`](errors.md#database_not_found) instead of being created
 empty.
+
+SelfGraph creates `~/.selfgraph`, `~/.selfgraph/projects`, and a project's
+`.hydradb` folder readable only by you (mode 0700), and a new default SQLite
+file with mode 0600. It leaves folders and files that already exist as they are.
+To make a folder from an earlier release private, run `chmod 700 ~/.selfgraph`.
 
 A FalkorDB `uri` is `host:port`, or a `redis://`, `rediss://`, `falkor://`, or
 `falkors://` URL such as `redis://user:password@host:port`. `rediss://` and

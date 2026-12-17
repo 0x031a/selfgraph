@@ -101,6 +101,13 @@ version keeps the `event_time` and metadata it was first stored with, so later
 inserts with the new values extract again too. Text given with `facts` is always
 written.
 
+A retry of a version left incomplete by a failed chunk is a restatement of that
+version, with or without `replace_source`: once no chunk fails, what only the
+failed attempt produced and the retry does not produce again is retired with a
+[`fact_retired_by_source`](errors.md#fact_retired_by_source) warning, such as a
+relation between the `Thing` stand-ins a failed entities call left. Facts
+another version of the source or another source states stay current.
+
 ### Replacing a source
 
 Sources are content-addressed. Inserting changed text under the same
@@ -347,6 +354,12 @@ SelfGraph derives every entity ID. Set an explicit `id`, `properties`, or
 
 The relation pass and decision steps use `from_entity`, `type`, and `to_entity`.
 SelfGraph resolves the names to entity IDs. See the [naming glossary](naming.md).
+A name the entity pass did not list becomes an entity of type `Thing`, or of
+the one type the [schema](schema.md) allows on that side of the relation when it
+allows exactly one and no entity listed in the text or stored in the namespace
+has that name or alias, ignoring case. A `Thing` can then fold into such an entity (see
+[resolution](resolution.md#which-entities-are-resolved)). Each unlisted name on
+such a side costs one `entities.find` lookup before the facts are written.
 
 Text longer than one chunk logs `extracting chunk 3/12` at INFO on the
 `selfgraph` logger. The CLI prints these lines on stderr.
@@ -714,8 +727,62 @@ schema mode a fact outside the schema is rejected rather than dropped.
 raises `invalid_argument` on the `facts` field. The CLI takes `insert text TEXT
 --facts FILE`, and the MCP `insert_text` tool takes `facts`.
 
+To keep each write small, a version's facts can go over several calls with the
+same text. Pass `replace_source=True` with `restate=False` on the last call
+only: it retires what older versions stated and keeps what the earlier calls of
+this version wrote, so their relations get no extra versions. Without
+`restate=False`, that last call restates the source and retires what the earlier
+calls wrote. Leave `restate` on when a call restates a whole source, or the facts
+it drops stay current. `restate=False` without `replace_source` and `facts`
+raises `invalid_argument` on the `restate` field. The CLI takes `--no-restate`,
+and the MCP `insert_text` tool takes `restate`.
+
+```python
+parts = [{"entities": facts["entities"]}, {"relations": facts["relations"]}]
+for i, part in enumerate(parts):
+    last = i == len(parts) - 1
+    await graph.insert.text(text, source_id="trial", facts=part, replace_source=last, restate=not last)
+```
+
 Relation evidence that names no `source_id` cites the call's `source_id`, in
 `insert.text` and `insert.facts`, so `{"quote": "..."}` is enough.
+
+### Extracting without writing
+
+`insert.extract` runs the graph's extraction, with its LLM, prompts,
+instructions, and schema, on one text and writes nothing. It returns the facts
+`insert.text` would have stored, which you can cache as JSON and pass back
+with `facts`. This lets many texts be extracted at once while one writer stores
+them:
+
+```python
+import asyncio
+
+docs = {"note-1": "Jane Doe works at Acme.", "note-2": "Bob Diaz works at Globex."}
+facts = await asyncio.gather(*(graph.insert.extract(text, source_id=sid) for sid, text in docs.items()))
+for (sid, text), found in zip(docs.items(), facts):
+    await graph.insert.text(text, source_id=sid, facts=found)
+```
+
+```typescript
+const docs: Array<[string, string]> = [
+  ["note-1", "Jane Doe works at Acme."],
+  ["note-2", "Bob Diaz works at Globex."],
+];
+const facts = await Promise.all(docs.map(([sid, text]) => graph.insert.extract(text, { source_id: sid })));
+for (const [i, [sid, text]] of docs.entries()) {
+  await graph.insert.text(text, { source_id: sid, facts: facts[i] });
+}
+```
+
+`insert.extract` takes `source_id`, `instructions`, `prompts`, `schema`,
+`chunking`, and `redact`, as `insert.text` does. Pass the same text,
+`source_id`, and `chunking` to `insert.text`, since extracted evidence cites the
+chunks of that source version. A failed chunk is logged at WARNING and its
+facts are missing, and a failure of every call raises `ExtractionError`, as in
+[When extraction fails](#when-extraction-fails). Stored this way, the version
+records no extraction settings, so a later `insert.text` of the same text
+without `facts` extracts it again.
 
 ### References to entities not yet inserted
 

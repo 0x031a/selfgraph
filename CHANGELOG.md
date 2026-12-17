@@ -22,10 +22,12 @@ under Unreleased here.
 - `run_cypher` takes a query timeout and a row cap (#878).
 - MCP tool profiles: `--tools core|write|admin|all` (#882).
 - Code index: impact from a git diff or commit range (#1195), the code graph as of a commit (#1196), commits and pull requests as sources (#1200), and imports for Java, Kotlin, PHP, and Rust (#1030).
+- Code index: a function passed or assigned by name in Python, JavaScript, or TypeScript, as in `map(helper, xs)` or `p.then(helper)`, links the code around it to the function with `REFERENCES`, which `code.impact` follows by default (#1686).
 - Retrieve: passages seeded lexically alongside entities (#889), entity aliases and properties in context (#890), conflicting current facts marked (#1192), and reversed decisions marked (#1080, #1171).
 - Embedding seed vectors are stored in the graph and reused (#894).
 - `diff` reports deletes, prunes, dedupes, and retired preferences (#879, #1177).
 - Inserted text has secrets and private blocks redacted (#1193).
+- `insert.extract` runs the graph's extraction on a text and writes nothing, so its facts can be stored later with `insert.text(facts=...)` (#1655).
 - `make dev`, `make test`, `make test-store`, and `make ci`, a store contract suite (`selfgraph.testing` and `@hydradb/selfgraph/testing`), and guides for adding a store or a code index language.
 
 ### Changed
@@ -39,10 +41,12 @@ under Unreleased here.
 - CLI flags are never abbreviated (#1243). **Python**
 - An unknown option raises `ValidationError` with code `unknown_key` instead of `TypeError` (#1204). **Python**
 - The MCP `run_cypher` tool rejects `SHOW` statements; `run_cypher` in the Python and TypeScript API still runs them (#1040).
+- `selfgraph install` in a project rebuilds the entry's `command` and `args` and keeps only `enabled` and the `SELFGRAPH_*` variables of an existing entry, without `SELFGRAPH_TOOLS` and `SELFGRAPH_ALLOW_REMOTE_CODE`, printing a warning for each item it drops; pass `--tools` and `--read-only` on each run (#1452).
 - `export obsidian` refuses a non-empty folder unless `--force` is given (#876).
 - `selfgraph sync` exits 1 when a source failed (#1086) and skips gitignored files (#1042).
 - Reads without `as_of` or `known_at` treat facts whose `event_time` is still to come as scheduled (#1096).
 - Ids spell a word-leading dot as `dot`, so `.NET` and `NET` stay apart (#842), and entity names fold with NFKC and casefold (#902).
+- Ids spell a minus sign before a number, `%`, and `!` as `minus`, `percent`, and `bang`, so `-5°C` and `5°C`, `Churn 50%` and `Churn 50`, and `!=` and `=` stay apart (#1434).
 - The schema is stored per namespace and loaded by default (#884).
 - Provider reranking stays off at the default level (#943).
 - Node support matches the dependencies' engines (#822). **TypeScript**

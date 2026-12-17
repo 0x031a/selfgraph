@@ -35,7 +35,7 @@ const READS = ["MATCH (n) RETURN n.set AS x;", "RETURN 1; MATCH (n) RETURN n"];
 
 const TOOL_NAMES =
   `certify_relation check_answerable check_citations check_readiness code_impact correct_relation create_decision create_entity create_preference
-  create_relation delete_decision delete_entity delete_preference delete_relation draft_schema_from_tables entity_evidence entity_merges
+  create_relation delete_decision delete_entity delete_preference delete_relation draft_schema_from_tables end_relation entity_evidence entity_merges
   find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff index_code insert_facts insert_text
   list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations maintenance_duplicate_entities
   maintenance_migrate_attributes maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve retype_entity run_cypher search suggest_schema sync_folder uncertify_relation unmerge_entity
@@ -659,7 +659,7 @@ describe("MCP tools over Kuzu", () => {
     await configure();
     const keys = (name: string) => Object.keys(mcpTool(name).input).sort();
     expect(keys("insert_text")).toEqual(
-      "chunking contradiction event_time facts force full_result instructions metadata prompts replace_source resolver schema schema_mode source_id text".split(
+      "chunking contradiction event_time facts force full_result instructions metadata prompts replace_source resolver restate schema schema_mode source_id text".split(
         " ",
       ),
     );
@@ -709,6 +709,14 @@ describe("MCP tools over Kuzu", () => {
       "decisions.update cannot both set and clear 'summary'",
     );
     expect(await mcpOk("create_decision", { title: "No steps" })).toMatchObject({ steps: [] });
+    const ended = await mcpOk("end_relation", {
+      id: rel.id,
+      at: "2099-01-01",
+      evidence: [{ source_id: "doc:mail", quote: "Ann quit" }],
+    });
+    expect([ended.invalidated_at, ended.invalidated_by]).toEqual(["2099-01-01T00:00:00Z", null]);
+    const endEvidence = await mcpOk<{ items: Array<{ quote: string }> }>("relation_evidence", { id: rel.id });
+    expect(endEvidence.items.map((e) => e.quote)).toContain("Ann quit");
     const calls: unknown[] = [];
     const fake = { preferences: { update: async (...args: unknown[]) => calls.push(args) } } as never;
     await mcpTool("update_preference").run(fake, { id: "preference:p", clear: ["strength", "about_entity"] });

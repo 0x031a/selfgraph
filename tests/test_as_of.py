@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from functools import partial
 
 import pytest
 from helpers import (
@@ -828,6 +829,93 @@ def test_correct_targets_a_revision_and_rejects_bad_input(capsys):
         assert (out["relation"]["event_time"], out["changed"]) == ("2021-01-01T00:00:00Z", [])
 
 
+def test_end_retires_a_relation_with_no_successor_and_reads_after_the_end_skip_it():
+    g = employment_graph("end", contradiction="supersede")
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))
+    ended = run(g.relations.end(acme.id, at="2022-01-01"))
+    assert (ended.revision, ended.is_current, ended.invalidated_at, ended.invalidated_by) == (1, False, utc(2022), None)
+    as_of = [[r.to_entity for r in run(g.relations.list(as_of=f"{y}-06-01")).items] for y in (2021, 2023)]
+    assert as_of == [["company:acme"], []]
+    for start, rows in (("2021-01-01", ["company:acme"]), ("2023-01-01", [])):
+        page = run(g.relations.list(from_entity="person:ann", valid_from=start, valid_to=start[:4] + "-12-31"))
+        assert [r.to_entity for r in page.items] == rows
+    assert run(g.retrieve("where does Ann work", as_of="2023-06-01")).subgraph.relations == []
+    later = run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2024-01-01"))
+    assert later.is_current
+    assert [(v.revision, v.invalidated_at) for v in run(g.relations.versions(acme.id))] == [(1, utc(2022))]
+    fact = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme", "event_time": "2025-01-01"}
+    back = run(g.insert.facts({"relations": [fact]})).relations[0]
+    assert (back.revision, back.is_current) == (2, True)
+    assert run(g.relations.versions(later.id))[0].invalidated_by == acme.id
+
+
+def test_end_needs_a_time_after_the_start_and_a_current_relation(capsys):
+    g = employment_graph("end-bad")
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))
+    with pytest.raises(ValidationError) as err:
+        run(g.relations.end(acme.id, at="2020-01-01"))
+    assert (err.value.field, str(err.value)) == (
+        "at",
+        f"relation {acme.id} took effect at 2020-01-01T00:00:00Z, so it can only end after that",
+    )
+    out = cli(g, ["relation", "end", acme.id, "--at", "2021-01-01"], capsys)
+    assert (out["invalidated_at"], out["invalidated_by"]) == ("2021-01-01T00:00:00Z", None)
+    with pytest.raises(ValidationError) as err:
+        run(g.relations.end(acme.id))
+    assert (err.value.code, str(err.value)) == (
+        "relation_invalidated",
+        f"relation {acme.id} ended at 2021-01-01T00:00:00Z; create it again to reassert it",
+    )
+    with mcp_session("end") as srv:
+        g2 = run(srv._graph_handle())
+        run(g2.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}]}))
+        rel = run(g2.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))
+        out = run(srv.end_relation(rel.id, "2099-01-01"))
+        assert out["invalidated_at"] == "2099-01-01T00:00:00Z"
+        assert [r.id for r in run(g2.relations.list()).items] == [rel.id]
+        assert run(g2.relations.list(as_of="2100-01-01")).items == []
+
+
+def test_end_records_its_evidence_with_the_relation(capsys):
+    g = employment_graph("end-evidence")
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))
+    errors = []
+    for write in (g.relations.update, partial(g.relations.end, at="2022-01-01")):
+        with pytest.raises(ValidationError) as err:
+            run(write(acme.id, evidence=[{"quote": "left Acme"}]))
+        errors.append((err.value.code, err.value.field, str(err.value)))
+    assert errors[0] == errors[1]
+    assert run(g.relations.get(acme.id)).is_current
+    cv = {"source_id": "doc:cv", "quote": "left Acme in 2022"}
+    ended = run(g.relations.end(acme.id, at="2022-01-01", evidence=[cv]))
+    assert (ended.invalidated_at, ended.source_count) == (utc(2022), 1)
+    evidence = run(g.relations.evidence(acme.id)).items
+    assert [(e.source_id, e.source_version, e.quote) for e in evidence] == [("doc:cv", "doc:cv:manual", cv["quote"])]
+    globex = run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2023-01-01"))
+    note = '{"source_id": "doc:note", "quote": "left Globex"}'
+    out = cli(g, ["relation", "end", globex.id, "--at", "2024-01-01", "--evidence", note], capsys)
+    assert (out["invalidated_at"], out["source_count"]) == ("2024-01-01T00:00:00Z", 1)
+    assert [e.source_id for e in run(g.relations.evidence(globex.id)).items] == ["doc:note"]
+    with mcp_session("end-evidence") as srv:
+        g2 = run(srv._graph_handle())
+        run(g2.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}]}))
+        rel = run(g2.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))
+        out = run(srv.end_relation(rel.id, "2021-01-01", [{"source_id": "doc:mail", "quote": "Ann quit"}]))
+        assert (out["invalidated_at"], out["source_count"]) == ("2021-01-01T00:00:00Z", 1)
+        assert [e.quote for e in run(g2.relations.evidence(rel.id)).items] == ["Ann quit"]
+
+
+def test_unmerge_keeps_the_end_of_a_relation_the_merge_moved():
+    g = employment_graph("end-merge")
+    run(g.entities.create("Annie", "Person"))
+    rel = run(g.relations.create("person:annie", "WORKS_AT", "company:acme", event_time="2020-01-01"))
+    run(g.relations.end(rel.id, at="2099-01-01"))
+    merge = run(g.entities.merge("person:ann", "person:annie")).merges[0]
+    run(g.entities.unmerge(merge.id))
+    [back] = run(g.relations.versions(rel.id))
+    assert (back.from_entity, back.invalidated_at, back.invalidated_by) == ("person:annie", utc(2099), None)
+
+
 @pytest.mark.skipif(not (AUTO_COMMIT or SQLITE), reason="a Neo4j or Memgraph transaction writes through its own writer")
 def test_correct_again_with_the_same_time_finishes_one_cut_off_before_settling(monkeypatch):
     g = employment_graph("correct-cut", contradiction="supersede")
@@ -893,3 +981,22 @@ def test_correct_refuses_a_start_at_or_after_the_next_revision_or_the_end():
         run(g.relations.correct(acme.id, event_time="2030-01-01"))
     assert [_employers(g, f"{y}-06-01") for y in (2021, 2031)] == [["company:acme"], ["company:globex"]]
     assert not any(v.corrections for v in run(g.relations.versions(acme.id)))
+
+
+def test_a_decision_reads_with_the_status_stored_at_known_at():
+    g = graph()
+    hire = {"decisions": [{"title": "Hire", "actor_entity": "person:ann", "status": "active"}]}
+    [dec] = run(g.insert.facts(hire, source_id="note")).decisions
+    times = [instant()]
+    run(g.sources.retire("note"))
+    times.append(instant())
+    run(g.decisions.update(dec.id, status="completed"))
+    times.append(instant())
+    run(g.decisions.update(dec.id, status="reversed"))
+    assert [c.status for c in run(g.decisions.get(dec.id)).status_history] == ["active", "reversed", "completed"]
+    assert [run(g.decisions.get(dec.id, known_at=t)).status for t in times] == ["active", "reversed", "completed"]
+    assert run(g.decisions.get(dec.id, as_of=times[0])).status == "active"
+    old = run(g.retrieve("Ann Hire", known_at=times[0]))
+    assert [(d.id, d.status) for d in old.subgraph.decisions] == [(dec.id, "active")]
+    assert "[reversed]" not in old.context
+    assert "[reversed]" in run(g.retrieve("Ann Hire", known_at=times[1])).context

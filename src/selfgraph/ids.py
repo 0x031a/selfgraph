@@ -10,7 +10,7 @@ from functools import lru_cache, wraps
 from typing import Any, TypeVar, cast
 
 from ._marks import FORMAT_CLASS, MARK_CLASS
-from ._unicode import ALNUM_CLASS, SYMBOL_CLASS, WORD_CLASS, LazyPattern, casefold, lower, upper
+from ._unicode import ALNUM_CLASS, DECIMAL_CLASS, SYMBOL_CLASS, WORD_CLASS, LazyPattern, casefold, lower, upper
 from .errors import ValidationError
 
 __all__ = [
@@ -76,6 +76,7 @@ def _is_blank(value: str) -> bool:
     return not _FORMAT.sub("", value).strip()
 
 
+_PROTO_KEY_ERROR = "property and external id keys cannot be '__proto__'"
 _MAX_JSON_DEPTH = 64
 MAX_SAFE_INTEGER = 2**53 - 1
 
@@ -95,7 +96,7 @@ def _reject_proto_keys(value: Any) -> Any:
         seen.add(id(item))
         if isinstance(item, Mapping):
             if "__proto__" in item:
-                raise ValidationError("property and external id keys cannot be '__proto__'")
+                raise ValidationError(_PROTO_KEY_ERROR)
             pending.extend(item.values())
         else:
             pending.extend(item)
@@ -269,7 +270,9 @@ _ASCII_GAP = re.compile(r"[^0-9A-Za-z\x80-\U0010ffff]+")
 _DOTTED = LazyPattern(
     rf"(?:(?<![{WORD_CLASS}{MARK_CLASS}])(?<![a-z]\.)|(?<=[{WORD_CLASS}{MARK_CLASS}][a-z]\.))(?:[a-z]\.)+[a-z]\.?$"
 )
-_SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
+_SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "), ("%", " percent "), ("!", " bang "))
+_SIGN = LazyPattern(rf"(?<!\S)[-\u2212](?=[{DECIMAL_CLASS}])")
+_SIGN_WORD = " minus "
 _LEADING_DOT = LazyPattern(rf"(?<![{WORD_CLASS}{MARK_CLASS}.])\.(?=[{ALNUM_CLASS}])")
 _DOT_WORD = " dot "
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -431,10 +434,12 @@ def _spell_symbols(text: str) -> str:
     """Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names, and .NET and NET two.
 
     @param text (str): the text to spell out.
-    @return (str): the text without trademark marks and NFKC-normalized, with + and #, and a dot that starts a word,
-        replaced by a word set apart by spaces, so the resolver sees the same dots and words as the id rule.
+    @return (str): the text without trademark marks and NFKC-normalized, with +, #, %, !, a minus sign that starts a
+        word before a digit, and a dot that starts a word, replaced by a word set apart by spaces, so the resolver sees
+        the same dots and words as the id rule.
     """
     text = _LEADING_DOT.sub(_DOT_WORD, unicodedata.normalize("NFKC", _TRADE_MARKS.sub("", text)))
+    text = _SIGN.sub(_SIGN_WORD, text)
     for symbol, word in _SYMBOL_WORDS:
         text = text.replace(symbol, word)
     return text

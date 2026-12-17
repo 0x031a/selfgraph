@@ -64,7 +64,7 @@ if TYPE_CHECKING:
 __all__ = ["Code", "PARSE_WORKERS"]
 
 PARSE_WORKERS = max(1, min(4, os.cpu_count() or 1))
-IMPACT_TYPES = ("CALLS", "CONSTRUCTS")
+IMPACT_TYPES = ("CALLS", "CONSTRUCTS", "REFERENCES")
 _CONFIG_BYTES = 262_144
 _KEPT_SKIPS = frozenset({"not_selected", "no_grammar", "grammar_missing", "unreadable"})
 
@@ -500,7 +500,7 @@ class Code:
 
         @param entity_id (str): the declaration or file to start from.
         @param direction (str): "in" for the callers that reach it, "out" for what it reaches.
-        @param types (list[str] | None): the relation types to follow; None follows CALLS and CONSTRUCTS.
+        @param types (list[str] | None): the relation types to follow; None follows CALLS, CONSTRUCTS, and REFERENCES.
         @param max_depth (int | None): the most hops, or None to follow until nothing new is reached.
         @param limit (int): the most entities to return, nearest first, then by id.
         @param as_of (date | str | None): walk the relations valid at this time, or None for the current ones.
@@ -545,7 +545,7 @@ class Code:
         @param changes (str | Mapping[str, Sequence[Sequence[int]]]): unified diff text, such as git diff prints, or
             each path's changed [start, end] line ranges.
         @param direction (str): "in" for the callers that reach them, "out" for what they reach.
-        @param types (list[str] | None): the relation types to follow; None follows CALLS and CONSTRUCTS.
+        @param types (list[str] | None): the relation types to follow; None follows CALLS, CONSTRUCTS, and REFERENCES.
         @param max_depth (int | None): the most hops, or None to follow until nothing new is reached.
         @param limit (int): the most entities to return, nearest first, then by id.
         @param as_of (date | str | None): read the graph at this time, or None for now.
@@ -580,7 +580,7 @@ class Code:
         """Check the options of an impact walk and resolve the relation types it follows.
 
         @param direction (str): "in" or "out".
-        @param types (list[str] | None): the relation types to follow, or None for CALLS and CONSTRUCTS.
+        @param types (list[str] | None): the relation types to follow, or None for CALLS, CONSTRUCTS, and REFERENCES.
         @param max_depth (int | None): the most hops, or None.
         @param limit (int): the most entities to return.
         @return (frozenset[str]): the relation types to follow; raises ValidationError for a bad option.

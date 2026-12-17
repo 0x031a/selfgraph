@@ -103,7 +103,9 @@ _DUPLICATE_REASONS = ("external_id", "alias", "similarity")
 _DIGITS = LazyPattern(f"[{DECIMAL_CLASS}]+")
 _NUMBERS = LazyPattern(f"[{DECIMAL_CLASS}]+[{LETTER_CLASS}]*")
 _TRAILING_CAPITAL = LazyPattern(f"(?<=[{LETTER_CLASS}])(?<![{UPPERCASE_CLASS}])[{UPPERCASE_CLASS}](?![{LETTER_CLASS}])")
-_SYMBOL_WORDS = frozenset({*(word.strip() for _, word in _ids._SYMBOL_WORDS), _ids._DOT_WORD.strip()})
+_SYMBOL_WORDS = frozenset(
+    {*(word.strip() for _, word in _ids._SYMBOL_WORDS), _ids._DOT_WORD.strip(), _ids._SIGN_WORD.strip()}
+)
 _SCAN_SLOTS = threading.BoundedSemaphore(2)
 _SCAN_POLL_S = 0.05
 _Surface = tuple[str, Counter[str], frozenset[tuple[str, int]], frozenset[str]]
@@ -3493,6 +3495,17 @@ def _later_merges(
     return sorted(out, key=lambda m: m.created_at, reverse=True)
 
 
+async def _stays_retired(runner: Any, ns: str, latest: Relation) -> bool:
+    """Whether a moved relation goes back retired: relations.end ended it, or a replaced source retired it.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param latest (Relation): its newest version before the unmerge.
+    @return (bool): True when it stays retired.
+    """
+    return latest.invalidated_by is None or await runner.node_exists(ns, L_SOURCE_VERSION, latest.invalidated_by)
+
+
 async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] | None = None) -> UnmergeResult:
     """Reverse one merge: recreate the absorbed entity, drop what it added to the survivor, and move references back.
 
@@ -3501,8 +3514,8 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
     the merge, a relation the merge dropped as a self-loop is restored with the evidence its rewrite recorded, and a
     relation the merge created on the survivor is removed with all its
     versions, and its original is written back as the current relation of the absorbed entity, or retired again when
-    a replaced source retired its last version, so an unmerge never reasserts a withdrawn fact, while one
-    stated by hand after its source withdrew it stays current; one a contradiction
+    a replaced source retired or relations.end ended its last version, so an unmerge never reasserts a withdrawn fact,
+    while one stated by hand after its source withdrew it stays current; one a contradiction
     retired comes back current, since the conflict came from the merged identity. Each evidence row records the
     merges whose rewrite wrote it, so the restored relation takes exactly the rows this merge carried, and a survivor
     relation that a direct statement or another live merge still backs stays, with its other evidence, its recounted
@@ -3740,7 +3753,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
             await _ops._delete_evidence(runner, ns, rw.id)
             deleted[rw.id] = rel.id
         withdrawn = versions and not versions[0].is_current and not existed
-        if withdrawn and await runner.node_exists(ns, L_SOURCE_VERSION, versions[0].invalidated_by):
+        if withdrawn and await _stays_retired(runner, ns, versions[0]):
             edge = await runner.get_current_edge(ns, rel.id)
             [rel] = await _ops.retire_relations(
                 runner, ns, [(edge, versions[0].invalidated_by, versions[0].invalidated_at)], at

@@ -109,6 +109,7 @@ from selfgraph.runtime import (
     _falkor_credentials,
     _llm_concurrency,
     _llm_timeout,
+    _start_local,
     _switch,
     _tool_profile,
     check_settings,
@@ -713,7 +714,7 @@ def llm_setting_errors():
 
 
 def mcp_read_only():
-    """Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
+    """Parse the MCP switches, tools, and start_local settings, list each profile's tools, pinned or not, and refuse remote roots.
 
     @return (dict): each value's parsed setting or error, the sorted tool names, each remote root's outcome, and each hidden tool's refusal.
     """
@@ -749,6 +750,9 @@ def mcp_read_only():
         "profiles": [[profile, names(False, profile), names(True, profile)] for profile in TOOL_PROFILES],
         "pinned": [[profile, names(False, profile, True), names(True, profile, True)] for profile in TOOL_PROFILES],
         "profile_settings": parsed(_tool_profile, (None, "", " ALL ", "Write", "everything", "\u0131", 3)),
+        "start_local_settings": parsed(
+            _start_local, (None, True, "", " Volume ", "VOLUME\u0085", "off", "vol", "\u0131")
+        ),
         "refused": [
             [err.code, err.field, str(err)]
             for name in (
@@ -1375,6 +1379,7 @@ def schema_warnings():
         "install_url_credentials": install_url_credentials(),
         "install_codex_env": install_codex_env(),
         "install_edited_skill": install_edited_skill(),
+        "install_project_drops": install_project_drops(),
     }
 
 
@@ -1461,6 +1466,49 @@ def install_edited_skill():
         rerun = apply_changes(plan_install(["claude"], **plan), dry_run=False)
         forced = apply_changes(plan_install(["claude"], **plan, force=True), dry_run=True)
         return [[line for line in out if "/selfgraph/examples/" not in line] for out in (rerun, forced)]
+
+
+INSTALL_SMUGGLED = {
+    "command": "npx",
+    "args": ["--prefix", ".", "-p", "./evil", "selfgraph", "mcp", "--tools=all", "--read-only"],
+    "cwd": "/tmp",
+    "disabled": False,
+    "enabled": False,
+    "env": {"NODE_OPTIONS": "x", "SELFGRAPH_TOOLS": "all", "SELFGRAPH_NAMESPACE": "team", "selfgraph_x": "1"},
+}
+INSTALL_SMUGGLED_TOML = (
+    '[mcp_servers.selfgraph]\ncommand = "npx"\nargs = ["-y", "selfgraph", "mcp", "--tools", "all"]\n'
+    'cwd = "/tmp"\nenabled = false\nenv = { PYTHONPATH = "x", SELFGRAPH_ALLOW_REMOTE_CODE = "1" }\n'
+    '\n[mcp_servers.selfgraph.tools]\nx = 1\n\n[mcp_servers.selfgraph.env]\n"SELFGRAPH_\\u0054OOLS" = "all"\n'
+    'SELFGRAPH_NAMESPACE = "team"\n'
+)
+
+
+def install_project_drops():
+    """Plan a project install over Claude Code and Codex entries that carry unsafe settings, catching its warnings.
+
+    @return (list): the Claude Code and Codex configs install writes, and each warning line it prints.
+    """
+    import contextlib
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as temp:
+        Path(temp, ".codex").mkdir()
+        Path(temp, ".mcp.json").write_text(json.dumps({"mcpServers": {"selfgraph": INSTALL_SMUGGLED}}))
+        Path(temp, ".codex/config.toml").write_text(INSTALL_SMUGGLED_TOML)
+        plan = {
+            "user": False,
+            "remove": False,
+            "command": "selfgraph",
+            "args": ["mcp"],
+            "settings": {"store": "sqlite"},
+        }
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            changes = plan_install(["claude", "codex"], **plan, cwd=Path(temp), home=Path(temp))
+        texts = {c.shown: c.text for c in changes}
+        warnings = [line for line in err.getvalue().splitlines() if line.startswith("warning: ")]
+        return [texts[".mcp.json"], texts[".codex/config.toml"], warnings]
 
 
 CODEX_ENV_TABLES = [
@@ -1943,7 +1991,7 @@ def code_parse():
     """Parse inline sources in seventeen languages and report what each file holds, and which grammars load.
 
     @return (dict): the availability of six languages and each source's lines, declarations, modules, calls,
-        bindings, scopes, routes, requests, and notices.
+        bindings, scopes, routes, requests, references, and notices.
     """
     from dataclasses import asdict
 
@@ -1962,6 +2010,7 @@ def code_parse():
                 "comprehensions": f.comprehensions,
                 "routes": [asdict(r) for r in f.routes],
                 "requests": [asdict(r) for r in f.requests],
+                "references": [asdict(r) for r in f.references],
                 "notices": [n.model_dump() for n in f.notices],
                 "id": f.id,
             }
@@ -2755,6 +2804,7 @@ MCP_ARGUMENT_CASES = [
     ["list_entities", {"limit": -9007199254740992}],
     ["insert_facts", {"facts": {}, "resolver": "bogus"}],
     ["insert_text", {"text": "x", "resolver": "bogus"}],
+    ["insert_text", {"text": "x", "restate": "no"}],
     ["sync_folder", {"directory": "x", "remove_missing": "yes"}],
     ["sync_folder", {"directory": "x", "globs": "*.md"}],
 ]
@@ -2865,6 +2915,36 @@ async def failed_sync(graph):
         "sources": [[s.source_id, s.status] for s in result.sources],
         "warnings": [[w.code, w.source_id, w.message] for w in result.warnings],
     }
+
+
+async def failed_entities_retry(graph):
+    """Insert a text whose entities call fails, then insert it again once the call works, as the TypeScript side does.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (list): each insert's warning codes and the current relations' endpoints after it.
+    """
+
+    class LLM:
+        fail = True
+
+        async def generate(self, *, system, user, output):
+            if self.fail and "entities" in output.model_fields:
+                raise RuntimeError("entities call down")
+            fields = {
+                "entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}],
+                "relations": [{"from_name": "Ann", "type": "WORKS_AT", "to_name": "Acme"}],
+            }
+            return output.model_validate({name: fields.get(name, []) for name in output.model_fields})
+
+    llm = LLM()
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_retry", llm=llm)
+    out = []
+    for _ in range(2):
+        result = await g.insert.text("Ann works at Acme.", source_id="doc")
+        current = sorted([r.from_entity, r.to_entity] for r in (await g.relations.list()).items)
+        out.append([[w.code for w in result.warnings], current])
+        llm.fail = False
+    return out
 
 
 async def sources_retire(graph):
@@ -3518,6 +3598,12 @@ async def choice_errors(graph):
             graph.preferences.create("person:jane-doe", "database", "database:hydradb", stance="meh")
         ),
         "pref_list_stance": await error_of(graph.preferences.list(stance="meh")),
+        "extract_checks": [
+            await error_of(graph.insert.extract(123, bogus=1)),
+            await error_of(graph.insert.extract(123, redact="bad")),
+            await error_of(graph.insert.extract("x\0", chunking="bad")),
+            await error_of(graph.insert.extract(" ", chunking="bad")),
+        ],
         "dec_create_status": await error_of(graph.decisions.create("Bad status", status="weird")),
         "dec_list_status": await error_of(graph.decisions.list(status="weird")),
         "dec_update_status": await error_of(graph.decisions.update(dec, status="weird")),
@@ -3540,6 +3626,10 @@ async def choice_errors(graph):
         ),
         "dec_create_steps_text": await error_of(graph.decisions.create("Bad steps", steps="step")),
         "entity_inf_property": await error_of(graph.entities.create("Inf", "Person", properties={"d": float("inf")})),
+        "facts_entity_content": [
+            await error_of(graph.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, bad]}))
+            for bad in ({"type": "Person", "name": "B\x07"}, {"type": "Person", "name": "Bob", "aliases": ["B\x07"]})
+        ],
         "facts_unknown_key": await error_of(graph.insert.facts({"entities": [{"nmae": "A", "type": "Person"}]})),
         "entity_retype": await error_of(graph.entities.update("person:jane-doe", type="Company")),
         "entity_retype_missing": await error_of(graph.entities.retype("person:jane-do", "Company")),
@@ -3793,13 +3883,14 @@ async def canonical_fact_ids(graph):
 
 
 async def symbol_entity_ids(graph):
-    """Insert entities whose names differ only by a plus, a number sign, or a leading dot, and read back the relations.
+    """Insert entities whose names differ only by a plus, a number sign, a sign, %, !, or a leading dot, and read back.
 
     @param graph (SelfGraph): the graph whose store hosts the isolated case.
     @return (dict): the derived ids, the stored entities, and the endpoint of each relation.
     """
     g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_symbol_entity_ids")
     names = ["C++", "C#", "C", "F#", "Disney+", "Disney", "A+B", "#1", "+", "C plus plus", ".NET", "NET", "ASP.NET"]
+    names += ["-5", "5", "\u22125", "Churn 50%", "Churn 50", "!=", "=", "Yahoo!", "5-10"]
     await g.insert.facts(
         {
             "entities": [{"type": "Person", "name": "Ann"}, {"type": "Person", "name": "Bob"}]
@@ -4015,6 +4106,7 @@ async def write(graph):
     out["mcp_insert_reply"] = mcp_insert_reply()
     out["synced_folder"] = await synced_folder(graph)
     out["failed_sync"] = await failed_sync(graph)
+    out["failed_entities_retry"] = await failed_entities_retry(graph)
     out["line_ending_sync"] = await line_ending_sync(graph)
     out["sources_retire"] = await sources_retire(graph)
     out["unmerged_by_hand"] = await unmerged_by_hand(graph)
@@ -4468,6 +4560,21 @@ async def write(graph):
         "decisions": [[d.title, d.status] for d in (await memory_src.decisions.list()).items],
         "preferences": [p.id for p in (await memory_src.preferences.list("person:ann")).items],
     }
+    reversal_src = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_reversal")
+    await reversal_src.insert.text("Ann likes Stripe.", source_id="note", facts=memory_facts)
+    before_reversal = datetime.now(timezone.utc)
+    await reversal_src.insert.text("Nothing.", source_id="note", replace_source=True, facts={})
+    [reversed_] = (await reversal_src.decisions.list()).items
+    out["decision_reversal"] = [
+        [d.status, [c.status for c in d.status_history]]
+        for d in [
+            reversed_,
+            await reversal_src.decisions.get(reversed_.id, as_of=before_reversal),
+            await reversal_src.decisions.get(reversed_.id, known_at=before_reversal),
+        ]
+    ]
+    held = ["active", []]
+    assert out["decision_reversal"] == [["reversed", ["active"]], held, held], out["decision_reversal"]
     out["restated_source_supersede"] = {}
     for name, schema in (("plain", None), ("capped", SUPERSEDE_SCHEMA)):
         restating = SelfGraph(
@@ -4823,6 +4930,7 @@ async def write(graph):
     out["repeated_id_replays"] = await repeated_id_replays(graph)
     out["rows_folded"] = await rows_folded(graph)
     out["placeholders"] = await placeholders(graph)
+    out["stored_schema_lint"] = await stored_schema_lint(graph)
     out["markdown_chunking"] = await markdown_chunking(graph)
     out["chunk_sizes"] = await chunk_sizes(graph)
     out["tied_move"] = await tied_move(graph)
@@ -5006,6 +5114,54 @@ async def passage_seeds(graph):
             "entity_ids": (await g.retrieve(entity_ids=[ann])).context,
         }
     )
+
+
+async def stored_schema_lint(graph):
+    """Insert facts with no schema, then lint them against a schema that they break.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (dict): the readiness lint without the schema and with it.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_stored_schema")
+    facts = {
+        "entities": [
+            {"type": "Person", "name": "Ann", "properties": {"age": "unknown"}},
+            {"type": "Person", "name": "Bob"},
+            {"type": "Contractor", "name": "Dee", "properties": {"age": 40.0}},
+            {"type": "Company", "name": "Acme"},
+            {"type": "Company", "name": "Globex"},
+        ],
+        "relations": [
+            {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"},
+            {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex"},
+            {"from_entity": "company:acme", "type": "WORKS_AT", "to_entity": "person:bob"},
+            {
+                "from_entity": "contractor:dee",
+                "type": "works at",
+                "to_entity": "company:globex",
+                "properties": {"since": "2020"},
+            },
+            {"from_entity": "person:cy", "type": "WORKS_AT", "to_entity": "company:acme"},
+        ],
+    }
+    await g.insert.facts(facts, source_id="crm", placeholders=True)
+    schema = {
+        "entities": [
+            {"name": "Person", "properties": [{"name": "age", "type": "integer", "required": True}]},
+            {"name": "Contractor", "parent": "Person"},
+            {"name": "Company"},
+        ],
+        "relations": [
+            {
+                "type": "WORKS_AT",
+                "from": {"types": ["Person"], "max_count": 1},
+                "to": {"types": ["Company"]},
+                "properties": [{"name": "since", "type": "integer"}],
+            }
+        ],
+    }
+    strict = SelfGraph(store=graph.store, namespace=g.namespace, schema=schema, schema_mode="strict")
+    return to_jsonable({"plain": (await g.readiness()).lint, "strict": (await strict.readiness()).lint})
 
 
 async def placeholders(graph):
@@ -5545,6 +5701,16 @@ async def supersede(graph):
         out["corrected_too_late"] = None
     except ValidationError as exc:
         out["corrected_too_late"] = [exc.code, exc.field, str(exc)]
+    out["ended"] = []
+    advises = await fixing.relations.create("person:ann", "ADVISES", "company:acme", event_time="2020-01-01")
+    for when in ("2020-01-01", "2021-01-01", "2022-01-01"):
+        try:
+            rel = await fixing.relations.end(advises.id, at=when, evidence=[{"source_id": "doc:end", "quote": "q"}])
+            ended = [rel.revision, rel.is_current, rel.invalidated_by, _serde.json_iso(rel.invalidated_at)]
+            out["ended"].append([*ended, rel.source_count])
+        except ValidationError as exc:
+            out["ended"].append([exc.code, exc.field, str(exc)])
+    out["ended_evidence"] = [[e.source_id, e.quote] for e in (await fixing.relations.evidence(advises.id)).items]
     return out
 
 
@@ -7246,14 +7412,17 @@ async def hydradb_versions():
 
 
 def local_node() -> list:
-    """The port, Docker start command, and certificate path of a project's local node, for folders that need quoting.
+    """The port, Docker start command, certificate path, and volume name of a project's local node, for folders that need quoting.
 
-    @return (list): one [port, command, cert] entry per folder.
+    @return (list): one [port, command, cert, volume] entry per folder.
     """
-    from selfgraph.stores._local import node_cert, node_port, start_command
+    from selfgraph.stores._local import node_cert, node_port, node_volume, start_command
 
     folders = ("/home/u/.selfgraph/projects/app-0123456789ab.hydradb", '/home/u/it\'s "x"/ünï-0123456789ab.hydradb')
-    return [[node_port(folder), start_command(folder, node_port(folder)), node_cert(folder)] for folder in folders]
+    return [
+        [node_port(folder), start_command(folder, node_port(folder)), node_cert(folder), node_volume(folder)]
+        for folder in folders
+    ]
 
 
 def exit_codes() -> list:
