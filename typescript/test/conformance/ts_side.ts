@@ -3803,7 +3803,7 @@ export async function kuzuParamErrors(): Promise<Record<string, object | string>
 /**
  * Insert text with caller facts whose evidence partly names no source, and read them back.
  *
- * @return (Promise<object>): the inserted ids and types, the tiers, the relation's evidence, the context, and the guard error.
+ * @return (Promise<object>): the inserted ids and types, the tiers, the relation's evidence, the context, the guard error, and the extraction fingerprint of insert.extract.
  */
 export async function insertWithFacts(): Promise<object> {
   const text = "Ann Lee leads the Payments team at Acme.";
@@ -3835,6 +3835,7 @@ export async function insertWithFacts(): Promise<object> {
       if (!(exc instanceof ValidationError)) throw exc;
       guard = [exc.code, exc.field, exc.message];
     }
+    const extracted = await graph.insert.extract(text, { source_id: "doc1", chunk_size: 32 });
     return {
       entities: inserted.entities.map((entity) => [entity.id, entity.type]),
       relations: inserted.relations.map((relation) => [relation.id, relation.type]),
@@ -3842,6 +3843,7 @@ export async function insertWithFacts(): Promise<object> {
       evidence: page.items.map((ev) => [ev.source_id, ev.source_version, ev.quote ?? null]),
       context,
       guard,
+      fingerprint: extracted.extraction_fingerprint,
     };
   } finally {
     await graph.close();
