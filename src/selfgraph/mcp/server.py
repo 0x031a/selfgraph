@@ -28,6 +28,7 @@ from pydantic_core import PydanticCustomError, core_schema
 
 from .._context import ContextFormat
 from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits
+from .._diagram import neighbors_mermaid, subgraph_mermaid
 from .._diff import timeline_view
 from .._ops import parse_interval, similar_namespaces
 from ..citations import check_citations as _check_citations
@@ -1462,6 +1463,7 @@ async def retrieve(
     rerank: RerankTier | None = None,
     context_format: ContextFormat = "prompt",
     include_subgraph: StrictBool = False,
+    format: Literal["json", "mermaid"] = "json",
     at_commit: str | None = None,
 ) -> dict[str, Any]:
     """Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking.
@@ -1507,6 +1509,8 @@ async def retrieve(
         )
         held.extend(result.evidence or ())
     data = to_jsonable(result)
+    if format == "mermaid":
+        data["diagram"] = subgraph_mermaid(result.subgraph)
     if not include_subgraph:
         del data["subgraph"], data["context_records"]
         data["seeds"] = [{"id": seed["id"], "score": seed["score"]} for seed in data["seeds"]]
@@ -1572,27 +1576,29 @@ async def neighbors(
     valid_to: str | None = None,
     valid_mode: Literal["overlaps", "starts"] = "overlaps",
     at_commit: str | None = None,
+    format: Literal["json", "mermaid"] = "json",
 ) -> dict[str, Any]:
     """List the entities within depth hops (1 to 4) of an entity, nearest first, with their distance and the
     relations walked. direction is out (what it points at), in (what points at it, for impact), or both. types
     limits the relation types followed. truncated is true when limit cut the list. as_of, known_at, and at_commit read
     the graph at a time, and valid_from, valid_to, and valid_mode over a range of event time, as in retrieve."""
     g = await _graph_handle()
-    return to_jsonable(
-        await g.neighbors(
-            entity_id,
-            depth=depth,
-            direction=direction,
-            types=types,
-            limit=limit,
-            as_of=as_of,
-            known_at=known_at,
-            valid_from=valid_from,
-            valid_to=valid_to,
-            valid_mode=valid_mode,
-            at_commit=at_commit,
-        )
+    result = await g.neighbors(
+        entity_id,
+        depth=depth,
+        direction=direction,
+        types=types,
+        limit=limit,
+        as_of=as_of,
+        known_at=known_at,
+        valid_from=valid_from,
+        valid_to=valid_to,
+        valid_mode=valid_mode,
+        at_commit=at_commit,
     )
+    if format == "mermaid":
+        return {"diagram": neighbors_mermaid(result), "truncated": result.truncated}
+    return to_jsonable(result)
 
 
 async def find_path(
@@ -1603,23 +1609,25 @@ async def find_path(
     types: list[str] | None = None,
     as_of: str | None = None,
     known_at: str | None = None,
+    format: Literal["json", "mermaid"] = "json",
 ) -> dict[str, Any]:
     """Find one shortest path of at most max_depth hops (1 to 4) between two entities: steps lists each relation,
     the way it was walked (out along it, in against it), and the entity reached. found is false when there is none.
     direction both (default) walks relations either way; out follows only the way they point. types limits the
     relation types followed. as_of and known_at read the graph at a time, as in retrieve."""
     g = await _graph_handle()
-    return to_jsonable(
-        await g.find_path(
-            from_id,
-            to_id,
-            max_depth=max_depth,
-            direction=direction,
-            types=types,
-            as_of=as_of,
-            known_at=known_at,
-        )
+    result = await g.find_path(
+        from_id,
+        to_id,
+        max_depth=max_depth,
+        direction=direction,
+        types=types,
+        as_of=as_of,
+        known_at=known_at,
     )
+    if format == "mermaid":
+        return {"diagram": neighbors_mermaid(result), "truncated": result.truncated}
+    return to_jsonable(result)
 
 
 async def maintenance_decay(

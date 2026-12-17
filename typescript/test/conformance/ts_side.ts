@@ -28,6 +28,7 @@ import { LANGUAGES, languageFor, tables } from "../../src/code/languages.js";
 import { available, parseFile } from "../../src/code/parse.js";
 import { checkedSource, remoteName } from "../../src/code/remote.js";
 import { resolve } from "../../src/code/resolve.js";
+import { subgraphDot, subgraphMermaid } from "../../src/diagram.js";
 import { diffTimeline } from "../../src/diff.js";
 import {
   connectionReason,
@@ -2980,6 +2981,9 @@ export const CLI_USAGE_ARGV: string[][] = [
   [],
   ["schema", "frobnicate"],
   ["--bogus", "frobnicate"],
+  ["--store", "sqlite", "--uri", ":memory:", "export", "mermaid", "--max-nodes", "0"],
+  ["--store", "sqlite", "--uri", ":memory:", "export", "dot", "--query", ""],
+  ["--store", "sqlite", "--uri", ":memory:", "view", "--query", ""],
 ];
 
 /**
@@ -3004,6 +3008,33 @@ export async function cliUsageErrors(): Promise<Array<[string[], number, string[
     }
     const lines = err.split("\n").filter((line) => line !== "");
     results.push([argv, code, lines.filter((line) => !line.startsWith("docs: ") && !line.startsWith("agent guide: "))]);
+  }
+  return results;
+}
+
+/**
+ * Write each graph view of a SQLite file the Python side filled, with the TypeScript CLI.
+ *
+ * @param db (string): the SQLite database file.
+ * @param outDir (string): the folder for the HTML files.
+ * @param argvs (string[][]): the view arguments, in the Python side's order.
+ * @return (Promise<Array<[string[], string]>>): [view argv, HTML text] per view.
+ */
+export async function graphViews(db: string, outDir: string, argvs: string[][]): Promise<Array<[string[], string]>> {
+  const results: Array<[string[], string]> = [];
+  const write = process.stdout.write;
+  process.stdout.write = ((_chunk: string, done?: () => void) => {
+    done?.();
+    return true;
+  }) as typeof process.stdout.write;
+  try {
+    for (const [i, argv] of argvs.entries()) {
+      const out = join(outDir, `ts-view-${i}.html`);
+      await cliMain(["--store", "sqlite", "--uri", db, "view", "--out", out, ...argv]);
+      results.push([argv, readFileSync(out, "utf8")]);
+    }
+  } finally {
+    process.stdout.write = write;
   }
   return results;
 }
@@ -8825,6 +8856,8 @@ export async function determinism(): Promise<object> {
     write_feedback: feedback,
     result_entities: items.map((item) => item.entity!.id),
     context,
+    subgraph_mermaid: subgraphMermaid(retrieved.subgraph),
+    subgraph_dot: subgraphDot(retrieved.subgraph),
     embedding_seeds: scores.map((seed) => [seed.id, seed.score]),
     embedding_texts,
     provider: await providerCapabilities(graph.store),
