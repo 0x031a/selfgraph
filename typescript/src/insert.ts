@@ -41,7 +41,7 @@ import {
 } from "./models.js";
 import * as ops from "./ops.js";
 import type { Extractor, GraphPrimitives, LLMClient, Props } from "./protocols.js";
-import { linkVersion, recordSource, versionFields } from "./provenance.js";
+import { checkQuotes, linkVersion, recordSource, versionFields } from "./provenance.js";
 import { type Redact, type Redactor, redactedWarning, redactor } from "./redact.js";
 import {
   type EntityResolver,
@@ -742,7 +742,7 @@ export class Insert {
           caps,
         });
         if (source.replace_source) diff = restatedDiff;
-        found.push(...notes);
+        found.splice(0, found.length, ...(await ops.recheckValueChanges(tx, ns, preferences, found)), ...notes);
       }
       if (source.source_id !== null && sourceVersion !== null) {
         await linkVersion(tx, ns, source.source_id, sourceVersion, source.fingerprint ?? null, incomplete);
@@ -986,10 +986,11 @@ export class Insert {
           },
         );
       }
-      const [facts, found, held] = masked(
+      const [given, found, held] = masked(
         parseOrThrow(Extraction, inheritSource(options.facts, sourceId), "facts"),
         rules,
       );
+      const [facts, missed] = await checkQuotes(given, sourceId, text, chunking, sizes);
       return this.apply(
         facts,
         {
@@ -998,7 +999,7 @@ export class Insert {
           media_type: "text/plain",
           metadata: options.metadata ?? null,
           default_event_time: eventTime,
-          warnings: redactedWarning(secrets + found, hidden + held),
+          warnings: [...redactedWarning(secrets + found, hidden + held), ...missed],
           replace_source: replaceSource,
           restated: replaceSource && restate,
           chunking,
@@ -1026,10 +1027,12 @@ export class Insert {
         return unchanged(sourceId, version, replaceSource ? await this.kept(sourceId) : null);
     }
     const document: ParsedDocument = { text, media_type: "text/plain", metadata: { ...(options.metadata ?? {}) } };
-    const [facts, found, held] = masked(await this.runExtractor(extractor, document), rules);
+    const [extracted, found, held] = masked(await this.runExtractor(extractor, document), rules);
+    const [facts, missed] = await checkQuotes(extracted, sourceId, text, chunking, sizes);
     const warnings: InsertWarning[] = [
       ...(extractor.popWarnings?.() ?? []),
       ...redactedWarning(secrets + found, hidden + held),
+      ...missed,
     ];
     const { instructions, prompts } = this.setup;
     const customized = callInstructions || callPrompts || instructions || prompts;

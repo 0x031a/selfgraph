@@ -87,6 +87,28 @@ def test_namespace_tools_list_switch_and_scope_every_tool():
         assert run(srv.list_namespaces())["active"] == first
 
 
+def test_an_empty_namespace_names_one_that_differs_only_by_case_or_separators():
+    with mcp_session(prefix="Proj-A"):
+        held = run(srv.list_namespaces())["active"]
+        run(srv.insert_facts(AB_FACTS))
+        other = held.lower().replace("-", "_")
+        switched = run(srv.use_namespace(other))
+        assert switched == {
+            "namespace": other,
+            "previous": held,
+            "entities": 0,
+            "relations": 0,
+            "empty": True,
+            "similar": [held],
+        }
+        assert run(srv.check_readiness())["lint"] == [{"code": "similar_namespace", "count": 1, "sample": [held]}]
+        empty = run(srv.retrieve("A"))
+        assert (empty["reason"], empty["similar"]) == ("empty_graph", [held])
+        assert "similar" not in run(srv.use_namespace(held))
+        assert "similar_namespace" not in [issue["code"] for issue in run(srv.check_readiness())["lint"]]
+        assert "similar" not in run(srv.retrieve("nobody"))
+
+
 @needs_mcp
 def test_namespace_tools_through_the_server(server):
     assert (
@@ -759,6 +781,8 @@ def test_mcp_warning_hints_name_only_what_the_served_profile_has():
         assert core[code] != WARNING_HINTS[code] and "--tools write" in core[code]
     assert "supersede" not in core["contradiction"]
     assert "delete_preference" not in core["preference_value_changed"]
+    for tools in ("core", "write", "admin", "all"):
+        assert "retrieve marks them as a conflict" in mcp_warning_hints(tools)["preference_value_changed"]
     assert "unmerge_entity" not in core["entity_merged"]
     assert "unmerge_entity" not in core["merge_self_loop"]
     assert "merge_entities" not in core["duplicate_name"] and "entities.merge" not in core["duplicate_name"]

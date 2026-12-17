@@ -55,7 +55,7 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   record, such as one from an older release, is overwritten like a fresh
   install. Every run that is not a dry run writes the record when it is missing
   or out of date. CRLF line endings do not count as an edit.
-- For the other agents, it adds a memory block to the agent's instructions file:
+- For each agent, it adds a memory block to the agent's instructions file:
   when to call `retrieve`, what to save with `insert_text`, and how to keep one
   namespace per project. The skill's `references/memory.md` and the memory block
   name only tools and arguments the entry's server serves. With the core
@@ -78,6 +78,7 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
 
   | Agent | Project file | User file (`--global`) |
   |-------|--------------|------------------------|
+  | `claude` | `CLAUDE.md` | `~/.claude/CLAUDE.md` |
   | `cursor` | `.cursor/rules/selfgraph.mdc` | none |
   | `vscode` | `.github/copilot-instructions.md` | none |
   | `gemini` | `GEMINI.md` | `~/.gemini/GEMINI.md` |
@@ -676,7 +677,10 @@ graphs without a restart.
   session, including after `close()` reopens the graph. `configure()` resets it.
   It returns `namespace`, `previous`, `entities`, `relations`, and `empty`.
 - A namespace with nothing stored is allowed, which is how a new graph starts.
-  The result then has `empty: true`.
+  The result then has `empty: true`, and `similar` lists the namespaces holding
+  data whose names differ from it only by case or by `-`, `_`, `.`, and spaces,
+  such as `["Project-A"]` for `project-a`. Switch to one when it is the same
+  project.
 - The name is checked as `--namespace` is: not empty, no control characters, and
   no leading or trailing whitespace.
 - The switch reuses the open store connection, so it works on an embedded Kuzu

@@ -1480,6 +1480,28 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it("resolves a possessive name to the plain name without an LLM", async () => {
+    const cases: [string, string[]][] = [
+      [
+        "Sam Altman's board removed Sam Altman. OpenAI's staff backed OpenAI. The Verge's reporters called The Verge.",
+        ["thing:sam-altman", "thing:openai", "thing:the-verge"],
+      ],
+      [
+        "Sam Altman\u2019s board met. Altman's. Globex hired Altman.",
+        ["thing:sam-altman", "thing:altman", "thing:globex"],
+      ],
+      ["OpenAI's 2023 plan named OpenAI 2023. It's late.", ["thing:openai-2023"]],
+      ["Sam Altman's Board met James' team.", ["thing:sam-altman-s-board", "thing:james"]],
+    ];
+    for (const [text, expected] of cases) {
+      const res = await graph.insert.text(text, { source_id: "possessive" });
+      expect(
+        res.entities.map((e) => e.id),
+        text,
+      ).toEqual(expected);
+    }
+  });
+
   it("warns when the regex pass skipped text in a script without capitals", async () => {
     for (const [text, names] of [
       ["马云创立了阿里巴巴。", []],

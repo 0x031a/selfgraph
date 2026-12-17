@@ -704,6 +704,15 @@ class HydraDBStore(AutoCommitStore):
         """
         await self._exec(_INIT_WRITE, {"rows": [{"id": _INIT_ID}]})
 
+    async def _wait_for_start(self, exc: StoreError, since: float) -> None:
+        """Wait before retrying a lease failure while the server starts, or raise the failure when it is not that.
+
+        @param exc (StoreError): the lease failure.
+        @param since (float): the event loop time of this write's first lease failure.
+        @return (None): nothing; this store raises exc.
+        """
+        raise exc
+
     async def _pass_lease(self, token: str, holder: str) -> bool:
         """Renew or free the lease this write holds, unless another writer has taken it over.
 
@@ -741,15 +750,20 @@ class HydraDBStore(AutoCommitStore):
         @return (AsyncIterator[None]): held, and renewed, until the write finishes.
         """
         token, loop = secrets.token_hex(16), asyncio.get_running_loop()
-        deadline = loop.time() + _WRITE_WAIT
+        deadline, since = loop.time() + _WRITE_WAIT, None
         self._lease_lost = False
         while True:
             started = loop.time()
-            lease = await self._lease()
-            if self._lease_free(lease, loop.time()) and await self._set_lease(
-                (lease["fence"] if lease else 0) + 1, token
-            ):
-                break
+            try:
+                lease = await self._lease()
+                if self._lease_free(lease, loop.time()) and await self._set_lease(
+                    (lease["fence"] if lease else 0) + 1, token
+                ):
+                    break
+            except StoreError as exc:
+                since = loop.time() if since is None else since
+                await self._wait_for_start(exc, since)
+                continue
             if loop.time() >= deadline:
                 raise TransientError(
                     f"HydraDB database {self._database} is locked by another writer", code="write_conflict"

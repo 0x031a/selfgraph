@@ -142,7 +142,7 @@ def test_backdated_decisions_make_named_entities_visible_as_of_their_event_time(
     )
 
     historical = run(g.retrieve("Ana Postgres", as_of=utc(2026, 11, 15)))
-    assert {e.id for e in historical.subgraph.entities} == {"person:ana", "tool:postgres"}
+    assert {e.id for e in historical.subgraph.entities} == {"person:ana", "tool:mysql", "tool:postgres"}
     assert run(g.entities.get("tool:mysql", as_of=utc(2026, 11, 15))) is not None
     assert [d.title for d in historical.subgraph.decisions] == ["Use Postgres for billing"]
     assert "GRAPH [unsourced] | Decision: Use Postgres for billing" in historical.context
@@ -793,6 +793,26 @@ def test_entity_get_before_it_existed_does_not_suggest_its_own_id(capsys):
 
 def _employers(g, when, **at):
     return [r.to_entity for r in run(g.neighbors("person:ann", as_of=when, **at)).relations]
+
+
+def test_a_backfilled_source_version_keeps_its_relations_in_event_time_order():
+    g = fresh_graph("asof")
+
+    def note(company, year):
+        facts = {"entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": company}]}
+        facts["relations"] = [works_at(company.lower())]
+        text = f"Ann works at {company}."
+        return run(g.insert.text(text, source_id="hr", event_time=utc(year), replace_source=True, facts=facts))
+
+    note("Initech", 1990)
+    note("Globex", 2004)
+    assert note("Acme", 2000).warnings == []
+    assert [_employers(g, w) for w in (utc(1995), utc(2001), utc(2005), None)] == [
+        ["company:initech"],
+        ["company:acme"],
+        ["company:globex"],
+        ["company:globex"],
+    ]
 
 
 def test_correct_moves_a_start_and_retires_the_rival_from_the_new_time():

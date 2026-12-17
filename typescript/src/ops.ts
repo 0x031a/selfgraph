@@ -369,7 +369,13 @@ export function mergeProps(
   return merged;
 }
 
-function requireCleanEvidence(ev: unknown): void {
+/**
+ * Validate one evidence input, since a caller's extractor can hand back objects the schema never parsed.
+ *
+ * @param ev (unknown): the evidence to validate.
+ * @return (void): nothing; throws ValidationError on a bad source id, quote, confidence, or offsets.
+ */
+export function requireCleanEvidence(ev: unknown): void {
   if (!isPlainObject(ev)) throw new ValidationError(`evidence must be EvidenceInput objects, got a ${typeName(ev)}`);
   requireStr("evidence source_id", ev.source_id);
   requireOptionalText("evidence chunk_id", ev.chunk_id);
@@ -7531,6 +7537,94 @@ function sourceVersionStart(row: Props, history: Array<Record<string, string | n
 }
 
 /**
+ * Find the version of a source that takes effect first after a time, other than the one being written.
+ *
+ * @param rows (Props[]): every stored version of the source.
+ * @param keep (string): the version being added or restored.
+ * @param at (Date): when that version takes effect.
+ * @param histories (Map<string, Array<Record<string, string | null>>>): each version's decoded replacements_json, by id.
+ * @return ({ id: string; start: Date } | undefined): the next version's id and start, or undefined when none starts later.
+ */
+function nextVersion(
+  rows: Props[],
+  keep: string,
+  at: Date,
+  histories: Map<string, Array<Record<string, string | null>>>,
+): { id: string; start: Date } | undefined {
+  const atMicros = epochMicros(at);
+  return rows
+    .map((row) => ({ id: idOf(row), start: sourceVersionStart(row, histories.get(idOf(row))!) }))
+    .filter(({ id, start }) => id !== keep && epochMicros(start) > atMicros)
+    .sort((a, b) => epochMicros(a.start) - epochMicros(b.start) || comparePy(a.id, b.id))[0];
+}
+
+/**
+ * List the ids one version of a source has evidence on.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param version (string): the source version.
+ * @return (string[]): the target ids, sorted.
+ */
+async function versionTargets(runner: Runner, ns: string, sourceId: string, version: string): Promise<string[]> {
+  const equals = { source_id: sourceId, source_version: version };
+  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), Infinity, BATCH);
+  return [...new Set(rows.map((row) => row.target_id as string))].sort(comparePy);
+}
+
+/**
+ * End the relations of a backfilled source version, and of the version it cuts short, where their windows end.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param keep (string): the backfilled version.
+ * @param head (string | null): the version that stays current, or null when none does.
+ * @param rows (Props[]): every stored version of the source, as read before the backfill's marks.
+ * @param histories (Map<string, Array<Record<string, string | null>>>): each version's decoded replacements_json, by id.
+ * @param at (Date): when the backfilled version takes effect.
+ * @param known (Date): the timestamp of the write.
+ */
+async function endBackfill(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  keep: string,
+  head: string | null,
+  rows: Props[],
+  histories: Map<string, Array<Record<string, string | null>>>,
+  at: Date,
+  known: Date,
+): Promise<void> {
+  const later = nextVersion(rows, keep, at, histories);
+  if (later === undefined) return;
+  const stated = await versionTargets(runner, ns, sourceId, keep);
+  const [support, active] = await sourceSupport(runner, ns, sourceId, head, stated);
+  const retirements: Array<readonly [EdgeRow, string, Date]> = [];
+  for (const rid of stated) {
+    if ((support.get(rid) ?? []).some(active)) continue;
+    const edge = await runner.getCurrentEdge(ns, rid);
+    if (edge !== null && isRelationType(edge.type) && (edge.props.certified_at ?? null) === null) {
+      retirements.push([edge, later.id, later.start]);
+    }
+  }
+  const atMicros = epochMicros(at);
+  const backfilled = new Set(stated);
+  for (const row of rows) {
+    const start = epochMicros(sourceVersionStart(row, histories.get(idOf(row))!));
+    const end = fromIso(row.replaced_at);
+    if (idOf(row) === keep || start > atMicros || end === null || epochMicros(end) <= atMicros) continue;
+    for (const rid of await versionTargets(runner, ns, sourceId, idOf(row))) {
+      if (backfilled.has(rid)) continue;
+      const edge = newestEdge(await typedEdgeVersions(runner, ns, rid, isRelationType));
+      if (edge !== null && edge.props.invalidated_by === row.replaced_by) retirements.push([edge, keep, at]);
+    }
+  }
+  await retireRelations(runner, ns, retirements, known);
+}
+
+/**
  * Close a backfilled source version at the next version's effective start.
  * @param rows (Props[]): every stored version of the source.
  * @param keep (string): the version being added or restored.
@@ -7547,15 +7641,13 @@ function sourceBackfillMarks(
   histories: Map<string, Array<Record<string, string | null>>>,
 ): NodeRow[] | null {
   const atMicros = epochMicros(at);
+  const later = nextVersion(rows, keep, at, histories);
+  if (later === undefined) return null;
   const starts = rows.map((row) => ({
     row,
     id: idOf(row),
     start: sourceVersionStart(row, histories.get(idOf(row))!),
   }));
-  const later = starts
-    .filter(({ id, start }) => id !== keep && epochMicros(start) > atMicros)
-    .sort((a, b) => epochMicros(a.start) - epochMicros(b.start) || comparePy(a.id, b.id))[0];
-  if (later === undefined) return null;
   const knownAt = toIso(known);
   const marks: NodeRow[] = [];
   for (const { row, id, start } of starts) {
@@ -7618,9 +7710,11 @@ async function supersedeSource(
   );
   const knownAt = toIso(known);
   const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known, histories);
+  const unreplaced = rows.find((row) => idOf(row) !== keep && (row.replaced_by ?? null) === null);
+  const head = historicalMarks === null ? keep : unreplaced === undefined ? null : idOf(unreplaced);
   const candidates = [...new Set(stale)].sort(comparePy);
   await dropWitnesses(runner, ns, candidates);
-  const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
+  const [support, active] = await sourceSupport(runner, ns, sourceId, head, candidates, restated);
   const reason =
     keep === null
       ? `source ${sourceId} was removed`
@@ -7691,11 +7785,14 @@ async function supersedeSource(
     warnings.push(insertWarning("fact_retired_by_source", `relation ${rid} was retired: ${reason}`));
   }
   await retireRelations(runner, ns, retirements, known);
+  if (keep !== null && historicalMarks !== null) {
+    await endBackfill(runner, ns, sourceId, keep, head, rows, histories, at, known);
+  }
   await restoreStances(
     runner,
     ns,
     stances,
-    (ids) => sourceSupport(runner, ns, sourceId, keep, ids, restated),
+    (ids) => sourceSupport(runner, ns, sourceId, head, ids, restated),
     at,
     known,
   );
@@ -7716,14 +7813,12 @@ async function supersedeSource(
       marks.push([row.id as string, { ...row, ...mark }]);
     }
   }
-  const held = restated ? (await sourceSupport(runner, ns, sourceId, keep, candidates))[1] : active;
+  const held = restated ? (await sourceSupport(runner, ns, sourceId, head, candidates))[1] : active;
   const counts = new Map(
     candidates.map((rid) => [rid, new Set((support.get(rid) ?? []).filter(held).map((r) => r.source_id)).size]),
   );
-  if (rows.some((row) => row.id === keep && (row.replaced_by ?? null) !== null)) {
-    const equals = { source_id: sourceId, source_version: keep };
-    const kept = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), Infinity, BATCH);
-    const revived = [...new Set(kept.map((row) => row.target_id as string))].sort(comparePy);
+  if (keep !== null && rows.some((row) => row.id === keep && (row.replaced_by ?? null) !== null)) {
+    const revived = await versionTargets(runner, ns, sourceId, keep);
     await dropWitnesses(runner, ns, revived);
     const restored = revived.filter((t) => !counts.has(t));
     const live = await liveSources(
@@ -7855,18 +7950,8 @@ export async function preferenceExists(runner: Runner, ns: string, pid: string):
  * @param pref (Preference): the version just written.
  * @return ([Preference, InsertWarning[]]): the written version, retired when an opposite stance that took effect later stays current, with a "preference_superseded" warning per retired preference, and one "preference_value_changed" warning when the subject and key hold other values with the same stance.
  */
-export async function settlePreference(
-  runner: Runner,
-  ns: string,
-  pref: Preference,
-): Promise<[Preference, InsertWarning[]]> {
-  const rows = await allEdges(runner, ns, {
-    from_label: L_PROFILE,
-    to_label: null,
-    current_only: true,
-    equals: { subject_entity: pref.subject_entity, key: pref.key },
-  });
-  const rivals = rows.filter((e) => isPreferenceType(e.type)).map(preferenceOf);
+export async function settlePreference(runner: Runner, ns: string, pref: Preference): Promise<[Preference, InsertWarning[]]> {
+  const rivals = await keyRivals(runner, ns, pref);
   const warnings: InsertWarning[] = [];
   for (const old of rivals) {
     if (old.value_entity !== pref.value_entity || old.stance === pref.stance || !pref.is_current) continue;
@@ -7883,14 +7968,70 @@ export async function settlePreference(
     const message = `preference ${older.id} was superseded by ${newer.id}, its opposite stance on the same value`;
     warnings.push(insertWarning("preference_superseded", message));
   }
+  const changed = valueChanged(pref, rivals);
+  return [pref, changed === null ? warnings : [...warnings, changed]];
+}
+
+/**
+ * Read the current preferences of a preference's subject and key.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param pref (Preference): the preference.
+ * @return (Preference[]): the current preferences of its subject and key, by id, itself included.
+ */
+async function keyRivals(runner: Runner, ns: string, pref: Preference): Promise<Preference[]> {
+  const rows = await allEdges(runner, ns, {
+    from_label: L_PROFILE,
+    to_label: null,
+    current_only: true,
+    equals: { subject_entity: pref.subject_entity, key: pref.key },
+  });
+  return rows.filter((e) => isPreferenceType(e.type)).map(preferenceOf);
+}
+
+/**
+ * Build the "preference_value_changed" warning for a current preference whose key holds other current values.
+ *
+ * @param pref (Preference): the preference just written.
+ * @param rivals (readonly Preference[]): the current preferences of its subject and key.
+ * @return (InsertWarning | null): the warning, or null when no other value with its stance is current.
+ */
+function valueChanged(pref: Preference, rivals: readonly Preference[]): InsertWarning | null {
   const others = rivals.filter((o) => o.stance === pref.stance && o.value_entity !== pref.value_entity);
-  if (others.length && pref.is_current) {
-    const message =
-      `preference ${pref.id} gives ${pref.subject_entity} a new ${pyRepr(pref.key)} value ${pref.value_entity}; ` +
-      `current preference(s) ${others.map((o) => o.id).join(", ")} with another value stay current`;
-    warnings.push(insertWarning("preference_value_changed", message));
+  if (!others.length || !pref.is_current) return null;
+  const message =
+    `preference ${pref.id} gives ${pref.subject_entity} a new ${pyRepr(pref.key)} value ${pref.value_entity}; ` +
+    `current preference(s) ${others.map((o) => o.id).join(", ")} with another value stay current`;
+  return insertWarning("preference_value_changed", message);
+}
+
+/**
+ * Build each "preference_value_changed" warning again from the values still current, after a source replacement.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param preferences (readonly Preference[]): the preferences the insert wrote.
+ * @param warnings (readonly InsertWarning[]): the insert's warnings.
+ * @return (InsertWarning[]): the warnings, each such warning naming only the other values still current, and dropped when none is.
+ */
+export async function recheckValueChanges(
+  runner: Runner,
+  ns: string,
+  preferences: readonly Preference[],
+  warnings: readonly InsertWarning[],
+): Promise<InsertWarning[]> {
+  const out: InsertWarning[] = [];
+  for (const w of warnings) {
+    const pref = preferences.find((p) => w.message.startsWith(`preference ${p.id} gives `));
+    if (w.code !== "preference_value_changed" || pref === undefined) {
+      out.push(w);
+      continue;
+    }
+    const changed = valueChanged(pref, await keyRivals(runner, ns, pref));
+    if (changed !== null) out.push(changed);
   }
-  return [pref, warnings];
+  return out;
 }
 
 /**
@@ -8840,6 +8981,22 @@ export async function deleteTrace(runner: Runner, ns: string, tid: string): Prom
   }
   await deleteEvidence(runner, ns, tid);
   return { ...NO_DELETES, warnings: [], deleted_decisions: 1 };
+}
+
+const NAMESPACE_SEPARATORS = /[-_. ]+/g;
+
+/**
+ * List the namespaces holding data whose names differ from an empty one only by case or separators.
+ *
+ * @param ns (string): the namespace.
+ * @param held (Iterable<NamespaceInfo>): the namespaces that hold data, in name order.
+ * @return (string[]): their names in name order, or none when ns holds data itself.
+ */
+export function similarNamespaces(ns: string, held: Iterable<NamespaceInfo>): string[] {
+  const names = [...held].map((n) => n.namespace);
+  if (names.includes(ns)) return [];
+  const fold = (name: string): string => lower(name).replace(NAMESPACE_SEPARATORS, "-");
+  return names.filter((n) => fold(n) === fold(ns));
 }
 
 /**

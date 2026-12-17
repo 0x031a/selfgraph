@@ -40,6 +40,8 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
           expect(nearMiss.warnings.map((w) => w.code)).toEqual(["basic_extraction", "caseless_script"]);
         }
         for (const ops of [pyOps, tsOps]) {
+          const possessive = (ops as { possessive_text: { entities: { id: string }[] } }).possessive_text;
+          expect(possessive.entities.map((entity) => entity.id)).toEqual(["thing:ada-wong", "thing:initrode-2023"]);
           const openers = (ops as { opener_text: { entities: { id: string }[] } }).opener_text;
           expect(openers.entities.map((entity) => entity.id)).toEqual([
             "thing:evan-hall",
@@ -115,6 +117,14 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
           mask(roundFloats(bySource(pyReadsPy))),
         );
         expect(mask(tsOps), `both libraries return the same results ${where}`).toEqual(mask(pyOps));
+        for (const ops of [pyOps, tsOps]) {
+          expect((ops as { backfilled_relations: unknown }).backfilled_relations).toEqual([
+            ["thing:paris"],
+            ["thing:rome"],
+            ["thing:berlin"],
+            ["thing:berlin"],
+          ]);
+        }
         const dec = ids.decisionId("person:jane-doe", "Pick HydraDB");
         const step = ids.stepId(dec, 0);
         for (const ops of [pyOps, tsOps]) {
@@ -148,6 +158,10 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
               { namespace: "<ns>:listed:a", entities: 2, relations: 1 },
               { namespace: "<ns>:listed:b", entities: 0, relations: 0 },
             ],
+            similar: {
+              lint: [{ code: "similar_namespace", count: 1, sample: ["<ns>:listed:a"] }],
+              retrieve: ["empty_graph", ["<ns>:listed:a"]],
+            },
           });
         }
         for (const ops of [pyOps, tsOps]) {
@@ -157,6 +171,26 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
             nested: 1,
             evidence_only: 0,
             explicit_id: 0,
+          });
+        }
+        for (const ops of [pyOps, tsOps]) {
+          const located = (ops as { quotes_located: Record<string, { warnings: unknown[]; evidence: unknown[] }> })
+            .quotes_located;
+          expect(
+            Object.fromEntries(
+              Object.entries(located).map(([name, row]) => [
+                name,
+                [row.warnings.length, row.evidence[0], row.evidence[2], row.evidence[3]],
+              ]),
+            ),
+          ).toEqual({
+            invented: [1, null, null, null],
+            folded: [0, "Ann Lee works at Acme", 0, 21],
+            repeated: [0, "Ann Lee works at Acme", 30, 51],
+            end_only: [0, "Ann Lee works at Acme", 30, 51],
+            emoji_strasse: [0, "Acme on Hauptstraße", 19, 38],
+            nel_space: [0, "Ann\x85Lee works", 0, 13],
+            bom_not_space: [1, null, null, null],
           });
         }
         for (const ops of [pyOps, tsOps]) {

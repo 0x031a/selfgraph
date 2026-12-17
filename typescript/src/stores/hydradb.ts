@@ -945,6 +945,17 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
+   * Wait before retrying a lease failure while the server starts, or throw the failure when it is not that.
+   *
+   * @param exc (unknown): the lease failure.
+   * @param _since (number): the monotonic time in milliseconds of this write's first lease failure.
+   * @return (Promise<void>): never resolves on this store, which throws exc.
+   */
+  protected async waitForStart(exc: unknown, _since: number): Promise<void> {
+    throw exc;
+  }
+
+  /**
    * Hold the database's write lease for one write, so writers in other processes or store objects wait their turn.
    *
    * @param fn (() => Promise<T>): the write.
@@ -953,13 +964,20 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   override async holdWriters<T>(fn: () => Promise<T>): Promise<T> {
     const token = randomBytes(16).toString("hex");
     const deadline = performance.now() + WRITE_WAIT_MS;
+    let since: number | null = null;
     this.leaseLost = false;
     for (;;) {
       const started = performance.now();
-      const lease = await this.lease();
-      if (this.leaseFree(lease, performance.now()) && (await this.setLease((lease?.fence ?? 0) + 1, token))) {
-        this.leaseUntil = started + this.leaseMs;
-        break;
+      try {
+        const lease = await this.lease();
+        if (this.leaseFree(lease, performance.now()) && (await this.setLease((lease?.fence ?? 0) + 1, token))) {
+          this.leaseUntil = started + this.leaseMs;
+          break;
+        }
+      } catch (exc) {
+        since ??= performance.now();
+        await this.waitForStart(exc, since);
+        continue;
       }
       if (performance.now() >= deadline) {
         throw new TransientError(`HydraDB database ${this.database} is locked by another writer`, {

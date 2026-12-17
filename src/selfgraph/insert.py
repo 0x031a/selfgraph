@@ -35,7 +35,7 @@ from .models import (
     as_input,
     check_options,
 )
-from .provenance import version_fields
+from .provenance import check_quotes, version_fields
 from .resolution import EntityResolver, ResolverMode
 from .schema import ContradictionMode, Schema, SchemaMode, as_schema, require_schema_for_mode
 
@@ -252,6 +252,7 @@ class Insert:
                     field="facts",
                 )
             given, found, hidden = _masked(as_input(Extraction, _inherit_source(facts, source_id), "facts"), rules)
+            given, missed = check_quotes(given, source_id, text, chunking, sizes)
             return await self._c._apply_facts(
                 given,
                 source_id=source_id,
@@ -259,7 +260,7 @@ class Insert:
                 media_type="text/plain",
                 metadata=metadata,
                 default_event_time=event_time,
-                warnings=redacted_warning(secrets + found, private + hidden),
+                warnings=redacted_warning(secrets + found, private + hidden) + missed,
                 schema=active_schema,
                 schema_mode=schema_mode,
                 resolver=resolver,
@@ -283,8 +284,13 @@ class Insert:
                 return _unchanged(source_id, version, await self._kept(source_id) if replace_source else None)
         document = ParsedDocument(text=text, media_type="text/plain", metadata=dict(metadata or {}))
         facts, found, hidden = _masked(await self._extract(extractor, document), rules)
+        facts, missed = check_quotes(facts, source_id, text, chunking, sizes)
         drain = getattr(extractor, "pop_warnings", None)
-        warnings = [*(drain() if callable(drain) else []), *redacted_warning(secrets + found, private + hidden)]
+        warnings = [
+            *(drain() if callable(drain) else []),
+            *redacted_warning(secrets + found, private + hidden),
+            *missed,
+        ]
         customized = instructions or prompts or self._c._instructions or self._c._prompts
         if customized and not isinstance(extractor, LLMExtractor):
             warnings.append(

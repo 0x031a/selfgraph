@@ -169,6 +169,30 @@ it("list_namespaces and use_namespace switch every tool to another graph on the 
   expect((await mcpOk<{ active: string }>("list_namespaces", {})).active).toBe(first);
 });
 
+it("an empty namespace names one that differs only by case or separators", async () => {
+  const held = uniqueNs("Proj-A");
+  const other = held.toLowerCase().replaceAll("-", "_");
+  await configure({ namespace: held });
+  await mcpOk("insert_facts", { facts: A_KNOWS_B });
+  expect(await mcpOk("use_namespace", { namespace: other })).toEqual({
+    namespace: other,
+    previous: held,
+    entities: 0,
+    relations: 0,
+    empty: true,
+    similar: [held],
+  });
+  expect((await mcpOk<{ lint: unknown[] }>("check_readiness", {})).lint).toEqual([
+    { code: "similar_namespace", count: 1, sample: [held] },
+  ]);
+  const empty = await mcpOk<{ reason: string; similar: string[] }>("retrieve", { query: "A" });
+  expect([empty.reason, empty.similar]).toEqual(["empty_graph", [held]]);
+  expect(await mcpOk("use_namespace", { namespace: held })).not.toHaveProperty("similar");
+  const lint = (await mcpOk<{ lint: { code: string }[] }>("check_readiness", {})).lint;
+  expect(lint.map((issue) => issue.code)).not.toContain("similar_namespace");
+  expect(await mcpOk("retrieve", { query: "nobody" })).not.toHaveProperty("similar");
+});
+
 it("insert_facts takes placeholders and list_entities filters on them", async () => {
   await configure({ namespace: "mcp_placeholders" });
   const facts = {
@@ -495,6 +519,9 @@ describe("MCP hints per session", () => {
     }
     expect(core.contradiction).not.toContain("supersede");
     expect(core.preference_value_changed).not.toContain("delete_preference");
+    for (const tools of ["core", "write", "admin", "all"]) {
+      expect(mcpWarningHints(tools).preference_value_changed).toContain("retrieve marks them as a conflict");
+    }
     expect(core.entity_merged).not.toContain("unmerge_entity");
     expect(core.merge_self_loop).not.toContain("unmerge_entity");
     expect(core.duplicate_name).not.toContain("merge_entities");

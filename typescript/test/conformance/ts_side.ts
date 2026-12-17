@@ -2704,6 +2704,8 @@ export async function answerablePassages(): Promise<unknown> {
     reports.push(await g.checkAnswerable("x", { terms: ["backup run", "back"] }));
     await g.insert.text("Restores are tested weekly.", { source_id: "ops", facts: none, replace_source: true });
     reports.push(await g.checkAnswerable("When do backups run?"));
+    await g.decisions.create("Use Postgres for billing");
+    reports.push(await g.checkAnswerable("What did we decide about billing?"));
     return toJsonable(reports);
   } finally {
     await g.close();
@@ -4820,6 +4822,42 @@ async function rowsFolded(graph: SelfGraph): Promise<Record<string, unknown>> {
 }
 
 /**
+ * Insert texts with evidence quotes they hold in other case and spacing, more than once, or not at all.
+ *
+ * @param graph (SelfGraph): the graph whose store hosts the isolated cases.
+ * @return (Promise<Record<string, unknown>>): per case, the warnings and the stored quote, chunk, and offsets.
+ */
+async function quotesLocated(graph: SelfGraph): Promise<Record<string, unknown>> {
+  const ann = { type: "Person", name: "Ann Lee" };
+  const acme = { type: "Company", name: "Acme" };
+  const cases: Record<string, [string, string, number | null, number | null]> = {
+    invented: ["The heap dump shows the cache at 3.1 GB.", "The heap dump proves a leak.", 5000, null],
+    folded: ["Ann Lee works at Acme today.", "ann lee  WORKS\nat acme", null, null],
+    repeated: ["Ann Lee works at Acme. Later, Ann Lee works at Acme.", "Ann Lee works at Acme", 20, null],
+    end_only: ["Ann Lee works at Acme. Later, Ann Lee works at Acme.", "Ann Lee works at Acme", null, 52],
+    emoji_strasse: ["\u{1F680} Ann Lee works at Acme on Hauptstra\u00dfe.", "acme on HAUPTSTRASSE", null, null],
+    nel_space: ["Ann\x85Lee works at Acme.", "Ann Lee works", null, null],
+    bom_not_space: ["Ann\ufeffLee works at Acme.", "Ann Lee works", null, null],
+  };
+  const out: Record<string, unknown> = {};
+  for (const [name, [text, quote, start, end]] of Object.entries(cases)) {
+    const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_quotes_${name}` });
+    const rel = { from_entity: "person:ann-lee", type: "WORKS_AT", to_entity: "company:acme" };
+    const facts = {
+      entities: [ann, acme],
+      relations: [{ ...rel, evidence: [{ quote, start_offset: start, end_offset: end }] }],
+    };
+    const result = await g.insert.text(text, { source_id: name, facts });
+    const [ev] = (await g.relations.evidence(result.relations[0]!.id)).items;
+    out[name] = {
+      warnings: result.warnings.map((w) => [w.code, w.source_id, w.message]),
+      evidence: [ev!.quote, ev!.chunk_id, ev!.start_offset, ev!.end_offset],
+    };
+  }
+  return out;
+}
+
+/**
  * Read inserted facts through helpers given noncanonical entity references.
  *
  * @param graph (SelfGraph): the graph whose store hosts the isolated case.
@@ -4998,6 +5036,11 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.near_miss_text = toJsonable(
     await graph.insert.text("Apollo 13 met Apollo 17. Stroustrup made C++20, C++ and C#. 马云 founded Alibaba.", {
       source_id: "near-miss",
+    }),
+  );
+  out.possessive_text = toJsonable(
+    await graph.insert.text("Ada Wong's board removed Ada Wong. Initrode's 2023 plan failed.", {
+      source_id: "possessive",
     }),
   );
   const openers = new SelfGraph(graph.store, { namespace: `${graph.namespace}_openers`, extraction: "regex" });
@@ -5714,6 +5757,12 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   ) {
     throw new Error(`backfilled source quoted wrongly: ${JSON.stringify(backfilledSource)}`);
   }
+  const backfilledRelations = [];
+  for (const date of ["2001-01-01T00:00:00Z", "2002-01-01T00:00:00Z", "2004-01-01T00:00:00Z", null]) {
+    const result = await backfill.retrieve("Ann lives", { as_of: date });
+    backfilledRelations.push(result.subgraph.relations.map((r) => r.to_entity).sort(comparePy));
+  }
+  out.backfilled_relations = backfilledRelations;
   out.source_restore_boundaries = await sourceRestoreBoundaries(graph);
   const synced = new SelfGraph(graph.store, { namespace: `${graph.namespace}_sync`, extraction: "regex" });
   const folder = { "a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin." };
@@ -6031,6 +6080,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.deleted_relation_history = await deletedRelationHistory(graph);
   out.repeated_id_replays = await repeatedIdReplays(graph);
   out.rows_folded = await rowsFolded(graph);
+  out.quotes_located = await quotesLocated(graph);
   out.placeholders = await placeholders(graph);
   out.stored_schema_lint = await storedSchemaLint(graph);
   out.markdown_chunking = await markdownChunking(graph);
@@ -6042,10 +6092,10 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
 }
 
 /**
- * List two sibling namespaces written through the same store, as the CLI and MCP print them, with the run's namespace masked.
+ * List two sibling namespaces written through the same store, as the CLI and MCP print them, and the hint an empty namespace differing from one only by case gets, with the run's namespace masked.
  *
  * @param graph (SelfGraph): the conformance graph with a shared store.
- * @return (Promise<Record<string, unknown>>): the active namespace and the siblings with their counts.
+ * @return (Promise<Record<string, unknown>>): the active namespace, the siblings with their counts, and the empty namespace's hints.
  */
 async function namespaceList(graph: SelfGraph): Promise<Record<string, unknown>> {
   const prefix = `${graph.namespace}:listed`;
@@ -6060,11 +6110,18 @@ async function namespaceList(graph: SelfGraph): Promise<Record<string, unknown>>
   await first.relations.update("relation:ab", { set_properties: { w: 1 } });
   await new SelfGraph(graph.store, { namespace: `${prefix}:b` }).decisions.create("Only a decision");
   const listing = await namespaceListing(first);
+  const empty = new SelfGraph(graph.store, { namespace: `${prefix}:A` });
+  const found = await empty.retrieve("A");
   return {
     active: listing.active.replace(graph.namespace, "<ns>"),
     namespaces: listing.namespaces
       .filter((n) => n.namespace.startsWith(prefix))
       .map((n) => ({ ...n, namespace: n.namespace.replace(graph.namespace, "<ns>") })),
+    similar: JSON.parse(
+      JSON.stringify({ lint: (await empty.readiness()).lint, retrieve: [found.reason, found.similar ?? null] })
+        .split(graph.namespace)
+        .join("<ns>"),
+    ),
   };
 }
 
@@ -6373,10 +6430,30 @@ async function contextConflicts(graph: SelfGraph): Promise<unknown> {
     entities: [{ type: "Person", name: "Ann" }, ...names.map((name) => ({ type: "Tool", name }))],
   });
   for (const name of names) await g.relations.create("person:ann", "USES", `tool:${name}`);
+  for (const [name, day] of [
+    ["a", "2026-11-01"],
+    ["b", "2026-12-01"],
+  ])
+    await g.preferences.create("person:ann", "editor", `tool:${name}`, { event_time: day });
   const out: Record<string, unknown> = {};
   for (const format of ["prompt", "compact", "markdown", "json"] as const) {
     const result = await g.retrieve("Ann", { numbered: true, context_format: format });
     out[format] = [result.context, result.context_records, result.conflicts];
+  }
+  const note = { subject_entity: "person:ann", key: "shell", value_entity: "tool:a" };
+  await g.insert.text("note one", { source_id: "note:ann", facts: { preferences: [note] } });
+  const changed = await g.insert.text("note two", {
+    source_id: "note:ann",
+    facts: { preferences: [{ ...note, value_entity: "tool:b" }] },
+    replace_source: true,
+  });
+  out.replaced_value = changed.warnings.map((w) => w.code);
+  const decision = { title: "Use c for billing", rationale: "The billing team runs it.", outcome_entity: "tool:c" };
+  await g.insert.facts({ decisions: [decision] });
+  for (const question of ["what did we decide for billing", "which editor"]) {
+    const result = await g.retrieve(question);
+    const report = await g.checkAnswerable(question);
+    out[question] = [result.seeds.map((s) => [s.id, s.score]), result.context, report.verdict, report.terms];
   }
   return out;
 }

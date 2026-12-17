@@ -1556,10 +1556,12 @@ class RetrievalResult(BaseModel):
     context_records: list[ContextRecord] = Field(default_factory=list)
     conflicts: list[RelationConflict] = Field(default_factory=list)
     truncated: bool = False
+    similar: list[str] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
     def _omit_unnumbered(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Serialize the result, leaving out evidence when the context was not numbered and truncated when false.
+        """Serialize the result, leaving out evidence when the context was not numbered, truncated when false, and
+        similar when empty.
 
         @param handler (SerializerFunctionWrapHandler): pydantic's default serializer.
         @return (dict[str, Any]): the serialized result.
@@ -1569,6 +1571,8 @@ class RetrievalResult(BaseModel):
             data.pop("evidence", None)
         if not self.truncated:
             data.pop("truncated", None)
+        if not self.similar:
+            data.pop("similar", None)
         return data
 
 
@@ -1714,6 +1718,7 @@ class LintIssue(BaseModel):
         "cardinality_violation",
         "unresolved_placeholder",
         "missing_trgm_index",
+        "similar_namespace",
     ]
     count: int
     sample: list[str] = Field(default_factory=list)

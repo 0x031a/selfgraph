@@ -519,3 +519,21 @@ class LocalHydraDBStore(HydraDBStore):
                         field="store",
                     ) from exc
                 await asyncio.sleep(_POLL_SECONDS)
+
+    async def _wait_for_start(self, exc: StoreError, since: float) -> None:
+        """Wait before retrying a lease failure while the node recovers, up to _START_SECONDS from the first failure.
+
+        @param exc (StoreError): the lease failure.
+        @param since (float): the event loop time of this write's first lease failure.
+        @return (None): nothing; raises exc when the node is not starting, or a retryable TransientError once the
+            node has not taken the lease for _START_SECONDS.
+        """
+        if not _starting_up(exc):
+            raise exc
+        if asyncio.get_running_loop().time() - since >= _START_SECONDS:
+            raise TransientError(
+                f"the local HydraDB node for this project at bolt://127.0.0.1:{self.port} is still recovering after "
+                f"an unclean stop and did not accept its write lease within {_START_SECONDS} seconds; retry the write",
+                code="connection_lost",
+            ) from exc
+        await asyncio.sleep(_POLL_SECONDS)

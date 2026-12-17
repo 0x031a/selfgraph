@@ -92,7 +92,13 @@ type Agent = {
 };
 
 const AGENT_SPECS: Record<string, Agent> = {
-  claude: { folder: ".claude", files: { project: ".mcp.json", user: ".claude.json" }, key: "mcpServers", stdio: true },
+  claude: {
+    folder: ".claude",
+    files: { project: ".mcp.json", user: ".claude.json" },
+    key: "mcpServers",
+    stdio: true,
+    notes: { project: "CLAUDE.md", user: ".claude/CLAUDE.md" },
+  },
   cursor: {
     folder: ".cursor",
     files: { project: ".cursor/mcp.json", user: ".cursor/mcp.json" },

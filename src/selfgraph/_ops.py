@@ -98,6 +98,7 @@ from .models import (
 
 _RESERVED_LABELS = frozenset(lower(t) for t in LABELS)
 _SCHEDULE_MONTH = re.compile(r"m[0-9]{6}")
+_NAMESPACE_SEPARATORS = re.compile(r"[-_. ]+")
 _SCHEDULE_BUCKET = 32
 _ALNUM = LazyPattern(f"[{ALNUM_CLASS}]")
 _NO_DELETES = {
@@ -6865,6 +6866,82 @@ def _source_version_start(row: dict, history: list[dict[str, Any]]) -> datetime:
     return _parse_iso(row.get("event_time") or row["created_at"])
 
 
+def _next_version(
+    rows: list[dict], keep: str, at: datetime, histories: Mapping[str, list[dict[str, Any]]]
+) -> tuple[datetime, str] | None:
+    """Find the version of a source that takes effect first after a time, other than the one being written.
+
+    @param rows (list[dict]): every stored version of the source.
+    @param keep (str): the version being added or restored.
+    @param at (datetime): when that version takes effect.
+    @param histories (Mapping[str, list[dict[str, Any]]]): each version's decoded replacements_json, by id.
+    @return (tuple[datetime, str] | None): the next version's start and id, or None when none starts later.
+    """
+    starts = ((_source_version_start(row, histories[row["id"]]), row["id"]) for row in rows if row["id"] != keep)
+    return min(((start, sid) for start, sid in starts if start > at), default=None)
+
+
+async def _version_targets(runner: Any, ns: str, source_id: str, version: str) -> list[str]:
+    """List the ids one version of a source has evidence on.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @param version (str): the source version.
+    @return (list[str]): the target ids, sorted.
+    """
+    equals = {"source_id": source_id, "source_version": version}
+    fetch = partial(runner.match_nodes, ns, L_EVIDENCE, equals=equals, order_by="id")
+    return sorted({row["target_id"] for row in await _paged(fetch, page=_BATCH)})
+
+
+async def _end_backfill(
+    runner: Any,
+    ns: str,
+    source_id: str,
+    keep: str,
+    head: str | None,
+    rows: list[dict],
+    histories: Mapping[str, list[dict[str, Any]]],
+    at: datetime,
+    known: datetime,
+) -> None:
+    """End the relations of a backfilled source version, and of the version it cuts short, where their windows end.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @param keep (str): the backfilled version.
+    @param head (str | None): the version that stays current, or None when none does.
+    @param rows (list[dict]): every stored version of the source, as read before the backfill's marks.
+    @param histories (Mapping[str, list[dict[str, Any]]]): each version's decoded replacements_json, by id.
+    @param at (datetime): when the backfilled version takes effect.
+    @param known (datetime): the timestamp of the write.
+    @return (None): nothing.
+    """
+    later = _next_version(rows, keep, at, histories)
+    if later is None:
+        return
+    stated = await _version_targets(runner, ns, source_id, keep)
+    support, active = await _source_support(runner, ns, source_id, head, stated)
+    retirements = []
+    for rid in stated:
+        if any(map(active, support.get(rid, []))):
+            continue
+        edge = await runner.get_current_edge(ns, rid)
+        if edge is not None and _is_relation_type(edge["type"]) and edge["props"].get("certified_at") is None:
+            retirements.append((edge, later[1], later[0]))
+    for row in rows:
+        start, end = _source_version_start(row, histories[row["id"]]), from_iso(row.get("replaced_at"))
+        if row["id"] == keep or start > at or end is None or end <= at:
+            continue
+        for rid in sorted(set(await _version_targets(runner, ns, source_id, row["id"])) - set(stated)):
+            edge = await _newest_edge(runner, ns, rid, _is_relation_type)
+            if edge is not None and edge["props"].get("invalidated_by") == row["replaced_by"]:
+                retirements.append((edge, keep, at))
+    await retire_relations(runner, ns, retirements, known)
+
+
 def _source_backfill_marks(
     rows: list[dict], keep: str, at: datetime, known: datetime, histories: Mapping[str, list[dict[str, Any]]]
 ) -> list[tuple[str, dict]] | None:
@@ -6877,10 +6954,10 @@ def _source_backfill_marks(
     @param histories (Mapping[str, list[dict[str, Any]]]): each version's decoded replacements_json, by id.
     @return (list[tuple[str, dict]] | None): the changed rows, or None for a write at the end of the timeline.
     """
-    starts = [(_source_version_start(row, histories[row["id"]]), row["id"], row) for row in rows]
-    later = min(((start, sid) for start, sid, _ in starts if sid != keep and start > at), default=None)
+    later = _next_version(rows, keep, at, histories)
     if later is None:
         return None
+    starts = [(_source_version_start(row, histories[row["id"]]), row["id"], row) for row in rows]
     known_at = to_iso(known)
     marks = []
     for start, sid, row in starts:
@@ -6942,10 +7019,13 @@ async def _supersede_source(
     histories = {row["id"]: _stored_json(row, "replacements_json", [], list) for row in rows}
     known_at = to_iso(known)
     historical_marks = None if keep is None or was_current else _source_backfill_marks(rows, keep, at, known, histories)
+    head = keep
+    if historical_marks is not None:
+        head = next((row["id"] for row in rows if row["id"] != keep and row.get("replaced_by") is None), None)
 
     candidates = sorted(set(stale))
     await _drop_witnesses(runner, ns, candidates)
-    support, active = await _source_support(runner, ns, source_id, keep, candidates, restated)
+    support, active = await _source_support(runner, ns, source_id, head, candidates, restated)
     if keep is None:
         reason = f"source {source_id} was removed"
     elif restated:
@@ -7019,8 +7099,10 @@ async def _supersede_source(
         retired.append(rid)
         warnings.append(InsertWarning(code="fact_retired_by_source", message=f"relation {rid} was retired: {reason}"))
     await retire_relations(runner, ns, retirements, known)
+    if keep is not None and historical_marks is not None:
+        await _end_backfill(runner, ns, source_id, keep, head, rows, histories, at, known)
     await _restore_stances(
-        runner, ns, stances, partial(_source_support, runner, ns, source_id, keep, restated=restated), at, known
+        runner, ns, stances, partial(_source_support, runner, ns, source_id, head, restated=restated), at, known
     )
     marks = historical_marks or []
     for row in rows if historical_marks is None else []:
@@ -7035,12 +7117,10 @@ async def _supersede_source(
             history.append({"at": to_iso(at), "by": by, "known_at": known_at, "until": None})
             mark = {"replaced_at": to_iso(at), "replaced_by": by, "replacements_json": _dumps(history)}
             marks.append((row["id"], {**row, **mark}))
-    held = (await _source_support(runner, ns, source_id, keep, candidates))[1] if restated else active
+    held = (await _source_support(runner, ns, source_id, head, candidates))[1] if restated else active
     counts = {rid: len({r["source_id"] for r in support.get(rid, []) if held(r)}) for rid in candidates}
-    if any(row["id"] == keep and row.get("replaced_by") is not None for row in rows):
-        equals = {"source_id": source_id, "source_version": keep}
-        fetch = partial(runner.match_nodes, ns, L_EVIDENCE, equals=equals, order_by="id")
-        revived = sorted({row["target_id"] for row in await _paged(fetch, page=_BATCH)})
+    if keep is not None and any(row["id"] == keep and row.get("replaced_by") is not None for row in rows):
+        revived = await _version_targets(runner, ns, source_id, keep)
         await _drop_witnesses(runner, ns, revived)
         restored = sorted(set(revived) - counts.keys())
         live = await _live_sources(
@@ -7127,15 +7207,13 @@ async def preference_exists(runner: Any, ns: str, pid: str) -> bool:
     return bool(await _typed_edge_versions(runner, ns, pid, _is_preference_type))
 
 
-async def _settle_preference(runner: Any, ns: str, pref: Preference) -> tuple[Preference, list[InsertWarning]]:
-    """Retire the older of a newly written preference and its current opposite stance, and flag other values.
+async def _key_rivals(runner: Any, ns: str, pref: Preference) -> list[Preference]:
+    """Read the current preferences of a preference's subject and key.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
-    @param pref (Preference): the version just written.
-    @return (tuple[Preference, list[InsertWarning]]): the written version, retired when an opposite stance that took
-        effect later stays current, with a "preference_superseded" warning per retired preference, and one
-        "preference_value_changed" warning when the subject and key hold other values with the same stance.
+    @param pref (Preference): the preference.
+    @return (list[Preference]): the current preferences of its subject and key, by id, itself included.
     """
     fetch = partial(
         runner.match_edges,
@@ -7146,7 +7224,20 @@ async def _settle_preference(runner: Any, ns: str, pref: Preference) -> tuple[Pr
         equals={"subject_entity": pref.subject_entity, "key": pref.key},
         order_by="id",
     )
-    rivals = [_preference_of(e) for e in await _paged(fetch) if _is_preference_type(e["type"])]
+    return [_preference_of(e) for e in await _paged(fetch) if _is_preference_type(e["type"])]
+
+
+async def _settle_preference(runner: Any, ns: str, pref: Preference) -> tuple[Preference, list[InsertWarning]]:
+    """Retire the older of a newly written preference and its current opposite stance, and flag other values.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param pref (Preference): the version just written.
+    @return (tuple[Preference, list[InsertWarning]]): the written version, retired when an opposite stance that took
+        effect later stays current, with a "preference_superseded" warning per retired preference, and one
+        "preference_value_changed" warning when the subject and key hold other values with the same stance.
+    """
+    rivals = await _key_rivals(runner, ns, pref)
     warnings = []
     for old in rivals:
         if old.value_entity != pref.value_entity or old.stance == pref.stance or not pref.is_current:
@@ -7161,14 +7252,49 @@ async def _settle_preference(runner: Any, ns: str, pref: Preference) -> tuple[Pr
             pref = pref.model_copy(update={**ended, **times})
         message = f"preference {older.id} was superseded by {newer.id}, its opposite stance on the same value"
         warnings.append(InsertWarning(code="preference_superseded", message=message))
+    changed = _value_changed(pref, rivals)
+    return pref, [*warnings, *([changed] if changed is not None else [])]
+
+
+def _value_changed(pref: Preference, rivals: Iterable[Preference]) -> InsertWarning | None:
+    """Build the "preference_value_changed" warning for a current preference whose key holds other current values.
+
+    @param pref (Preference): the preference just written.
+    @param rivals (Iterable[Preference]): the current preferences of its subject and key.
+    @return (InsertWarning | None): the warning, or None when no other value with its stance is current.
+    """
     others = [old.id for old in rivals if old.stance == pref.stance and old.value_entity != pref.value_entity]
-    if others and pref.is_current:
-        message = (
-            f"preference {pref.id} gives {pref.subject_entity} a new {pref.key!r} value {pref.value_entity}; "
-            f"current preference(s) {', '.join(others)} with another value stay current"
-        )
-        warnings.append(InsertWarning(code="preference_value_changed", message=message))
-    return pref, warnings
+    if not others or not pref.is_current:
+        return None
+    message = (
+        f"preference {pref.id} gives {pref.subject_entity} a new {pref.key!r} value {pref.value_entity}; "
+        f"current preference(s) {', '.join(others)} with another value stay current"
+    )
+    return InsertWarning(code="preference_value_changed", message=message)
+
+
+async def recheck_value_changes(
+    runner: Any, ns: str, preferences: Iterable[Preference], warnings: list[InsertWarning]
+) -> list[InsertWarning]:
+    """Build each "preference_value_changed" warning again from the values still current, after a source replacement.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param preferences (Iterable[Preference]): the preferences the insert wrote.
+    @param warnings (list[InsertWarning]): the insert's warnings.
+    @return (list[InsertWarning]): the warnings, each such warning naming only the other values still current, and
+        dropped when none is.
+    """
+    out = []
+    for w in warnings:
+        mine = [p for p in preferences if w.message.startswith(f"preference {p.id} gives ")]
+        if w.code != "preference_value_changed" or not mine:
+            out.append(w)
+            continue
+        pref = mine[0]
+        changed = _value_changed(pref, await _key_rivals(runner, ns, pref))
+        out.extend([changed] if changed is not None else [])
+    return out
 
 
 def _preference_identity(pref: Preference | PreferenceInput) -> tuple[str, str, str, str]:
@@ -8122,3 +8248,17 @@ async def list_namespaces(runner: Any) -> list[NamespaceInfo]:
     return [
         NamespaceInfo(namespace=ns, entities=entities.get(ns, 0), relations=relations.get(ns, 0)) for ns in sorted(held)
     ]
+
+
+def similar_namespaces(ns: str, held: Iterable[NamespaceInfo]) -> list[str]:
+    """List the namespaces holding data whose names differ from an empty one only by case or separators.
+
+    @param ns (str): the namespace.
+    @param held (Iterable[NamespaceInfo]): the namespaces that hold data, in name order.
+    @return (list[str]): their names in name order, or none when ns holds data itself.
+    """
+    names = [n.namespace for n in held]
+    if ns in names:
+        return []
+    folded = _NAMESPACE_SEPARATORS.sub("-", lower(ns))
+    return [n for n in names if _NAMESPACE_SEPARATORS.sub("-", lower(n)) == folded]
