@@ -151,6 +151,21 @@ def test_sources_erase_keeps_a_created_entity_and_drops_the_merges_that_moved_th
     assert run(g.entities.get("person:robert")) is None
 
 
+def test_sources_erase_restores_what_the_source_superseded_from_its_own_start():
+    g = fresh_graph("sources-erase-superseder", schema=WORKS_AT_SPEC, contradiction="supersede")
+    acme = relation_id(**WORKS)
+    globex = {**WORKS, "to_entity": "company:globex"}
+    run(g.insert.facts({"entities": PEOPLE[:2], "relations": [WORKS]}, source_id="hr", event_time="2020-01-01"))
+    run(g.insert.facts({"entities": PEOPLE[::2], "relations": [globex]}, source_id="bad", event_time="2022-01-01"))
+
+    done = run(g.sources.erase("bad"))
+    assert (done.erased, done.restored_relations) == (sorted([relation_id(**globex), "company:globex"]), 1)
+    current = run(g.relations.get(acme))
+    assert (current.is_current, current.event_time.date().isoformat()) == (True, "2020-01-01")
+    seen = run(g.retrieve(entity_ids=["person:ann"], as_of="2023-06-01")).subgraph.relations
+    assert [r.id for r in seen] == [acme]
+
+
 def test_sources_erase_keeps_a_preference_context_and_previews_the_decisions_it_takes():
     g = fresh_graph("sources-erase-held")
     run(g.insert.facts({"entities": PEOPLE, "relations": [ADVISES]}, source_id="crm"))

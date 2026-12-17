@@ -6708,7 +6708,8 @@ async def erase_source(
     runner: Any, ns: str, source_id: str, caps: Mapping[str, RelationCap] | None = None, dry_run: bool = False
 ) -> dict[str, Any]:
     """Erase a stored source for good: retire it, delete the facts no other source backs and the merges that moved
-    its evidence, take the values only it stated off the facts that stay, then delete its evidence, passages,
+    its evidence, settle the max_count endpoints only after those deletes so a fact they displaced comes back from
+    its own start, take the values only it stated off the facts that stay, then delete its evidence, passages,
     versions, and node. An entity that entities.create made or that a kept fact still references is kept.
 
     @param runner (Any): graph runner.
@@ -6754,8 +6755,11 @@ async def erase_source(
     if dry_run:
         return counts
     known = now()
-    await remove_source(runner, ns, source_id, known, known, caps)
+    retired = await remove_source(runner, ns, source_id, known, known)
     deleted = [await delete_relations(runner, ns, kinds["relation"], caps, keep_properties=False)]
+    kept = [rid for rid in (retired[0] if retired else []) if rid not in gone]
+    stated = partial(_stated_elsewhere, runner, ns, source_id)
+    counts["restored_relations"] += await _resettle_retired(runner, ns, kept, caps, known, stated)
     for pid in kinds["preference"]:
         if await _typed_edge_versions(runner, ns, pid, _is_preference_type):
             deleted.append(await delete_preference(runner, ns, pid))

@@ -3062,7 +3062,8 @@ async def sources_erase(graph):
 
     @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
     @return (dict): the dry run and erase counts, the sources left, the shared relation's count, the created entity's
-        count, the values the evidence keeps, what the shared facts keep, and the errors.
+        count, the values the evidence keeps, what the shared facts keep, the errors, and the erase of a source that
+        superseded a capped relation with that relation's versions after it.
     """
     g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_erase")
     ann = {"type": "Person", "name": "Ann", "aliases": ["Annie"], "properties": {"ssn": "1", "team": "red"}}
@@ -3088,6 +3089,16 @@ async def sources_erase(graph):
             await call()
         except SelfGraphError as exc:
             errors.append([exc.code, exc.field, str(exc).replace(g.namespace, "NS")])
+    capped = SelfGraph(
+        store=graph.store, namespace=f"{graph.namespace}_erase_cap", schema=SUPERSEDE_SCHEMA, contradiction="supersede"
+    )
+    moved = {**works, "to_entity": "company:bo"}
+    await capped.insert.facts({"entities": people[:2], "relations": [works]}, source_id="hr", event_time="2020-01-01")
+    await capped.insert.facts(
+        {"entities": [ann, people[2]], "relations": [moved]}, source_id="bad", event_time="2022-01-01"
+    )
+    undone = await capped.sources.erase("bad")
+    history = await capped.relations.versions(ids.relation_id(**works))
     return {
         "plan": counts(plan),
         "done": [*counts(done), done.deleted_relation_versions],
@@ -3098,6 +3109,11 @@ async def sources_erase(graph):
         "kept": (await g.entities.get("person:ann")).model_dump(include={"aliases", "properties"}),
         "works": (await g.relations.get(ids.relation_id(**works))).properties,
         "errors": errors,
+        "superseded": [
+            undone.erased,
+            undone.restored_relations,
+            [[v.revision, v.is_current, json_iso(v.event_time) if v.event_time else None] for v in history],
+        ],
     }
 
 

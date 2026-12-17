@@ -588,7 +588,9 @@ await graph.sources.erase("crm-export-2024")
   versions, and every entity whose evidence all comes from it and that no kept
   relation, preference, or decision references. A decision that uses a deleted
   relation as a step goes with it, as in `relations.delete`, and is listed in
-  `erased`. An entity made with `entities.create` is never deleted, even when
+  `erased`. A relation that a deleted one had superseded under `max_count`
+  comes back from its own start, as in `relations.delete`, and counts in
+  `restored_relations`. An entity made with `entities.create` is never deleted, even when
   this source was its only mention: erase removes only what the source wrote,
   so the entity stays with `source_count` 0. Merging a created entity into
   another keeps the survivor the same way. Every merge record that moved this
