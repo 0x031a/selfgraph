@@ -369,6 +369,13 @@ describe("MCP run_cypher guard", () => {
       ...errorLinks("unknown_key"),
       tool: "update_relation",
     });
+    expect(await mcpError("find_entities", { query: "Priya" })).toMatchObject({
+      error:
+        "unknown option 'query' for find_entities; did you mean 'name'? " +
+        "(valid options: name, external_id, type, fuzzy, limit)",
+      code: "unknown_key",
+      field: "query",
+    });
   });
 });
 

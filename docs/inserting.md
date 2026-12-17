@@ -934,6 +934,9 @@ closest valid key (see [Errors](errors.md#messages)):
 unknown key 'nmae' in facts.entities[0]; did you mean 'name'?
 ```
 
+Triple names from other tools get the matching key: `subject`, `predicate`, and
+`object` on a relation suggest `from_entity`, `type`, and `to_entity`.
+
 Use `graph.content.upsert_text(text)` to extract and upsert text and
 `graph.content.upsert_facts(facts)` for idempotent ready-fact upserts in either SDK.
 `graph.insert.text` and `graph.insert.facts` remain compatibility aliases.

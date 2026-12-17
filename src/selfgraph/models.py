@@ -135,6 +135,10 @@ _KEY_SYNONYMS = {
     "edges": "relations",
     "graph_name": "graph",
     "graphName": "graph",
+    "query": "name",
+    "subject": "from_entity",
+    "predicate": "type",
+    "object": "to_entity",
 }
 
 
@@ -175,7 +179,7 @@ def _edit_distance(a: str, b: str) -> int:
 
 
 def suggest_key(key: str, valid: list[str], max_edits: int = 2) -> str | None:
-    """Pick the valid key closest to an unknown one: a synonym, else the nearest within max_edits, else one ending _key.
+    """Pick the valid key closest to an unknown one: a synonym, a key_ prefix, the nearest in max_edits, or a _key end.
 
     @param key (str): the unknown key.
     @param valid (list[str]): the accepted keys in declared order.
@@ -185,7 +189,9 @@ def suggest_key(key: str, valid: list[str], max_edits: int = 2) -> str | None:
     synonym = _KEY_SYNONYMS.get(key)
     if synonym is not None and synonym in valid:
         return synonym
-    best: str | None = None
+    best = next((candidate for candidate in valid if candidate.startswith(f"{key}_")), None)
+    if best is not None:
+        return best
     limit = min(max_edits, len(key) - 1)
     for candidate in valid:
         distance = _edit_distance(key, candidate)
