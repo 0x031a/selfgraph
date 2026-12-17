@@ -3062,16 +3062,20 @@ async def sources_erase(graph):
 
     @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
     @return (dict): the dry run and erase counts, the sources left, the shared relation's count, the created entity's
-        count, and the errors.
+        count, the values the evidence keeps, what the shared facts keep, and the errors.
     """
     g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_erase")
-    people = [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}, {"type": "Company", "name": "Bo"}]
+    ann = {"type": "Person", "name": "Ann", "aliases": ["Annie"], "properties": {"ssn": "1", "team": "red"}}
+    people = [ann, {"type": "Company", "name": "Acme"}, {"type": "Company", "name": "Bo"}]
     works = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
     knows = {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "company:bo"}
-    facts = {"entities": people, "relations": [works, knows]}
+    facts = {"entities": people, "relations": [{**works, "properties": {"note": "x", "since": "2019"}}, knows]}
     await g.entities.create("Bo", "Company")
+    await g.insert.facts({"entities": [{**ann, "aliases": [], "properties": {"team": "blue"}}]}, source_id="wiki")
     await g.insert.text("Ann works at Acme and knows Bo.", source_id="crm", facts=facts)
-    await g.insert.facts({"entities": people[:2], "relations": [works]}, source_id="wiki")
+    wiki = {"entities": people[1:2], "relations": [{**works, "properties": {"since": "2019"}}]}
+    await g.insert.facts(wiki, source_id="wiki")
+    values = sorted(row.get("values_json") or "" for row in await g.store.match_nodes(g.namespace, "Evidence"))
 
     def counts(r):
         return [r.dry_run, r.erased, r.source_versions, r.passages, r.evidence, r.deleted_entities]
@@ -3090,6 +3094,9 @@ async def sources_erase(graph):
         "left": [s.source_id for s in (await g.sources.list()).items],
         "shared": (await g.relations.get(ids.relation_id(**works))).source_count,
         "created": (await g.entities.get("company:bo")).source_count,
+        "values": values,
+        "kept": (await g.entities.get("person:ann")).model_dump(include={"aliases", "properties"}),
+        "works": (await g.relations.get(ids.relation_id(**works))).properties,
         "errors": errors,
     }
 

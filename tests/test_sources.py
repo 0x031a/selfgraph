@@ -96,6 +96,42 @@ def test_sources_erase_removes_what_only_one_source_backs():
         run(g.sources.erase("wiki", dry_run="yes"))
 
 
+def test_sources_erase_takes_back_the_values_only_that_source_wrote():
+    g = fresh_graph("sources-erase-values")
+    secret = "SSN-987-65-4321"
+    knows = {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "person:bob"}
+    bob = {"type": "Person", "name": "Bob"}
+    wiki_ann = {"type": "Person", "name": "Ann", "properties": {"team": "blue", "city": "Paris"}}
+    smith = {"type": "Person", "name": "A. Smith"}
+    wiki = {"entities": [wiki_ann, bob, smith], "relations": [{**knows, "properties": {"since": "2019"}}]}
+    run(g.insert.facts(wiki, source_id="wiki"))
+    ann = {
+        "type": "Person",
+        "name": "Ann",
+        "aliases": [f"Annie {secret}"],
+        "properties": {"ssn": secret, "team": "red", "city": "Paris", "desk": "4B"},
+    }
+    alias = {**smith, "properties": {"pin": f"pin {secret}"}}
+    note = {"note": secret, "since": "2019"}
+    crm = {
+        "entities": [ann, bob, alias, PEOPLE[1]],
+        "relations": [{**knows, "properties": note}, {**WORKS, "properties": {"note": secret}}],
+    }
+    run(g.insert.facts(crm, source_id="crm"))
+    run(g.entities.merge("person:ann", "person:a-smith"))
+    run(g.entities.update("person:ann", properties={"desk": "5C"}))
+
+    run(g.sources.erase("crm"))
+    kept = run(g.entities.get("person:ann"))
+    assert (kept.aliases, kept.properties) == (["A. Smith"], {"team": "blue", "city": "Paris", "desk": "5C"})
+    versions = run(g.relations.versions(relation_id(**knows)))
+    assert {v.properties.get("note") for v in versions} == {None}
+    assert all(v.properties["since"] == "2019" for v in versions)
+    assert run(g.search(secret)).hits == []
+    assert secret not in run(g.retrieve(f"Ann {secret}")).context
+    assert secret not in run(g.diff("2000-01-01")).model_dump_json()
+
+
 def test_sources_erase_keeps_a_created_entity_and_drops_the_merges_that_moved_the_source():
     g = fresh_graph("sources-erase-created")
     run(g.entities.create("Ann", "Person"))

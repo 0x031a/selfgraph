@@ -4166,21 +4166,23 @@ async function sourcesRetire(graph: SelfGraph): Promise<object> {
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
  * @return (Promise<object>): the dry run and erase counts, the sources left, the shared relation's count, the created
- * entity's count, and the errors.
+ * entity's count, the values the evidence keeps, what the shared facts keep, and the errors.
  */
 async function sourcesErase(graph: SelfGraph): Promise<object> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_erase` });
-  const people = [
-    { type: "Person", name: "Ann" },
-    { type: "Company", name: "Acme" },
-    { type: "Company", name: "Bo" },
-  ];
+  const ann = { type: "Person", name: "Ann", aliases: ["Annie"], properties: { ssn: "1", team: "red" } };
+  const people = [ann, { type: "Company", name: "Acme" }, { type: "Company", name: "Bo" }];
   const works = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" };
   const knows = { from_entity: "person:ann", type: "KNOWS", to_entity: "company:bo" };
-  const facts = { entities: people, relations: [works, knows] };
+  const facts = { entities: people, relations: [{ ...works, properties: { note: "x", since: "2019" } }, knows] };
   await g.entities.create("Bo", "Company");
+  await g.insert.facts({ entities: [{ ...ann, aliases: [], properties: { team: "blue" } }] }, { source_id: "wiki" });
   await g.insert.text("Ann works at Acme and knows Bo.", { source_id: "crm", facts });
-  await g.insert.facts({ entities: people.slice(0, 2), relations: [works] }, { source_id: "wiki" });
+  const wiki = { entities: people.slice(1, 2), relations: [{ ...works, properties: { since: "2019" } }] };
+  await g.insert.facts(wiki, { source_id: "wiki" });
+  const values = (await g.store.matchNodes(g.namespace, "Evidence"))
+    .map((row) => (row.values_json as string | undefined) ?? "")
+    .sort(comparePy);
   const counts = (r: SourceEraseResult) => [
     r.dry_run,
     r.erased,
@@ -4206,6 +4208,9 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
     left: (await g.sources.list()).items.map((s) => s.source_id),
     shared: (await g.relations.get(ids.relationId(works.from_entity, works.type, works.to_entity)))!.source_count,
     created: (await g.entities.get("company:bo"))!.source_count,
+    values,
+    kept: (({ aliases, properties }) => ({ aliases, properties }))((await g.entities.get("person:ann"))!),
+    works: (await g.relations.get(ids.relationId(works.from_entity, works.type, works.to_entity)))!.properties,
     errors,
   };
 }
