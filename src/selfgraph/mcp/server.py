@@ -1912,18 +1912,23 @@ READ_ONLY_INSTRUCTIONS = (
 )
 
 
-def _annotations(name: str, tools: str = "core") -> dict[str, bool]:
-    """The MCP behavior hints for a tool: read-only, destructive, and idempotent.
+def _annotations(name: str, tools: str = "core", remote: bool = False) -> dict[str, bool]:
+    """The MCP behavior hints for a tool: read-only, destructive, idempotent, and open world.
 
     @param name (str): the tool name.
     @param tools (str): the tool profile, since insert_text can replace a source from the write profile up.
-    @return (dict[str, bool]): readOnlyHint for a read, else destructiveHint and idempotentHint.
+    @param remote (bool): whether the server allows remote code, so index_code can fetch remote git URLs.
+    @return (dict[str, bool]): openWorldHint, plus readOnlyHint, or destructiveHint and idempotentHint.
     """
     if name in _READ_ONLY or name.startswith(("get_", "list_")) or name.endswith("_versions"):
-        return {"readOnlyHint": True}
+        return {"readOnlyHint": True, "openWorldHint": False}
     replaces = name in ("insert_text", "upsert_text") and tools != "core"
     destructive = name.startswith("delete_") or name in _DESTRUCTIVE or replaces
-    return {"destructiveHint": destructive, "idempotentHint": name.startswith("delete_") or name in _IDEMPOTENT}
+    return {
+        "destructiveHint": destructive,
+        "idempotentHint": name.startswith("delete_") or name in _IDEMPOTENT,
+        "openWorldHint": remote and name == "index_code",
+    }
 
 
 def _profile_rank(name: str) -> int:
@@ -2110,12 +2115,13 @@ def build_server(name: str = "selfgraph"):
     options = inspect.signature(server.tool).parameters
     hinted: set[str] = set()
     profile, pinned = _tool_profile(settings.tools), _pinned_namespace(settings)
+    remote = _switch(settings.allow_remote_code, "allow_remote_code")
     for fn in _served_tools(read_only, profile, pinned):
         kwargs: dict[str, Any] = {"structured_output": True} if "structured_output" in options else {}
         if "annotations" in options:
             from mcp.types import ToolAnnotations
 
-            kwargs["annotations"] = ToolAnnotations(**_annotations(fn.__name__, profile))
+            kwargs["annotations"] = ToolAnnotations(**_annotations(fn.__name__, profile, remote))
         server.tool(**kwargs)(_tool(fn, hinted, profile))
         _check_arguments(server, fn.__name__, hinted)
     _check_tool_name(server, hinted, lambda name: _unknown_tool(name, read_only, profile, pinned))

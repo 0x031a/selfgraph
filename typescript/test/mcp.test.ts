@@ -1064,6 +1064,8 @@ describe("MCP tools over Kuzu", () => {
       expect(hints.sync_folder).toMatchObject({ destructiveHint: false, idempotentHint: true });
       expect(hints.list_namespaces).toMatchObject({ readOnlyHint: true });
       expect(hints.use_namespace).toMatchObject({ destructiveHint: false, idempotentHint: true });
+      expect(hints.insert_text).toMatchObject({ openWorldHint: false });
+      expect(tools.every((t) => t.annotations?.openWorldHint === false)).toBe(true);
       for (const [tool, args, message, field, links] of [
         [
           "get_schema",
