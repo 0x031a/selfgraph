@@ -204,6 +204,27 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await g.close();
   });
 
+  it("reads each chunk behind a named entity once in retrieve", async () => {
+    const g = new SelfGraph(new SQLiteStore(join(dir, "chunks.sqlite")), { namespace: "chunks" });
+    for (let i = 0; i < 40; i++) {
+      await g.insert.text(`Person ${i} Lee works at Acme. Person ${i} Lee likes topic ${i}.`, {
+        source_id: `note-${i}`,
+      });
+    }
+    const original = g.store.matchNodes.bind(g.store);
+    const seen: string[] = [];
+    vi.spyOn(g.store, "matchNodes").mockImplementation(async (ns, label, options) => {
+      const found = await original(ns, label, options);
+      if (label === "Chunk") seen.push(...found.map((row) => row.id as string));
+      return found;
+    });
+    const result = await g.retrieve("Who works at Acme?");
+    expect(result.context).toContain("works at Acme");
+    expect(seen.length).toBeGreaterThanOrEqual(40);
+    expect(seen.length).toBe(new Set(seen).size);
+    await g.close();
+  });
+
   it("reads each evidence record once and stops at a live record when judging entities together", async () => {
     const g = new SelfGraph(new SQLiteStore(join(dir, "mixed.sqlite")), { namespace: "mixed" });
     for (let i = 0; i < 300; i++) {
@@ -1189,7 +1210,7 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     chunkReads.length = 0;
     const found = await g.retrieve("Person150 Company150 Topic150", { max_nodes: 50 });
     spy.mockRestore();
-    expect(chunkReads).toEqual(["Chunk", "Chunk"]);
+    expect(chunkReads).toEqual(["Chunk"]);
     expect(found.context.length).toBeGreaterThan(0);
     await g.close();
   });

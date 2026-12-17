@@ -2009,24 +2009,32 @@ def _quotable(version: dict | None, as_of: AsOf | None) -> bool:
     )
 
 
-async def _chunk_texts(graph: SelfGraph, ns: str, versions: list[str]) -> dict[str, list[tuple[str, str]]]:
+async def _chunk_texts(
+    graph: SelfGraph, ns: str, versions: list[str], held: Mapping[str, list[tuple[str, str, str]]] | None = None
+) -> dict[str, list[tuple[str, str, str]]]:
     """Read the stripped, non-empty chunk texts of source versions in chunk order, a batch per query.
 
     @param graph (SelfGraph): the open graph to read.
     @param ns (str): the namespace to read.
     @param versions (list[str]): the source version ids.
+    @param held (Mapping[str, list[tuple[str, str, str]]] | None): chunk texts already read by version, not read again.
     @return (dict[str, list[tuple[str, str, str]]]): each source version's chunk sections, texts, and chunk ids, in
         chunk order.
     """
-    edges = await _ops._edges_into(graph.store, ns, L_SOURCE_VERSION, L_CHUNK, "from_in", versions, type=R_HAS_CHUNK)
+    held = held or {}
+    unread = [sv for sv in versions if sv not in held]
+    edges = await _ops._edges_into(graph.store, ns, L_SOURCE_VERSION, L_CHUNK, "from_in", unread, type=R_HAS_CHUNK)
     chunks = await _ops._nodes_by_id(graph.store, ns, L_CHUNK, [e["to_id"] for e in edges])
-    ordered: dict[str, list[tuple[int, str, str, str]]] = {sv: [] for sv in versions}
+    ordered: dict[str, list[tuple[int, str, str, str]]] = {sv: [] for sv in unread}
     for e in edges:
         chunk = chunks[e["to_id"]]
         text = (chunk.get("text") or "").strip()
         if text:
             ordered[e["from_id"]].append((int(chunk["index"]), chunk.get("section") or "", text, e["to_id"]))
-    return {sv: [(section, text, cid) for _, section, text, cid in sorted(found)] for sv, found in ordered.items()}
+    return {
+        sv: held[sv] if sv in held else [(section, text, cid) for _, section, text, cid in sorted(ordered[sv])]
+        for sv in versions
+    }
 
 
 async def _collect_passages(
@@ -2038,6 +2046,7 @@ async def _collect_passages(
     as_of: AsOf | None = None,
     pairs: Sequence[tuple[str, str]] = (),
     read: tuple[dict[str, list[dict]], dict[str, dict | None]] | None = None,
+    texts_read: dict[str, list[tuple[str, str, str]]] | None = None,
 ) -> dict[str, str]:
     """Gather the most query-relevant source passages behind the retrieved entities.
 
@@ -2052,6 +2061,8 @@ async def _collect_passages(
     @param read (tuple[dict[str, list[dict]], dict[str, dict | None]] | None): filled with the evidence records read
         by target and the source versions read by id (None for one not stored), so _evidence_sources and _attach_sources
         read them once.
+    @param texts_read (dict[str, list[tuple[str, str, str]]] | None): filled with the chunk texts read by source
+        version, so _passage_hits reads them once.
     @return (dict[str, str]): passage texts and their chunk ids, most query-relevant first; a version replaced by a
         newer one of its source (insert.text with replace_source) by then is skipped.
     """
@@ -2099,6 +2110,8 @@ async def _collect_passages(
     for batch in _ops._batches(list(sv_dist)):
         texts_by_version = await _chunk_texts(graph, ns, batch)
         retained.append(texts_by_version)
+        if texts_read is not None:
+            texts_read.update(texts_by_version)
         docs = []
         for texts in texts_by_version.values():
             for section, text, _ in texts:
@@ -2614,9 +2627,12 @@ async def retrieve(
     shown = {e.id: e for e in entities}
     pairs = _query_pairs(query, _stems(query_tokens)) if query is not None else []
     read: tuple[dict[str, list[dict]], dict[str, dict | None]] = ({}, {})
-    passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of, pairs, read)
+    texts_read: dict[str, list[tuple[str, str, str]]] = {}
+    passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of, pairs, read, texts_read)
     if query is not None:
-        namespace_hits = await _passage_hits(graph, ns, query_tokens, _MAX_PASSAGES, as_of, pairs=pairs)
+        namespace_hits = await _passage_hits(
+            graph, ns, query_tokens, _MAX_PASSAGES, as_of, pairs=pairs, held=texts_read
+        )
         passages = _fuse_passages(passages, namespace_hits)
     names = {e.id: _display_name(e) for e in entities}
     mentioned = {p.subject_entity for p in preferences} | {p.value_entity for p in preferences}
@@ -2709,6 +2725,7 @@ async def _passage_hits(
     as_of: AsOf | None,
     lone: bool = False,
     pairs: Sequence[tuple[str, str]] = (),
+    held: Mapping[str, list[tuple[str, str, str]]] | None = None,
 ) -> list[SearchHit]:
     """Score every quotable chunk in the namespace by BM25 against the query, one hit per text at its lowest chunk id.
 
@@ -2719,6 +2736,7 @@ async def _passage_hits(
     @param as_of (AsOf | None): read only the source versions quotable at this time, as retrieve does.
     @param lone (bool): also keep a chunk when it holds a lone unspaced-script query character.
     @param pairs (Sequence[tuple[str, str]]): the query's adjacent stem pairs, from _query_pairs, for the phrase bonus.
+    @param held (Mapping[str, list[tuple[str, str, str]]] | None): chunk texts already read by version, not read again.
     @return (list[SearchHit]): the best k passage hits, ties by chunk id.
     """
     terms, stats = _stems(query_tokens), None
@@ -2727,7 +2745,7 @@ async def _passage_hits(
     async for page in _ops.scan_nodes(graph.store, ns, L_SOURCE_VERSION):
         versions = {v["id"]: v for v in page if _quotable(v, as_of)}
         docs = []
-        for sv, chunks in (await _chunk_texts(graph, ns, list(versions))).items():
+        for sv, chunks in (await _chunk_texts(graph, ns, list(versions), held)).items():
             for section, text, cid in chunks:
                 doc = _passage_doc(section, text)
                 identity = f"{section}\n{text}"
