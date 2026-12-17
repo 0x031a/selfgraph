@@ -1394,6 +1394,24 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("deleting an intermediate equal-time relation preserves the original write order", async () => {
+    const permutations = (items: string[]): string[][] =>
+      items.length <= 1
+        ? [items]
+        : items.flatMap((item, i) =>
+            permutations([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest]),
+          );
+    for (const companies of permutations(["acme", "globex", "initech", "hooli"])) {
+      const g = await graph("supersede");
+      await g.insert.facts({ entities: [{ type: "Company", name: "Hooli" }] });
+      const rids = companies.map((company) => ids.relationId("person:ann", "WORKS_AT", `company:${company}`));
+      for (const company of companies) await insert(g, [annAt(company, 2023)]);
+      expect((await g.relations.delete(rids[1]!)).restored_relations).toBe(0);
+      expect((await g.relations.delete(rids[3]!)).restored_relations).toBe(1);
+      expect(await current(g)).toEqual([rids[2]]);
+    }
+  });
+
   it("a retired relation that still does not fit is re-pointed to what displaces it", async () => {
     const initech = ids.relationId("person:ann", "WORKS_AT", "company:initech");
     const jobs = async () => {

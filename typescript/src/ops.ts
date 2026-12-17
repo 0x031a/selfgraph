@@ -3241,11 +3241,12 @@ type Rank = readonly number[];
  *
  * @param rel (Relation): the relation version.
  * @param restored (boolean): whether a retired version is being restored as current.
+ * @param written (Date): stored write time used when the version is current or restoring.
  * @return (Rank): the sort key, newer last.
  */
-const rankOf = (rel: Relation, restored = false): Rank => [
+const rankOf = (rel: Relation, restored: boolean, written: Date): Rank => [
   epochMicros(effectiveTime(rel)),
-  rel.is_current || restored ? epochMicros(rel.created_at) : Number.NEGATIVE_INFINITY,
+  rel.is_current || restored ? epochMicros(written) : Number.NEGATIVE_INFINITY,
 ];
 
 /**
@@ -3372,6 +3373,9 @@ export class Contradictions {
   /**
    * Order a relation by effective time, then a current or restoring version by write time, and record when it began.
    *
+   * A restored version ranks by its earliest stored write time, so a pointer revision added when its retirer is
+   * deleted does not move it ahead of a relation written later.
+   *
    * @param version (Relation): the relation version.
    * @param restored (boolean): whether a retired version is being restored as current.
    * @return (Rank): the sort key, newer last.
@@ -3380,7 +3384,13 @@ export class Contradictions {
     const found = [...(this.versions.get(version.id) ?? []).filter((v) => v.revision < version.revision), version];
     this.versions.set(version.id, found);
     this.starts.set(version.id, runStart(found));
-    return rankOf(version, restored);
+    const written = restored
+      ? found.reduce(
+          (min, v) => (epochMicros(v.created_at) < epochMicros(min) ? v.created_at : min),
+          version.created_at,
+        )
+      : version.created_at;
+    return rankOf(version, restored, written);
   }
 
   /**

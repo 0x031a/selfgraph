@@ -3347,6 +3347,9 @@ class Contradictions:
     def rank(self, version: Relation, *, restored: bool = False) -> tuple[datetime, datetime]:
         """Order a relation by effective time, then write time when current or restoring, and record its start.
 
+        A restored version ranks by its earliest stored write time, so a pointer revision added when its retirer is
+        deleted does not move it ahead of a relation written later.
+
         @param version (Relation): the relation version.
         @param restored (bool): whether a retired version is being restored as current.
         @return (tuple[datetime, datetime]): the sort key, newer last.
@@ -3355,7 +3358,8 @@ class Contradictions:
         self._versions[version.id] = found
         self._starts[version.id] = _run_start(found)
         written = version.is_current or restored
-        return (effective_time(version), aware(version.created_at) if written else _NEVER)
+        when = min(aware(v.created_at) for v in found) if restored else aware(version.created_at)
+        return (effective_time(version), when if written else _NEVER)
 
     def _fact_windows(
         self,

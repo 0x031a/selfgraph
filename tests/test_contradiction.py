@@ -496,6 +496,18 @@ def test_deleting_the_newest_equal_time_relation_restores_the_later_write(compan
     assert run(collect(g.relations.iterate(from_entity="person:ann"))) == [rids[0]]
 
 
+def test_deleting_an_intermediate_relation_keeps_original_write_order():
+    for companies in itertools.permutations(("acme", "globex", "initech", "hooli")):
+        g = graph(contradiction="supersede")
+        run(g.insert.facts({"entities": [{"type": "Company", "name": "Hooli"}]}))
+        rids = [ids.relation_id("person:ann", "WORKS_AT", f"company:{company}") for company in companies]
+        for company in companies:
+            insert(g, works_at(company, 2023))
+        assert run(g.relations.delete(rids[1])).restored_relations == 0
+        assert run(g.relations.delete(rids[3])).restored_relations == 1
+        assert run(collect(g.relations.iterate(from_entity="person:ann"))) == [rids[2]]
+
+
 def test_a_supersede_reinsert_enforces_the_cap_on_existing_duplicates():
     g = graph()
     insert(g, works_at("acme"))
