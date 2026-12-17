@@ -7336,7 +7336,8 @@ async function unstate(
 
 /**
  * Erase a stored source for good: retire it, delete the facts no other source backs and the merges that moved its
- * evidence, take the values only it stated off the facts that stay, then delete its evidence, passages, versions, and
+ * evidence, settle the max_count endpoints only after those deletes so a fact they displaced comes back from its own
+ * start, take the values only it stated off the facts that stay, then delete its evidence, passages, versions, and
  * node. An entity that entities.create made or that a kept fact still references is kept.
  *
  * @param runner (Runner): the graph runner.
@@ -7401,8 +7402,11 @@ export async function eraseSource(
   };
   if (dryRun) return counts;
   const known = now();
-  await removeSource(runner, ns, sourceId, known, known, caps);
+  const retired = await removeSource(runner, ns, sourceId, known, known);
   const deleted = [await deleteRelations(runner, ns, kinds.get("relation")!, caps, "delete", false)];
+  const kept = (retired?.[0] ?? []).filter((rid) => !gone.has(rid));
+  const stated = (ids: string[]) => statedElsewhere(runner, ns, sourceId, ids);
+  counts.restored_relations += await resettleRetired(runner, ns, kept, caps, known, stated);
   for (const pid of kinds.get("preference")!) {
     if ((await typedEdgeVersions(runner, ns, pid, isPreferenceType)).length) {
       deleted.push(await deletePreference(runner, ns, pid));

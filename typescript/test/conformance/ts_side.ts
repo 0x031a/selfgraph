@@ -4166,7 +4166,8 @@ async function sourcesRetire(graph: SelfGraph): Promise<object> {
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
  * @return (Promise<object>): the dry run and erase counts, the sources left, the shared relation's count, the created
- * entity's count, the values the evidence keeps, what the shared facts keep, and the errors.
+ * entity's count, the values the evidence keeps, what the shared facts keep, the errors, and the erase of a source
+ * that superseded a capped relation with that relation's versions after it.
  */
 async function sourcesErase(graph: SelfGraph): Promise<object> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_erase` });
@@ -4202,6 +4203,22 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
       errors.push([exc.code, exc.field ?? null, exc.message.replace(g.namespace, "NS")]);
     }
   }
+  const capped = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}_erase_cap`,
+    schema: SUPERSEDE_SCHEMA,
+    contradiction: "supersede",
+  });
+  const moved = { ...works, to_entity: "company:bo" };
+  await capped.insert.facts(
+    { entities: people.slice(0, 2), relations: [works] },
+    { source_id: "hr", event_time: "2020-01-01" },
+  );
+  await capped.insert.facts(
+    { entities: [ann, people[2]!], relations: [moved] },
+    { source_id: "bad", event_time: "2022-01-01" },
+  );
+  const undone = await capped.sources.erase("bad");
+  const history = await capped.relations.versions(ids.relationId(works.from_entity, works.type, works.to_entity));
   return {
     plan: counts(plan),
     done: [...counts(done), done.deleted_relation_versions],
@@ -4212,6 +4229,11 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
     kept: (({ aliases, properties }) => ({ aliases, properties }))((await g.entities.get("person:ann"))!),
     works: (await g.relations.get(ids.relationId(works.from_entity, works.type, works.to_entity)))!.properties,
     errors,
+    superseded: [
+      undone.erased,
+      undone.restored_relations,
+      history.map((v) => [v.revision, v.is_current, v.event_time ? jsonIso(v.event_time) : null]),
+    ],
   };
 }
 
