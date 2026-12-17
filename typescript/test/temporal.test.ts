@@ -191,6 +191,75 @@ function suite(spec: StoreSpec): void {
     ]);
   });
 
+  it("makes entities named by a backdated decision visible at its event time", async () => {
+    const g = open();
+    const learned = await instant();
+    const eventTime = at(2026);
+    await g.insert.facts({
+      entities: ["Ana", "Postgres", "MySQL"].map((name, i) => ({
+        type: i === 0 ? "Person" : "Tool",
+        name,
+      })),
+      decisions: [
+        {
+          title: "Use Postgres for billing",
+          actor_entity: "person:ana",
+          outcome_entity: "tool:postgres",
+          alternative_entities: ["tool:mysql"],
+          event_time: eventTime,
+        },
+      ],
+    });
+
+    const historical = await g.retrieve("Ana Postgres", { as_of: new Date(Date.UTC(2026, 10, 15)) });
+    expect(historical.subgraph.entities.map((e) => e.id).sort()).toEqual(["person:ana", "tool:postgres"]);
+    expect(await g.entities.get("tool:mysql", { as_of: new Date(Date.UTC(2026, 10, 15)) })).not.toBeNull();
+    expect(
+      await g.entities.get("tool:mysql", { as_of: new Date(Date.UTC(2026, 10, 15)), known_at: learned }),
+    ).toBeNull();
+    expect(historical.subgraph.decisions.map((d) => d.title)).toEqual(["Use Postgres for billing"]);
+    expect(historical.context).toContain("GRAPH [unsourced] | Decision: Use Postgres for billing");
+    expect(
+      (await g.retrieve("Ana Postgres", { as_of: new Date(Date.UTC(2026, 10, 15)), known_at: learned })).subgraph
+        .decisions,
+    ).toEqual([]);
+  });
+
+  it("does not make future step endpoints visible through a backdated decision", async () => {
+    const g = open();
+    await g.insert.facts({ entities: ["Ada", "Cy", "Dee"].map((name) => ({ type: "Person", name })) });
+    const future = await g.relations.create("person:cy", "KNOWS", "person:dee", { event_time: at(2030) });
+    await g.decisions.create("Choose supplier", {
+      actor_entity: "person:ada",
+      steps: [future.id],
+      event_time: at(2020),
+    });
+
+    const result = await g.retrieve("Ada", { as_of: at(2025) });
+    expect(result.subgraph.entities.map((entity) => entity.id)).toEqual(["person:ada"]);
+    expect(await g.entities.get("person:cy", { as_of: at(2025) })).toBeNull();
+    expect(await g.entities.get("person:dee", { as_of: at(2025) })).toBeNull();
+    expect(result.subgraph.decisions).toEqual([]);
+  });
+
+  it("does not expose an entity added to a backdated decision after known_at", async () => {
+    const g = open();
+    await g.insert.facts({ entities: [{ type: "Person", name: "Ada" }] });
+    const decision = await g.decisions.create("Choose supplier", {
+      actor_entity: "person:ada",
+      event_time: at(2020),
+    });
+    const learned = await instant();
+    await g.insert.facts({ entities: [{ type: "Company", name: "Acme" }] });
+    await g.decisions.update(decision.id, { outcome_entity: "company:acme" });
+
+    const historical = await g.retrieve("Ada Acme", { as_of: at(2025), known_at: learned });
+    expect(historical.subgraph.entities.map((entity) => entity.id)).not.toContain("company:acme");
+    expect(historical.subgraph.decisions).toEqual([]);
+    expect(await g.entities.get("company:acme", { as_of: at(2025), known_at: learned })).toBeNull();
+    expect(await g.entities.get("company:acme", { as_of: at(2025), known_at: await instant() })).not.toBeNull();
+  });
+
   for (const side of ["from", "to"] as const) {
     for (const defaultTime of [false, true]) {
       it(`strict retired historical replay at ${side}, default time ${defaultTime}`, async () => {
@@ -670,7 +739,7 @@ function suite(spec: StoreSpec): void {
     const past = await h.retrieve("Jane", { as_of: "2021-01-01T00:00:00Z" });
     expect(past.context.split("\n")).toContain("GRAPH [unsourced] | Jane Q Doe prefers Python (tool)");
     expect(past.context).not.toContain("tool:python");
-    expect(past.subgraph.decisions).toEqual([]);
+    expect(past.subgraph.decisions.map((d) => d.title)).toEqual(["Pick Rust"]);
     expect((await h.retrieve("Jane")).subgraph.decisions.map((d) => d.title)).toEqual(["Pick Rust"]);
 
     const k = open();
@@ -1940,7 +2009,7 @@ function suite(spec: StoreSpec): void {
     expect((await g.entities.get("person:ann", { as_of: first }))!.properties).toEqual({ title: "Engineer" });
     expect((await g.entities.get("person:ann", { as_of: second }))!.properties).toEqual({ title: "CTO" });
     expect((await g.entities.get("person:ann", { known_at: first }))!.properties).toEqual({ title: "Engineer" });
-    expect(await g.entities.get("person:ann", { as_of: at(2021) })).toBeNull();
+    expect(await g.entities.get("person:ann", { as_of: at(2021) })).not.toBeNull();
     expect((await g.entities.get("person:ann", { as_of: at(2023) }))!.properties).toEqual({ title: "Engineer" });
     expect((await g.entities.get("person:zed", { as_of: at(2021) }))!.id).toBe("person:zed");
     expect(await g.entities.get("person:zed", { as_of: at(2019) })).toBeNull();
@@ -1951,7 +2020,7 @@ function suite(spec: StoreSpec): void {
     expect((await g.preferences.get(pref.id, { as_of: at(2023) }))!.id).toBe(pref.id);
     expect((await g.decisions.get(zed.id, { as_of: at(2021) }))!.id).toBe(zed.id);
     expect(await g.decisions.get(zed.id, { as_of: at(2019) })).toBeNull();
-    expect(await g.decisions.get(ann.id, { as_of: at(2021) })).toBeNull();
+    expect((await g.decisions.get(ann.id, { as_of: at(2021) }))!.id).toBe(ann.id);
     expect((await g.decisions.get(ann.id, { as_of: at(2023) }))!.id).toBe(ann.id);
     expect((await g.decisions.get(ann.id))!.id).toBe(ann.id);
     await expect(g.entities.get("person:ann", { as_of: "yesterday" })).rejects.toThrow(/invalid as_of/);

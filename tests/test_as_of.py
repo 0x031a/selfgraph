@@ -112,7 +112,7 @@ def test_backdated_facts_show_on_the_valid_time_axis():
     assert (early.seeds, early.subgraph.entities, early.subgraph.relations, early.context) == ([], [], [], "")
 
 
-def test_backdated_preferences_name_their_entities_and_decisions_need_visible_entities():
+def test_backdated_preferences_and_decisions_name_their_entities():
     g = fresh_graph("asof")
     t2020 = utc(2020)
     create_entities(g, "Person:Jane Q Doe", "Company:Acme", "Tool:Python", "Tool:Rust")
@@ -122,8 +122,32 @@ def test_backdated_preferences_name_their_entities_and_decisions_need_visible_en
     result = run(g.retrieve("Jane", as_of=utc(2021)))
     assert "GRAPH [unsourced] | Jane Q Doe prefers Python (tool)" in result.context.splitlines()
     assert "tool:python" not in result.context
-    assert result.subgraph.decisions == []
+    assert [d.title for d in result.subgraph.decisions] == ["Pick Rust"]
     assert [d.title for d in run(g.retrieve("Jane")).subgraph.decisions] == ["Pick Rust"]
+
+
+def test_backdated_decisions_make_named_entities_visible_as_of_their_event_time():
+    g = fresh_graph("backdateddecision")
+    learned = instant()
+    event_time = utc(2026, 11)
+    create_entities(g, "Person:Ana", "Tool:Postgres", "Tool:MySQL")
+    run(
+        g.decisions.create(
+            "Use Postgres for billing",
+            actor_entity="person:ana",
+            outcome_entity="tool:postgres",
+            alternative_entities=["tool:mysql"],
+            event_time=event_time,
+        )
+    )
+
+    historical = run(g.retrieve("Ana Postgres", as_of=utc(2026, 11, 15)))
+    assert {e.id for e in historical.subgraph.entities} == {"person:ana", "tool:postgres"}
+    assert run(g.entities.get("tool:mysql", as_of=utc(2026, 11, 15))) is not None
+    assert [d.title for d in historical.subgraph.decisions] == ["Use Postgres for billing"]
+    assert "GRAPH [unsourced] | Decision: Use Postgres for billing" in historical.context
+    assert run(g.entities.get("tool:mysql", as_of=utc(2026, 11, 15), known_at=learned)) is None
+    assert run(g.retrieve("Ana Postgres", as_of=utc(2026, 11, 15), known_at=learned)).subgraph.decisions == []
 
 
 def test_decision_steps_need_visible_endpoints():
@@ -139,6 +163,34 @@ def test_decision_steps_need_visible_endpoints():
     assert [d.id for d in run(g.retrieve("Ada", k=1)).subgraph.decisions] == [decision.id]
     run(g.relations.update(future.id, event_time=utc(2022)))
     assert [d.id for d in run(g.retrieve("Ada", k=1, as_of=utc(2025))).subgraph.decisions] == [decision.id]
+
+
+def test_backdated_decisions_do_not_make_future_step_endpoints_visible():
+    g = fresh_graph("asofdecisionsteps")
+    create_entities(g, "Person:Ada", "Person:Cy", "Person:Dee")
+    future = run(g.relations.create("person:cy", "KNOWS", "person:dee", event_time=utc(2030)))
+    run(g.decisions.create("Choose supplier", actor_entity="person:ada", steps=[future.id], event_time=utc(2020)))
+
+    result = run(g.retrieve("Ada", as_of=utc(2025)))
+    assert {entity.id for entity in result.subgraph.entities} == {"person:ada"}
+    assert run(g.entities.get("person:cy", as_of=utc(2025))) is None
+    assert run(g.entities.get("person:dee", as_of=utc(2025))) is None
+    assert result.subgraph.decisions == []
+
+
+def test_backdated_decision_does_not_expose_entity_created_after_known_at():
+    g = fresh_graph("asofdecisionknown")
+    create_entities(g, "Person:Ada")
+    decision = run(g.decisions.create("Choose supplier", actor_entity="person:ada", event_time=utc(2020)))
+    learned = instant()
+    create_entities(g, "Company:Acme")
+    run(g.decisions.update(decision.id, outcome_entity="company:acme"))
+
+    historical = run(g.retrieve("Ada Acme", as_of=utc(2025), known_at=learned))
+    assert "company:acme" not in {entity.id for entity in historical.subgraph.entities}
+    assert historical.subgraph.decisions == []
+    assert run(g.entities.get("company:acme", as_of=utc(2025), known_at=learned)) is None
+    assert run(g.entities.get("company:acme", as_of=utc(2025), known_at=instant())) is not None
 
 
 def test_preferences_and_decisions_are_read_as_of():
@@ -681,7 +733,7 @@ def test_point_reads_take_as_of_and_known_at_like_retrieve(capsys):
     assert run(g.entities.get("person:ann", as_of=first)).properties == {"title": "Engineer"}
     assert run(g.entities.get("person:ann", as_of=second)).properties == {"title": "CTO"}
     assert run(g.entities.get("person:ann", known_at=first)).properties == {"title": "Engineer"}
-    assert run(g.entities.get("person:ann", as_of=utc(2021))) is None
+    assert run(g.entities.get("person:ann", as_of=utc(2021))) is not None
     assert run(g.entities.get("person:ann", as_of=utc(2023))).properties == {"title": "Engineer"}
     assert run(g.entities.get("person:zed", as_of=utc(2021))).id == "person:zed"
     assert run(g.entities.get("person:zed", as_of=utc(2019))) is None
@@ -692,7 +744,7 @@ def test_point_reads_take_as_of_and_known_at_like_retrieve(capsys):
     assert run(g.preferences.get(pref.id, as_of=utc(2023))).id == pref.id
     assert run(g.decisions.get(zed.id, as_of=utc(2021))).id == zed.id
     assert run(g.decisions.get(zed.id, as_of=utc(2019))) is None
-    assert run(g.decisions.get(ann.id, as_of=utc(2021))) is None
+    assert run(g.decisions.get(ann.id, as_of=utc(2021))).id == ann.id
     assert run(g.decisions.get(ann.id, as_of=utc(2023))).id == ann.id
     assert run(g.decisions.get(ann.id)).id == ann.id
     with pytest.raises(ValidationError, match="invalid as_of"):
