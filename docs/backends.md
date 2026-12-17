@@ -218,8 +218,10 @@ node:
 
 - Its folder is the project's default store path with a `.hydradb` extension
   ([below](#from-settings)). It holds `auth-token`, the node's data in `store/`
-  and `cache/`, `tls/`, and `node.log`. SelfGraph writes a random 64-character token
-  there, readable only by you, the first time it opens the store.
+  and `cache/`, `tls/`, `node.log`, `node.json`, which records the port and the
+  node SelfGraph started, and `node.lock` while a process is starting a node.
+  SelfGraph writes a random 64-character token there, readable only by you, the
+  first time it opens the store.
 - The node serves Bolt over TLS with a certificate that belongs to the project.
   Its key and certificate are in `tls/`, which only you can read. The node's
   container makes them with `openssl` the first time it starts. With
@@ -230,9 +232,13 @@ node:
   [`store_not_started`](errors.md#store_not_started). A node that an earlier
   SelfGraph started without TLS does not prove the key: stop it once
   (`docker stop selfgraph-hydradb-<port>`), and SelfGraph starts it again with TLS.
-- Its Bolt port is `127.0.0.1:<port>`, with the port from 21000 to 29999 taken
-  from the SHA-256 of the folder path, so separate projects use separate nodes
-  and separate graphs.
+- Its Bolt port is `127.0.0.1:<port>`, with the port from 21000 to 29999. The
+  port in `node.json` wins, so a project keeps the port it started on; with no
+  `node.json`, for example on a project that has never started a node, the port
+  is taken from the SHA-256 of the folder path. Separate projects use separate
+  nodes and separate graphs, and a project whose port another node already holds
+  moves to the next free port, which nothing answers Bolt on and which SelfGraph
+  can bind, then records it.
 - The CLI, an MCP server, and scripts in one project all write to that node.
   Their writes take turns through HydraDB's write lease on the database, as
   [concurrency](#concurrency) describes, so `max_count` and merges hold across
@@ -250,9 +256,13 @@ node:
   `selfgraph-hydradb-<port>`. It prints one line on stderr when it starts the
   node, and pulls a missing image first with a note on stderr and a 10-minute
   limit. It waits up to 60 seconds for the node and raises
-  `store_not_started` when neither is on `PATH`, `docker run` fails, the node
-  does not answer, or another node on the port rejects the token. The node keeps
-  running after the process exits; stop it like any other process or container.
+  `store_not_started` when neither is on `PATH`, `docker run` fails for any
+  reason other than a container name already in use, the node does not answer,
+  or another node on the port rejects the token. Processes that start one
+  project's node at once take turns through `node.lock` and end up on one node,
+  and a `docker run` that finds the container name in use waits for the node the
+  other process started instead of failing. The node keeps running after the
+  process exits; stop it like any other process or container.
 - On Docker Desktop (macOS, Windows) every read and write of a store in the
   project's folder crosses the host file sharing layer, which can make inserts
   about 5 times slower than on a Docker volume. Measured on Docker Desktop for
