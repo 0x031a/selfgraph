@@ -2270,6 +2270,9 @@ async def merge_entities(
         created_at=at,
         via={survivor_id: [_ops.moved_via(row, [records[0].id]) for row in own_rows]},
     )
+    if found[absorbed_id].get("manual"):
+        kept = await runner.get_node(ns, L_ENTITY, survivor_id)
+        await runner.upsert_node(ns, L_ENTITY, survivor_id, {**kept, "manual": True}, extra_label=entity.type)
     items = [(rel, evidence[rid]) for rid, rel in zip(evidence, rewritten.relations, strict=True)]
     dids = [d.id or _ids.decision_id(d.actor_entity, d.title) for d in rewritten.decisions]
     moved = dict(zip([*sorted(prefs), *(d.id for d in traces)], [*pids, *dids], strict=True))

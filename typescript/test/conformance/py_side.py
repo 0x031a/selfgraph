@@ -2805,6 +2805,7 @@ MCP_ARGUMENT_CASES = [
     ["insert_facts", {"facts": {}, "resolver": "bogus"}],
     ["insert_text", {"text": "x", "resolver": "bogus"}],
     ["insert_text", {"text": "x", "restate": "no"}],
+    ["forget_source", {"source_id": "x", "mode": "erase", "dry_run": "no"}],
     ["sync_folder", {"directory": "x", "remove_missing": "yes"}],
     ["sync_folder", {"directory": "x", "globs": "*.md"}],
 ]
@@ -2975,6 +2976,43 @@ async def sources_retire(graph):
         "warnings": [[w.code, w.source_id, w.message] for w in result.warnings],
         "after": info(await g.sources.get("crm")),
         "error": error,
+    }
+
+
+async def sources_erase(graph):
+    """Erase one of two sources after a dry run, as the TypeScript side does.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): the dry run and erase counts, the sources left, the shared relation's count, the created entity's
+        count, and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_erase")
+    people = [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}, {"type": "Company", "name": "Bo"}]
+    works = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
+    knows = {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "company:bo"}
+    facts = {"entities": people, "relations": [works, knows]}
+    await g.entities.create("Bo", "Company")
+    await g.insert.text("Ann works at Acme and knows Bo.", source_id="crm", facts=facts)
+    await g.insert.facts({"entities": people[:2], "relations": [works]}, source_id="wiki")
+
+    def counts(r):
+        return [r.dry_run, r.erased, r.source_versions, r.passages, r.evidence, r.deleted_entities]
+
+    plan = await g.sources.erase("crm", dry_run=True)
+    done = await g.sources.erase("crm")
+    errors = []
+    for call in (lambda: g.sources.erase("crm"), lambda: g.sources.erase("wiki", dry_run="yes")):
+        try:
+            await call()
+        except SelfGraphError as exc:
+            errors.append([exc.code, exc.field, str(exc).replace(g.namespace, "NS")])
+    return {
+        "plan": counts(plan),
+        "done": [*counts(done), done.deleted_relation_versions],
+        "left": [s.source_id for s in (await g.sources.list()).items],
+        "shared": (await g.relations.get(ids.relation_id(**works))).source_count,
+        "created": (await g.entities.get("company:bo")).source_count,
+        "errors": errors,
     }
 
 
@@ -4109,6 +4147,7 @@ async def write(graph):
     out["failed_entities_retry"] = await failed_entities_retry(graph)
     out["line_ending_sync"] = await line_ending_sync(graph)
     out["sources_retire"] = await sources_retire(graph)
+    out["sources_erase"] = await sources_erase(graph)
     out["unmerged_by_hand"] = await unmerged_by_hand(graph)
     out["merge_key_order"] = await merge_key_order(graph)
     out["external_id_errors"] = []

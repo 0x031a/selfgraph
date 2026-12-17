@@ -36,8 +36,8 @@ const READS = ["MATCH (n) RETURN n.set AS x;", "RETURN 1; MATCH (n) RETURN n"];
 const TOOL_NAMES =
   `certify_relation check_answerable check_citations check_readiness code_impact correct_relation create_decision create_entity create_preference
   create_relation delete_decision delete_entity delete_preference delete_relation draft_schema_from_tables end_relation entity_evidence entity_merges
-  find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff index_code insert_facts insert_text
-  list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations maintenance_duplicate_entities
+  find_entities find_path forget_source get_decision get_entity get_preference get_relation get_schema get_source graph_diff index_code insert_facts insert_text
+  list_decisions list_entities list_namespaces list_preferences list_relations list_sources maintenance_decay maintenance_dedupe_relations maintenance_duplicate_entities
   maintenance_migrate_attributes maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve retype_entity run_cypher search suggest_schema sync_folder uncertify_relation unmerge_entity
   update_decision update_entity update_preference update_relation upsert_facts upsert_text use_namespace`.split(/\s+/);
 
@@ -425,6 +425,36 @@ async function invalid(name: string, args: Record<string, unknown>): Promise<str
   expect(error_type, name).toBe("ValidationError");
   return error;
 }
+
+describe("MCP source tools", () => {
+  it("lists, gets, retires, and erases a source", async () => {
+    await configure({ namespace: uniqueNs("mcp_sources") });
+    await mcpOk("insert_facts", { facts: { entities: [{ type: "Person", name: "Ann" }] }, source_id: "crm" });
+    await mcpOk("insert_facts", { facts: { entities: [{ type: "Person", name: "Bob" }] }, source_id: "wiki" });
+    const listed = async () =>
+      (await mcpOk<{ items: Array<{ source_id: string }> }>("list_sources", {})).items.map((s) => s.source_id);
+    expect(await listed()).toEqual(["crm", "wiki"]);
+    expect((await mcpOk<{ entities: number }>("get_source", { source_id: "crm" })).entities).toBe(1);
+    expect(await mcpOk("get_source", { source_id: "nope" })).toBeNull();
+    const plan = await mcpOk<Record<string, unknown>>("forget_source", {
+      source_id: "crm",
+      mode: "erase",
+      dry_run: true,
+    });
+    expect([plan.dry_run, plan.erased, plan.deleted_entities]).toEqual([true, ["person:ann"], 0]);
+    expect(await invalid("forget_source", { source_id: "crm", mode: "retire", dry_run: true })).toBe(
+      "dry_run applies only to mode 'erase'",
+    );
+    expect(await invalid("forget_source", { source_id: "crm", mode: "drop" })).toContain("mode");
+    expect((await mcpOk<{ source_id: string }>("forget_source", { source_id: "wiki", mode: "retire" })).source_id).toBe(
+      "wiki",
+    );
+    expect((await mcpOk<{ retired_at: unknown }>("get_source", { source_id: "wiki" })).retired_at).not.toBeNull();
+    const erased = await mcpOk<{ deleted_entities: number }>("forget_source", { source_id: "crm", mode: "erase" });
+    expect(erased.deleted_entities).toBe(1);
+    expect(await listed()).toEqual(["wiki"]);
+  });
+});
 
 describe("MCP hints per session", () => {
   it("sends each code's hint once and the hint of each new warning code", async () => {
@@ -1066,6 +1096,9 @@ describe("MCP tools over Kuzu", () => {
       expect(hints.use_namespace).toMatchObject({ destructiveHint: false, idempotentHint: true });
       expect(hints.insert_text).toMatchObject({ openWorldHint: false });
       expect(tools.every((t) => t.annotations?.openWorldHint === false)).toBe(true);
+      expect(hints.forget_source).toMatchObject({ destructiveHint: true, idempotentHint: false });
+      expect(hints.get_source).toMatchObject({ readOnlyHint: true });
+      expect(hints.list_sources).toMatchObject({ readOnlyHint: true });
       for (const [tool, args, message, field, links] of [
         [
           "get_schema",

@@ -75,6 +75,7 @@ import {
   type NeighborsResult,
   type PathResult,
   type SourceDiff,
+  type SourceEraseResult,
   Stance,
   Status,
   type SyncResult,
@@ -1639,6 +1640,48 @@ function preferenceCommands(program: Command<[], GlobalOptions>): void {
     .action((id, _o, cmd) => emit(cmd, (g) => g.preferences.delete(id)));
 }
 
+/**
+ * Erase a source for good, or list what would go with --dry-run.
+ *
+ * @param graph (SelfGraph): the open graph.
+ * @param id (string): the source id.
+ * @param opts ({ yes?: true; dryRun?: true }): the command's options.
+ * @return (Promise<SourceEraseResult>): what was erased, or would be.
+ */
+function eraseSource(graph: SelfGraph, id: string, opts: { yes?: true; dryRun?: true }): Promise<SourceEraseResult> {
+  if (!opts.dryRun && !opts.yes) {
+    throw new ValidationError(
+      "source erase needs --yes to erase the source, or --dry-run to list what it would delete",
+      {
+        field: "yes",
+      },
+    );
+  }
+  return graph.sources.erase(id, { dry_run: opts.dryRun ?? false });
+}
+
+function sourceCommands(program: Command<[], GlobalOptions>): void {
+  const src = program.command("source").description("list/get/retire/erase what one source wrote");
+  paging(
+    src.command("list").description("list stored sources with their versions and counts of what each backs"),
+  ).action((o, cmd) => emit(cmd, (g) => g.sources.list({ cursor: o.cursor, limit: o.limit })));
+  src
+    .command("get <id>")
+    .description("print one source")
+    .action((id, _o, cmd) => emit(cmd, (g) => g.sources.get(id).then(found(g, "Source", id))));
+  src
+    .command("retire <id>")
+    .description("retire a source: what only it states stops counting, history is kept")
+    .option("--at <iso>", `when the source stopped stating its facts (default now; ${ISO})`, timeArg("at"))
+    .action((id, o, cmd) => emit(cmd, (g) => g.sources.retire(id, { at: o.at })));
+  src
+    .command("erase <id>")
+    .description("erase a source, its passages, and the facts no other source backs, for good")
+    .option("--yes", "confirm the erase, which cannot be undone")
+    .option("--dry-run", "list what the erase would delete and write nothing")
+    .action((id, o, cmd) => emit(cmd, (g) => eraseSource(g, id, o)));
+}
+
 function decisionCommands(program: Command<[], GlobalOptions>): void {
   const dec = program.command("decision").description("create/get/list/update/delete decision traces");
   dec
@@ -2873,6 +2916,7 @@ export function buildParser(): Command<[], GlobalOptions> {
   entityCommands(program);
   relationCommands(program);
   preferenceCommands(program);
+  sourceCommands(program);
   decisionCommands(program);
   return program;
 }

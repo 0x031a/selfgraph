@@ -115,6 +115,7 @@ __all__ = [
     "CodeIndexResult",
     "SourceVersion",
     "SourceInfo",
+    "SourceEraseResult",
     "SourceRetireResult",
     "Tombstone",
     "TermCoverage",
@@ -965,6 +966,15 @@ class DeleteResult(BaseModel):
     deleted_decisions: int = 0
     deleted_preference_versions: int = 0
     restored_relations: int = 0
+
+
+class SourceEraseResult(DeleteResult):
+    source_id: str
+    dry_run: bool = False
+    erased: list[str] = Field(default_factory=list)
+    source_versions: int = 0
+    passages: int = 0
+    evidence: int = 0
 
 
 class DecayResult(BaseModel):

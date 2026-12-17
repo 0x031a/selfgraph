@@ -329,6 +329,23 @@ def test_event_time_and_metadata_reach_the_sdk_and_empty_updates_fail():
             run(srv.maintenance_decay(now="soon", dry_run=True))
 
 
+def test_source_tools_list_get_retire_and_erase():
+    with mcp_session():
+        run(srv.insert_facts({"entities": [{"type": "Person", "name": "Ann"}]}, source_id="crm"))
+        run(srv.insert_facts({"entities": [{"type": "Person", "name": "Bob"}]}, source_id="wiki"))
+        assert [s["source_id"] for s in run(srv.list_sources())["items"]] == ["crm", "wiki"]
+        assert run(srv.get_source("crm"))["entities"] == 1
+        assert run(srv.get_source("nope")) is None
+        plan = run(srv.forget_source("crm", "erase", dry_run=True))
+        assert (plan["dry_run"], plan["erased"], plan["deleted_entities"]) == (True, ["person:ann"], 0)
+        with pytest.raises(ValidationError, match="dry_run applies only to mode 'erase'"):
+            run(srv.forget_source("crm", "retire", dry_run=True))
+        assert run(srv.forget_source("wiki", "retire"))["source_id"] == "wiki"
+        assert run(srv.get_source("wiki"))["retired_at"] is not None
+        assert run(srv.forget_source("crm", "erase"))["deleted_entities"] == 1
+        assert [s["source_id"] for s in run(srv.list_sources())["items"]] == ["wiki"]
+
+
 @needs_mcp
 def test_server_metadata_tools_and_annotations(server):
     version = getattr(server, "version", None) or server._mcp_server.version
@@ -336,7 +353,7 @@ def test_server_metadata_tools_and_annotations(server):
     assert logging.getLogger("mcp").getEffectiveLevel() == logging.WARNING
     listed = run(server.list_tools())
     names = [t.name for t in listed]
-    assert len(names) == len(TOOL_NAMES) == 60
+    assert len(names) == len(TOOL_NAMES) == 63
     assert sorted(names) == sorted(TOOL_NAMES)
     tools = {t.name: t.annotations.model_dump(by_alias=True) for t in listed}
     for name in (
@@ -362,6 +379,8 @@ def test_server_metadata_tools_and_annotations(server):
         "maintenance_migrate_attributes",
     ):
         assert tools[name]["destructiveHint"] is True and tools[name]["idempotentHint"] is True
+    assert tools["forget_source"]["destructiveHint"] is True and tools["forget_source"]["idempotentHint"] is False
+    assert tools["get_source"]["readOnlyHint"] is True and tools["list_sources"]["readOnlyHint"] is True
     assert tools["create_entity"]["destructiveHint"] is False and tools["create_entity"]["idempotentHint"] is False
     assert tools["insert_facts"]["idempotentHint"] is True
     assert tools["sync_folder"]["destructiveHint"] is False and tools["sync_folder"]["idempotentHint"] is True

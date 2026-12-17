@@ -1275,6 +1275,33 @@ export const TOOLS: Tool[] = [
       g.decisions.list({ actor_entity: a.actor_entity, status: a.status, limit: a.limit, cursor: a.cursor }),
   }),
   tool({
+    name: "list_sources",
+    description:
+      "List the stored sources in id order, each with its versions, when it was retired, and how many entities, " +
+      "relations, preferences, and decisions it backs.",
+    input: { limit, cursor },
+    run: (g, a) => g.sources.list({ limit: a.limit, cursor: a.cursor }),
+  }),
+  tool({
+    name: "get_source",
+    description: "Fetch one stored source by its source_id, with its versions and what it backs, or null.",
+    input: { source_id: str },
+    run: (g, a) => g.sources.get(a.source_id),
+  }),
+  tool({
+    name: "forget_source",
+    description:
+      "Take back what one source said. retire: the facts only it states stop counting from now and history is kept, " +
+      "so as_of before now still reads them. erase: delete its versions, passages, and evidence and the facts no other " +
+      "source backs, for good. dry_run (erase only) lists what the erase would delete and writes nothing.",
+    input: { source_id: str, mode: z.enum(["retire", "erase"]), dry_run: z.boolean().default(false) },
+    run: (g, a) => {
+      if (a.mode === "erase") return g.sources.erase(a.source_id, { dry_run: a.dry_run });
+      if (a.dry_run) throw new ValidationError("dry_run applies only to mode 'erase'", { field: "dry_run" });
+      return g.sources.retire(a.source_id);
+    },
+  }),
+  tool({
     name: "run_cypher",
     description:
       "Run a read Cypher statement and return its rows; a keyword scan rejects writes but is a guard, not a sandbox. " +
@@ -1841,13 +1868,14 @@ const ADMIN = [
 ];
 const ALIASES = ["upsert_text", "upsert_facts"];
 const DESTRUCTIVE = [
+  "forget_source",
   "maintenance_prune",
   "maintenance_dedupe_relations",
   "maintenance_rename_type",
   "maintenance_migrate_attributes",
 ];
 const VERBATIM_FIELDS: Record<string, readonly string[]> = { run_cypher: ["rows"] };
-const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", "get_decision"];
+const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", "get_decision", "get_source"];
 const IDEMPOTENT = [
   "insert_facts",
   "upsert_facts",

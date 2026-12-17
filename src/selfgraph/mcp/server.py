@@ -1388,6 +1388,33 @@ async def list_decisions(
     return to_jsonable(await g.decisions.list(actor_entity=actor_entity, status=status, limit=limit, cursor=cursor))
 
 
+async def list_sources(limit: PageLimit = DEFAULT_PAGE_LIMIT, cursor: str | None = None) -> dict[str, Any]:
+    """List the stored sources in id order, each with its versions, when it was retired, and how many entities,
+    relations, preferences, and decisions it backs."""
+    g = await _graph_handle()
+    return to_jsonable(await g.sources.list(limit=limit, cursor=cursor))
+
+
+async def get_source(source_id: str) -> dict[str, Any] | None:
+    """Fetch one stored source by its source_id, with its versions and what it backs, or null."""
+    g = await _graph_handle()
+    return to_jsonable(await g.sources.get(source_id))
+
+
+async def forget_source(
+    source_id: str, mode: Literal["retire", "erase"], dry_run: StrictBool = False
+) -> dict[str, Any]:
+    """Take back what one source said. retire: the facts only it states stop counting from now and history is kept,
+    so as_of before now still reads them. erase: delete its versions, passages, and evidence and the facts no other
+    source backs, for good. dry_run (erase only) lists what the erase would delete and writes nothing."""
+    g = await _graph_handle()
+    if mode == "erase":
+        return to_jsonable(await g.sources.erase(source_id, dry_run=dry_run))
+    if dry_run:
+        raise ValidationError("dry_run applies only to mode 'erase'", field="dry_run")
+    return to_jsonable(await g.sources.retire(source_id))
+
+
 async def run_cypher(query: str, params: dict | None = None) -> dict[str, Any]:
     """Run a read Cypher statement and return its rows; a keyword scan rejects writes but is a guard, not a sandbox.
     Not scoped to the namespace: it sees every namespace on the server, so filter on the ns property yourself.
@@ -1800,6 +1827,9 @@ TOOLS = [
     delete_decision,
     get_decision,
     list_decisions,
+    list_sources,
+    get_source,
+    forget_source,
     run_cypher,
     graph_diff,
     retrieve,
@@ -1875,7 +1905,13 @@ _ADMIN = frozenset(
 _ALIASES = frozenset({"upsert_text", "upsert_facts"})
 _NAMESPACE_ESCAPES = frozenset({"use_namespace", "run_cypher"})
 _DESTRUCTIVE = frozenset(
-    {"maintenance_prune", "maintenance_dedupe_relations", "maintenance_rename_type", "maintenance_migrate_attributes"}
+    {
+        "forget_source",
+        "maintenance_prune",
+        "maintenance_dedupe_relations",
+        "maintenance_rename_type",
+        "maintenance_migrate_attributes",
+    }
 )
 _IDEMPOTENT = frozenset(
     {

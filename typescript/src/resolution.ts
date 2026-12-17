@@ -2845,6 +2845,10 @@ export async function mergeEntities(
     new Set(),
     new Map([[survivorId, own.map((row) => ops.movedVia(row, [merges[0]!.id]))]]),
   );
+  if (found.get(absorbedId)!.manual) {
+    const kept = (await runner.getNode(ns, L_ENTITY, survivorId))!;
+    await runner.upsertNode(ns, L_ENTITY, survivorId, { ...kept, manual: true }, { extra_label: entity!.type });
+  }
   const items = [...evidence.values()].map((ev, i) => [rewritten.relations[i]!, ev] as const);
   const oldPids = [...prefs.keys()].sort(comparePy);
   const dids = rewritten.decisions.map(tidOf);
