@@ -8,6 +8,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { connect, createServer, type Server } from "node:net";
@@ -31,6 +32,7 @@ import {
   DOCKER_LIMITS,
   ensureNode,
   freePort,
+  LOCK_LIMITS,
   LocalHydraDBStore,
   nodeCert,
   nodePort,
@@ -529,9 +531,53 @@ it("takes over a lock past its age limit", async () => {
   const port = nodePort(folder);
   nodeToken(folder);
   const lock = join(folder, "node.lock");
-  writeFileSync(lock, `{"pid":${process.pid},"at":${Math.floor(Date.now() / 1000) - 71}}`);
+  writeFileSync(lock, `{"pid":${process.pid},"at":${Math.floor(Date.now() / 1000)}}`);
+  const old = new Date(Date.now() - (LOCK_LIMITS.stale + 1) * 1000);
+  utimesSync(lock, old, old);
   const raised = await ensureNode(folder, port, true).catch((exc: unknown) => exc);
   expect((raised as StoreError).message).toContain("neither graph-node nor docker is on PATH");
+  expect(existsSync(lock)).toBe(false);
+});
+
+it.skipIf(process.platform === "win32")("keeps a held lock fresh while its holder starts the node", async () => {
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  nodeToken(folder);
+  const tries = join(folder, "tries");
+  writeFileSync(
+    join(bin, "docker"),
+    `#!/bin/sh\n[ "$1" = image ] && exit 0\necho tried >> "${tries}"\n"${process.execPath}" -e "setTimeout(() => {}, 2000)"\nexit 1\n`,
+  );
+  chmodSync(join(bin, "docker"), 0o755);
+  const limits = { ...LOCK_LIMITS };
+  Object.assign(LOCK_LIMITS, { stale: 1, refresh: 0.2 });
+  try {
+    const first = ensureNode(folder, port, true).catch((exc: unknown) => exc);
+    await new Promise((done) => setTimeout(done, 1500));
+    const second = ensureNode(folder, port, true).catch((exc: unknown) => exc);
+    await new Promise((done) => setTimeout(done, 300));
+    expect(lines(tries)).toEqual(["tried"]);
+    for (const raised of await Promise.all([first, second])) {
+      expect((raised as StoreError).message).toContain("docker could not start");
+    }
+  } finally {
+    Object.assign(LOCK_LIMITS, limits);
+  }
+  expect(existsSync(join(folder, "node.lock"))).toBe(false);
+});
+
+it("takes over a lock that is not UTF-8 only once it is old", async () => {
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  nodeToken(folder);
+  const lock = join(folder, "node.lock");
+  writeFileSync(lock, Buffer.from([0xff, 0xfe]));
+  const started = ensureNode(folder, port, true).catch((exc: unknown) => exc);
+  await new Promise((done) => setTimeout(done, 1000));
+  expect(readFileSync(lock)).toEqual(Buffer.from([0xff, 0xfe]));
+  const old = new Date(Date.now() - (LOCK_LIMITS.stale + 1) * 1000);
+  utimesSync(lock, old, old);
+  expect(((await started) as StoreError).message).toContain("neither graph-node nor docker is on PATH");
   expect(existsSync(lock)).toBe(false);
 });
 

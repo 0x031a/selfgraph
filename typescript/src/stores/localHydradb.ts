@@ -16,6 +16,7 @@ import {
   rmSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -32,6 +33,8 @@ export const IMAGE = "ghcr.io/hydra-db/hydradb:0.6.0";
 const START_SECONDS = 60;
 /** The time limits, in seconds, of docker pull and of every other docker command; tests shorten them. */
 export const DOCKER_LIMITS = { pull: 600, other: 120 };
+/** The seconds after which an untouched node.lock is stale, and between a holder's touches; tests shorten them. */
+export const LOCK_LIMITS = { stale: START_SECONDS + 10, refresh: 10 };
 const POLL_MS = 250;
 const NOT_WRITABLE_MARKERS = [
   "notaleader",
@@ -39,7 +42,6 @@ const NOT_WRITABLE_MARKERS = [
   "no write service available",
   "databaseunavailable",
 ];
-const LOCK_SECONDS = START_SECONDS + 10;
 const PORT_MIN = 21000;
 const PORT_COUNT = 9000;
 const PORT_TRIES = 100;
@@ -532,17 +534,18 @@ function claim(path: string): string | null {
  */
 function aged(path: string): boolean {
   try {
-    return Date.now() / 1000 - statSync(path).mtimeMs / 1000 > LOCK_SECONDS;
+    return Date.now() / 1000 - statSync(path).mtimeMs / 1000 > LOCK_LIMITS.stale;
   } catch {
     return false;
   }
 }
 
 /**
- * Whether the holder of a start lock is gone: the lock is past its age limit, or on POSIX its pid is dead.
+ * Whether the holder of a start lock is gone: its holder stopped keeping it fresh, or on POSIX its pid is dead.
  *
- * A lock that cannot be read or parsed is stale only once it is past the age limit, so a lock another
- * process has yet to finish writing is never taken over.
+ * A holder touches the lock every LOCK_LIMITS.refresh seconds, so only a lock no holder touched for LOCK_LIMITS.stale
+ * seconds is past its age limit, however long the holder's start takes. A lock that cannot be read or parsed is
+ * stale only once it is past the age limit, so a lock another process has yet to finish writing is never taken over.
  *
  * @param path (string): the lock file.
  * @return (boolean): true when the lock may be taken over.
@@ -550,18 +553,14 @@ function aged(path: string): boolean {
 function staleLock(path: string): boolean {
   const text = readLock(path);
   if (text === null) return false;
-  let at: number;
+  if (aged(path)) return true;
   let pid: number;
   try {
-    const lock = JSON.parse(text) as { at?: unknown; pid?: unknown };
-    at = Number(lock.at);
-    pid = Number(lock.pid);
+    pid = Number((JSON.parse(text) as { pid?: unknown }).pid);
   } catch {
-    return aged(path);
+    return false;
   }
-  if (!Number.isFinite(at) || !Number.isFinite(pid)) return aged(path);
-  if (Date.now() / 1000 - at > LOCK_SECONDS) return true;
-  if (process.platform === "win32") return false;
+  if (!Number.isFinite(pid) || process.platform === "win32") return false;
   try {
     process.kill(pid, 0);
   } catch (exc) {
@@ -604,6 +603,26 @@ function takeLock(folder: string): string | null {
     } catch {}
   }
   return claim(path);
+}
+
+/**
+ * Touch the project's start lock every LOCK_LIMITS.refresh seconds while it holds this process's text.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @param mine (string): the text this process wrote when it took the lock.
+ * @return (() => void): stops the touching.
+ */
+function keepLock(folder: string, mine: string): () => void {
+  const path = join(folder, "node.lock");
+  const timer = setInterval(() => {
+    if (readLock(path) !== mine) return;
+    try {
+      const now = new Date();
+      utimesSync(path, now, now);
+    } catch {}
+  }, LOCK_LIMITS.refresh * 1000);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 /**
@@ -937,9 +956,11 @@ export async function ensureNode(folder: string, port: number, start = false): P
     await pause();
     held = takeLock(folder);
   }
+  const stop = keepLock(folder, held);
   try {
     return await startHeld(folder, port);
   } finally {
+    stop();
     releaseLock(folder, held);
   }
 }

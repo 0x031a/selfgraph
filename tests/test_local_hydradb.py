@@ -872,7 +872,49 @@ def test_a_lock_past_its_age_limit_is_taken_over(project):
     node_token(folder)
     lock = os.path.join(folder, "node.lock")
     with open(lock, "w") as out:
-        out.write(f'{{"pid":{os.getpid()},"at":{int(time.time()) - _local._START_SECONDS - 11}}}')
+        out.write(f'{{"pid":{os.getpid()},"at":{int(time.time())}}}')
+    old = time.time() - _local._LOCK_SECONDS - 1
+    os.utime(lock, (old, old))
+    with pytest.raises(StoreError) as raised:
+        ensure_node(folder, port, start=True)
+    assert "neither graph-node nor docker is on PATH" in str(raised.value)
+    assert not os.path.exists(lock)
+
+
+def test_a_held_lock_stays_fresh_while_its_holder_starts_the_node(project, monkeypatch):
+    folder = runtime._default_store_path("hydradb")
+    port = node_port(folder)
+    node_token(folder)
+    monkeypatch.setattr(_local, "_LOCK_SECONDS", 1)
+    monkeypatch.setattr(_local, "_LOCK_REFRESH_SECONDS", 0.2)
+    taken = []
+
+    def launch(folder, port, log):
+        time.sleep(2.5)
+        taken.append(_local._take_lock(folder))
+        return False
+
+    monkeypatch.setattr(_local, "_launch", launch)
+    with pytest.raises(StoreError) as raised:
+        ensure_node(folder, port, start=True)
+    assert "neither graph-node nor docker is on PATH" in str(raised.value)
+    assert taken == [None]
+    assert not os.path.exists(os.path.join(folder, "node.lock"))
+
+
+def test_a_lock_that_is_not_utf_8_is_taken_over_only_once_it_is_old(project, monkeypatch):
+    folder = runtime._default_store_path("hydradb")
+    port = node_port(folder)
+    node_token(folder)
+    monkeypatch.setattr(_local, "_START_SECONDS", 0.5)
+    lock = os.path.join(folder, "node.lock")
+    with open(lock, "wb") as out:
+        out.write(b"\xff\xfe")
+    with pytest.raises(StoreError) as raised:
+        ensure_node(folder, port, start=True)
+    assert "did not listen" in str(raised.value)
+    old = time.time() - _local._LOCK_SECONDS - 1
+    os.utime(lock, (old, old))
     with pytest.raises(StoreError) as raised:
         ensure_node(folder, port, start=True)
     assert "neither graph-node nor docker is on PATH" in str(raised.value)

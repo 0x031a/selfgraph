@@ -14,6 +14,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from ..errors import STORE_SQLITE_HINT, StoreError, TransientError, ValidationError, on_path, setting_hint
@@ -33,6 +34,7 @@ _NOT_WRITABLE_MARKERS = (
     "databaseunavailable",
 )
 _LOCK_SECONDS = _START_SECONDS + 10
+_LOCK_REFRESH_SECONDS = 10
 _PORT_MIN = 21000
 _PORT_COUNT = 9000
 _PORT_TRIES = 100
@@ -384,9 +386,10 @@ def _read_lock(path: str) -> str | None:
     """The text a start lock holds, or None when it cannot be read.
 
     @param path (str): the lock file.
-    @return (str | None): the text, or None when the file is missing or unreadable.
+    @return (str | None): the text, with bytes that are not UTF-8 replaced, or None when the file is missing or
+        unreadable.
     """
-    with contextlib.suppress(OSError), open(path, encoding="utf-8") as held:
+    with contextlib.suppress(OSError), open(path, encoding="utf-8", errors="replace") as held:
         return held.read()
     return None
 
@@ -424,10 +427,11 @@ def _aged(path: str) -> bool:
 
 
 def _stale_lock(path: str) -> bool:
-    """Whether the holder of a start lock is gone: the lock is past its age limit, or on POSIX its pid is dead.
+    """Whether the holder of a start lock is gone: its holder stopped keeping it fresh, or on POSIX its pid is dead.
 
-    A lock that cannot be read or parsed is stale only once it is past the age limit, so a lock another
-    process has yet to finish writing is never taken over.
+    A holder touches the lock every _LOCK_REFRESH_SECONDS, so only a lock no holder touched for _LOCK_SECONDS is
+    past its age limit, however long the holder's start takes. A lock that cannot be read or parsed is stale only
+    once it is past the age limit, so a lock another process has yet to finish writing is never taken over.
 
     @param path (str): the lock file.
     @return (bool): True when the lock may be taken over.
@@ -435,13 +439,12 @@ def _stale_lock(path: str) -> bool:
     text = _read_lock(path)
     if text is None:
         return False
-    try:
-        lock = json.loads(text)
-        at, pid = int(lock["at"]), int(lock["pid"])
-    except (ValueError, KeyError, TypeError):
-        return _aged(path)
-    if time.time() - at > _LOCK_SECONDS:
+    if _aged(path):
         return True
+    try:
+        pid = int(json.loads(text)["pid"])
+    except (ValueError, KeyError, TypeError):
+        return False
     if os.name != "posix":
         return False
     try:
@@ -483,6 +486,26 @@ def _take_lock(folder: str) -> str | None:
         with contextlib.suppress(OSError):
             os.remove(tomb)
     return _claim(path)
+
+
+def _keep_lock(folder: str, mine: str) -> threading.Event:
+    """Touch the project's start lock every _LOCK_REFRESH_SECONDS while it holds this process's text.
+
+    @param folder (str): the project's HydraDB folder.
+    @param mine (str): the text this process wrote when it took the lock.
+    @return (threading.Event): the event that stops the touching once set.
+    """
+    path = os.path.join(folder, "node.lock")
+    done = threading.Event()
+
+    def keep() -> None:
+        while not done.wait(_LOCK_REFRESH_SECONDS):
+            if _read_lock(path) == mine:
+                with contextlib.suppress(OSError):
+                    os.utime(path)
+
+    threading.Thread(target=keep, daemon=True).start()
+    return done
 
 
 def _release_lock(folder: str, mine: str) -> None:
@@ -702,6 +725,7 @@ def ensure_node(folder: str, port: int, start: bool = False) -> tuple[bool, int]
             raise _not_listening(port, log)
         time.sleep(_POLL_SECONDS)
         held = _take_lock(folder)
+    kept = _keep_lock(folder, held)
     try:
         port = _recorded_port(folder) or port
         answer = _answers(port, folder)
@@ -727,6 +751,7 @@ def ensure_node(folder: str, port: int, start: bool = False) -> tuple[bool, int]
                 return True, port
             time.sleep(_POLL_SECONDS)
     finally:
+        kept.set()
         _release_lock(folder, held)
     raise _not_listening(port, log)
 
