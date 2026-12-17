@@ -1823,6 +1823,18 @@ function suite(spec: StoreSpec) {
     expect(res.warnings.map((w) => w.code)).toContain("preference_superseded");
     expect(await g.preferences.get(kept.id)).toBeNull();
 
+    const manual = open({ contradiction: "supersede" });
+    await seed(
+      manual,
+      { type: "Person", name: "Ann" },
+      { type: "Person", name: "Annie" },
+      { type: "Tool", name: "Hammer" },
+    );
+    await manual.preferences.create("person:ann", "tool", TOOL, { event_time: "2020-01-01" });
+    await manual.preferences.create("person:annie", "tool", TOOL, { stance: "disinterest", event_time: "2021-01-01" });
+    await manual.entities.merge("person:ann", "person:annie");
+    expect((await manual.preferences.list("person:ann")).items.map((p) => p.stance)).toEqual(["disinterest"]);
+
     await g.entities.unmerge(res.merges[0]!.id);
 
     const back = await g.preferences.get(kept.id);
@@ -1831,6 +1843,209 @@ function suite(spec: StoreSpec) {
     expect(current.sort()).toEqual([
       [BOB, "disinterest"],
       [ROBERT, "preference"],
+    ]);
+  });
+
+  it.each([
+    [0, 1],
+    [1, 0],
+  ])("restores chained manual merges in order %s %s", async (first, second) => {
+    const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+    await seed(
+      g,
+      ...["Ann", "Annie", "Anna"].map((name) => ({ type: "Person", name })),
+      ...["Acme", "Globex", "Initech"].map((name) => ({ type: "Company", name })),
+      { type: "Database", name: "HydraDB" },
+    );
+    for (const [person, company, year, stance] of [
+      ["ann", "acme", "2020", "preference"],
+      ["annie", "globex", "2021", "disinterest"],
+      ["anna", "initech", "2022", "preference"],
+    ] as const) {
+      await g.relations.create(`person:${person}`, "WORKS_AT", `company:${company}`, { event_time: `${year}-01-01` });
+      await g.preferences.create(`person:${person}`, "database", "database:hydradb", {
+        stance,
+        event_time: `${year}-01-01`,
+      });
+    }
+    const records = [];
+    for (const name of ["annie", "anna"])
+      records.push((await g.entities.merge("person:ann", `person:${name}`)).merges[0]!.id);
+    await g.entities.unmerge(records[first]!);
+    await g.entities.unmerge(records[second]!);
+    expect((await g.relations.list()).items.map((r) => [r.from_entity, r.to_entity]).sort()).toEqual([
+      ["person:ann", "company:acme"],
+      ["person:anna", "company:initech"],
+      ["person:annie", "company:globex"],
+    ]);
+    expect((await g.preferences.list()).items.map((p) => [p.subject_entity, p.stance]).sort()).toEqual([
+      ["person:ann", "preference"],
+      ["person:anna", "preference"],
+      ["person:annie", "disinterest"],
+    ]);
+  });
+
+  it("preserves a later opposite stance when unmerging chained manual merges", async () => {
+    const g = open({ contradiction: "supersede" });
+    await seed(g, ...["Ann", "Annie", "Anna"].map((name) => ({ type: "Person", name })), {
+      type: "Database",
+      name: "HydraDB",
+    });
+    for (const [person, year, stance] of [
+      ["ann", "2020", "preference"],
+      ["annie", "2021", "disinterest"],
+      ["anna", "2022", "preference"],
+    ] as const) {
+      await g.preferences.create(`person:${person}`, "database", "database:hydradb", {
+        stance,
+        event_time: `${year}-01-01`,
+      });
+    }
+    const first = (await g.entities.merge("person:ann", "person:annie")).merges[0]!.id;
+    expect((await g.preferences.list("person:ann")).items.map((p) => p.stance)).toEqual(["disinterest"]);
+    const second = (await g.entities.merge("person:ann", "person:anna")).merges[0]!.id;
+    await g.entities.unmerge(first);
+    await g.preferences.create("person:ann", "database", "database:hydradb", {
+      stance: "disinterest",
+      event_time: "2023-01-01",
+    });
+    await g.entities.unmerge(second);
+    const current = (await g.preferences.list()).items.map((p) => [p.subject_entity, p.stance]);
+    expect(current).toContainEqual(["person:ann", "disinterest"]);
+    expect(current).not.toContainEqual(["person:ann", "preference"]);
+  });
+
+  it.each(["off", "warn", "llm"] as const)("leaves conflicts on manual merge in %s mode", async (contradiction) => {
+    const llm = contradiction === "llm" ? new FakeLLM(false) : undefined;
+    const g = open({ schema: SINGLE_EMPLOYER, contradiction, llm, extraction: "regex" });
+    await seed(
+      g,
+      ...["Ann", "Annie"].map((name) => ({ type: "Person", name })),
+      ...["Acme", "Globex"].map((name) => ({ type: "Company", name })),
+      { type: "Database", name: "HydraDB" },
+    );
+    for (const [person, company, stance] of [
+      ["ann", "acme", "preference"],
+      ["annie", "globex", "disinterest"],
+    ] as const) {
+      await g.relations.create(`person:${person}`, "WORKS_AT", `company:${company}`);
+      await g.preferences.create(`person:${person}`, "database", "database:hydradb", { stance });
+    }
+    await g.entities.merge("person:ann", "person:annie");
+    expect((await g.relations.list()).items).toHaveLength(2);
+    expect((await g.preferences.list()).items).toHaveLength(2);
+  });
+
+  const stanceGraph = async (stated: ReadonlyArray<readonly [string, string, "preference" | "disinterest"]>) => {
+    const g = open({ contradiction: "supersede" });
+    await seed(g, ...["Ann", "Annie", "Anna"].map((name) => ({ type: "Person", name })), {
+      type: "Database",
+      name: "HydraDB",
+    });
+    for (const [person, year, stance] of stated)
+      await g.preferences.create(`person:${person}`, "database", "database:hydradb", {
+        stance,
+        event_time: `${year}-01-01`,
+      });
+    return g;
+  };
+  const currentStances = async (g: SelfGraph) =>
+    (await g.preferences.list()).items.map((p) => [p.subject_entity, p.stance]).sort();
+
+  it("restores a stance the manual merge retired without moving it", async () => {
+    const g = await stanceGraph([
+      ["ann", "2020", "preference"],
+      ["ann", "2021", "disinterest"],
+      ["annie", "2022", "preference"],
+    ]);
+    const before = await currentStances(g);
+    const merged = await g.entities.merge("person:ann", "person:annie");
+    expect(await currentStances(g)).toEqual([["person:ann", "preference"]]);
+    await g.entities.unmerge(merged.merges[0]!.id);
+    expect(await currentStances(g)).toEqual(before);
+    expect(before).toEqual([
+      ["person:ann", "disinterest"],
+      ["person:annie", "preference"],
+    ]);
+  });
+
+  it("restores the stance an earlier manual merge moved when the later one is undone", async () => {
+    const g = await stanceGraph([
+      ["ann", "2020", "preference"],
+      ["annie", "2021", "disinterest"],
+      ["anna", "2022", "preference"],
+    ]);
+    await g.entities.merge("person:ann", "person:annie");
+    const between = await currentStances(g);
+    const second = (await g.entities.merge("person:ann", "person:anna")).merges[0]!.id;
+    await g.entities.unmerge(second);
+    expect(await currentStances(g)).toEqual(between);
+    expect(between).toEqual([
+      ["person:ann", "disinterest"],
+      ["person:anna", "preference"],
+    ]);
+  });
+
+  it("returns preferences as stored after manual merge settlement", async () => {
+    const g = await stanceGraph([
+      ["ann", "2022", "preference"],
+      ["annie", "2020", "disinterest"],
+    ]);
+    const merged = await g.entities.merge("person:ann", "person:annie");
+    const [moved] = merged.preferences;
+    expect([moved!.stance, moved!.is_current]).toEqual(["disinterest", false]);
+    expect(moved!.invalidated_by).toBe((await g.preferences.list("person:ann")).items[0]!.id);
+    expect(moved!.invalidated_at).not.toBeNull();
+  });
+
+  it("applies the stored caps on the first manual merge of a reopened graph", async () => {
+    const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+    await seed(
+      g,
+      ...["Ann", "Annie"].map((name) => ({ type: "Person", name })),
+      ...["Acme", "Globex"].map((name) => ({ type: "Company", name })),
+    );
+    await g.relations.create("person:ann", "WORKS_AT", "company:acme", { event_time: "2020-01-01" });
+    await g.relations.create("person:annie", "WORKS_AT", "company:globex", { event_time: "2022-01-01" });
+    const reopened = new SelfGraph(g.store, { namespace: g.namespace, contradiction: "supersede" });
+    try {
+      await reopened.entities.merge("person:ann", "person:annie");
+      expect((await reopened.relations.list()).items.map((r) => r.to_entity)).toEqual(["company:globex"]);
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it.each(["person:ann", "person:annie"])("settles and reverses a manual merge into %s", async (survivor) => {
+    const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+    await seed(
+      g,
+      ...["Ann", "Annie"].map((name) => ({ type: "Person", name })),
+      ...["Acme", "Globex"].map((name) => ({ type: "Company", name })),
+      { type: "Database", name: "HydraDB" },
+    );
+    await g.relations.create("person:ann", "WORKS_AT", "company:acme", { event_time: "2020-01-01" });
+    await g.relations.create("person:annie", "WORKS_AT", "company:globex", { event_time: "2022-01-01" });
+    await g.preferences.create("person:ann", "database", "database:hydradb", { event_time: "2020-01-01" });
+    await g.preferences.create("person:annie", "database", "database:hydradb", {
+      stance: "disinterest",
+      event_time: "2022-01-01",
+    });
+    const absorbed = survivor === "person:ann" ? "person:annie" : "person:ann";
+    const merged = await g.entities.merge(survivor, absorbed);
+    expect(merged.warnings.map((w) => w.code)).toContain("preference_superseded");
+    expect((await g.relations.list()).items.map((r) => r.to_entity)).toEqual(["company:globex"]);
+    expect((await g.preferences.list()).items.map((p) => p.stance)).toEqual(["disinterest"]);
+    expect((await g.relations.list({ as_of: "2021-01-01" })).items.map((r) => r.to_entity)).toEqual(["company:acme"]);
+    expect((await g.relations.list({ as_of: "2023-01-01" })).items.map((r) => r.to_entity)).toEqual(["company:globex"]);
+    await g.entities.unmerge(merged.merges[0]!.id);
+    expect((await g.relations.list()).items.map((r) => [r.from_entity, r.to_entity]).sort()).toEqual([
+      ["person:ann", "company:acme"],
+      ["person:annie", "company:globex"],
+    ]);
+    expect((await g.preferences.list()).items.map((p) => [p.subject_entity, p.stance]).sort()).toEqual([
+      ["person:ann", "preference"],
+      ["person:annie", "disinterest"],
     ]);
   });
 

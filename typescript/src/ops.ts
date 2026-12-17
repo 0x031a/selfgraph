@@ -7438,16 +7438,23 @@ export async function staleStances(runner: Runner, ns: string, retired: readonly
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param removed (readonly EdgeRow[]): the edge rows of the deleted preferences, read before they were deleted.
+ * @param removed (readonly EdgeRow[]): the edge rows of the deleted preferences, or of the removed versions, read before.
+ * @param own (boolean): only the stances a removed version retired when it was written.
  */
-export async function reinstateStances(runner: Runner, ns: string, removed: readonly EdgeRow[]): Promise<void> {
+export async function reinstateStances(
+  runner: Runner,
+  ns: string,
+  removed: readonly EdgeRow[],
+  own = false,
+): Promise<void> {
   const ends = { is_current: true, invalidated_at: null, invalidated_by: null, invalidated_known_at: null };
-  const rows: EdgeWrite[] = (await staleStances(runner, ns, removed)).map((e) => [
-    e.type,
-    e.from_id,
-    e.to_id,
-    { ...e.props, ...ends },
-  ]);
+  const stamp = (id: unknown, at: unknown): string =>
+    JSON.stringify([id, at == null ? null : epochMicros(fromIso(at)!)]);
+  const wrote = new Set(removed.map((e) => stamp(e.props.id, e.props.created_at)));
+  const stale = (await staleStances(runner, ns, removed)).filter(
+    (e) => !own || wrote.has(stamp(e.props.invalidated_by, e.props.invalidated_known_at)),
+  );
+  const rows: EdgeWrite[] = stale.map((e) => [e.type, e.from_id, e.to_id, { ...e.props, ...ends }]);
   precheckEdges(runner, ns, L_PROFILE, L_ENTITY, rows);
   if (rows.length) await runner.createEdges(ns, L_PROFILE, L_ENTITY, rows);
 }
@@ -7943,7 +7950,11 @@ export async function preferenceExists(runner: Runner, ns: string, pid: string):
  * @param pref (Preference): the version just written.
  * @return ([Preference, InsertWarning[]]): the written version, retired when an opposite stance that took effect later stays current, with a "preference_superseded" warning per retired preference, and one "preference_value_changed" warning when the subject and key hold other values with the same stance.
  */
-async function settlePreference(runner: Runner, ns: string, pref: Preference): Promise<[Preference, InsertWarning[]]> {
+export async function settlePreference(
+  runner: Runner,
+  ns: string,
+  pref: Preference,
+): Promise<[Preference, InsertWarning[]]> {
   const rivals = await keyRivals(runner, ns, pref);
   const warnings: InsertWarning[] = [];
   for (const old of rivals) {

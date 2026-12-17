@@ -6765,16 +6765,24 @@ async def _stale_stances(runner: Any, ns: str, retired: list[dict]) -> list[dict
     return [e for e in found.values() if not e["props"]["is_current"] and e["props"].get("invalidated_by") in gone]
 
 
-async def reinstate_stances(runner: Any, ns: str, removed: list[dict]) -> None:
+async def reinstate_stances(runner: Any, ns: str, removed: list[dict], own: bool = False) -> None:
     """Make current again, under its own revision, each opposite stance one of the removed preferences retired.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
-    @param removed (list[dict]): the edge rows of the deleted preferences, read before they were deleted.
+    @param removed (list[dict]): the edge rows of the deleted preferences, or of the removed versions, read before.
+    @param own (bool): only the stances a removed version retired when it was written.
     @return (None): nothing.
     """
     ends = {"is_current": True, "invalidated_at": None, "invalidated_by": None, "invalidated_known_at": None}
     stale = await _stale_stances(runner, ns, removed)
+    if own:
+        wrote = {(e["props"]["id"], from_iso(e["props"]["created_at"])) for e in removed}
+        stale = [
+            e
+            for e in stale
+            if (e["props"]["invalidated_by"], from_iso(e["props"].get("invalidated_known_at"))) in wrote
+        ]
     rows = [(e["type"], e["from_id"], e["to_id"], {**e["props"], **ends}) for e in stale]
     await _precheck_edges(runner, ns, L_PROFILE, L_ENTITY, rows)
     if rows:

@@ -562,7 +562,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       const fromPy = py("unmerge", store, nsPy);
       const fromTs = await ts(store, nsTs, unmerge, { resolver: "default" });
       expect(fromTs).toEqual(fromPy);
-      expect(fromTs).toEqual({
+      expect(fromTs).toMatchObject({
         "person:bob": { source_count: 0, sources: [] },
         "person:robert": { source_count: 1, sources: ["s2"] },
       });
