@@ -14,7 +14,7 @@ import { delimiter, join } from "node:path";
 import { createServer as createTlsServer } from "node:tls";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildGraph } from "../src/client.js";
-import { StoreError } from "../src/index.js";
+import { StoreError, type ValidationError } from "../src/index.js";
 import { pyRepr } from "../src/internal/py.js";
 import {
   buildStore,
@@ -33,6 +33,7 @@ import {
   nodeCert,
   nodePort,
   nodeToken,
+  nodeVolume,
   startLine,
 } from "../src/stores/localHydradb.js";
 import { SQLiteStore } from "../src/stores/sqlite.js";
@@ -360,6 +361,69 @@ it.skipIf(process.platform === "win32")("pulls a missing image with a note and a
   }
 });
 
+it.skipIf(process.platform === "win32")("keeps the store in a Docker volume from start_local volume on", async () => {
+  const calls = join(bin, "calls");
+  for (const name of ["docker", "graph-node", "openssl"]) {
+    writeFileSync(
+      join(bin, name),
+      `#!/bin/sh\nprintf "%s\\n" "${name} $*" >> ${calls}\n[ "$2" = -d ] && exit 1\nexit 0\n`,
+    );
+    chmodSync(join(bin, name), 0o755);
+  }
+  const note = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  try {
+    const folder = defaultStorePath("hydradb");
+    const settings = checkSettings({ ...DEFAULT_SETTINGS, store: "hydradb", start_local: "volume" });
+    expect(settings.start_local).toBe("volume");
+    expect((buildStore(settings) as LocalHydraDBStore).start).toBe(true);
+    const [port, volume] = [nodePort(folder), nodeVolume(folder)];
+    await expect(ensureNode(folder, port, true)).rejects.toThrow("docker could not start");
+    const [inspect, prepare, start] = readFileSync(calls, "utf8").split("\n").filter(Boolean);
+    const owner = process.getuid && process.getgid ? `${process.getuid()}:${process.getgid()}` : "10001:10001";
+    expect(inspect).toMatch(/^docker image inspect/);
+    expect(prepare).toMatch(
+      new RegExp(`^docker run --rm --user 0:0 --mount type=volume,src=${volume},dst=/vol --entrypoint sh`),
+    );
+    expect(
+      prepare!.endsWith(
+        'mkdir -p /vol/store /vol/cache && chown "$0" /vol/store /vol/cache && rm -f ' +
+          `/vol/store/graph/data/namespaces/*/graphs/*/_writer_leases/*/* ${owner}`,
+      ),
+    ).toBe(true);
+    expect(start).toContain(`--mount type=bind,"src=${folder}",dst=/data --mount type=volume,src=${volume},dst=/vol`);
+    expect(start).toContain("-e LOCAL_PATH=/vol/store -e GRAPH_DATA_CACHE_DIR=/vol/cache");
+    buildStore(checkSettings({ ...DEFAULT_SETTINGS, store: "hydradb", start_local: "1" }));
+    expect(startLine(folder, port)).toContain(`type=volume,src=${volume},dst=/vol`);
+  } finally {
+    note.mockRestore();
+  }
+});
+
+it("refuses start_local volume for a project whose store is in its folder", () => {
+  const folder = defaultStorePath("hydradb");
+  nodeToken(folder);
+  writeFileSync(join(folder, "store", "manifest"), "data");
+  const raised = (() => {
+    try {
+      buildStore(checkSettings({ ...DEFAULT_SETTINGS, store: "hydradb", start_local: "volume" }));
+    } catch (exc) {
+      return exc;
+    }
+  })() as ValidationError;
+  const store = join(folder, "store");
+  expect([raised.code, raised.field, raised.message]).toEqual([
+    "invalid_setting",
+    "start_local",
+    `start_local volume keeps a new store in a Docker volume, but this project's HydraDB store is already in ` +
+      `${pyRepr(store)}; leave start_local on without volume to keep using it, or export a snapshot, move that ` +
+      "folder away, and import the snapshot with start_local volume",
+  ]);
+  expect(startLine(folder, nodePort(folder))).not.toContain("type=volume");
+  expect(() => checkSettings({ ...DEFAULT_SETTINGS, store: "hydradb", start_local: "vol" })).toThrow(
+    "start_local must be true, false, or volume (1, true, yes, on, 0, false, no, off, volume), got 'vol'",
+  );
+});
+
 it.skipIf(!openssl)("drops the write leases a killed node left when no node answers, and keeps its data", async () => {
   const folder = projectCert(defaultStorePath("hydradb"));
   const graph = join(folder, "store", "graph", "data", "namespaces", "default", "graphs", "default");
@@ -505,6 +569,13 @@ describe.skipIf(!openssl)("a started node accepting writes", () => {
         "on the next call",
     );
     await store.close();
+    writeFileSync(join(store.folder, "volume"), `${nodeVolume(store.folder)}\n`);
+    const volume = probeStore(port);
+    const leased = await volume.initialize().catch((exc: unknown) => exc);
+    expect((leased as StoreError).message).toContain(
+      `shutdown left in the Docker volume ${nodeVolume(store.folder)}; for that`,
+    );
+    await volume.close();
 
     vi.spyOn(HydraDBStore.prototype, "initialize").mockRejectedValue(
       new StoreError("HydraDB query failed: {message: internal query execution error}", { code: "query_failed" }),

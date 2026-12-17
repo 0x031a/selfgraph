@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -204,6 +204,27 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await g.close();
   });
 
+  it("reads each chunk behind a named entity once in retrieve", async () => {
+    const g = new SelfGraph(new SQLiteStore(join(dir, "chunks.sqlite")), { namespace: "chunks" });
+    for (let i = 0; i < 40; i++) {
+      await g.insert.text(`Person ${i} Lee works at Acme. Person ${i} Lee likes topic ${i}.`, {
+        source_id: `note-${i}`,
+      });
+    }
+    const original = g.store.matchNodes.bind(g.store);
+    const seen: string[] = [];
+    vi.spyOn(g.store, "matchNodes").mockImplementation(async (ns, label, options) => {
+      const found = await original(ns, label, options);
+      if (label === "Chunk") seen.push(...found.map((row) => row.id as string));
+      return found;
+    });
+    const result = await g.retrieve("Who works at Acme?");
+    expect(result.context).toContain("works at Acme");
+    expect(seen.length).toBeGreaterThanOrEqual(40);
+    expect(seen.length).toBe(new Set(seen).size);
+    await g.close();
+  });
+
   it("reads each evidence record once and stops at a live record when judging entities together", async () => {
     const g = new SelfGraph(new SQLiteStore(join(dir, "mixed.sqlite")), { namespace: "mixed" });
     for (let i = 0; i < 300; i++) {
@@ -262,6 +283,39 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       expect([sql, plan]).toEqual([sql, expect.stringMatching(/INDEX edges_(from|to) /)]);
     }
     await g.close();
+  });
+
+  it.skipIf(process.platform === "win32")("creates the default folders 0700 and a new default file 0600", async () => {
+    const root = tempDir("selfgraph-private-");
+    const home = join(root, "home");
+    const app = join(root, "work", "app");
+    mkdirSync(join(app, ".git"), { recursive: true });
+    mkdirSync(home);
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(app);
+    const old = process.umask(0o022);
+    const mode = (path: string): string => (statSync(path).mode & 0o777).toString(8);
+    try {
+      const store = buildStore(checkSettings({ ...DEFAULT_SETTINGS, store: "sqlite" })) as SQLiteStore;
+      await store.initialize();
+      await store.close();
+      const paths = [join(home, ".selfgraph"), join(home, ".selfgraph", "projects"), defaultStorePath("sqlite")];
+      expect(paths.map(mode)).toEqual(["700", "700", "600"]);
+      const explicit = join(root, "mine", "g.sqlite");
+      const mine = buildStore(checkSettings({ ...DEFAULT_SETTINGS, store: "sqlite", uri: explicit })) as SQLiteStore;
+      await mine.initialize();
+      await mine.close();
+      expect([mode(explicit), mode(dirname(explicit))]).toEqual(["644", "755"]);
+      rmSync(join(home, ".selfgraph"), { recursive: true });
+      mkdirSync(join(home, ".selfgraph"), { mode: 0o755 });
+      buildStore(checkSettings({ ...DEFAULT_SETTINGS, store: "kuzu" }));
+      expect([mode(join(home, ".selfgraph")), mode(join(home, ".selfgraph", "projects"))]).toEqual(["755", "700"]);
+    } finally {
+      process.umask(old);
+      cwd.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   it("is a store name with a per-project default file", async () => {
@@ -1156,7 +1210,7 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     chunkReads.length = 0;
     const found = await g.retrieve("Person150 Company150 Topic150", { max_nodes: 50 });
     spy.mockRestore();
-    expect(chunkReads).toEqual(["Chunk", "Chunk"]);
+    expect(chunkReads).toEqual(["Chunk"]);
     expect(found.context.length).toBeGreaterThan(0);
     await g.close();
   });

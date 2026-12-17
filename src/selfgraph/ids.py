@@ -10,7 +10,7 @@ from functools import lru_cache, wraps
 from typing import Any, TypeVar, cast
 
 from ._marks import FORMAT_CLASS, MARK_CLASS
-from ._unicode import ALNUM_CLASS, SYMBOL_CLASS, WORD_CLASS, LazyPattern, casefold, lower, upper
+from ._unicode import ALNUM_CLASS, DECIMAL_CLASS, SYMBOL_CLASS, WORD_CLASS, LazyPattern, casefold, lower, upper
 from .errors import ValidationError
 
 __all__ = [
@@ -25,6 +25,7 @@ __all__ = [
     "profile_id",
     "source_node_id",
     "source_version_id",
+    "text_version_id",
     "chunk_id",
     "evidence_id",
     "quote_label",
@@ -269,7 +270,9 @@ _ASCII_GAP = re.compile(r"[^0-9A-Za-z\x80-\U0010ffff]+")
 _DOTTED = LazyPattern(
     rf"(?:(?<![{WORD_CLASS}{MARK_CLASS}])(?<![a-z]\.)|(?<=[{WORD_CLASS}{MARK_CLASS}][a-z]\.))(?:[a-z]\.)+[a-z]\.?$"
 )
-_SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
+_SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "), ("%", " percent "), ("!", " bang "))
+_SIGN = LazyPattern(rf"(?<!\S)[-\u2212](?=[{DECIMAL_CLASS}])")
+_SIGN_WORD = " minus "
 _LEADING_DOT = LazyPattern(rf"(?<![{WORD_CLASS}{MARK_CLASS}.])\.(?=[{ALNUM_CLASS}])")
 _DOT_WORD = " dot "
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -431,10 +434,12 @@ def _spell_symbols(text: str) -> str:
     """Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names, and .NET and NET two.
 
     @param text (str): the text to spell out.
-    @return (str): the text without trademark marks and NFKC-normalized, with + and #, and a dot that starts a word,
-        replaced by a word set apart by spaces, so the resolver sees the same dots and words as the id rule.
+    @return (str): the text without trademark marks and NFKC-normalized, with +, #, %, !, a minus sign that starts a
+        word before a digit, and a dot that starts a word, replaced by a word set apart by spaces, so the resolver sees
+        the same dots and words as the id rule.
     """
     text = _LEADING_DOT.sub(_DOT_WORD, unicodedata.normalize("NFKC", _TRADE_MARKS.sub("", text)))
+    text = _SIGN.sub(_SIGN_WORD, text)
     for symbol, word in _SYMBOL_WORDS:
         text = text.replace(symbol, word)
     return text
@@ -652,6 +657,23 @@ def source_version_id(source_id: str, content_hash: str) -> str:
     """
     _require_str("source_id", source_id)
     return f"sv:{_hash(source_id, content_hash)}"
+
+
+def text_version_id(source_id: str, text: str, sizes: tuple[int, int] | None = None) -> str:
+    """The version id of a source text, the one helper every text insert, check, and extractor builds it with.
+
+    Text chunked at the default sizes keeps the id of its text alone; other sizes add the size and overlap to the
+    digest, so the same text chunked another way is a version of its own.
+
+    @param source_id (str): the source id.
+    @param text (str): the source text.
+    @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
+    @return (str): the derived source version id.
+    """
+    digest = content_hash(text.encode("utf-8"))
+    if sizes is not None:
+        digest = content_hash(f"{digest}:{sizes[0]}:{sizes[1]}".encode())
+    return source_version_id(source_id, digest)
 
 
 def content_hash(content: bytes) -> str:

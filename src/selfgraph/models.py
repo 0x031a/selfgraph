@@ -43,6 +43,7 @@ __all__ = [
     "Entity",
     "Certification",
     "Correction",
+    "StatusChange",
     "Relation",
     "CorrectedRelation",
     "CorrectedPreference",
@@ -114,6 +115,7 @@ __all__ = [
     "CodeIndexResult",
     "SourceVersion",
     "SourceInfo",
+    "SourceEraseResult",
     "SourceRetireResult",
     "Tombstone",
     "TermCoverage",
@@ -134,6 +136,10 @@ _KEY_SYNONYMS = {
     "edges": "relations",
     "graph_name": "graph",
     "graphName": "graph",
+    "query": "name",
+    "subject": "from_entity",
+    "predicate": "type",
+    "object": "to_entity",
 }
 
 
@@ -174,7 +180,7 @@ def _edit_distance(a: str, b: str) -> int:
 
 
 def suggest_key(key: str, valid: list[str], max_edits: int = 2) -> str | None:
-    """Pick the valid key closest to an unknown one: a synonym, else the nearest within max_edits, else one ending _key.
+    """Pick the valid key closest to an unknown one: a synonym, a key_ prefix, the nearest in max_edits, or a _key end.
 
     @param key (str): the unknown key.
     @param valid (list[str]): the accepted keys in declared order.
@@ -184,7 +190,9 @@ def suggest_key(key: str, valid: list[str], max_edits: int = 2) -> str | None:
     synonym = _KEY_SYNONYMS.get(key)
     if synonym is not None and synonym in valid:
         return synonym
-    best: str | None = None
+    best = next((candidate for candidate in valid if candidate.startswith(f"{key}_")), None)
+    if best is not None:
+        return best
     limit = min(max_edits, len(key) - 1)
     for candidate in valid:
         distance = _edit_distance(key, candidate)
@@ -553,6 +561,11 @@ class Correction(BaseModel):
     at: datetime = Field(description="When the correction was written.")
 
 
+class StatusChange(BaseModel):
+    status: Status = Field(description="The status the decision had before.")
+    at: datetime = Field(description="When the new status was written.")
+
+
 class Relation(BaseModel):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
@@ -667,6 +680,9 @@ class DecisionTrace(BaseModel):
     event_time: datetime | None = Field(default=None, description="When the decision was made, if known.")
     created_at: datetime = Field(description="When the decision was first stored.")
     updated_at: datetime = Field(description="When the decision was last written.")
+    status_history: list[StatusChange] = Field(
+        default_factory=list, description="The statuses the decision had before, oldest first, with when each changed."
+    )
 
 
 class MergeRewrite(BaseModel):
@@ -950,6 +966,15 @@ class DeleteResult(BaseModel):
     deleted_decisions: int = 0
     deleted_preference_versions: int = 0
     restored_relations: int = 0
+
+
+class SourceEraseResult(DeleteResult):
+    source_id: str
+    dry_run: bool = False
+    erased: list[str] = Field(default_factory=list)
+    source_versions: int = 0
+    passages: int = 0
+    evidence: int = 0
 
 
 class DecayResult(BaseModel):
@@ -1683,6 +1708,10 @@ class LintIssue(BaseModel):
         "unsupported_fact",
         "stale_decision_step",
         "type_off_schema",
+        "missing_required_property",
+        "property_type_mismatch",
+        "endpoint_type_violation",
+        "cardinality_violation",
         "unresolved_placeholder",
         "missing_trgm_index",
     ]

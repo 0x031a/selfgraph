@@ -22,6 +22,10 @@ const KEY_SYNONYMS: Readonly<Record<string, string>> = {
   edges: "relations",
   graph_name: "graph",
   graphName: "graph",
+  query: "name",
+  subject: "from_entity",
+  predicate: "type",
+  object: "to_entity",
 };
 
 /**
@@ -166,6 +170,19 @@ export function requireStr(label: string, value: unknown): asserts value is stri
 }
 
 /**
+ * Reject a required constructor argument that is missing or not a string, which plain JavaScript lets through.
+ *
+ * @param owner (string): the class the argument belongs to, for the message.
+ * @param field (string): the argument name.
+ * @param value (unknown): the value passed.
+ */
+export function requireArgStr(owner: string, field: string, value: unknown): asserts value is string {
+  if (typeof value !== "string") {
+    throw new ValidationError(`${owner} needs a ${field} string, got ${typeName(value)}`, { field });
+  }
+}
+
+/**
  * Validate a namespace: a non-empty string with no control characters and no leading or trailing whitespace.
  *
  * @param value (unknown): the namespace.
@@ -233,7 +250,7 @@ function editDistance(a: string, b: string): number {
 }
 
 /**
- * Pick the valid key closest to an unknown one: a synonym, else the nearest within maxEdits, else one ending in _<key>.
+ * Pick the valid key closest to an unknown one: a synonym, a <key>_ prefix, the nearest within maxEdits, or a _<key> end.
  *
  * @param key (string): the unknown key.
  * @param valid (readonly string[]): the accepted keys in declared order.
@@ -243,6 +260,8 @@ function editDistance(a: string, b: string): number {
 export function suggestKey(key: string, valid: readonly string[], maxEdits = 2): string | null {
   const synonym = KEY_SYNONYMS[key];
   if (synonym !== undefined && valid.includes(synonym)) return synonym;
+  const prefixed = valid.find((candidate) => candidate.startsWith(`${key}_`));
+  if (prefixed !== undefined) return prefixed;
   let best: string | null = null;
   let limit = Math.min(maxEdits, cpLen(key) - 1);
   for (const candidate of valid) {

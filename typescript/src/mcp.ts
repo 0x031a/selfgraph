@@ -261,6 +261,7 @@ export const FACTS_SCHEMA: JsonSchema = {
   },
   additionalProperties: false,
 };
+const factsInput = z.record(z.string(), z.any()).meta(FACTS_SCHEMA);
 const SCHEMA_ARGS =
   " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call." +
   " Below the admin tool profile, schema_mode cannot be looser than the server's, schema is refused when the server" +
@@ -616,7 +617,8 @@ export const TOOLS: Tool[] = [
       " instructions and prompts override the extraction instructions and prompt templates for this call." +
       " replace_source (needs source_id and the write tool profile) treats the text as the new content of that" +
       " source: relations only its older versions stated are retired, and source_diff lists the kept, added, and" +
-      " retired relation ids." +
+      " retired relation ids. restate false, with replace_source and facts, finishes a version written over" +
+      " several calls with the same text: only what older versions stated is retired." +
       " chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows" +
       " above its passages." +
       INSERT_REPLY,
@@ -633,8 +635,9 @@ export const TOOLS: Tool[] = [
       prompts: optObj,
       replace_source: z.boolean().default(false),
       chunking: z.enum(CHUNKINGS).default("tokens"),
-      facts: optObj,
+      facts: factsInput.nullish(),
       force: z.boolean().default(false),
+      restate: z.boolean().default(true),
       full_result: z.boolean().default(false),
     },
     run: async (g, a) => {
@@ -656,6 +659,7 @@ export const TOOLS: Tool[] = [
               prompts: a.prompts as ExtractionPrompts | null | undefined,
               facts: a.facts as FactsInput | null | undefined,
               force: a.force,
+              restate: a.restate,
             }),
           ),
         ) as Record<string, unknown>,
@@ -684,7 +688,7 @@ export const TOOLS: Tool[] = [
       "citations, pass it with these facts to insert_text." +
       INSERT_REPLY,
     input: {
-      facts: z.record(z.string(), z.any()).meta(FACTS_SCHEMA),
+      facts: factsInput,
       source_id: optStr,
       event_time: optStr,
       resolver,
@@ -788,9 +792,10 @@ export const TOOLS: Tool[] = [
   tool({
     name: "code_impact",
     description:
-      "Follow CALLS and CONSTRUCTS from a code entity, such as a function id from index_code, transitively and " +
-      "beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact of a change, and out " +
-      "what it reaches. A constructed class reaches its constructor, and a constructor is reached from its class. " +
+      "Follow CALLS, CONSTRUCTS, and REFERENCES from a code entity, such as a function id from index_code, " +
+      "transitively and beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact " +
+      "of a change, and out what it reaches. A constructed class reaches its constructor, and a constructor is " +
+      "reached from its class. " +
       "types follows these relation types instead. max_depth bounds the hops (default: until nothing " +
       "new is reached). reached lists {entity, distance, via}, nearest first, then by id, where via is the relation " +
       "that first reached it; truncated is true when limit cut the list. as_of and known_at read the graph at a time, " +
@@ -1052,6 +1057,19 @@ export const TOOLS: Tool[] = [
       g.relations.correct(a.id, { event_time: time(a.event_time, "event_time")!, revision: a.revision ?? null }),
   }),
   tool({
+    name: "end_relation",
+    description:
+      "End a relationship at a time (at, ISO 8601 or relative such as 7d; default now) when it stopped being true and " +
+      "nothing replaced it, such as a role someone left. The current version is retired with invalidated_at set to the " +
+      "end and history kept, so reads as_of or over a range after it no longer return it, and it frees its max_count " +
+      "slot. Inserting it again with a later event_time makes it current again." +
+      EVIDENCE_ARG.replace(" supporting it", " saying it ended; existing evidence is kept") +
+      " Returns the ended version.",
+    input: { id: str, at: optStr, evidence },
+    run: (g, a) =>
+      g.relations.end(a.id, { at: time(a.at, "at"), evidence: (a.evidence ?? null) as EvidenceInput[] | null }),
+  }),
+  tool({
     name: "relation_versions",
     description: "Return every version of a relationship, newest first by default.",
     input: { id: str, newest_first: newestFirst },
@@ -1257,6 +1275,33 @@ export const TOOLS: Tool[] = [
       g.decisions.list({ actor_entity: a.actor_entity, status: a.status, limit: a.limit, cursor: a.cursor }),
   }),
   tool({
+    name: "list_sources",
+    description:
+      "List the stored sources in id order, each with its versions, when it was retired, and how many entities, " +
+      "relations, preferences, and decisions it backs.",
+    input: { limit, cursor },
+    run: (g, a) => g.sources.list({ limit: a.limit, cursor: a.cursor }),
+  }),
+  tool({
+    name: "get_source",
+    description: "Fetch one stored source by its source_id, with its versions and what it backs, or null.",
+    input: { source_id: str },
+    run: (g, a) => g.sources.get(a.source_id),
+  }),
+  tool({
+    name: "forget_source",
+    description:
+      "Take back what one source said. retire: the facts only it states stop counting from now and history is kept, " +
+      "so as_of before now still reads them. erase: delete its versions, passages, and evidence and the facts no other " +
+      "source backs, for good. dry_run (erase only) lists what the erase would delete and writes nothing.",
+    input: { source_id: str, mode: z.enum(["retire", "erase"]), dry_run: z.boolean().default(false) },
+    run: (g, a) => {
+      if (a.mode === "erase") return g.sources.erase(a.source_id, { dry_run: a.dry_run });
+      if (a.dry_run) throw new ValidationError("dry_run applies only to mode 'erase'", { field: "dry_run" });
+      return g.sources.retire(a.source_id);
+    },
+  }),
+  tool({
     name: "run_cypher",
     description:
       "Run a read Cypher statement and return its rows; a keyword scan rejects writes but is a guard, not a sandbox. " +
@@ -1385,8 +1430,9 @@ export const TOOLS: Tool[] = [
       "Rank the entities and source passages matching a query, best first, without walking the graph or building " +
       "context. Each hit has kind (entity or passage), id, score, matched (the query words it holds), and the entity " +
       "or passage. kinds limits the hit kinds and types the entity types. seeds and rerank are tiers as in retrieve. " +
-      "Use it to find ids for neighbors, find_path, or retrieve with entity_ids. as_of, known_at, valid_from, valid_to, " +
-      "and valid_mode work as in retrieve.",
+      "Use it to find ids for neighbors, find_path, or retrieve with entity_ids. Decisions, preferences, and relations " +
+      "are not hits, so no hits does not mean the graph holds nothing on the topic: call retrieve for them. as_of, " +
+      "known_at, valid_from, valid_to, and valid_mode work as in retrieve.",
     input: {
       query: str,
       types: optList,
@@ -1768,7 +1814,9 @@ export async function callTool(
   }
 }
 
-type ToolAnnotations = { readOnlyHint: true } | { destructiveHint: boolean; idempotentHint: boolean };
+type ToolAnnotations =
+  | { readOnlyHint: true; openWorldHint: false }
+  | { destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean };
 
 const READ_ONLY = [
   "get_schema",
@@ -1820,13 +1868,14 @@ const ADMIN = [
 ];
 const ALIASES = ["upsert_text", "upsert_facts"];
 const DESTRUCTIVE = [
+  "forget_source",
   "maintenance_prune",
   "maintenance_dedupe_relations",
   "maintenance_rename_type",
   "maintenance_migrate_attributes",
 ];
 const VERBATIM_FIELDS: Record<string, readonly string[]> = { run_cypher: ["rows"] };
-const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", "get_decision"];
+const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", "get_decision", "get_source"];
 const IDEMPOTENT = [
   "insert_facts",
   "upsert_facts",
@@ -1842,20 +1891,22 @@ const IDEMPOTENT = [
 ];
 
 /**
- * The MCP behavior hints for a tool: read-only, destructive, and idempotent.
+ * The MCP behavior hints for a tool: read-only, destructive, idempotent, and open world.
  *
  * @param name (string): the tool name.
  * @param tools (string): the tool profile, since insert_text can replace a source from the write profile up.
- * @return (ToolAnnotations): readOnlyHint for a read, else destructiveHint and idempotentHint.
+ * @param remote (boolean): whether the server allows remote code, so index_code can fetch remote git URLs.
+ * @return (ToolAnnotations): openWorldHint, plus readOnlyHint, or destructiveHint and idempotentHint.
  */
-function toolAnnotations(name: string, tools = "core"): ToolAnnotations {
+function toolAnnotations(name: string, tools = "core", remote = false): ToolAnnotations {
   if (READ_ONLY.includes(name) || /^(get|list)_/.test(name) || name.endsWith("_versions"))
-    return { readOnlyHint: true };
+    return { readOnlyHint: true, openWorldHint: false };
   const deletes = name.startsWith("delete_");
   const replaces = (name === "insert_text" || name === "upsert_text") && tools !== "core";
   return {
     destructiveHint: deletes || DESTRUCTIVE.includes(name) || replaces,
     idempotentHint: deletes || IDEMPOTENT.includes(name),
+    openWorldHint: remote && name === "index_code",
   };
 }
 
@@ -2041,6 +2092,7 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
   const hinted = new Set<string>();
   const profile = toolsSetting(current.tools);
   const pinned = pinnedNamespace(current);
+  const remote = switchSetting(current.allow_remote_code, "allow_remote_code");
   const tools = servedTools(readOnly, profile, pinned);
   const refuse = (toolName: string) => unknownTool(toolName, readOnly, profile, pinned);
   for (const t of tools) {
@@ -2049,7 +2101,7 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
       {
         description: t.description,
         inputSchema: z.looseObject(t.input),
-        annotations: toolAnnotations(t.name, profile),
+        annotations: toolAnnotations(t.name, profile, remote),
       },
       (args, extra) => respond(t, args, hinted, tools, extra.signal, undefined, profile),
     );

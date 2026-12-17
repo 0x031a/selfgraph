@@ -1,6 +1,13 @@
 import { expect, it, vi } from "vitest";
 
-import { NotFoundError, preferenceId, type RetrieveOptions, relationId, ValidationError } from "../src/index.js";
+import {
+  decisionId,
+  NotFoundError,
+  preferenceId,
+  type RetrieveOptions,
+  relationId,
+  ValidationError,
+} from "../src/index.js";
 import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
 const PEOPLE = [
@@ -47,6 +54,82 @@ function suite(spec: StoreSpec): void {
     expect((await g.sources.get("wiki"))!.relations).toBe(1);
     const again = await g.sources.retire("crm");
     expect([again.source_diff.retired, again.warnings]).toEqual([[], []]);
+  });
+
+  it("erases what only one source backs, with a dry run first", async () => {
+    const g = open();
+    const liked = { subject_entity: "person:ann", key: "company", value_entity: "company:globex" };
+    const facts = { entities: PEOPLE, relations: [WORKS, ADVISES], preferences: [liked] };
+    const first = await g.insert.text("Ann advises Globex and likes it.", { source_id: "crm", facts });
+    await g.insert.facts({ entities: PEOPLE.slice(0, 2), relations: [WORKS] }, { source_id: "wiki" });
+    const works = relationId(WORKS.from_entity, WORKS.type, WORKS.to_entity);
+    const advises = relationId(ADVISES.from_entity, ADVISES.type, ADVISES.to_entity);
+    const likedId = preferenceId("person:ann", "preference", "company", "company:globex");
+
+    expect((await g.search("advises Globex", { kinds: ["passage"] })).hits).not.toEqual([]);
+    const plan = await g.sources.erase("crm", { dry_run: true });
+    expect(plan.erased).toEqual([advises, likedId, "company:globex"].sort());
+    expect([plan.dry_run, plan.source_versions, plan.passages, plan.deleted_entities]).toEqual([true, 1, 1, 0]);
+    expect(await g.relations.get(advises)).not.toBeNull();
+
+    const done = await g.sources.erase("crm");
+    expect([done.dry_run, done.erased, done.evidence]).toEqual([false, plan.erased, plan.evidence]);
+    expect([done.deleted_entities, done.deleted_relation_versions, done.deleted_preference_versions]).toEqual([
+      1, 1, 1,
+    ]);
+    expect(await g.sources.get("crm")).toBeNull();
+    expect((await g.sources.list()).items.map((s) => s.source_id)).toEqual(["wiki"]);
+    await expect(g.relations.versions(advises)).rejects.toThrow("does not exist");
+    expect(await g.entities.get("company:globex")).toBeNull();
+    expect((await g.relations.get(works))!.source_count).toBe(1);
+    expect((await g.entities.get("person:ann"))!.source_count).toBe(1);
+    const past = await g.retrieve(null, { entity_ids: ["person:ann"], as_of: first.created_at });
+    expect(past.subgraph.relations.map((r) => r.id)).toEqual([works]);
+    expect((await g.search("advises Globex", { kinds: ["passage"] })).hits).toEqual([]);
+    await expect(g.sources.erase("crm")).rejects.toThrow("Source 'crm' does not exist");
+    await expect(g.sources.erase("wiki", { dry_run: "yes" as never })).rejects.toThrow("dry_run must be a boolean");
+  });
+
+  it("keeps an entity entities.create made and drops the merges that moved the source", async () => {
+    const g = open();
+    await g.entities.create("Ann", "Person");
+    await g.entities.create("Bob", "Person");
+    await g.insert.facts({ entities: PEOPLE.slice(0, 2), relations: [WORKS] }, { source_id: "crm" });
+    await g.insert.facts({ entities: [{ type: "Person", name: "Robert" }] }, { source_id: "crm" });
+    const merge = (await g.entities.merge("person:bob", "person:robert")).merges[0]!.id;
+
+    const done = await g.sources.erase("crm");
+    expect(done.erased).toEqual([relationId(WORKS.from_entity, WORKS.type, WORKS.to_entity), "company:acme"].sort());
+    const kept = await Promise.all(["person:ann", "person:bob"].map((eid) => g.entities.get(eid)));
+    expect(kept.map((e) => e!.source_count)).toEqual([0, 0]);
+    expect(await g.entities.get("company:acme")).toBeNull();
+    expect((await g.entities.merges("person:bob")).items).toEqual([]);
+    await expect(g.entities.unmerge(merge)).rejects.toThrow("does not exist");
+    expect(await g.entities.get("person:robert")).toBeNull();
+  });
+
+  it("keeps a preference context and previews the decisions an erase takes", async () => {
+    const g = open();
+    await g.insert.facts({ entities: PEOPLE, relations: [ADVISES] }, { source_id: "crm" });
+    const advises = relationId(ADVISES.from_entity, ADVISES.type, ADVISES.to_entity);
+    const liked = { subject_entity: "person:ann", key: "company", value_entity: "company:acme" };
+    await g.insert.facts({ preferences: [{ ...liked, about_entity: "company:globex" }] }, { source_id: "wiki" });
+    await g.insert.facts({ decisions: [{ title: "Pick adviser", steps: [advises] }] }, { source_id: "wiki" });
+
+    const plan = await g.sources.erase("crm", { dry_run: true });
+    expect(plan.erased).toEqual([advises, decisionId(null, "Pick adviser")].sort());
+    const done = await g.sources.erase("crm");
+    expect([done.erased, done.deleted_decisions, done.deleted_entities]).toEqual([plan.erased, 1, 0]);
+    expect(await g.entities.get("company:globex")).not.toBeNull();
+    expect((await g.preferences.list()).items.map((p) => p.about_entity)).toEqual(["company:globex"]);
+  });
+
+  it("erases a Constructor entity and refuses a null dry_run", async () => {
+    const g = open();
+    await g.insert.facts({ entities: [{ type: "Constructor", name: "Ann" }] }, { source_id: "crm" });
+    await expect(g.sources.erase("crm", { dry_run: null as never })).rejects.toThrow("dry_run must be a boolean");
+    expect((await g.sources.erase("crm", { dry_run: true })).erased).toEqual(["constructor:ann"]);
+    expect((await g.sources.erase("crm")).deleted_entities).toBe(1);
   });
 
   it("rejects an unknown source and a future time", async () => {
