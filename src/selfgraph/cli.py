@@ -57,9 +57,19 @@ from .extraction.chunking import CHUNKINGS
 from .ids import _has_surrogate
 from .llm.base import summarize_error
 from .mcp.server import bounded_sync
-from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent, did_you_mean, suggest_key
+from .models import (
+    CodeLimits,
+    SourceDiff,
+    Stance,
+    Status,
+    Subgraph,
+    SyncResult,
+    TimelineEvent,
+    did_you_mean,
+    suggest_key,
+)
 from .resolution import ResolverMode
-from .resources._common import DEFAULT_PAGE_LIMIT
+from .resources._common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
 from .retrieval import DIRECTIONS, KINDS, MAX_DEPTH, STRATEGIES
 from .runtime import (
     DECISION_CLEARABLE,
@@ -671,6 +681,100 @@ _WRITE_ERRORS = {
 }
 
 
+def _diagram_node_count(value: str) -> int:
+    """Parse a positive diagram node limit.
+
+    @param value (str): the command-line value.
+    @return (int): the node limit (>= 1).
+    """
+    try:
+        limit = int(value)
+    except ValueError:
+        raise ValidationError(f"--max-nodes expects an integer, got {value!r}", field="max_nodes") from None
+    if limit < 1:
+        raise ValidationError(f"--max-nodes must be >= 1, got {limit}", field="max_nodes")
+    return limit
+
+
+def _write_cli_file(path: str, content: str, label: str, field: str) -> None:
+    """Write text to path, turning OSError into a ValidationError.
+
+    @param path (str): destination file path.
+    @param content (str): text to write.
+    @param label (str): noun phrase for the error message.
+    @param field (str): CLI field name for the error.
+    @return (None): nothing.
+    """
+    try:
+        Path(path).write_text(content, encoding="utf-8")
+    except OSError as exc:
+        kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
+        raise ValidationError(f"cannot write the {label} to {path!r}: {kind}", field=field) from exc
+
+
+async def _select_diagram_entities(
+    graph, max_nodes: int, *, entity_type: str | None = None, as_of: Any = None, known_at: Any = None
+) -> list[str]:
+    """Page through entities up to max_nodes, filtering historical reads before capping.
+
+    @param graph (SelfGraph): the open graph.
+    @param max_nodes (int): maximum number of seed entities to return.
+    @param entity_type (str | None): optional entity type filter.
+    @param as_of (Any): optional valid-time filter.
+    @param known_at (Any): optional known-time filter.
+    @return (list[str]): selected entity ids.
+    """
+    historical = as_of is not None or known_at is not None
+    selected: list[str] = []
+    cursor: str | None = None
+    while len(selected) < max_nodes:
+        limit = MAX_PAGE_LIMIT if historical else min(MAX_PAGE_LIMIT, max_nodes - len(selected))
+        page = await graph.entities.list(type=entity_type, cursor=cursor, limit=limit)
+        if not historical:
+            selected.extend(entity.id for entity in page.items)
+        else:
+            checks = await asyncio.gather(
+                *(graph.entities.get(e.id, as_of=as_of, known_at=known_at) for e in page.items)
+            )
+            selected.extend(v.id for v in checks if v is not None)
+        if page.next_cursor is None or not page.items:
+            break
+        cursor = page.next_cursor
+    return selected[:max_nodes]
+
+
+async def _collect_view_evidence(graph, result, *, historical: bool) -> dict[str, list[dict[str, Any]]]:
+    """Fetch evidence quotes and source ids for entities and relations in a view.
+
+    @param graph (SelfGraph): the open graph.
+    @param result (RetrievalResult): the retrieved subgraph and context records.
+    @param historical (bool): whether the view is filtered by as_of or known_at.
+    @return (dict[str, list[dict[str, Any]]]): serialized evidence records keyed by target id.
+    """
+    allowed: dict[str, set[str]] = {}
+    if historical:
+        for rec in result.context_records:
+            allowed.setdefault(rec.id, set()).update(s for s in (rec.source_id, *rec.source_ids) if s)
+    targets = [
+        *[("entity", e.id) for e in result.subgraph.entities if e.source_count > 0],
+        *[("relation", r.id) for r in result.subgraph.relations if r.source_count > 0],
+    ]
+    out: dict[str, list[dict[str, Any]]] = {}
+    for start in range(0, len(targets), 16):
+        batch = targets[start : start + 16]
+        pages = await asyncio.gather(
+            *(
+                graph.entities.evidence(tid, limit=20) if k == "entity" else graph.relations.evidence(tid, limit=20)
+                for k, tid in batch
+            )
+        )
+        for (_, tid), page in zip(batch, pages, strict=True):
+            items = [ev for ev in page.items if not historical or tid not in allowed or ev.source_id in allowed[tid]]
+            if items:
+                out[tid] = [ev.model_dump(mode="json") for ev in items]
+    return out
+
+
 async def _export_facts(graph, args):
     """Export the namespace as insert facts JSON, printed for no file or '-', else written to the file.
 
@@ -681,11 +785,7 @@ async def _export_facts(graph, args):
     facts = await graph.export_facts()
     if args.file in (None, "-"):
         return facts
-    try:
-        Path(args.file).write_text(f"{dumps(facts)}\n", encoding="utf-8")
-    except OSError as exc:
-        kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
-        raise ValidationError(f"cannot write the facts to {args.file!r}: {kind}", field="file") from exc
+    _write_cli_file(args.file, f"{dumps(facts)}\n", "facts", "file")
     return {"file": args.file, **{key: len(items) for key, items in facts}}
 
 
@@ -696,33 +796,24 @@ async def _diagram_export(graph, args):
     @param args (argparse.Namespace): diagram export arguments.
     @return (Any): diagram text or output metadata.
     """
-    if args.query:
-        subgraph = (await graph.retrieve(args.query, depth=args.depth, max_nodes=args.max_nodes)).subgraph
-    else:
-        page = await graph.entities.list(type=args.type, limit=args.max_nodes)
-        entities = page.items
-        if args.depth:
-            found = {e.id: e for e in entities}
-            for entity in entities:
-                walk = await graph.neighbors(entity.id, depth=args.depth, limit=args.max_nodes)
-                found.update({n.entity.id: n.entity for n in walk.neighbors})
-            entities = sorted(found.values(), key=lambda e: e.id)[: args.max_nodes]
-        ids = {e.id for e in entities}
-        relations = []
-        cursor = None
-        while len(relations) < args.max_nodes * 4:
-            page = await graph.relations.list(limit=min(200, args.max_nodes * 4 - len(relations)), cursor=cursor)
-            relations.extend(r for r in page.items if r.from_entity in ids and r.to_entity in ids)
-            cursor = page.next_cursor
-            if cursor is None:
-                break
-        from .models import Subgraph
-
-        subgraph = Subgraph(entities=entities, relations=relations)
+    if args.depth < 0:
+        raise ValidationError(f"depth must be >= 0, got {args.depth}", field="depth")
+    ids = (
+        None if args.query is not None else await _select_diagram_entities(graph, args.max_nodes, entity_type=args.type)
+    )
+    subgraph = (
+        Subgraph()
+        if ids == []
+        else (
+            await graph.retrieve(
+                args.query, entity_ids=ids, depth=args.depth, k=args.max_nodes, max_nodes=args.max_nodes
+            )
+        ).subgraph
+    )
     text = subgraph_mermaid(subgraph) if args.format == "mermaid" else subgraph_dot(subgraph)
     if args.file in (None, "-"):
         return _Text(text)
-    Path(args.file).write_text(text + "\n", encoding="utf-8")
+    _write_cli_file(args.file, text + "\n", "diagram", "file")
     return {"file": args.file, "entities": len(subgraph.entities), "relations": len(subgraph.relations)}
 
 
@@ -733,24 +824,47 @@ async def _view_graph(graph, args):
     @param args (argparse.Namespace): view arguments.
     @return (dict): the output file and record counts.
     """
-    entity_ids = [args.entity] if args.entity else None
-    if args.query is None and entity_ids is None:
-        page = await graph.entities.list(limit=args.max_nodes)
-        entity_ids = [entity.id for entity in page.items]
-    result = await graph.retrieve(
-        args.query,
-        entity_ids=entity_ids,
-        depth=args.depth,
-        max_nodes=args.max_nodes,
-        as_of=args.as_of,
-        known_at=args.known_at,
-    )
-    subgraph = result.subgraph.model_dump(mode="json")
-    subgraph["context_records"] = [record.model_dump(mode="json") for record in result.context_records]
-    subgraph["hubs"] = result.hubs
-    subgraph["conflicts"] = [conflict.model_dump(mode="json") for conflict in result.conflicts]
-    Path(args.out).write_text(graph_html(subgraph), encoding="utf-8")
-    return {"file": args.out, "entities": len(subgraph["entities"]), "relations": len(subgraph["relations"])}
+    if args.depth < 0:
+        raise ValidationError(f"depth must be >= 0, got {args.depth}", field="depth")
+    historical = args.as_of is not None or args.known_at is not None
+    ids: list[str] | None = None
+    if args.query is None:
+        if args.entity is not None:
+            ent = (
+                await graph.entities.get(args.entity, as_of=args.as_of, known_at=args.known_at) if historical else None
+            )
+            ids = ([ent.id] if ent is not None else []) if historical else [args.entity]
+        else:
+            ids = await _select_diagram_entities(graph, args.max_nodes, as_of=args.as_of, known_at=args.known_at)
+    if args.query is None and not ids:
+        payload = {
+            **Subgraph().model_dump(mode="json"),
+            "context_records": [],
+            "evidence": [],
+            "record_evidence": {},
+            "hubs": [],
+            "conflicts": [],
+        }
+    else:
+        res = await graph.retrieve(
+            args.query,
+            entity_ids=ids,
+            depth=args.depth,
+            max_nodes=args.max_nodes,
+            as_of=args.as_of,
+            known_at=args.known_at,
+            numbered=True,
+        )
+        payload = {
+            **res.subgraph.model_dump(mode="json"),
+            "context_records": [r.model_dump(mode="json") for r in res.context_records],
+            "evidence": [i.model_dump(mode="json") for i in res.evidence or []],
+            "record_evidence": await _collect_view_evidence(graph, res, historical=historical),
+            "hubs": res.hubs,
+            "conflicts": [c.model_dump(mode="json") for c in res.conflicts],
+        }
+    _write_cli_file(args.out, graph_html(payload), "graph view", "out")
+    return {"file": args.out, "entities": len(payload["entities"]), "relations": len(payload["relations"])}
 
 
 async def _export_snapshot(graph, args):
@@ -1576,7 +1690,7 @@ def build_parser() -> argparse.ArgumentParser:
         diagram.add_argument("--type", help="include entities of this type and their depth-hop neighbors")
         diagram.add_argument("--query", help="retrieve a subgraph for this question")
         diagram.add_argument("--depth", type=int, default=1)
-        diagram.add_argument("--max-nodes", type=int, default=200)
+        diagram.add_argument("--max-nodes", type=_diagram_node_count, default=200, help="node cap (default 200)")
         diagram.set_defaults(func=_diagram_export, format=diagram_format)
     eo = ex.add_parser("obsidian", help="write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
     eo.add_argument("directory")
@@ -1592,9 +1706,9 @@ def build_parser() -> argparse.ArgumentParser:
     view.add_argument("--query")
     view.add_argument("--entity")
     view.add_argument("--depth", type=int, default=2)
-    view.add_argument("--max-nodes", type=int, default=200)
-    view.add_argument("--as-of")
-    view.add_argument("--known-at")
+    view.add_argument("--max-nodes", type=_diagram_node_count, default=200, help="node cap (default 200)")
+    view.add_argument("--as-of", type=_time("as_of"), help=f"read the graph as of this time ({_ISO})")
+    view.add_argument("--known-at", type=_time("known_at"), help=f"read only what the graph held at this time ({_ISO})")
     view.set_defaults(func=_view_graph)
     ef = ex.add_parser(
         "facts", help="write the namespace's current state as insert facts JSON to FILE, or '-' or none for stdout"

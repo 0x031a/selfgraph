@@ -217,9 +217,9 @@ The `env` block also keeps secrets out of `args`.
 ### Graph diagrams
 
 `neighbors`, `find_path`, and `retrieve` accept `format: "json" | "mermaid"`.
-Mermaid returns a `diagram` string alongside the normal result for walks; for
-`retrieve`, pass `include_subgraph: true` to receive the bounded subgraph and
-its diagram. Results remain bounded by `limit` or `max_nodes`.
+Mermaid responses include the normal walk or retrieval fields plus a `diagram`
+string. For `retrieve`, pass `include_subgraph: true` to include the bounded
+subgraph and context records. Results remain bounded by `limit` or `max_nodes`.
 
 **Default store.** With no store and no URI from either, the server uses a
 [local HydraDB node](backends.md#the-local-hydradb-node), not the backend your
@@ -480,11 +480,11 @@ default 50) and `[cursor]`.
 | `list_decisions` | `[actor_entity]`, `[status]` |
 | `get_decision` | `id`, `[as_of]`, `[known_at]` |
 | `delete_decision` | `id` |
-| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]` (`bfs`, `dfs`, or `ppr`), `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[at_commit]` (a git commit, [reading at a commit](code.md#reading-at-a-commit)), `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]`, `[include_subgraph]` (default false; [result size](#result-size)) |
+| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]` (`bfs`, `dfs`, or `ppr`), `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[at_commit]` (a git commit, [reading at a commit](code.md#reading-at-a-commit)), `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]`, `[include_subgraph]` (default false; [result size](#result-size)), `[format]` (`json` or `mermaid`, default `json`) |
 | `check_citations` | `answer` ([citations](#citations)) |
 | `search` | `query`, `[types]`, `[kinds]` (`entity`, `passage`), `[k]` (default 20), `[seeds]`, `[rerank]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]` ([search](retrieval.md#search)) |
-| `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[at_commit]` ([navigating](retrieval.md#navigating-the-graph)) |
-| `find_path` | `from_id`, `to_id`, `[max_depth]` (1 to 4, default 4), `[direction]` (default `both`), `[types]`, `[as_of]`, `[known_at]` |
+| `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[at_commit]`, `[format]` (`json` or `mermaid`, default `json`) ([navigating](retrieval.md#navigating-the-graph)) |
+| `find_path` | `from_id`, `to_id`, `[max_depth]` (1 to 4, default 4), `[direction]` (default `both`), `[types]`, `[as_of]`, `[known_at]`, `[format]` (`json` or `mermaid`, default `json`) |
 | `graph_diff` | `since`, `[until]`, `[entity]`, `[timeline]`, `[limit]` (1 to 1000, default 50), `[cursor]` ([changes between known times](#changes-between-known-times)) |
 | `run_cypher` | `query`, `[params]` |
 | `maintenance_decay` | `[half_life_days]`, `[now]`, `[dry_run]` |

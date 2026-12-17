@@ -1554,7 +1554,7 @@ async def neighbors(
     if format == "mermaid":
         from .._diagram import neighbors_mermaid
 
-        return {"diagram": neighbors_mermaid(result), "truncated": result.truncated}
+        return {**data, "diagram": neighbors_mermaid(result)}
     return data
 
 
@@ -1585,7 +1585,7 @@ async def find_path(
     if format == "mermaid":
         from .._diagram import neighbors_mermaid
 
-        return {"diagram": neighbors_mermaid(result), "truncated": result.truncated}
+        return {**to_jsonable(result), "diagram": neighbors_mermaid(result)}
     return to_jsonable(result)
 
 

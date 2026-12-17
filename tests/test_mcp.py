@@ -944,6 +944,16 @@ def test_retrieve_tool_sends_context_and_seed_ids_and_the_subgraph_only_on_reque
     assert list(result.structured_content) == ["query", "strategy", "seeds", "context", "tiers"]
     assert result.structured_content["seeds"] == [{"id": s.id, "score": s.score} for s in sdk.seeds]
     assert result.structured_content["context"] == sdk.context
+    diagram = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "format": "mermaid"}))
+    assert "diagram" in diagram.structured_content and "subgraph" not in diagram.structured_content
+    full_diagram = run(
+        server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "format": "mermaid", "include_subgraph": True})
+    )
+    assert "diagram" in full_diagram.structured_content and "subgraph" in full_diagram.structured_content
+    near = run(server.call_tool("neighbors", {"entity_id": "t:a", "format": "mermaid"}))
+    assert {"start", "neighbors", "relations", "truncated", "diagram"} <= near.structured_content.keys()
+    path = run(server.call_tool("find_path", {"from_id": "t:a", "to_id": "t:b", "format": "mermaid"}))
+    assert {"start", "end", "found", "steps", "diagram"} <= path.structured_content.keys()
     full = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "include_subgraph": True}))
     assert full.structured_content == srv.compact(srv.to_jsonable(sdk))
     assert [r["id"] for r in full.structured_content["subgraph"]["relations"]] == ["relation:ab"]

@@ -1362,7 +1362,12 @@ export const TOOLS: Tool[] = [
         return result;
       };
       const result = await (a.numbered ? inEvidenceTurn(held, fetch) : fetch());
-      if (a.format === "mermaid") return { ...result, diagram: subgraphMermaid(result.subgraph) };
+      if (a.format === "mermaid") {
+        const diagram = subgraphMermaid(result.subgraph);
+        if (a.include_subgraph) return { ...result, diagram };
+        const { subgraph: _subgraph, context_records: _records, ...rest } = result;
+        return { ...rest, seeds: result.seeds.map(({ id, score }) => ({ id, score })), diagram };
+      }
       if (a.include_subgraph) return result;
       const { subgraph: _subgraph, context_records: _records, ...rest } = result;
       return { ...rest, seeds: result.seeds.map(({ id, score }) => ({ id, score })) };
@@ -1451,7 +1456,7 @@ export const TOOLS: Tool[] = [
         valid_mode: a.valid_mode,
         at_commit: a.at_commit,
       });
-      return a.format === "mermaid" ? { diagram: neighborsMermaid(result), truncated: result.truncated } : result;
+      return a.format === "mermaid" ? { ...result, diagram: neighborsMermaid(result) } : result;
     },
   }),
   tool({
@@ -1479,7 +1484,7 @@ export const TOOLS: Tool[] = [
         as_of: a.as_of,
         known_at: a.known_at,
       });
-      return a.format === "mermaid" ? { diagram: neighborsMermaid(result), truncated: result.truncated } : result;
+      return a.format === "mermaid" ? { ...result, diagram: neighborsMermaid(result) } : result;
     },
   }),
   tool({

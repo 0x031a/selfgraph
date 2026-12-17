@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { beforeAll, describe, expect, it } from "vitest";
+import { graphHtml } from "../src/diagram.js";
 import {
   type Entity,
   type ImpactResult,
@@ -132,6 +134,43 @@ function suite(spec: StoreSpec): void {
 }
 
 describe("diagram labels", () => {
+  it("embeds evidence safely and provides a fitted viewport", () => {
+    const html = graphHtml({
+      entities: [],
+      relations: [],
+      preferences: [],
+      decisions: [],
+      context_records: [
+        {
+          kind: "relation",
+          id: "relation:r",
+          text: "Ada works here",
+          labels: ["certified"],
+          n: null,
+          source_id: null,
+          source_version: null,
+          source_ids: [],
+        },
+      ],
+      evidence: [
+        {
+          n: 1,
+          kind: "relation",
+          id: "relation:r",
+          text: "</script><p>quote",
+          source_id: "source:1",
+          source_version: "v1",
+          source_ids: ["source:1"],
+        },
+      ],
+    });
+    expect(html).not.toContain("</script><p>quote");
+    expect(html).toContain("source:1");
+    expect(html).toContain("viewBox");
+    expect(html).toContain("typeColor");
+    expect(html).toContain("marksOf");
+  });
+
   it("escapes quotes, brackets, and newlines and keeps unicode", () => {
     const odd = entity("thing:odd", 'A "q" [b] (c) {d} | #1 <i> & `t` \\ x\ny\rz');
     const uni = entity("thing:uni", "Zoë 東京 🚀");
@@ -188,6 +227,60 @@ describe("built CLI --format", () => {
     expect(cli(path).out).toMatchObject({ found: true });
   });
 
+  it("exports namespace, type, query, and empty diagrams and writes a complete view", () => {
+    const emptyCli = (args: string[]) =>
+      runCli(["--store", "kuzu", "--uri", join(dir, "empty.kuzu"), "--namespace", "empty", ...args]);
+    expect(emptyCli(["export", "mermaid"]).out).toBe("flowchart LR\n");
+    expect(emptyCli(["export", "dot"]).out).toBe("digraph {\n}\n");
+    expect(emptyCli(["view", "--out", join(dir, "empty-view.html")]).code).toBe(0);
+    expect(readFileSync(join(dir, "empty-view.html"), "utf8")).toContain("viewBox");
+
+    const rich = {
+      ...FACTS,
+      relations: [
+        {
+          id: "relation:built",
+          from_entity: "person:ada",
+          type: "BUILT",
+          to_entity: "machine:engine",
+          event_time: "2024-06-01T00:00:00Z",
+          evidence: [{ source_id: "src:1", quote: "Ada built </script><p>Engine" }],
+        },
+        FACTS.relations[1],
+      ],
+      preferences: [
+        { subject_entity: "person:ada", stance: "preference", key: "tool", value_entity: "machine:engine" },
+      ],
+      decisions: [
+        { title: "Ship Engine", actor_entity: "person:ada", outcome_entity: "machine:engine", status: "reversed" },
+      ],
+    };
+    expect(cli(["insert", "facts", "-"], JSON.stringify(rich)).code).toBe(0);
+    expect(cli(["export", "mermaid"]).out).toContain("Engine (Machine)");
+    expect(cli(["export", "dot"]).out).toContain("digraph {");
+    const typed = cli(["export", "mermaid", "-", "--type", "Person", "--depth", "1", "--max-nodes", "2"]).out;
+    expect(typed).toContain("Ada (Person)");
+    expect(typed).toContain("Bob (Person)");
+    expect(typed).not.toContain("Engine (Machine)");
+    const onlySeed = cli(["export", "mermaid", "-", "--type", "Person", "--depth", "1", "--max-nodes", "1"]).out;
+    expect(onlySeed).toContain("Ada (Person)");
+    expect(onlySeed).not.toContain("Engine (Machine)");
+    expect(cli(["export", "dot", "-", "--query", "Ada", "--depth", "1"]).out).toContain("Ada (Person)");
+    expect(cli(["export", "mermaid", "-", "--max-nodes", "1001"]).code).toBe(0);
+    expect(cli(["export", "dot", "-", "--type", "UnknownType"]).out).toBe("digraph {\n}\n");
+    const htmlPath = join(dir, "view.html");
+    expect(cli(["view", "--out", htmlPath]).code).toBe(0);
+    const html = readFileSync(htmlPath, "utf8");
+    expect(html).toContain("viewBox");
+    expect(html).toContain("src:1");
+    expect(html).not.toContain("</script><p>Engine");
+    expect(html).toContain("Ada built <\\/script><p>Engine");
+    expect(cli(["view", "--out", htmlPath, "--known-at", "2000-01-01"]).code).toBe(0);
+    const histHtml = readFileSync(htmlPath, "utf8");
+    expect(histHtml).not.toContain("Ada");
+    expect(histHtml).toContain("viewBox");
+  });
+
   it("filters a walk with --relation-type and warns on the deprecated --type alias", () => {
     expect(cli(["insert", "facts", "-"], JSON.stringify(FACTS)).code).toBe(0);
     const walks: [string, string[], (out: unknown) => string[], string[]][] = [
@@ -231,6 +324,9 @@ describe("built CLI --format", () => {
       expect(res.err).toMatch(/^error\[invalid_argument\]: --format got 'svg'; choose from json, mermaid, dot\n/);
       expect(res.err).toContain("field: format");
     }
+    expect(cli(["export", "mermaid", "-", "--max-nodes", "0"]).code).toBe(2);
+    expect(cli(["export", "mermaid", dir]).err).toContain("cannot write the diagram");
+    expect(cli(["view", "--out", dir]).err).toContain("cannot write the graph view");
   });
 });
 

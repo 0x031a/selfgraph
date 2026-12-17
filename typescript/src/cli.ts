@@ -76,15 +76,18 @@ import {
   DEFAULT_STANCE,
   DEFAULT_STATUS,
   type DropNamespaceResult,
+  type Evidence,
   type EvidenceInput,
   type FactsInput,
   type InsertResult,
   type JsonObject,
   type NeighborsResult,
   type PathResult,
+  type RetrievalResult,
   type SourceDiff,
   Stance,
   Status,
+  type Subgraph,
   type SyncResult,
   type TimelineEvent,
 } from "./models.js";
@@ -93,7 +96,7 @@ import { DECISION_CLEARABLE, missingEntity, PREFERENCE_CLEARABLE, requireChanges
 import { COLORS, colorOn, dumps, OUTPUTS, outputMode, paint, summary, toJsonable } from "./output.js";
 import type { GraphStore } from "./protocols.js";
 import { RESOLVER_MODES, type ResolverMode } from "./resolution.js";
-import { DEFAULT_PAGE_LIMIT, type GetOptions } from "./resources/common.js";
+import { DEFAULT_PAGE_LIMIT, type GetOptions, MAX_PAGE_LIMIT } from "./resources/common.js";
 import type { PruneOptions } from "./resources/maintenance.js";
 import {
   type CodeImpactOptions,
@@ -306,6 +309,92 @@ const intArg = (flag: string) => (value: string) => {
   }
   return Number.parseInt(value, 10);
 };
+
+/**
+ * Validate a positive diagram node limit.
+ *
+ * @param value (string): raw flag value.
+ * @return (number): node limit (>= 1).
+ */
+const diagramNodeArg = (value: string): number => {
+  const limit = intArg("--max-nodes")(value);
+  if (limit < 1) {
+    throw new ValidationError(`--max-nodes must be >= 1, got ${limit}`, { field: "max_nodes" });
+  }
+  return limit;
+};
+
+function requireNonNegativeDepth(depth: number): number {
+  if (depth < 0) throw new ValidationError(`depth must be >= 0, got ${depth}`, { field: "depth" });
+  return depth;
+}
+
+function writeCliFile(path: string, content: string, label: string, field: string): void {
+  try {
+    writeFileSync(path, content, "utf8");
+  } catch (exc) {
+    throw new ValidationError(`cannot write the ${label} to ${pyRepr(path)}: ${writeError(exc)}`, { field });
+  }
+}
+
+async function selectDiagramEntities(
+  graph: SelfGraph,
+  maxNodes: number,
+  options: { type?: string; as_of?: string; known_at?: string } = {},
+): Promise<string[]> {
+  const historical = options.as_of !== undefined || options.known_at !== undefined;
+  const selected: string[] = [];
+  let cursor: string | undefined;
+  while (selected.length < maxNodes) {
+    const limit = historical ? MAX_PAGE_LIMIT : Math.min(MAX_PAGE_LIMIT, maxNodes - selected.length);
+    const page = await graph.entities.list({ type: options.type, cursor, limit });
+    if (!historical) selected.push(...page.items.map((entity) => entity.id));
+    else {
+      const checks = await Promise.all(
+        page.items.map((e) => graph.entities.get(e.id, { as_of: options.as_of, known_at: options.known_at })),
+      );
+      selected.push(...checks.filter((v): v is NonNullable<typeof v> => v !== null).map((v) => v.id));
+    }
+    if (!page.next_cursor || page.items.length === 0) break;
+    cursor = page.next_cursor;
+  }
+  return selected.slice(0, maxNodes);
+}
+
+async function collectViewEvidence(
+  graph: SelfGraph,
+  result: RetrievalResult,
+  historical: boolean,
+): Promise<Record<string, Evidence[]>> {
+  const allowed = new Map<string, Set<string>>();
+  if (historical) {
+    for (const rec of result.context_records) {
+      const held = allowed.get(rec.id) ?? new Set<string>();
+      for (const s of [rec.source_id, ...rec.source_ids]) if (s) held.add(s);
+      if (held.size > 0) allowed.set(rec.id, held);
+    }
+  }
+  const targets: [kind: "entity" | "relation", id: string][] = [
+    ...result.subgraph.entities.filter((e) => e.source_count > 0).map((e): ["entity", string] => ["entity", e.id]),
+    ...result.subgraph.relations.filter((r) => r.source_count > 0).map((r): ["relation", string] => ["relation", r.id]),
+  ];
+  const out: Record<string, Evidence[]> = {};
+  for (let start = 0; start < targets.length; start += 16) {
+    const batch = targets.slice(start, start + 16);
+    const pages = await Promise.all(
+      batch.map(([k, id]) =>
+        k === "entity" ? graph.entities.evidence(id, { limit: 20 }) : graph.relations.evidence(id, { limit: 20 }),
+      ),
+    );
+    for (let i = 0; i < batch.length; i++) {
+      const tid = batch[i]![1];
+      const srcs = allowed.get(tid);
+      const items = pages[i]!.items.filter((ev) => !historical || !srcs || srcs.has(ev.source_id));
+      if (items.length > 0) out[tid] = items;
+    }
+  }
+  return out;
+}
 
 /**
  * A parser for a fixed-choice flag that raises SelfGraph's own error instead of
@@ -2326,25 +2415,26 @@ export function buildParser(): Command<[], GlobalOptions> {
       .option("--type <type>", "include entities of this type and their depth-hop neighbors")
       .option("--query <query>", "retrieve a subgraph for this question")
       .option("--depth <n>", "most hops", intArg("--depth"), 1)
-      .option("--max-nodes <n>", "most nodes", intArg("--max-nodes"), 200)
+      .option("--max-nodes <n>", "most nodes (default 200)", diagramNodeArg, 200)
       .action((file: string | undefined, o, cmd) =>
         emit(cmd, async (g) => {
-          const page = o.query ? null : await g.entities.list({ type: o.type, limit: o.maxNodes });
-          const result = await g.retrieve(o.query ?? null, {
-            entity_ids: page?.items.map((entity) => entity.id),
-            depth: o.depth,
-            max_nodes: o.maxNodes,
-          });
-          const text = format === "mermaid" ? subgraphMermaid(result.subgraph) : subgraphDot(result.subgraph);
+          requireNonNegativeDepth(o.depth);
+          const ids = o.query ? undefined : await selectDiagramEntities(g, o.maxNodes, { type: o.type });
+          const subgraph: Subgraph =
+            !o.query && ids?.length === 0
+              ? { entities: [], relations: [], preferences: [], decisions: [] }
+              : (
+                  await g.retrieve(o.query ?? null, {
+                    entity_ids: ids,
+                    depth: o.depth,
+                    k: o.maxNodes,
+                    max_nodes: o.maxNodes,
+                  })
+                ).subgraph;
+          const text = format === "mermaid" ? subgraphMermaid(subgraph) : subgraphDot(subgraph);
           if (file === undefined || file === "-") return new Text(text);
-          try {
-            writeFileSync(file, `${text}\n`, "utf8");
-          } catch (exc) {
-            throw new ValidationError(`cannot write the diagram to ${pyRepr(file)}: ${writeError(exc)}`, {
-              field: "file",
-            });
-          }
-          return { file, entities: result.subgraph.entities.length, relations: result.subgraph.relations.length };
+          writeCliFile(file, `${text}\n`, "diagram", "file");
+          return { file, entities: subgraph.entities.length, relations: subgraph.relations.length };
         }),
       );
   }
@@ -2378,27 +2468,40 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--query <query>", "retrieve a subgraph for this question")
     .option("--entity <id>", "start from this entity id")
     .option("--depth <n>", "most hops", intArg("--depth"), 2)
-    .option("--max-nodes <n>", "most nodes", intArg("--max-nodes"), 200)
+    .option("--max-nodes <n>", "most nodes (default 200)", diagramNodeArg, 200)
     .option("--as-of <iso>", `read the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `read only what the graph held at this time (${ISO})`, timeArg("known_at"))
     .action((o, cmd) =>
       emit(cmd, async (g) => {
-        const page = o.query || o.entity ? null : await g.entities.list({ limit: o.maxNodes });
-        const result = await g.retrieve(o.query ?? null, {
-          entity_ids: o.entity ? [o.entity] : page?.items.map((entity) => entity.id),
-          depth: o.depth,
-          max_nodes: o.maxNodes,
-          as_of: o.asOf,
-          known_at: o.knownAt,
-        });
-        try {
-          writeFileSync(o.out, graphHtml(result.subgraph), "utf8");
-        } catch (exc) {
-          throw new ValidationError(`cannot write the graph view to ${pyRepr(o.out)}: ${writeError(exc)}`, {
-            field: "out",
-          });
+        requireNonNegativeDepth(o.depth);
+        const historical = o.asOf !== undefined || o.knownAt !== undefined;
+        let ids: string[] | undefined;
+        if (!o.query) {
+          if (o.entity !== undefined) {
+            const found = historical ? await g.entities.get(o.entity, { as_of: o.asOf, known_at: o.knownAt }) : null;
+            ids = historical ? (found !== null ? [found.id] : []) : [o.entity];
+          } else {
+            ids = await selectDiagramEntities(g, o.maxNodes, { as_of: o.asOf, known_at: o.knownAt });
+          }
         }
-        return { file: o.out, entities: result.subgraph.entities.length, relations: result.subgraph.relations.length };
+        const retrieval: RetrievalResult | null =
+          !o.query && ids?.length === 0
+            ? null
+            : await g.retrieve(o.query ?? null, {
+                entity_ids: ids,
+                depth: o.depth,
+                max_nodes: o.maxNodes,
+                as_of: o.asOf,
+                known_at: o.knownAt,
+                numbered: true,
+              });
+        const empty: Subgraph = { entities: [], relations: [], preferences: [], decisions: [] };
+        const payload = retrieval
+          ? { ...retrieval, record_evidence: await collectViewEvidence(g, retrieval, historical) }
+          : empty;
+        const subgraph = retrieval?.subgraph ?? empty;
+        writeCliFile(o.out, graphHtml(payload), "graph view", "out");
+        return { file: o.out, entities: subgraph.entities.length, relations: subgraph.relations.length };
       }),
     );
   exporter

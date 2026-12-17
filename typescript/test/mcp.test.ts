@@ -238,6 +238,28 @@ it("retrieve sends context and seed ids, and the subgraph only on request", asyn
   const { subgraph: _subgraph, context_records: _records, ...rest } = full;
   expect(lean).toEqual({ ...rest, seeds: full.seeds.map(({ id, score }) => ({ id, score })) });
   expect(full.subgraph.relations.map((r) => r.id)).toEqual(["relation:ab"]);
+  const mermaid = await mcpOk<Record<string, unknown>>("retrieve", { ...args, format: "mermaid" });
+  expect(mermaid.diagram).toContain("flowchart LR");
+  expect(mermaid.subgraph).toBeUndefined();
+  const fullMermaid = await mcpOk<Record<string, unknown>>("retrieve", {
+    ...args,
+    format: "mermaid",
+    include_subgraph: true,
+  });
+  expect(fullMermaid.diagram).toContain("flowchart LR");
+  expect(fullMermaid.subgraph).toBeDefined();
+  const near = await mcpOk<Record<string, unknown>>("neighbors", { entity_id: "t:a", format: "mermaid" });
+  expect(near).toMatchObject({ start: { id: "t:a" }, truncated: false });
+  expect(near.diagram).toContain("flowchart LR");
+  expect(near.neighbors).toBeDefined();
+  const path = await mcpOk<Record<string, unknown>>("find_path", {
+    from_id: "t:a",
+    to_id: "t:b",
+    format: "mermaid",
+  });
+  expect(path).toMatchObject({ found: true });
+  expect(path.steps).toBeDefined();
+  expect(path.diagram).toContain("flowchart LR");
 });
 
 it("graph_diff pages by default", async () => {
