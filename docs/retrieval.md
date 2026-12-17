@@ -334,7 +334,8 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
   record's mark, so `2.1M` passes against `$2.1M` while `$1.2M` fails against
   `€1.2M` and `5%` against `5`. `%` matches `percent`, `$` and `US$` match
   `USD`, `€` matches `EUR`, and `£` matches `GBP`, written right before or
-  after the number; other currency marks match only themselves. A sign written
+  after the number, with or without one space between, so `€ 25` reads as
+  `€25`; other currency marks match only themselves. A sign written
   only as a word is not read: `loss of $2.1M` fails against `-$2.1M`.
 - An entity record holds only a name and type. When every cited record is an
   entity record, only the cited one holding the most checked words supports

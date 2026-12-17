@@ -1392,6 +1392,21 @@ def test_check_answerable_checks_the_sign_currency_and_percent_mark_of_a_number(
         assert run(marked.check_answerable(question)).missing == missing, question
 
 
+def test_check_answerable_reads_a_currency_mark_spaced_from_its_number():
+    facts = {"entities": [{"name": "Acme", "type": "Company"}]}
+    for record, term, missing in (
+        ("Acme charges € 25.", "$ 25", ["$ 25"]),
+        ("Acme charges €25.", "$ 25", ["$ 25"]),
+        ("Acme charges $ 25.", "$25", []),
+        ("Acme charges $ 25.", "USD 25", []),
+        ("Acme charges € 25.", "25", []),
+        ("Acme charges £ 25.", "¥ 25", ["¥ 25"]),
+    ):
+        g = fresh_graph("trust")
+        run(g.insert.text(record, source_id="d1", facts=facts))
+        assert run(g.check_answerable("Acme", terms=["Acme", term])).missing == missing, (record, term)
+
+
 def test_check_answerable_keeps_a_number_whole_in_a_question_without_terms():
     g = fresh_graph("trust")
     none = {"entities": [], "relations": []}
