@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
+  chmodSync,
   closeSync,
   constants,
   existsSync,
@@ -21,7 +22,7 @@ import {
 import { createServer, type Socket } from "node:net";
 import { delimiter, join } from "node:path";
 import { connect as connectTls } from "node:tls";
-import { STORE_SQLITE_HINT, StoreError, settingHint, TransientError } from "../errors.js";
+import { STORE_SQLITE_HINT, StoreError, settingHint, TransientError, ValidationError } from "../errors.js";
 import { pyRepr, pySplit, pyStrip, shellQuote } from "../internal/py.js";
 import { hiddenDriver } from "./bolt.js";
 import { HydraDBStore } from "./hydradb.js";
@@ -47,6 +48,11 @@ const NODE_ENV = {
   GRAPH_WAL_FLUSH_INTERVAL_MS: "1",
 };
 const TLS = "tls";
+const VOLUME = "volume";
+const IMAGE_USER = "10001:10001";
+const VOLUME_SCRIPT =
+  'mkdir -p /vol/store /vol/cache && chown "$0" /vol/store /vol/cache && ' +
+  "rm -f /vol/store/graph/data/namespaces/*/graphs/*/_writer_leases/*/*";
 const CERT_ARGS = ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "36500"];
 const CERT_CONFIG =
   "[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n" +
@@ -67,6 +73,48 @@ type Relay = { port: number; close: () => void };
  */
 export function nodePort(folder: string): number {
   return 21000 + (Number.parseInt(createHash("sha256").update(folder).digest("hex").slice(0, 8), 16) % 9000);
+}
+
+/**
+ * The Docker volume that holds the store of a project whose node keeps it in a volume.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @return (string): the volume name.
+ */
+export function nodeVolume(folder: string): string {
+  return `selfgraph-hydradb-${createHash("sha256").update(folder).digest("hex").slice(0, 16)}`;
+}
+
+const usesVolume = (folder: string): boolean => existsSync(join(folder, VOLUME));
+
+/**
+ * Name where the project's node keeps its store, for a message.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @return (string): the Docker volume, or the quoted store folder.
+ */
+function storePlace(folder: string): string {
+  return usesVolume(folder) ? `the Docker volume ${nodeVolume(folder)}` : pyRepr(join(folder, "store"));
+}
+
+/**
+ * Record that the project's node keeps its store in a Docker volume, refusing when the folder already holds one.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @return (void): nothing; throws ValidationError when the project's store is already in the folder.
+ */
+function chooseVolume(folder: string): void {
+  if (usesVolume(folder)) return;
+  const store = join(folder, "store");
+  if (existsSync(store) && readdirSync(store).length) {
+    throw new ValidationError(
+      `start_local volume keeps a new store in a Docker volume, but this project's HydraDB store is already in ` +
+        `${pyRepr(store)}; leave start_local on without volume to keep using it, or export a snapshot, move that ` +
+        "folder away, and import the snapshot with start_local volume",
+      { code: "invalid_setting", field: "start_local" },
+    );
+  }
+  writeFileSync(join(folder, VOLUME), `${nodeVolume(folder)}\n`);
 }
 
 /**
@@ -92,7 +140,8 @@ export function nodeToken(folder: string): string {
 }
 
 /**
- * The Docker command that starts the project's node with its data and token in the project's folder.
+ * The Docker command that starts the project's node with its token in the project's folder, and its data there too
+ * unless the project keeps its store in a Docker volume.
  *
  * @param folder (string): the project's HydraDB folder.
  * @param port (number): the node's Bolt port.
@@ -100,7 +149,7 @@ export function nodeToken(folder: string): string {
  */
 export function startCommand(folder: string, port: number): string[] {
   const user = process.getuid && process.getgid ? ["--user", `${process.getuid()}:${process.getgid()}`] : [];
-  const env = {
+  const env: Record<string, string> = {
     ...NODE_ENV,
     LOCAL_PATH: "/data/store",
     GRAPH_DATA_CACHE_DIR: "/data/cache",
@@ -108,9 +157,13 @@ export function startCommand(folder: string, port: number): string[] {
     GRAPH_TLS_CERTIFICATE: "/data/tls/node.crt",
     GRAPH_TLS_PRIVATE_KEY: "/data/tls/node.key",
   };
-  const flags = Object.entries(env).flatMap(([key, value]) => ["-e", `${key}=${value}`]);
   const mount = `type=bind,"src=${folder.replaceAll('"', '""')}",dst=/data`;
   const ports = ["-p", `127.0.0.1:${port}:7687`, "--mount", mount];
+  if (usesVolume(folder)) {
+    Object.assign(env, { LOCAL_PATH: "/vol/store", GRAPH_DATA_CACHE_DIR: "/vol/cache" });
+    ports.push("--mount", `type=volume,src=${nodeVolume(folder)},dst=/vol`);
+  }
+  const flags = Object.entries(env).flatMap(([key, value]) => ["-e", `${key}=${value}`]);
   const name = ["--name", `selfgraph-hydradb-${port}`];
   return [
     "docker",
@@ -171,6 +224,7 @@ function makeCert(folder: string, openssl: string): void {
         field: "store",
       });
     }
+    chmodSync(join(draft, "node.key"), 0o600);
     unlinkSync(config);
     try {
       renameSync(draft, join(folder, TLS));
@@ -432,6 +486,17 @@ async function launch(folder: string, port: number, log: string): Promise<boolea
   let node = which("graph-node");
   const docker = which("docker");
   const openssl = which("openssl");
+  const volume = usesVolume(folder);
+  if (volume) {
+    if (docker === null) {
+      throw new StoreError(
+        `this project's HydraDB node keeps its store in the Docker volume ${nodeVolume(folder)}, so it needs ` +
+          `docker on PATH to start at bolt://${address}; install Docker and retry`,
+        { code: "store_not_started", field: "store" },
+      );
+    }
+    node = null;
+  }
   if (node !== null && openssl === null && !existsSync(nodeCert(folder))) {
     if (docker === null) {
       throw new StoreError(
@@ -455,6 +520,12 @@ async function launch(folder: string, port: number, log: string): Promise<boolea
       if (await runDocker([docker!, "image", "inspect", IMAGE], "ignore", DOCKER_LIMITS.other, address, false)) {
         process.stderr.write("selfgraph: pulling HydraDB image (~180 MB), first run only\n");
         await runDocker([docker!, "pull", IMAGE], out, DOCKER_LIMITS.pull, address);
+      }
+      if (volume) {
+        const owner = process.getuid && process.getgid ? `${process.getuid()}:${process.getgid()}` : IMAGE_USER;
+        const mount = `type=volume,src=${nodeVolume(folder)},dst=/vol`;
+        const prepare = ["run", "--rm", "--user", "0:0", "--mount", mount, "--entrypoint", "sh", IMAGE];
+        await runDocker([docker!, ...prepare, "-c", VOLUME_SCRIPT, owner], out, DOCKER_LIMITS.other, address);
       }
       await runDocker([docker!, ...startCommand(folder, port).slice(1)], out, DOCKER_LIMITS.other, address);
     }
@@ -533,20 +604,23 @@ export class LocalHydraDBStore extends HydraDBStore {
    *
    * @param folder (string): the project's HydraDB folder, holding the token and the node's data.
    * @param database (string | null): the database, default "default".
-   * @param start (boolean): start a missing node with graph-node or Docker.
+   * @param start (boolean | "volume"): start a missing node with graph-node or Docker, or "volume" to start it with
+   *   Docker and keep a new store in a Docker volume.
    * @param tenant (string | null): the HydraDB tenant that scopes the database, or null for none.
    * @param sub_tenant (string | null): the sub-tenant within the tenant, or null for none.
    */
   constructor(
     folder: string,
     database: string | null = null,
-    start = false,
+    start: boolean | "volume" = false,
     tenant: string | null = null,
     sub_tenant: string | null = null,
   ) {
     const port = nodePort(folder);
+    const auth = nodeToken(folder);
+    if (start === "volume") chooseVolume(folder);
     super(`bolt://127.0.0.1:${port}`, {
-      auth: nodeToken(folder),
+      auth,
       database,
       tenant,
       sub_tenant,
@@ -556,7 +630,7 @@ export class LocalHydraDBStore extends HydraDBStore {
     });
     this.folder = folder;
     this.port = port;
-    this.start = start;
+    this.start = start !== false;
   }
 
   /**
@@ -598,7 +672,7 @@ export class LocalHydraDBStore extends HydraDBStore {
           throw new StoreError(
             `the HydraDB node for this project at ${uri} answers but fails every write with an internal error; ` +
               `${pyRepr(log)} names the cause, most often a write lease that a node stopped without a clean ` +
-              `shutdown left in ${pyRepr(join(this.folder, "store"))}; for that, stop the node (a node SelfGraph ` +
+              `shutdown left in ${storePlace(this.folder)}; for that, stop the node (a node SelfGraph ` +
               `started with docker stops with: docker stop selfgraph-hydradb-${this.port}), and SelfGraph deletes ` +
               "the lease and starts it again on the next call",
             { cause: exc, code: "store_not_started", field: "store" },

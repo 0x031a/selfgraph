@@ -37,8 +37,16 @@ report = await graph.readiness()
 | `unsupported_fact` | A current relation has no evidence record. |
 | `stale_decision_step` | A decision has a step whose relation is no longer current. |
 | `type_off_schema` | With a schema, an entity or relation type it does not declare. A placeholder is left out. |
+| `missing_required_property` | With a schema, an entity or current relation lacks a required property. |
+| `property_type_mismatch` | With a schema, a stored property value is not of its declared type. |
+| `endpoint_type_violation` | With a schema, a current relation joins entity types the schema does not allow at that end. |
+| `cardinality_violation` | With a schema, an entity has more current relations of a type than its `max_count`. The sample holds the entity. `min_count` is not checked. |
 | `unresolved_placeholder` | A [placeholder](inserting.md#references-to-entities-not-yet-inserted) that no insert has filled in yet. |
 | `missing_trgm_index` | A display column that a [Postgres store](backends.md#postgres-tables-read-only) finds names in has no pg_trgm index, so each name lookup scans its table. The sample holds the `CREATE INDEX` to run for each column, naming the table and the column. |
+
+The four schema codes use the names of the [insert warnings](errors.md#warning-codes) and check
+what is already stored, so you can see what to clean up before you set
+`schema_mode="strict"`. A placeholder is left out of them.
 
 `readiness` reads every item in the namespace and writes nothing. Act on what it
 finds with [prune](maintenance.md#prune) or the typed deletes.

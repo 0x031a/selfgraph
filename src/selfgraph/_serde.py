@@ -17,6 +17,7 @@ from .models import (
     Preference,
     Relation,
     SourceVersion,
+    StatusChange,
     Tombstone,
 )
 
@@ -510,6 +511,7 @@ def encode_trace_props(
     event_time: datetime | None,
     created_at: datetime,
     updated_at: datetime,
+    status_history: list[StatusChange],
 ) -> dict[str, Any]:
     return {
         "id": id,
@@ -524,6 +526,7 @@ def encode_trace_props(
         "event_time": to_iso(event_time),
         "created_at": to_iso(created_at),
         "updated_at": to_iso(updated_at),
+        "status_history_json": _dumps([{"status": c.status, "at": to_iso(c.at)} for c in status_history]),
     }
 
 
@@ -542,6 +545,7 @@ def decode_trace(props: dict[str, Any], steps: list[DecisionStep]) -> DecisionTr
         event_time=from_iso(props.get("event_time")),
         created_at=from_iso(props["created_at"]),
         updated_at=from_iso(props["updated_at"]),
+        status_history=_stored_json(props, "status_history_json", [], list),
     )
 
 

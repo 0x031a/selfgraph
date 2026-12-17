@@ -75,6 +75,7 @@ import {
   type NeighborsResult,
   type PathResult,
   type SourceDiff,
+  type SourceEraseResult,
   Stance,
   Status,
   type SyncResult,
@@ -117,6 +118,7 @@ import {
   misspeltEnvText,
   namespaceListing,
   parseJson,
+  privateDefault,
   readJson,
   readText,
   resolvedKind,
@@ -890,7 +892,7 @@ export async function copyGraph(
  *
  * @param from (string | undefined): the Kuzu or SQLite file, default this project's SQLite file, else its Kuzu file, else ~/.selfgraph/default.kuzu.
  * @param to (string | undefined): a new or empty SQLite file to copy into instead of this project's HydraDB node, or the LadybugDB file with toStore ladybug (default this project's).
- * @param start (boolean): start the project's node with graph-node or Docker when none runs.
+ * @param start (boolean | "volume"): start the project's node with graph-node or Docker when none runs.
  * @param toStore (string | undefined): ladybug to copy into a LadybugDB file, else undefined.
  * @param into (GraphSettings | undefined): the store settings to copy into instead, its namespaces kept apart from the target's others; no migrated marker is written.
  * @param only (string | undefined): with into, the one namespace to copy, else every one.
@@ -900,7 +902,7 @@ export async function copyGraph(
 async function migrateGraph(
   from: string | undefined,
   to: string | undefined,
-  start: boolean,
+  start: boolean | "volume",
   toStore?: string,
   into?: GraphSettings,
   only?: string,
@@ -944,8 +946,12 @@ async function migrateGraph(
   const ladybug = toStore === "ladybug";
   const open = (path: string): GraphStore => (ladybug ? new LadybugStore(path) : new SQLiteStore(path));
   const sidecars = ladybug ? ["", ".wal"] : ["", "-wal", "-shm"];
-  if (ladybug) to ||= defaultStorePath("ladybug");
+  if (ladybug && !to) {
+    to = defaultStorePath("ladybug");
+    privateDefault(to, "ladybug");
+  }
   if (!to) {
+    privateDefault(defaultStorePath("hydradb"), "hydradb");
     const local = new LocalHydraDBStore(
       defaultStorePath("hydradb"),
       scope?.database ?? null,
@@ -1026,6 +1032,8 @@ type SyncFlags = {
   resolver?: string;
   contradiction?: string;
   chunking?: Chunking;
+  chunkSize?: number;
+  chunkOverlap?: number;
 };
 
 /**
@@ -1081,6 +1089,8 @@ async function syncCliFiles(
       resolver: (o.resolver as ResolverMode | undefined) ?? null,
       contradiction: o.contradiction as ContradictionMode | undefined,
       chunking: o.chunking,
+      chunk_size: o.chunkSize ?? null,
+      chunk_overlap: o.chunkOverlap ?? null,
       force: o.force === true,
     });
   } finally {
@@ -1535,6 +1545,14 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
       emit(cmd, (g) => g.relations.correct(id, { event_time: o.eventTime, revision: o.revision ?? null })),
     );
   rel
+    .command("end <id>")
+    .description("end a relation at a time with nothing replacing it, keeping its history")
+    .option("--at <iso>", `when it stopped being true (default: now; ${ISO})`, timeArg("at"))
+    .option("--evidence <JSON>", `add ${EVIDENCE_HELP}`, collect, [])
+    .action((id, o, cmd) =>
+      emit(cmd, (g) => g.relations.end(id, { at: o.at ?? null, evidence: evidenceOf(o.evidence) })),
+    );
+  rel
     .command("certify <id>")
     .description("mark a current relation as verified, so nothing retires it automatically")
     .requiredOption("--by <name>", "who verified it")
@@ -1620,6 +1638,48 @@ function preferenceCommands(program: Command<[], GlobalOptions>): void {
     .command("delete <id>")
     .description("delete a preference and its versions")
     .action((id, _o, cmd) => emit(cmd, (g) => g.preferences.delete(id)));
+}
+
+/**
+ * Erase a source for good, or list what would go with --dry-run.
+ *
+ * @param graph (SelfGraph): the open graph.
+ * @param id (string): the source id.
+ * @param opts ({ yes?: true; dryRun?: true }): the command's options.
+ * @return (Promise<SourceEraseResult>): what was erased, or would be.
+ */
+function eraseSource(graph: SelfGraph, id: string, opts: { yes?: true; dryRun?: true }): Promise<SourceEraseResult> {
+  if (!opts.dryRun && !opts.yes) {
+    throw new ValidationError(
+      "source erase needs --yes to erase the source, or --dry-run to list what it would delete",
+      {
+        field: "yes",
+      },
+    );
+  }
+  return graph.sources.erase(id, { dry_run: opts.dryRun ?? false });
+}
+
+function sourceCommands(program: Command<[], GlobalOptions>): void {
+  const src = program.command("source").description("list/get/retire/erase what one source wrote");
+  paging(
+    src.command("list").description("list stored sources with their versions and counts of what each backs"),
+  ).action((o, cmd) => emit(cmd, (g) => g.sources.list({ cursor: o.cursor, limit: o.limit })));
+  src
+    .command("get <id>")
+    .description("print one source")
+    .action((id, _o, cmd) => emit(cmd, (g) => g.sources.get(id).then(found(g, "Source", id))));
+  src
+    .command("retire <id>")
+    .description("retire a source: what only it states stops counting, history is kept")
+    .option("--at <iso>", `when the source stopped stating its facts (default now; ${ISO})`, timeArg("at"))
+    .action((id, o, cmd) => emit(cmd, (g) => g.sources.retire(id, { at: o.at })));
+  src
+    .command("erase <id>")
+    .description("erase a source, its passages, and the facts no other source backs, for good")
+    .option("--yes", "confirm the erase, which cannot be undone")
+    .option("--dry-run", "list what the erase would delete and write nothing")
+    .action((id, o, cmd) => emit(cmd, (g) => eraseSource(g, id, o)));
 }
 
 function decisionCommands(program: Command<[], GlobalOptions>): void {
@@ -2082,9 +2142,9 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .option(
       "--tools <profile>",
-      "tool profile the server serves: core, write, admin, or all (default: the entry's, else core)",
+      "tool profile the server serves: core, write, admin, or all (default: a global entry's or core)",
     )
-    .option("--read-only", "serve only the read tools; an entry that already is stays read-only")
+    .option("--read-only", "serve only the read tools; a global entry that already is stays read-only")
     .option("--force", "overwrite skill files edited since install wrote them")
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {
@@ -2644,10 +2704,24 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--replace-source", "the text replaces --source-id's earlier versions: retire relations only they stated")
     .option("--facts <path>", "a facts JSON file to store with the text instead of extracting, or '-' for stdin")
     .option(
+      "--no-restate",
+      "with --replace-source and --facts, finish a version written over several calls: keep what they wrote",
+    )
+    .option(
       "--force",
       "extract the text again, even when --source-id already holds it with the same event time, metadata, and extraction settings",
     )
     .addOption(chunkingOption())
+    .option(
+      "--chunk-size <n>",
+      "most tokens per chunk (default 512); another size stores the text as a version of its own",
+      intArg("--chunk-size"),
+    )
+    .option(
+      "--chunk-overlap <n>",
+      "tokens consecutive chunks share (default min(64, chunk size / 4))",
+      intArg("--chunk-overlap"),
+    )
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((text, o, cmd) =>
@@ -2661,8 +2735,11 @@ export function buildParser(): Command<[], GlobalOptions> {
             contradiction: o.contradiction as ContradictionMode | undefined,
             replace_source: o.replaceSource === true,
             chunking: o.chunking,
+            chunk_size: o.chunkSize ?? null,
+            chunk_overlap: o.chunkOverlap ?? null,
             facts: o.facts === undefined ? undefined : (readJson(o.facts, "facts") as FactsInput),
             force: o.force === true,
+            restate: o.restate !== false,
           })
           .then(inserted),
       ),
@@ -2717,6 +2794,16 @@ export function buildParser(): Command<[], GlobalOptions> {
       "print each insert result in full instead of the first 50 ids of each list and their counts",
     )
     .addOption(chunkingOption())
+    .option(
+      "--chunk-size <n>",
+      "most tokens per chunk (default 512); another size stores the text as a version of its own",
+      intArg("--chunk-size"),
+    )
+    .option(
+      "--chunk-overlap <n>",
+      "tokens consecutive chunks share (default min(64, chunk size / 4))",
+      intArg("--chunk-overlap"),
+    )
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((directory, o, cmd) => syncCommand(cmd, directory, o));
@@ -2744,7 +2831,9 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
   codeGroup
     .command("impact [id]")
-    .description("follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first")
+    .description(
+      "follow CALLS, CONSTRUCTS, and REFERENCES, into constructors, from a code entity transitively, nearest first",
+    )
     .option("--diff <RANGE>", "start from the declarations that git diff RANGE changes")
     .option("--since <REF>", "start from the declarations changed since REF: --diff REF...HEAD")
     .option("--out", "follow what it reaches instead of what reaches it")
@@ -2827,6 +2916,7 @@ export function buildParser(): Command<[], GlobalOptions> {
   entityCommands(program);
   relationCommands(program);
   preferenceCommands(program);
+  sourceCommands(program);
   decisionCommands(program);
   return program;
 }

@@ -45,6 +45,7 @@ _MAX_MESSAGE_BYTES = 2 * 1024 * 1024
 _MAX_WRITE_BYTES = _MAX_MESSAGE_BYTES - 64 * 1024
 _WRITE_BATCH = 1000
 _DELETE_BATCH = 1024
+_COUNT_PAGE = 4096
 _DROP_LABEL_BATCH = 4
 _TRANSIENT_MARKERS = ("snapshot", "epoch", "transient", "serializ", "conflict", "lock")
 _PROTOCOL_MARKERS = ("protocol version", "unsupported protocol")
@@ -1204,24 +1205,29 @@ class HydraDBStore(AutoCommitStore):
         return {r["ns"]: r["c"] for r in res.rows if r["ns"] is not None}
 
     async def count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]:
-        """Count the edges between two node labels in each namespace with one grouped count.
+        """Count the edges between two node labels in each namespace, walking the edge id index a page at a time.
 
         @param from_label (str): source node label.
         @param to_label (str): destination node label.
         @param current_only (bool): count only current versions.
         @return (dict[str, int]): the count per namespace, for namespaces holding any.
         """
-        where = [_same("r", "fl", "from_label"), _same("r", "tl", "to_label")]
-        params: dict[str, Any] = {"from_label": from_label, "to_label": to_label}
-        if current_only:
-            where.append(_same("r", "is_current", "current"))
-            params["current"] = True
-        res = await self._run(
-            f"MATCH (:{from_label})-[r:{_EDGE}]->(:{to_label}) WHERE {' AND '.join(where)}"
-            " RETURN r.ns AS ns, count(*) AS c",
-            params,
-        )
-        return {r["ns"]: r["c"] for r in res.rows if r["ns"] is not None}
+        counts: dict[str, int] = {}
+        after = -1
+        while True:
+            res = await self._run(
+                f"MATCH ()-[r:{_EDGE}]->() WHERE r.id > $after RETURN r.id AS iid, r.ns AS ns, r.fl AS fl, r.tl AS tl, "
+                "r.is_current AS active ORDER BY r.id LIMIT $limit",
+                {"after": after, "limit": _COUNT_PAGE},
+            )
+            for row in res.rows:
+                if row["ns"] is None or (row["fl"], row["tl"]) != (from_label, to_label):
+                    continue
+                if not current_only or row["active"] is True:
+                    counts[row["ns"]] = counts.get(row["ns"], 0) + 1
+            if len(res.rows) < _COUNT_PAGE:
+                return counts
+            after = res.rows[-1]["iid"]
 
     async def delete_node(self, ns: str, label: str, id: str) -> None:
         await self._run(f"MATCH (n:{label} {{id: $iid}}) DETACH DELETE n", {"iid": _sk(ns, id)})
