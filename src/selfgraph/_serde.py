@@ -40,6 +40,7 @@ L_TOMBSTONE = "Tombstone"
 L_EMBEDDING = "EntityEmbedding"
 L_SCHEMA = "GraphSchema"
 L_EDGE_KEY = "EdgeKey"
+L_ENTITY_KEY = "EntityKey"
 L_WRITE_GENERATION = "WriteGeneration"
 L_SCHEDULE = "GraphSchedule"
 L_SOURCE_COUNT = "SourceCountWitness"
@@ -72,6 +73,7 @@ LABELS = (
     L_EMBEDDING,
     L_SCHEMA,
     L_EDGE_KEY,
+    L_ENTITY_KEY,
     L_WRITE_GENERATION,
     L_SCHEDULE,
     L_SOURCE_COUNT,

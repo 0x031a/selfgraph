@@ -66,9 +66,8 @@ siblings never do.
 
 With the default resolver (`fuzzy=False`), each insert reads only the stored
 entities that share a folded name, alias, or external id with a candidate. Kuzu
-and HydraDB look them up in a key index. Neo4j, Memgraph, and FalkorDB filter an
-internal `_keys` list on each entity inside the database, which still visits
-every entity of the namespace but returns only the matches. A fuzzy, LLM, or
+and HydraDB look them up in a key index, and Neo4j, Memgraph, and FalkorDB in
+indexed `EntityKey` nodes. A fuzzy, LLM, or
 custom resolver reads every stored entity once per insert, in id-ordered pages,
 with no cap. A custom resolver is handed every compatible entity, so memory grows
 with their number. The built-in resolvers are handed a shortlist instead: the

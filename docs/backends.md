@@ -644,6 +644,12 @@ scanning every relationship. A relationship written with raw Cypher has no key, 
 by its id does not find it. The first writable open of a graph stored before edge keys writes
 the missing keys once, then records a marker so later opens skip it. A Kuzu file opened
 `read_only` before that writes nothing, so its lookups by relationship id scan the relationships instead.
+They also keep one `EntityKey` node per entity match key, holding `k.ns`, `k.key`, and the entity id in
+`k.eid`, indexed on the namespace with the key and with the entity id, so entity resolution seeks the
+entities that share a key instead of scanning them all. Its `k.id` is the entity id and the key joined by
+a newline, so writers that run at the same time store each key once. The first writable open of a graph
+stored before entity keys writes them once from each entity's `_keys`, then records a marker so later opens skip it;
+until then `entities.find` on a `read_only` store finds nothing.
 The entity type is the `type` property. Neo4j, Memgraph, and FalkorDB also add it
 as a second label. HydraDB adds it only when HydraDB accepts it as a label, that is
 when it uses ASCII letters, digits, `_`, `.`, or `-`.
@@ -663,11 +669,11 @@ when it uses ASCII letters, digits, `_`, `.`, or `-`.
   which Neo4j, Memgraph, and FalkorDB keep on locked nodes. `RETURN n._lock`
   still reads it.
 - Neo4j, Memgraph, and FalkorDB also keep an internal `_keys` list on each
-  entity: its folded name, aliases, and external ids, which entity resolution
-  filters on instead of reading every entity. Returned nodes omit it too. An
-  entity written with raw Cypher has no `_keys`, so resolution reads it on
-  every insert until SelfGraph rewrites it; a raw Cypher change to the name,
-  aliases, or external ids of an entity leaves its `_keys` out of date.
+  entity: its folded name, aliases, and external ids, which SelfGraph writes
+  to the entity's `EntityKey` nodes. Returned nodes omit it too. An entity
+  written with raw Cypher has no `EntityKey` nodes, so resolution does not find
+  it until SelfGraph rewrites it; a raw Cypher change to the name, aliases, or
+  external ids of an entity leaves its keys out of date.
 - Kuzu rejects a parameter the statement does not use. Its `json_extract` returns
   JSON text, so a string compares against its quoted form (`'"Person"'`).
 - HydraDB runs a narrow openCypher subset. `RETURN` accepts only `alias.property`
