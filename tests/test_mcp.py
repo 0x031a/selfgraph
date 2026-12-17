@@ -27,6 +27,7 @@ from helpers import (
 
 import selfgraph
 import selfgraph.mcp.server as srv
+from selfgraph import neighbors_mermaid
 from selfgraph.errors import HINTS, WARNING_HINTS, ValidationError, mcp_warning_hints
 from selfgraph.models import CypherResult, DecisionTraceInput, EntityInput, PreferenceInput, RelationInput
 from selfgraph.runtime import check_settings
@@ -85,6 +86,28 @@ def test_namespace_tools_list_switch_and_scope_every_tool():
             with pytest.raises(ValidationError, match=f"^namespace {message}$"):
                 run(srv.use_namespace(bad))
         assert run(srv.list_namespaces())["active"] == first
+
+
+def test_an_empty_namespace_names_one_that_differs_only_by_case_or_separators():
+    with mcp_session(prefix="Proj-A"):
+        held = run(srv.list_namespaces())["active"]
+        run(srv.insert_facts(AB_FACTS))
+        other = held.lower().replace("-", "_")
+        switched = run(srv.use_namespace(other))
+        assert switched == {
+            "namespace": other,
+            "previous": held,
+            "entities": 0,
+            "relations": 0,
+            "empty": True,
+            "similar": [held],
+        }
+        assert run(srv.check_readiness())["lint"] == [{"code": "similar_namespace", "count": 1, "sample": [held]}]
+        empty = run(srv.retrieve("A"))
+        assert (empty["reason"], empty["similar"]) == ("empty_graph", [held])
+        assert "similar" not in run(srv.use_namespace(held))
+        assert "similar_namespace" not in [issue["code"] for issue in run(srv.check_readiness())["lint"]]
+        assert "similar" not in run(srv.retrieve("nobody"))
 
 
 @needs_mcp
@@ -759,6 +782,8 @@ def test_mcp_warning_hints_name_only_what_the_served_profile_has():
         assert core[code] != WARNING_HINTS[code] and "--tools write" in core[code]
     assert "supersede" not in core["contradiction"]
     assert "delete_preference" not in core["preference_value_changed"]
+    for tools in ("core", "write", "admin", "all"):
+        assert "retrieve marks them as a conflict" in mcp_warning_hints(tools)["preference_value_changed"]
     assert "unmerge_entity" not in core["entity_merged"]
     assert "unmerge_entity" not in core["merge_self_loop"]
     assert "merge_entities" not in core["duplicate_name"] and "entities.merge" not in core["duplicate_name"]
@@ -988,6 +1013,22 @@ def test_retrieve_tool_sends_context_and_seed_ids_and_the_subgraph_only_on_reque
     assert list(result.structured_content) == ["query", "strategy", "seeds", "context", "tiers"]
     assert result.structured_content["seeds"] == [{"id": s.id, "score": s.score} for s in sdk.seeds]
     assert result.structured_content["context"] == sdk.context
+    diagram = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "format": "mermaid"}))
+    assert "diagram" in diagram.structured_content and "subgraph" not in diagram.structured_content
+    full_diagram = run(
+        server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "format": "mermaid", "include_subgraph": True})
+    )
+    assert "diagram" in full_diagram.structured_content and "subgraph" in full_diagram.structured_content
+    near = run(server.call_tool("neighbors", {"entity_id": "t:a", "format": "mermaid"}))
+    assert near.structured_content == {
+        "diagram": neighbors_mermaid(run(srv._graph.neighbors("t:a"))),
+        "truncated": False,
+    }
+    path = run(server.call_tool("find_path", {"from_id": "t:a", "to_id": "t:b", "format": "mermaid"}))
+    assert path.structured_content == {
+        "diagram": neighbors_mermaid(run(srv._graph.find_path("t:a", "t:b"))),
+        "truncated": False,
+    }
     full = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "include_subgraph": True}))
     assert full.structured_content == srv.compact(srv.to_jsonable(sdk))
     assert [r["id"] for r in full.structured_content["subgraph"]["relations"]] == ["relation:ab"]

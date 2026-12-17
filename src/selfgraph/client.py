@@ -26,7 +26,7 @@ from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._embedding_cache import EmbeddingCache
 from ._execution import _WRITE_WARNINGS, _WRITING, _store_call
 from ._export import facts_document, obsidian_vault
-from ._maintenance import index_lint, inspect, scan_entities, scan_relations
+from ._maintenance import index_lint, inspect, namespace_lint, scan_entities, scan_relations
 from ._redact import Redact, redactor
 from ._serde import L_EVIDENCE, L_SOURCE_VERSION, L_TRACE, aware, decode_evidence, now
 from ._snapshot import check_snapshot, drop_rows, restore_rows, snapshot_rows
@@ -1254,7 +1254,8 @@ class SelfGraph:
     async def readiness(self) -> Readiness:
         """Report whether the graph can answer: the store is reachable and the namespace holds entities, with counts
         and lint (orphan entities, relations without evidence, decisions with a retired step, off-schema types,
-        unresolved placeholders, display columns a Postgres store finds names in without a pg_trgm index).
+        unresolved placeholders, display columns a Postgres store finds names in without a pg_trgm index, and for an
+        empty namespace the namespaces holding data whose names differ from it only by case or separators).
 
         An unreachable store is reported, not raised. This reads every item in the namespace and writes nothing. A store
         that refuses to read every item (unsupported_read) is reported ready and reachable, with no counts and only the
@@ -1273,10 +1274,11 @@ class SelfGraph:
             fields["has_schema"] = self._schema is not None
             indexes = await index_lint(reader)
             counts, issues = await inspect(reader, self.namespace, self._schema)
+            similar = [] if counts["entities"] else await namespace_lint(reader, self.namespace)
         except StoreError as exc:
             scans = exc.code == "unsupported_read"
             return Readiness(ready=scans, reachable=scans, error=str(exc), lint=indexes, **fields)
-        lint = [*issues, *indexes]
+        lint = [*issues, *indexes, *similar]
         return Readiness(ready=counts["entities"] > 0, reachable=True, counts=counts, lint=lint, **fields)
 
     @_store_call
@@ -1910,7 +1912,7 @@ class SelfGraph:
                         source_version in had,
                     )
                 )
-                found.extend(notes)
+                found[:] = [*await _ops.recheck_value_changes(tx, ns, preferences, found), *notes]
                 if conflicts == "supersede" and caps:
                     relations = await _ops.restore_stated(tx, ns, source_id, retired, relations, caps, created_at)
                 if replace_source:

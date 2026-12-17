@@ -6,6 +6,9 @@ import {
   DEFAULT_SETTINGS,
   type GraphSettings,
   KuzuStore,
+  type NeighborsResult,
+  neighborsMermaid,
+  type PathResult,
   SelfGraph,
   toNeo4jOntology,
 } from "../src/index.js";
@@ -169,6 +172,30 @@ it("list_namespaces and use_namespace switch every tool to another graph on the 
   expect((await mcpOk<{ active: string }>("list_namespaces", {})).active).toBe(first);
 });
 
+it("an empty namespace names one that differs only by case or separators", async () => {
+  const held = uniqueNs("Proj-A");
+  const other = held.toLowerCase().replaceAll("-", "_");
+  await configure({ namespace: held });
+  await mcpOk("insert_facts", { facts: A_KNOWS_B });
+  expect(await mcpOk("use_namespace", { namespace: other })).toEqual({
+    namespace: other,
+    previous: held,
+    entities: 0,
+    relations: 0,
+    empty: true,
+    similar: [held],
+  });
+  expect((await mcpOk<{ lint: unknown[] }>("check_readiness", {})).lint).toEqual([
+    { code: "similar_namespace", count: 1, sample: [held] },
+  ]);
+  const empty = await mcpOk<{ reason: string; similar: string[] }>("retrieve", { query: "A" });
+  expect([empty.reason, empty.similar]).toEqual(["empty_graph", [held]]);
+  expect(await mcpOk("use_namespace", { namespace: held })).not.toHaveProperty("similar");
+  const lint = (await mcpOk<{ lint: { code: string }[] }>("check_readiness", {})).lint;
+  expect(lint.map((issue) => issue.code)).not.toContain("similar_namespace");
+  expect(await mcpOk("retrieve", { query: "nobody" })).not.toHaveProperty("similar");
+});
+
 it("insert_facts takes placeholders and list_entities filters on them", async () => {
   await configure({ namespace: "mcp_placeholders" });
   const facts = {
@@ -238,6 +265,26 @@ it("retrieve sends context and seed ids, and the subgraph only on request", asyn
   const { subgraph: _subgraph, context_records: _records, ...rest } = full;
   expect(lean).toEqual({ ...rest, seeds: full.seeds.map(({ id, score }) => ({ id, score })) });
   expect(full.subgraph.relations.map((r) => r.id)).toEqual(["relation:ab"]);
+  const mermaid = await mcpOk<Record<string, unknown>>("retrieve", { ...args, format: "mermaid" });
+  expect(mermaid.diagram).toContain("flowchart LR");
+  expect(mermaid.subgraph).toBeUndefined();
+  const fullMermaid = await mcpOk<Record<string, unknown>>("retrieve", {
+    ...args,
+    format: "mermaid",
+    include_subgraph: true,
+  });
+  expect(fullMermaid.diagram).toContain("flowchart LR");
+  expect(fullMermaid.subgraph).toBeDefined();
+  const near = await mcpOk<Record<string, unknown>>("neighbors", { entity_id: "t:a", format: "mermaid" });
+  const walk = await mcpOk<NeighborsResult>("neighbors", { entity_id: "t:a" });
+  expect(near).toEqual({ diagram: neighborsMermaid(walk), truncated: false });
+  const path = await mcpOk<Record<string, unknown>>("find_path", {
+    from_id: "t:a",
+    to_id: "t:b",
+    format: "mermaid",
+  });
+  const steps = await mcpOk<PathResult>("find_path", { from_id: "t:a", to_id: "t:b" });
+  expect(path).toEqual({ diagram: neighborsMermaid(steps), truncated: false });
 });
 
 it("graph_diff pages by default", async () => {
@@ -495,6 +542,9 @@ describe("MCP hints per session", () => {
     }
     expect(core.contradiction).not.toContain("supersede");
     expect(core.preference_value_changed).not.toContain("delete_preference");
+    for (const tools of ["core", "write", "admin", "all"]) {
+      expect(mcpWarningHints(tools).preference_value_changed).toContain("retrieve marks them as a conflict");
+    }
     expect(core.entity_merged).not.toContain("unmerge_entity");
     expect(core.merge_self_loop).not.toContain("unmerge_entity");
     expect(core.duplicate_name).not.toContain("merge_entities");

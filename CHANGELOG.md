@@ -55,6 +55,8 @@ under Unreleased here.
 - `SourceCountWitness` is a reserved label, so it cannot be used as an entity type (#1707).
 - On Neo4j, Memgraph, and FalkorDB, entity resolution seeks indexed `EntityKey` nodes instead of scanning every entity of the namespace. The first writable open of an existing graph writes them once; an older version writing to it afterwards leaves them out of date. `EntityKey` is a reserved label, so it cannot be used as an entity type (#1517).
 - A stored field holding JSON (a name ending in `_json`) that is present but malformed raises `invalid_stored_data` naming that field, where it was decoded as empty or reported as another error (#1677).
+- `retrieve` marks the current values of a changed preference as `[conflict]` with a `since` date, newest first, and lists them in `conflicts`; the `preference_value_changed` hint says so in every MCP profile. A decision record shows its summary after its title (#1704).
+- `selfgraph install claude` writes the memory block to `CLAUDE.md`, or `~/.claude/CLAUDE.md` with `--global`, as it does for the other agents, so Claude Code saves to and recalls from SelfGraph (#1771).
 
 ### Deprecated
 
@@ -70,6 +72,7 @@ None.
 - Merge and unmerge keep the facts another merge or statement still backs, including chained merges (#1022, #1139, #1169, #1179, #1221).
 - Sync re-extracts partly extracted sources, keeps going past a failing source, and keeps same-named files of different folders apart (#873, #877, #1094, #1211).
 - Concurrent writers on FalkorDB, HydraDB, and Neo4j keep one current version per relation (#1015, #1049, #1183).
+- A write to the local HydraDB node waits up to 60 seconds while the node recovers from an unclean stop, then fails with a retryable `connection_lost` error (#1725).
 - `close()` waits for running writes (#1233).
 - Code index fixes for stdlib imports, decorators, Express receivers, C# file-scoped namespaces, and Windows file URLs (#952, #1031, #1060).
 - `retrieve` keeps context within `budget_tokens` in every format (#953).

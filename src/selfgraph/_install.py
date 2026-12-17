@@ -111,7 +111,13 @@ class _Agent:
 
 
 _AGENTS = {
-    "claude": _Agent(".claude", {"project": ".mcp.json", "user": ".claude.json"}, "mcpServers", stdio=True),
+    "claude": _Agent(
+        ".claude",
+        {"project": ".mcp.json", "user": ".claude.json"},
+        "mcpServers",
+        stdio=True,
+        notes={"project": "CLAUDE.md", "user": ".claude/CLAUDE.md"},
+    ),
     "cursor": _Agent(
         ".cursor",
         {"project": ".cursor/mcp.json", "user": ".cursor/mcp.json"},

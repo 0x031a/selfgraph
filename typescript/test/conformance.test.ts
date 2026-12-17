@@ -12,6 +12,7 @@ import {
   codeWalk,
   determinism,
   exitCodes,
+  graphViews,
   hydradbVersions,
   insertWithFacts,
   kuzuIsolation,
@@ -79,6 +80,22 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       ],
     });
   });
+
+  it.skipIf(!live.get("sqlite"))(
+    "writes the same graph view files from one SQLite graph in both languages",
+    async () => {
+      const db = join(SQLITE_DIR, "view.sqlite");
+      const expected = py("graph_views", db, SQLITE_DIR) as Array<[string[], string]>;
+      const result = await graphViews(
+        db,
+        SQLITE_DIR,
+        expected.map(([argv]) => argv),
+      );
+      expect(result).toEqual(expected);
+      expect(result[0]![1]).toContain("Ada \\u003c!--\\u003cscript>");
+      expect(result[0]![1]).not.toContain("<!--<script>");
+    },
+  );
 
   it.skipIf(!live.get("sqlite"))("parses sqlite busy timeouts and locks identically in both languages", async () => {
     const [tsPath, pyPath] = [join(SQLITE_DIR, "busy-ts"), join(SQLITE_DIR, "busy-py")];
@@ -366,6 +383,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       ["uncertain", []],
       ["partial", ["back"]],
       ["not_answerable", ["backups", "run"]],
+      ["answerable", []],
     ]);
     expect(result).toEqual(py("answerable_passages", "-", "-"));
   });

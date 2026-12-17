@@ -9,6 +9,7 @@ import { CHUNKINGS } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { buildGraph, SelfGraph } from "./client.js";
 import { CONTEXT_FORMATS } from "./context.js";
+import { neighborsMermaid, subgraphMermaid } from "./diagram.js";
 import { diffTimelineView } from "./diff.js";
 import { internalError, mcpWarningHints, SelfGraphError, surfaceHint, ValidationError } from "./errors.js";
 import { toOssie } from "./export.js";
@@ -31,7 +32,7 @@ import {
   validationError,
 } from "./models.js";
 import { toNeo4jOntology } from "./neo4jSchema.js";
-import { DECISION_CLEARABLE, PREFERENCE_CLEARABLE, requireChanges, VALID_MODES } from "./ops.js";
+import { DECISION_CLEARABLE, PREFERENCE_CLEARABLE, requireChanges, similarNamespaces, VALID_MODES } from "./ops.js";
 import { toJsonable } from "./output.js";
 import { RESOLVER_MODES } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT } from "./resources/common.js";
@@ -576,8 +577,9 @@ export const TOOLS: Tool[] = [
     description:
       "Switch the namespace every other tool reads and writes for the rest of the session, on the same store " +
       "connection. A namespace with no data is allowed, which is how a new graph starts; empty is then true. Returns " +
-      "the namespace, the previous one, and its entity and current relation counts. It clears the evidence " +
-      "check_citations checks against.",
+      "the namespace, the previous one, and its entity and current relation counts. When it is empty, similar lists " +
+      "the namespaces holding data whose names differ from it only by case or separators; switch to one of them when " +
+      "it is the same project. It clears the evidence check_citations checks against.",
     input: { namespace: str },
     run: async (g, a) => {
       requireNamespace(a.namespace);
@@ -589,13 +591,16 @@ export const TOOLS: Tool[] = [
         graph.set(switched);
       } else selected.graph = switched;
       heldEvidence().length = 0;
-      const held = (await switched.namespaces()).find((n) => n.namespace === a.namespace);
+      const listed = await switched.namespaces();
+      const held = listed.find((n) => n.namespace === a.namespace);
+      const similar = similarNamespaces(a.namespace, listed);
       return {
         namespace: a.namespace,
         previous: g.namespace,
         entities: held?.entities ?? 0,
         relations: held?.relations ?? 0,
         empty: held === undefined,
+        ...(similar.length ? { similar } : {}),
       };
     },
   }),
@@ -1377,6 +1382,7 @@ export const TOOLS: Tool[] = [
       rerank,
       context_format: z.enum(CONTEXT_FORMATS).default("prompt"),
       include_subgraph: z.boolean().default(false),
+      format: z.enum(["json", "mermaid"]).default("json"),
       at_commit: optStr,
     },
     run: async (g, a) => {
@@ -1405,6 +1411,12 @@ export const TOOLS: Tool[] = [
         return result;
       };
       const result = await (a.numbered ? inEvidenceTurn(held, fetch) : fetch());
+      if (a.format === "mermaid") {
+        const diagram = subgraphMermaid(result.subgraph);
+        if (a.include_subgraph) return { ...result, diagram };
+        const { subgraph: _subgraph, context_records: _records, ...rest } = result;
+        return { ...rest, seeds: result.seeds.map(({ id, score }) => ({ id, score })), diagram };
+      }
       if (a.include_subgraph) return result;
       const { subgraph: _subgraph, context_records: _records, ...rest } = result;
       return { ...rest, seeds: result.seeds.map(({ id, score }) => ({ id, score })) };
@@ -1479,9 +1491,10 @@ export const TOOLS: Tool[] = [
       valid_to: optStr,
       valid_mode: z.enum(VALID_MODES).default("overlaps"),
       at_commit: optStr,
+      format: z.enum(["json", "mermaid"]).default("json"),
     },
-    run: (g, a) =>
-      g.neighbors(a.entity_id, {
+    run: async (g, a) => {
+      const result = await g.neighbors(a.entity_id, {
         depth: a.depth,
         direction: a.direction,
         types: a.types,
@@ -1492,7 +1505,9 @@ export const TOOLS: Tool[] = [
         valid_to: a.valid_to,
         valid_mode: a.valid_mode,
         at_commit: a.at_commit,
-      }),
+      });
+      return a.format === "mermaid" ? { diagram: neighborsMermaid(result), truncated: result.truncated } : result;
+    },
   }),
   tool({
     name: "find_path",
@@ -1509,15 +1524,20 @@ export const TOOLS: Tool[] = [
       types: optList,
       as_of: optStr,
       known_at: optStr,
+      format: z.enum(["json", "mermaid"]).default("json"),
     },
-    run: (g, a) =>
-      g.findPath(a.from_id, a.to_id, {
+    run: async (g, a) => {
+      const result = await g.findPath(a.from_id, a.to_id, {
         max_depth: a.max_depth,
         direction: a.direction,
         types: a.types,
         as_of: a.as_of,
         known_at: a.known_at,
-      }),
+      });
+      return a.format === "mermaid"
+        ? { diagram: neighborsMermaid(result), truncated: result.truncated ?? false }
+        : result;
+    },
   }),
   tool({
     name: "maintenance_decay",

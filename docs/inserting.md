@@ -138,6 +138,11 @@ print(result.source_diff)  # kept, added, and retired relation ids
   `certified_kept` warning.
 - The older versions are marked replaced, so retrieval stops quoting their
   passages, except when reading `as_of` a time before the replacement.
+- A version whose `event_time` is before a version already stored is a
+  backfill: it takes its place in event-time order, for relations as for
+  passages. The newest version's relations stay current, with no warning. A
+  relation only the backfill states ends where the next version starts, and one
+  only the version it cuts short stated now ends where the backfill starts.
 - Every entity and relation the older versions supported is recounted, so a
   source whose new text no longer states a fact stops counting in its
   `source_count`. Its evidence records stay. Text extracted again unchanged
@@ -745,7 +750,11 @@ for i, part in enumerate(parts):
 ```
 
 Relation evidence that names no `source_id` cites the call's `source_id`, in
-`insert.text` and `insert.facts`, so `{"quote": "..."}` is enough.
+`insert.text` and `insert.facts`, so `{"quote": "..."}` is enough. In
+`insert.text`, a quote that cites the text must be in it: case and whitespace
+may differ, and the stored quote and offsets are taken from the text. A quote
+the text does not hold is dropped, the relation is kept, and the insert returns
+a [`quote_not_in_source`](errors.md#quote_not_in_source) warning.
 
 ### Extracting without writing
 

@@ -1107,6 +1107,7 @@ export interface RetrievalResult {
   context_records: ContextRecord[];
   conflicts: RelationConflict[];
   truncated?: boolean;
+  similar?: string[];
 }
 
 export interface UnsupportedSentence {
@@ -1227,7 +1228,8 @@ export interface LintIssue {
     | "endpoint_type_violation"
     | "cardinality_violation"
     | "unresolved_placeholder"
-    | "missing_trgm_index";
+    | "missing_trgm_index"
+    | "similar_namespace";
   count: number;
   sample: string[];
 }

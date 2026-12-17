@@ -656,8 +656,9 @@ message names both ids. Nothing to fix unless the older stance still holds.
 #### `preference_value_changed`
 
 A preference gave a subject's key a new value, and the preferences with other
-values stay current. Decide which holds; delete the older preference if the new
-value replaces it.
+values stay current; retrieve marks them as a conflict, newest first. Decide
+which holds: delete the older preference if the new value replaces it, or ask
+the user when no tool can delete it.
 
 #### `dropped_off_schema`
 
@@ -864,6 +865,22 @@ that text with `redact` off.
 `insert.text`, `insert.sync`, and `insert.facts` give it once per insert, with
 the count of secrets and private blocks masked in the text and in relation
 evidence quotes. See [Redacting secrets](inserting.md#redacting-secrets).
+
+#### `quote_not_in_source`
+
+An evidence quote was not in the text of the source it cites, so it was dropped
+and the relation was kept. Copy the quote word for word from the text and insert
+it again.
+
+`insert.text` and `insert.sync` look for each relation evidence quote that cites
+the inserted text in that text. Case and runs of whitespace are ignored, so a
+quote matches when it differs from the text only in those. A quote that is found
+is stored in the text's own wording, with the chunk that holds it and its start
+and end offsets in the text, whatever offsets were given. When the quote occurs
+more than once, the occurrence that starts nearest the given `start_offset` is
+kept; with only an `end_offset`, the one that ends nearest it; with neither, the
+first. A quote that is not found is dropped with its chunk and offsets, and the
+warning gives the quote and the source id.
 
 ## Warnings and logging
 

@@ -39,7 +39,7 @@ import {
   taskLlm,
   taskModel,
 } from "./llm/tasks.js";
-import { indexLint, inspect, scanEntities, scanRelations } from "./maintenance.js";
+import { indexLint, inspect, namespaceLint, scanEntities, scanRelations } from "./maintenance.js";
 import {
   type AnswerabilityReport,
   asInput,
@@ -682,7 +682,7 @@ export class SelfGraph {
   }
 
   /**
-   * Report whether the graph can answer: the store is reachable and the namespace holds entities, with counts and lint (orphan entities, relations without evidence, decisions with a retired step, off-schema types, unresolved placeholders, display columns a Postgres store finds names in without a pg_trgm index).
+   * Report whether the graph can answer: the store is reachable and the namespace holds entities, with counts and lint (orphan entities, relations without evidence, decisions with a retired step, off-schema types, unresolved placeholders, display columns a Postgres store finds names in without a pg_trgm index, and for an empty namespace the namespaces holding data whose names differ from it only by case or separators).
    *
    * An unreachable store is reported, not thrown. This reads every item in the namespace and writes nothing. A store that refuses to read every item (unsupported_read) is reported ready and reachable, with no counts and only the index lint.
    *
@@ -694,11 +694,14 @@ export class SelfGraph {
     let counts: ReadinessCounts;
     let lint: LintIssue[];
     let indexes: LintIssue[] = [];
+    let similar: LintIssue[] = [];
     try {
       [counts, lint] = await this.graph.read(async (store, ns) => {
         hasSchema = this.schema !== null;
         indexes = await indexLint(store);
-        return inspect(store, ns, this.schema);
+        const inspected = await inspect(store, ns, this.schema);
+        if (!inspected[0].entities) similar = await namespaceLint(store, ns);
+        return inspected;
       });
     } catch (exc) {
       if (!(exc instanceof StoreError)) throw exc;
@@ -720,7 +723,7 @@ export class SelfGraph {
       error: null,
       has_schema: hasSchema,
       counts,
-      lint: [...lint, ...indexes],
+      lint: [...lint, ...indexes, ...similar],
     };
   }
 
