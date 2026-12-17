@@ -717,7 +717,7 @@ async def insert_text(
     prompts: dict | None = None,
     replace_source: StrictBool = False,
     chunking: Chunking = "tokens",
-    facts: dict | None = None,
+    facts: Facts | None = None,
     force: StrictBool = False,
     restate: StrictBool = True,
     full_result: StrictBool = False,
