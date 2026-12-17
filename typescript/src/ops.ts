@@ -3387,14 +3387,16 @@ type Slot = readonly [string, string, string];
 type Rank = readonly number[];
 
 /**
- * Order a relation among others at one endpoint: by effective time, then a current version by when it was written.
+ * Order a relation among others at one endpoint: by effective time, then write time when current or restoring.
  *
  * @param rel (Relation): the relation version.
+ * @param restored (boolean): whether a retired version is being restored as current.
+ * @param written (Date): stored write time used when the version is current or restoring.
  * @return (Rank): the sort key, newer last.
  */
-const rankOf = (rel: Relation): Rank => [
+const rankOf = (rel: Relation, restored: boolean, written: Date): Rank => [
   epochMicros(effectiveTime(rel)),
-  rel.is_current ? epochMicros(rel.created_at) : Number.NEGATIVE_INFINITY,
+  rel.is_current || restored ? epochMicros(written) : Number.NEGATIVE_INFINITY,
 ];
 
 /**
@@ -3519,16 +3521,26 @@ export class Contradictions {
   }
 
   /**
-   * Order a relation by effective time, then a current version by write time, and record when it began.
+   * Order a relation by effective time, then a current or restoring version by write time, and record when it began.
+   *
+   * A restored version ranks by its earliest stored write time, so a pointer revision added when its retirer is
+   * deleted does not move it ahead of a relation written later.
    *
    * @param version (Relation): the relation version.
+   * @param restored (boolean): whether a retired version is being restored as current.
    * @return (Rank): the sort key, newer last.
    */
-  rank(version: Relation): Rank {
+  rank(version: Relation, restored = false): Rank {
     const found = [...(this.versions.get(version.id) ?? []).filter((v) => v.revision < version.revision), version];
     this.versions.set(version.id, found);
     this.starts.set(version.id, runStart(found));
-    return rankOf(version);
+    const written = restored
+      ? found.reduce(
+          (min, v) => (epochMicros(v.created_at) < epochMicros(min) ? v.created_at : min),
+          version.created_at,
+        )
+      : version.created_at;
+    return rankOf(version, restored, written);
   }
 
   /**
@@ -3732,6 +3744,7 @@ export class Contradictions {
    * @param effective (Date): the relation's effective time.
    * @param certified (boolean): whether the version becoming current is certified, which spares it in settle.
    * @param recheck (boolean): check limits even when the relation is already current.
+   * @param restored (boolean): whether a retired version is being restored, which keeps its stored write time.
    * @return (InsertWarning[]): the warn-mode contradiction warnings.
    */
   admit(
@@ -3743,6 +3756,7 @@ export class Contradictions {
     effective: Date,
     certified = false,
     recheck = false,
+    restored = false,
   ): InsertWarning[] {
     if (certified) this.certified.add(rid);
     else this.certified.delete(rid);
@@ -3775,7 +3789,7 @@ export class Contradictions {
       );
     }
     if (!this.order.has(rid)) this.order.set(rid, this.order.size + 1);
-    for (const [slot] of slots) this.seat(slot, rid, [...rank, this.order.get(rid)!], effective);
+    for (const [slot] of slots) this.seat(slot, rid, [...rank, restored ? 0 : this.order.get(rid)!], effective);
     return warnings;
   }
 
@@ -4271,7 +4285,17 @@ export async function resettleEndpoints(
   );
   for (const edge of tracker ? stale : []) {
     const rel = relationOf(edge);
-    tracker!.admit(rel.id, rel.type, rel.from_entity, rel.to_entity, tracker!.rank(rel), effectiveTime(rel));
+    tracker!.admit(
+      rel.id,
+      rel.type,
+      rel.from_entity,
+      rel.to_entity,
+      tracker!.rank(rel, true),
+      effectiveTime(rel),
+      false,
+      false,
+      true,
+    );
   }
   const [ended] = tracker ? tracker.settle() : [new Map<string, [string, Date]>()];
   const until = new Map<string, Date>();

@@ -1440,6 +1440,48 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("deleting the newest equal-time relation restores the later write", async () => {
+    const orders = [
+      ["acme", "globex", "initech"],
+      ["acme", "initech", "globex"],
+      ["globex", "acme", "initech"],
+      ["globex", "initech", "acme"],
+      ["initech", "acme", "globex"],
+      ["initech", "globex", "acme"],
+    ];
+    for (const companies of orders) {
+      const g = await graph("supersede");
+      const rids = companies.map((company) => ids.relationId("person:ann", "WORKS_AT", `company:${company}`));
+      for (const company of companies) await insert(g, [annAt(company, 2023)]);
+      expect((await g.relations.delete(rids[2]!)).restored_relations).toBe(1);
+      expect(await current(g)).toEqual([rids[1]]);
+      const [first] = await g.relations.versions(rids[0]!);
+      expect([first!.is_current, first!.invalidated_by, first!.invalidated_at]).toEqual([false, rids[1], at(2023)]);
+      const restored = (await g.relations.versions(rids[1]!))[0]!;
+      expect([restored.revision, restored.is_current, restored.event_time]).toEqual([2, true, at(2023)]);
+      expect((await g.relations.delete(rids[1]!)).restored_relations).toBe(1);
+      expect(await current(g)).toEqual([rids[0]]);
+    }
+  });
+
+  it("deleting an intermediate equal-time relation preserves the original write order", async () => {
+    const permutations = (items: string[]): string[][] =>
+      items.length <= 1
+        ? [items]
+        : items.flatMap((item, i) =>
+            permutations([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest]),
+          );
+    for (const companies of permutations(["acme", "globex", "initech", "hooli"])) {
+      const g = await graph("supersede");
+      await g.insert.facts({ entities: [{ type: "Company", name: "Hooli" }] });
+      const rids = companies.map((company) => ids.relationId("person:ann", "WORKS_AT", `company:${company}`));
+      for (const company of companies) await insert(g, [annAt(company, 2023)]);
+      expect((await g.relations.delete(rids[1]!)).restored_relations).toBe(0);
+      expect((await g.relations.delete(rids[3]!)).restored_relations).toBe(1);
+      expect(await current(g)).toEqual([rids[2]]);
+    }
+  });
+
   it("a retired relation that still does not fit is re-pointed to what displaces it", async () => {
     const initech = ids.relationId("person:ann", "WORKS_AT", "company:initech");
     const jobs = async () => {
