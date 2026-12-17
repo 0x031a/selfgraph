@@ -2320,6 +2320,9 @@ async def merge_entities(
             if current_pref is not None:
                 _, warnings = await _ops._settle_preference(runner, ns, current_pref)
                 settlement_warnings.extend(warnings)
+    preferences = [
+        _ops._preference_of(await _ops._newest_edge(runner, ns, p.id, _ops._is_preference_type)) for p in preferences
+    ]
     decisions = [
         await _ops.upsert_trace(
             runner,
@@ -3350,7 +3353,7 @@ async def _stated_since(runner: Any, ns: str, target_id: str, at: datetime) -> b
     return False
 
 
-async def _undo_preference(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrite) -> None:
+async def _undo_preference(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrite) -> list[dict]:
     """Retire again a preference that was retired before entities.merge made it current, when nothing stated it since.
 
     Such a merge writes alone, so a version with its created_at is its own. Versions of such merges that were already
@@ -3361,7 +3364,7 @@ async def _undo_preference(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewr
     @param ns (str): namespace.
     @param rec (MergeRecord): the merge being reverted.
     @param rw (MergeRewrite): one of its rewrites onto the existing preference.
-    @return (None): nothing.
+    @return (list[dict]): the versions it removed while the preference stays retired, else none.
     """
     edges = sorted(await _ops._typed_edge_versions(runner, ns, rw.id, _ops._is_preference_type), key=_ops._revision)
     kept = list(edges)
@@ -3369,12 +3372,12 @@ async def _undo_preference(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewr
         wrote = {"created_at": kept[-1]["props"]["created_at"], "reason": "manual"}
         merges = await _ops._paged(partial(runner.match_nodes, ns, L_MERGE, equals=wrote))
         if not any(m["id"] == rec.id or m.get("reverted_at") for m in merges):
-            return
+            return []
         kept.pop()
     if not kept or kept == edges:
-        return
+        return []
     if await _stated_since(runner, ns, rw.id, _parse_iso(edges[len(kept)]["props"]["created_at"])):
-        return
+        return []
     last = kept[-1]
     invalidator = last["props"].get("invalidated_by")
     known = last["props"].get("invalidated_known_at")
@@ -3416,6 +3419,7 @@ async def _undo_preference(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewr
     await runner.create_edges(
         ns, L_PROFILE, L_ENTITY, [(e["type"], e["from_id"], e["to_id"], e["props"]) for e in kept]
     )
+    return [] if last["props"].get("is_current") else edges[len(kept) :]
 
 
 async def _withdrawal(runner: Any, ns: str, rows: list[dict[str, Any]]) -> tuple[str, datetime, datetime] | None:
@@ -3859,6 +3863,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
 
     preferences = []
     removed: list[dict[str, Any]] = []
+    revised: list[dict[str, Any]] = []
     for rw in (r for r in rec.rewrites if r.kind == "preference"):
         original, rewritten = PreferenceInput.model_validate(rw.original), PreferenceInput.model_validate(rw.rewritten)
         subject = await end(original.subject_entity, rewritten.subject_entity)
@@ -3884,7 +3889,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
                 removed.append(removed_edge)
                 await runner.delete_edges(ns, rw.id)
         elif rw.existed and not _backed_elsewhere(rw, rec, siblings):
-            await _undo_preference(runner, ns, rec, rw)
+            revised.extend(await _undo_preference(runner, ns, rec, rw))
         back = PreferenceInput(
             id=original.id,
             subject_entity=subject,
@@ -3900,6 +3905,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         preferences.append(pref)
         moved.append((rw, _moved_to(rw, pref.id, _dump(back), existed)))
     await _ops.reinstate_stances(runner, ns, removed)
+    await _ops.reinstate_stances(runner, ns, revised, own=True)
     restored.update(returned)
     orig_restored.update((rid, rid) for rid in returned.values())
 

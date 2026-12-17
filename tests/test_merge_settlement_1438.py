@@ -1,5 +1,7 @@
 import pytest
-from helpers import fresh_graph, run
+from helpers import FakeLLM, fresh_graph, run
+
+from selfgraph import SelfGraph
 
 
 @pytest.mark.parametrize("survivor", ["person:ann", "person:annie"])
@@ -42,7 +44,7 @@ def test_merge_settles_and_unmerge_restores_relations_and_preferences(survivor):
         ("person:ann", "preference"),
         ("person:annie", "disinterest"),
     ]
-    for mode in ("off", "warn"):
+    for mode in ("off", "warn", "llm"):
         check_merge_without_supersede_keeps_conflicting_facts(mode)
 
 
@@ -123,7 +125,8 @@ def check_merge_without_supersede_keeps_conflicting_facts(mode):
     schema = {
         "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Company"]}}]
     }
-    g = fresh_graph("merge-no-settlement", schema=schema, contradiction=mode)
+    llm = FakeLLM() if mode == "llm" else None
+    g = fresh_graph("merge-no-settlement", schema=schema, contradiction=mode, llm=llm, extraction="regex")
     for name, kind in (
         ("Ann", "Person"),
         ("Annie", "Person"),
@@ -138,3 +141,67 @@ def check_merge_without_supersede_keeps_conflicting_facts(mode):
     run(g.entities.merge("person:ann", "person:annie"))
     assert len(run(g.relations.list()).items) == 2
     assert len(run(g.preferences.list()).items) == 2
+
+
+def stance_graph(name, stated):
+    g = fresh_graph(name, contradiction="supersede")
+    for person in ("Ann", "Annie", "Anna"):
+        run(g.entities.create(person, "Person"))
+    run(g.entities.create("HydraDB", "Database"))
+    for person, year, stance in stated:
+        run(
+            g.preferences.create(
+                f"person:{person}", "database", "database:hydradb", stance=stance, event_time=f"{year}-01-01"
+            )
+        )
+    return g
+
+
+def current_stances(g):
+    return sorted((p.subject_entity, p.stance) for p in run(g.preferences.list()).items)
+
+
+def test_unmerge_restores_a_stance_the_merge_retired_without_moving_it():
+    g = stance_graph(
+        "merge-revived", [("ann", 2020, "preference"), ("ann", 2021, "disinterest"), ("annie", 2022, "preference")]
+    )
+    before = current_stances(g)
+    merged = run(g.entities.merge("person:ann", "person:annie"))
+    assert current_stances(g) == [("person:ann", "preference")]
+    run(g.entities.unmerge(merged.merges[0].id))
+    assert current_stances(g) == before == [("person:ann", "disinterest"), ("person:annie", "preference")]
+
+
+def test_undoing_the_later_merge_restores_the_stance_the_earlier_merge_moved():
+    g = stance_graph(
+        "merge-chain-later",
+        [("ann", 2020, "preference"), ("annie", 2021, "disinterest"), ("anna", 2022, "preference")],
+    )
+    run(g.entities.merge("person:ann", "person:annie"))
+    between = current_stances(g)
+    second = run(g.entities.merge("person:ann", "person:anna")).merges[0].id
+    run(g.entities.unmerge(second))
+    assert current_stances(g) == between == [("person:ann", "disinterest"), ("person:anna", "preference")]
+
+
+def test_merge_returns_preferences_as_stored_after_settlement():
+    g = stance_graph("merge-returned", [("ann", 2022, "preference"), ("annie", 2020, "disinterest")])
+    merged = run(g.entities.merge("person:ann", "person:annie"))
+    [moved] = merged.preferences
+    assert (moved.stance, moved.is_current) == ("disinterest", False)
+    assert moved.invalidated_by == run(g.preferences.list("person:ann")).items[0].id
+    assert moved.invalidated_at is not None
+
+
+def test_first_merge_on_a_reopened_graph_applies_the_stored_caps():
+    schema = {
+        "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Company"]}}]
+    }
+    g = fresh_graph("merge-reopened", schema=schema, contradiction="supersede")
+    for name, kind in (("Ann", "Person"), ("Annie", "Person"), ("Acme", "Company"), ("Globex", "Company")):
+        run(g.entities.create(name, kind))
+    run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))
+    run(g.relations.create("person:annie", "WORKS_AT", "company:globex", event_time="2022-01-01"))
+    reopened = SelfGraph(store=g.store, namespace=g.namespace, contradiction="supersede")
+    run(reopened.entities.merge("person:ann", "person:annie"))
+    assert [r.to_entity for r in run(reopened.relations.list()).items] == ["company:globex"]

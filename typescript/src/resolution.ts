@@ -2906,6 +2906,9 @@ export async function mergeEntities(
       }
     }
   }
+  const stored: Preference[] = [];
+  for (const pref of preferences)
+    stored.push(ops.preferenceOf((await ops.preferenceEdges(runner, ns, pref.id)).at(-1)!));
   const decisions: DecisionTrace[] = [];
   for (const [i, d] of rewritten.decisions.entries()) {
     decisions.push(
@@ -2937,7 +2940,7 @@ export async function mergeEntities(
     created_at: at,
     entities: [entity!],
     relations: ops.uniqueById(relations),
-    preferences: ops.uniqueById(preferences),
+    preferences: ops.uniqueById(stored),
     decisions,
     warnings: [
       ...mergeWarnings(merges),
@@ -3704,19 +3707,19 @@ async function statedSince(runner: Runner, ns: string, targetId: string, at: str
  * @param ns (string): the namespace.
  * @param rec (MergeRecord): the merge being reverted.
  * @param rw (MergeRewrite): one of its rewrites onto the existing preference.
- * @return (Promise<void>): nothing.
+ * @return (Promise<EdgeRow[]>): the versions it removed while the preference stays retired, else none.
  */
-async function undoPreference(runner: Runner, ns: string, rec: MergeRecord, rw: MergeRewrite): Promise<void> {
+async function undoPreference(runner: Runner, ns: string, rec: MergeRecord, rw: MergeRewrite): Promise<EdgeRow[]> {
   const edges = await ops.preferenceEdges(runner, ns, rw.id);
   const kept = [...edges];
   while (kept.length && !kept.at(-1)!.props.invalidated_at) {
     const equals = { created_at: kept.at(-1)!.props.created_at, reason: "manual" };
     const merges = await ops.scan(ops.nodeListing(runner, ns, L_MERGE, { equals }));
-    if (!merges.some((m) => m.id === rec.id || m.reverted_at)) return;
+    if (!merges.some((m) => m.id === rec.id || m.reverted_at)) return [];
     kept.pop();
   }
-  if (!kept.length || kept.length === edges.length) return;
-  if (await statedSince(runner, ns, rw.id, edges[kept.length]!.props.created_at as string)) return;
+  if (!kept.length || kept.length === edges.length) return [];
+  if (await statedSince(runner, ns, rw.id, edges[kept.length]!.props.created_at as string)) return [];
   const last = kept.at(-1)!;
   const invalidator = last.props.invalidated_by as string | null;
   const known = last.props.invalidated_known_at as string | null;
@@ -3757,6 +3760,7 @@ async function undoPreference(runner: Runner, ns: string, rec: MergeRecord, rw: 
     L_ENTITY,
     kept.map((e): EdgeWrite => [e.type, e.from_id, e.to_id, e.props]),
   );
+  return kept.at(-1)!.props.is_current ? [] : edges.slice(kept.length);
 }
 
 /**
@@ -4268,6 +4272,7 @@ export async function unmerge(
 
   const preferences: Preference[] = [];
   const removed: EdgeRow[] = [];
+  const revised: EdgeRow[] = [];
   for (const rw of rec.rewrites.filter((r) => r.kind === "preference")) {
     const original = parseOrThrow(PreferenceInput, rw.original, "preference");
     const rewritten = parseOrThrow(PreferenceInput, rw.rewritten, "preference");
@@ -4283,7 +4288,8 @@ export async function unmerge(
         removed.push(latest!);
         await runner.deleteEdges(ns, rw.id);
       }
-    } else if (rw.existed && !backedElsewhere(rw, rec, siblings)) await undoPreference(runner, ns, rec, rw);
+    } else if (rw.existed && !backedElsewhere(rw, rec, siblings))
+      revised.push(...(await undoPreference(runner, ns, rec, rw)));
     const back: ParsedPreferenceInput = {
       ...original,
       subject_entity: subject,
@@ -4299,6 +4305,7 @@ export async function unmerge(
     moved.push([rw, { ...rw, id: pref.id, rewritten: dumpPreference(back), existed, dropped: false }]);
   }
   await ops.reinstateStances(runner, ns, removed);
+  await ops.reinstateStances(runner, ns, revised, true);
   for (const [id, original] of returned) {
     restored.set(id, original);
     origRestored.set(original, original);
