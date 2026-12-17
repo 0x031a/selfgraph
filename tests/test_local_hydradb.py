@@ -482,7 +482,7 @@ def test_local_write_waits_for_the_node_to_recover_before_running_the_write(proj
 
 def test_local_write_startup_timeout_is_retryable(project, monkeypatch):
     store = _probe_store(project, 1)
-    store._write_wait_seconds = 0
+    monkeypatch.setattr(_local, "_START_SECONDS", 0)
 
     async def lease():
         raise StoreError("No write service available for pool 0", code="store_unreachable")
@@ -496,8 +496,33 @@ def test_local_write_startup_timeout_is_retryable(project, monkeypatch):
     with pytest.raises(TransientError) as raised:
         run(write())
     run(store.close())
-    assert (raised.value.code, raised.value.retryable) == ("connection_lost", True)
-    assert "local HydraDB node" in str(raised.value) and "recovering" in str(raised.value)
+    assert (raised.value.code, raised.value.retryable, str(raised.value)) == (
+        "connection_lost",
+        True,
+        "the local HydraDB node for this project at bolt://127.0.0.1:1 is still recovering after an unclean stop "
+        "and did not accept its write lease within 0 seconds; retry the write",
+    )
+
+
+def test_local_write_held_by_a_live_writer_waits_only_the_contention_deadline(project, monkeypatch):
+    store = _probe_store(project, 1)
+    monkeypatch.setattr("selfgraph.stores.hydradb._WRITE_WAIT", 0.2)
+    fence = itertools.count(1)
+
+    async def lease():
+        return {"fence": next(fence), "holder": "other"}
+
+    monkeypatch.setattr(store, "_lease", lease)
+
+    async def write():
+        async with store._hold_writers():
+            pytest.fail("the write must not run while another writer holds the lease")
+
+    started = time.monotonic()
+    with pytest.raises(TransientError) as raised:
+        run(write())
+    run(store.close())
+    assert (raised.value.code, time.monotonic() - started < 5) == ("write_conflict", True)
 
 
 @needs_openssl

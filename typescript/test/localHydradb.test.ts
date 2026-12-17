@@ -477,18 +477,34 @@ describe.skipIf(!openssl)("a started node accepting writes", () => {
 
   it("returns a retryable error when local write startup exceeds its wait", async () => {
     const store = probeStore(1);
-    const internal = store as unknown as {
-      lease: () => Promise<{ fence: number; holder: string } | null>;
-      startupWriteWaitMs: number;
-    };
-    internal.startupWriteWaitMs = 1;
+    const internal = store as unknown as { lease: () => Promise<{ fence: number; holder: string } | null> };
+    let clock = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => (clock += 61_000));
     vi.spyOn(internal, "lease").mockRejectedValue(
       new StoreError("No write service available for pool 0", { code: "store_unreachable" }),
     );
     const raised = await store.holdWriters(async () => undefined).catch((exc: unknown) => exc);
+    vi.restoreAllMocks();
     expect(raised).toBeInstanceOf(StoreError);
-    expect([(raised as StoreError).code, (raised as StoreError).retryable]).toEqual(["connection_lost", true]);
-    expect((raised as Error).message).toContain("local HydraDB node is still recovering");
+    expect([(raised as StoreError).code, (raised as StoreError).retryable, (raised as Error).message]).toEqual([
+      "connection_lost",
+      true,
+      "the local HydraDB node for this project at bolt://127.0.0.1:1 is still recovering after an unclean stop " +
+        "and did not accept its write lease within 60 seconds; retry the write",
+    ]);
+    await store.close();
+  });
+
+  it("waits only the contention deadline when a live writer holds the local lease", async () => {
+    const store = probeStore(1);
+    const internal = store as unknown as { lease: () => Promise<{ fence: number; holder: string } | null> };
+    let clock = 0;
+    let fence = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => (clock += 1_000));
+    vi.spyOn(internal, "lease").mockImplementation(async () => ({ fence: ++fence, holder: "other" }));
+    const raised = await store.holdWriters(async () => undefined).catch((exc: unknown) => exc);
+    vi.restoreAllMocks();
+    expect([(raised as StoreError).code, clock < 10_000]).toEqual(["write_conflict", true]);
     await store.close();
   });
 

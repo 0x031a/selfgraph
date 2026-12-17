@@ -501,8 +501,6 @@ _INIT_ID = _sk("", "selfgraph:init")
 
 
 class HydraDBStore(AutoCommitStore):
-    _write_wait_seconds = _WRITE_WAIT
-    _write_poll_seconds = 0.02
     isolates_processes = True
     parallel_reads = 4
     query_labels = (_EDGE,)
@@ -706,21 +704,14 @@ class HydraDBStore(AutoCommitStore):
         """
         await self._exec(_INIT_WRITE, {"rows": [{"id": _INIT_ID}]})
 
-    def _is_starting_write_error(self, exc: StoreError) -> bool:
-        """Report whether this store may retry a lease failure while its server starts.
+    async def _wait_for_start(self, exc: StoreError, since: float) -> None:
+        """Wait before retrying a lease failure while the server starts, or raise the failure when it is not that.
 
         @param exc (StoreError): the lease failure.
-        @return (bool): whether the failure can clear during startup.
+        @param since (float): the event loop time of this write's first lease failure.
+        @return (None): nothing; this store raises exc.
         """
-        return False
-
-    def _starting_write_timeout(self, exc: StoreError) -> StoreError:
-        """Return the error raised when a startup-related lease retry reaches its deadline.
-
-        @param exc (StoreError): the last lease failure.
-        @return (StoreError): the timeout error.
-        """
-        return TransientError(f"HydraDB database {self._database} is locked by another writer", code="write_conflict")
+        raise exc
 
     async def _pass_lease(self, token: str, holder: str) -> bool:
         """Renew or free the lease this write holds, unless another writer has taken it over.
@@ -759,7 +750,7 @@ class HydraDBStore(AutoCommitStore):
         @return (AsyncIterator[None]): held, and renewed, until the write finishes.
         """
         token, loop = secrets.token_hex(16), asyncio.get_running_loop()
-        deadline = loop.time() + self._write_wait_seconds
+        deadline, since = loop.time() + _WRITE_WAIT, None
         self._lease_lost = False
         while True:
             started = loop.time()
@@ -770,11 +761,8 @@ class HydraDBStore(AutoCommitStore):
                 ):
                     break
             except StoreError as exc:
-                if not self._is_starting_write_error(exc):
-                    raise
-                if loop.time() >= deadline:
-                    raise self._starting_write_timeout(exc) from exc
-                await asyncio.sleep(self._write_poll_seconds)
+                since = loop.time() if since is None else since
+                await self._wait_for_start(exc, since)
                 continue
             if loop.time() >= deadline:
                 raise TransientError(
