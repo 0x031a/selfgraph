@@ -32,6 +32,7 @@ from ._serde import (
     _dumps,
     _loads,
     _parse_iso,
+    _stored_json,
     decode_entity,
     decode_evidence,
     from_iso,
@@ -41,7 +42,7 @@ from ._serde import (
 )
 from ._tracing import traced
 from ._unicode import DECIMAL_CLASS, LETTER_CLASS, LazyPattern
-from .errors import ConflictError, ExtractionError, NotFoundError, ValidationError, needs_llm
+from .errors import ConflictError, ExtractionError, NotFoundError, ValidationError, needs_llm, stored_data_error
 from .extraction.extractor import _FALLBACK_TYPE
 from .llm.base import LLMArg, resolve_llm
 from .models import (
@@ -102,7 +103,9 @@ _DUPLICATE_REASONS = ("external_id", "alias", "similarity")
 _DIGITS = LazyPattern(f"[{DECIMAL_CLASS}]+")
 _NUMBERS = LazyPattern(f"[{DECIMAL_CLASS}]+[{LETTER_CLASS}]*")
 _TRAILING_CAPITAL = LazyPattern(f"(?<=[{LETTER_CLASS}])(?<![{UPPERCASE_CLASS}])[{UPPERCASE_CLASS}](?![{LETTER_CLASS}])")
-_SYMBOL_WORDS = frozenset({*(word.strip() for _, word in _ids._SYMBOL_WORDS), _ids._DOT_WORD.strip()})
+_SYMBOL_WORDS = frozenset(
+    {*(word.strip() for _, word in _ids._SYMBOL_WORDS), _ids._DOT_WORD.strip(), _ids._SIGN_WORD.strip()}
+)
 _SCAN_SLOTS = threading.BoundedSemaphore(2)
 _SCAN_POLL_S = 0.05
 _Surface = tuple[str, Counter[str], frozenset[tuple[str, int]], frozenset[str]]
@@ -1919,19 +1922,24 @@ def _decode_merge(props: dict[str, Any], entries: Sequence[dict[str, Any]] = ())
     """
     listed: dict[str, list[Any]] = {"source": [], "rewrite": []}
     for row in sorted(entries, key=lambda r: int(r["seq"])):
-        listed[row["kind"]].append(_loads(row["value_json"], None))
+        value = _stored_json(row, "value_json", None)
+        if row["kind"] == "source" and not isinstance(value, str):
+            raise stored_data_error(row, "value_json", "a string")
+        if row["kind"] == "rewrite" and not isinstance(value, dict):
+            raise stored_data_error(row, "value_json", "a JSON object")
+        listed[row["kind"]].append(value)
     return MergeRecord(
         id=props["id"],
         survivor_id=props["survivor_id"],
         absorbed_id=props["absorbed_id"],
-        absorbed=_loads(props.get("absorbed_json"), {}),
+        absorbed=_stored_json(props, "absorbed_json", {}, dict),
         reason=props.get("reason") or "",
         confidence=float(props.get("confidence") or 0.0),
         source_id=props.get("source_id"),
         source_ids=listed["source"],
-        added_aliases=_loads(props.get("added_aliases_json"), []),
-        added_external_ids=_loads(props.get("added_external_ids_json"), []),
-        added_properties=_loads(props.get("added_properties_json"), []),
+        added_aliases=_stored_json(props, "added_aliases_json", [], list),
+        added_external_ids=_stored_json(props, "added_external_ids_json", [], list),
+        added_properties=_stored_json(props, "added_properties_json", [], list),
         rewrites=listed["rewrite"],
         created_at=from_iso(props["created_at"]),
         reverted_at=from_iso(props.get("reverted_at")),
@@ -2796,6 +2804,8 @@ async def _part_retired(runner: Any, ns: str, rw: MergeRewrite, versions: list[d
             p = _ops._preference_of(newest)
             out.stay_id = _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity)
         out.taken = bool(await _stored_versions(runner, ns, rw.kind, out.stay_id))
+    if "source_count" in props:
+        await _ops._drop_witnesses(runner, ns, _ops._dedup_list([rw.id, str(rw.original["id"]), out.stay_id]))
     return out
 
 
@@ -3119,6 +3129,7 @@ async def _leave_evidence(runner: Any, ns: str, relation_id: str, split: _Split)
     @param split (_Split): what _split_evidence found on it.
     @return (None): nothing.
     """
+    await _ops._drop_witnesses(runner, ns, [relation_id])
     edge = await runner.get_current_edge(ns, relation_id)
     if edge is not None and edge["props"].get("source_count") != len(split.sources):
         await runner.update_current_edge(ns, relation_id, {"source_count": len(split.sources)})
@@ -3152,6 +3163,7 @@ async def _leave_entity_evidence(runner: Any, ns: str, entity_id: str, split: _S
     @param split (_Split): what _split_evidence found on it.
     @return (None): nothing.
     """
+    await _ops._drop_witnesses(runner, ns, [entity_id])
     props = await runner.get_node(ns, L_ENTITY, entity_id)
     if props is not None and props.get("source_count") != len(split.sources):
         await runner.upsert_nodes(
@@ -3483,6 +3495,17 @@ def _later_merges(
     return sorted(out, key=lambda m: m.created_at, reverse=True)
 
 
+async def _stays_retired(runner: Any, ns: str, latest: Relation) -> bool:
+    """Whether a moved relation goes back retired: relations.end ended it, or a replaced source retired it.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param latest (Relation): its newest version before the unmerge.
+    @return (bool): True when it stays retired.
+    """
+    return latest.invalidated_by is None or await runner.node_exists(ns, L_SOURCE_VERSION, latest.invalidated_by)
+
+
 async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] | None = None) -> UnmergeResult:
     """Reverse one merge: recreate the absorbed entity, drop what it added to the survivor, and move references back.
 
@@ -3491,8 +3514,8 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
     the merge, a relation the merge dropped as a self-loop is restored with the evidence its rewrite recorded, and a
     relation the merge created on the survivor is removed with all its
     versions, and its original is written back as the current relation of the absorbed entity, or retired again when
-    a replaced source retired its last version, so an unmerge never reasserts a withdrawn fact, while one
-    stated by hand after its source withdrew it stays current; one a contradiction
+    a replaced source retired or relations.end ended its last version, so an unmerge never reasserts a withdrawn fact,
+    while one stated by hand after its source withdrew it stays current; one a contradiction
     retired comes back current, since the conflict came from the merged identity. Each evidence row records the
     merges whose rewrite wrote it, so the restored relation takes exactly the rows this merge carried, and a survivor
     relation that a direct statement or another live merge still backs stays, with its other evidence, its recounted
@@ -3586,6 +3609,8 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
             }
         )
     made_at = at if held is not None else rec.created_at
+    restoring = [str(rw.original["id"]) for rw in rec.rewrites if rw.kind == "relation"]
+    await _ops._drop_witnesses(runner, ns, [absorbed_id, *restoring])
     [entity] = await _ops.upsert_entities(
         runner,
         ns,
@@ -3728,7 +3753,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
             await _ops._delete_evidence(runner, ns, rw.id)
             deleted[rw.id] = rel.id
         withdrawn = versions and not versions[0].is_current and not existed
-        if withdrawn and await runner.node_exists(ns, L_SOURCE_VERSION, versions[0].invalidated_by):
+        if withdrawn and await _stays_retired(runner, ns, versions[0]):
             edge = await runner.get_current_edge(ns, rel.id)
             [rel] = await _ops.retire_relations(
                 runner, ns, [(edge, versions[0].invalidated_by, versions[0].invalidated_at)], at

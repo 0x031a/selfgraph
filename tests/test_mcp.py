@@ -336,7 +336,7 @@ def test_server_metadata_tools_and_annotations(server):
     assert logging.getLogger("mcp").getEffectiveLevel() == logging.WARNING
     listed = run(server.list_tools())
     names = [t.name for t in listed]
-    assert len(names) == len(TOOL_NAMES) == 59
+    assert len(names) == len(TOOL_NAMES) == 60
     assert sorted(names) == sorted(TOOL_NAMES)
     tools = {t.name: t.annotations.model_dump(by_alias=True) for t in listed}
     for name in (
@@ -367,7 +367,18 @@ def test_server_metadata_tools_and_annotations(server):
     assert tools["sync_folder"]["destructiveHint"] is False and tools["sync_folder"]["idempotentHint"] is True
     assert tools["list_namespaces"]["readOnlyHint"] is True
     assert tools["use_namespace"]["destructiveHint"] is False and tools["use_namespace"]["idempotentHint"] is True
+    assert tools["insert_text"]["openWorldHint"] is False
+    assert all(hints["openWorldHint"] is False for hints in tools.values())
     assert "case or spacing" in srv.update_entity.__doc__
+
+
+@needs_mcp
+def test_search_skips_a_decision_and_its_description_points_to_retrieve(server):
+    run(srv.insert_facts({"decisions": [{"title": "Use Postgres for billing"}]}))
+    assert run(srv.search("billing"))["hits"] == []
+    doc = " ".join(srv.search.__doc__.split())
+    assert "Decisions, preferences, and relations are not hits" in doc
+    assert "no hits does not mean the graph holds nothing on the topic: call retrieve for them" in doc
 
 
 @needs_mcp
@@ -425,6 +436,13 @@ def test_call_tool_arguments_results_and_errors(server):
         **error_links("unknown_key"),
         "tool": "update_relation",
     }
+    query = tool_failure(server, "find_entities", {"query": "Priya"})
+    assert (query["error"], query["code"], query["field"]) == (
+        "unknown option 'query' for find_entities; did you mean 'name'? "
+        "(valid options: name, external_id, type, fuzzy, limit)",
+        "unknown_key",
+        "query",
+    )
     for tool, args, message in (
         ("get_schema", {"format": "bogus"}, "invalid arguments: format: expected 'selfgraph', 'neo4j' or 'ossie'"),
         ("create_entity", {"name": "a"}, "invalid arguments: type: field required"),
@@ -642,6 +660,13 @@ def test_1317_insert_facts_schema_is_typed_and_takes_endpoints_by_type_and_name(
         "relation endpoints not found (from='Ann', to='Acme'); endpoints must be entity ids ('type:name') or "
         "{type, name} objects naming an entity in these facts or already in the graph"
     )
+
+
+@needs_mcp
+def test_1777_insert_text_facts_schema_is_the_insert_facts_schema(server):
+    tools = {t.name: t.input_schema["properties"] for t in run(server.list_tools())}
+    typed, null = tools["insert_text"]["facts"]["anyOf"]
+    assert ({**typed, "title": "Facts"}, null) == (tools["insert_facts"]["facts"], {"type": "null"})
 
 
 @needs_mcp

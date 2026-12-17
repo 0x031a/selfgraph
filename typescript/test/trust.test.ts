@@ -180,6 +180,24 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("reads a currency mark spaced from its number", async () => {
+    const facts = { entities: [{ name: "Acme", type: "Company" }] };
+    for (const [record, term, missing] of [
+      ["Acme charges € 25.", "$ 25", ["$ 25"]],
+      ["Acme charges €25.", "$ 25", ["$ 25"]],
+      ["Acme charges $ 25.", "$25", []],
+      ["Acme charges $ 25.", "USD 25", []],
+      ["Acme charges € 25.", "25", []],
+      ["Acme charges £ 25.", "¥ 25", ["¥ 25"]],
+    ] as const) {
+      const g = open();
+      await g.insert.text(record, { source_id: "d1", facts });
+      expect((await g.checkAnswerable("Acme", { terms: ["Acme", term] })).missing, `${record} ${term}`).toEqual(
+        missing,
+      );
+    }
+  });
+
   it("keeps a number whole in a question without terms", async () => {
     const g = open();
     const none = { entities: [], relations: [] };
@@ -645,6 +663,43 @@ function suite(spec: StoreSpec): void {
     expect((await g.readiness()).lint.map((i) => i.code)).toContain("unsupported_fact");
   });
 
+  it("lints stored facts that break a schema added later", async () => {
+    const g = open();
+    const facts = {
+      entities: [
+        { type: "Person", name: "Ann", properties: { age: "unknown" } },
+        { type: "Person", name: "Bob" },
+        { type: "Company", name: "Acme" },
+        { type: "Company", name: "Globex" },
+      ],
+      relations: [
+        { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" },
+        { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:globex" },
+        { from_entity: "company:acme", type: "WORKS_AT", to_entity: "person:bob" },
+        { from_entity: "person:cy", type: "WORKS_AT", to_entity: "company:acme" },
+        { from_entity: "person:cy", type: "WORKS_AT", to_entity: "company:globex" },
+      ],
+    };
+    const inserted = (await g.insert.facts(facts, { source_id: "crm", placeholders: true })).relations;
+    const wrongWay = inserted.find((r) => r.from_entity === "company:acme")!.id;
+    const schema = {
+      entities: [
+        { name: "Person", properties: [{ name: "age", type: "integer" as const, required: true }] },
+        { name: "Company" },
+      ],
+      relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 }, to: { types: ["Company"] } }],
+    };
+    const strict = new SelfGraph(g.store, { namespace: g.namespace, schema, schema_mode: "strict" });
+    expect(Object.fromEntries((await strict.readiness()).lint.map((i) => [i.code, [i.count, i.sample]]))).toEqual({
+      missing_required_property: [1, ["person:bob"]],
+      property_type_mismatch: [1, ["person:ann"]],
+      endpoint_type_violation: [1, [wrongWay]],
+      cardinality_violation: [1, ["person:ann"]],
+      unresolved_placeholder: [1, ["person:cy"]],
+    });
+    expect((await g.readiness()).lint.map((i) => i.code)).toEqual(["unresolved_placeholder"]);
+  });
+
   it("excludes scheduled decisions from readiness counts before their event time", async () => {
     const g = open();
     const alice = await g.entities.create("Alice", "Person");
@@ -1045,6 +1100,50 @@ function suite(spec: StoreSpec): void {
       const query = `MATCH (n:${label}) WHERE ${where?.split("; ")[0]} AND n.ns = $ns RETURN count(*) AS c`;
       expect((await g.runCypher(query, { ns: g.namespace })).rows).toEqual([{ c: 1 }]);
     }
+  });
+
+  it("does not read every entity to build cypher notes", async ({ skip }) => {
+    const g = await employment();
+    if (!("catalog" in g.store)) skip();
+    await g.insert.facts({
+      entities: Array.from({ length: 200 }, (_, i) => ({ type: "Person", name: `filler${i}` })),
+      relations: [worksAt("person:ann", "company:acme")],
+    });
+    const counted = { rows: 0 };
+    const mutable = g.store as unknown as Record<string, unknown>;
+    for (const name of ["matchNodes", "matchEdges"]) {
+      const original = mutable[name] as ((...args: never[]) => Promise<unknown[]>) | undefined;
+      if (!original) continue;
+      mutable[name] = async (...args: never[]) => {
+        const rows = await original(...args);
+        counted.rows += rows.length;
+        return rows;
+      };
+    }
+    for (const name of ["iterNodes", "iterEdges"]) {
+      const original = mutable[name] as ((...args: never[]) => AsyncIterable<unknown[]>) | undefined;
+      if (!original) continue;
+      mutable[name] = async function* (...args: never[]) {
+        for await (const rows of original(...args)) {
+          counted.rows += rows.length;
+          yield rows;
+        }
+      };
+    }
+    const query = "MATCH (p:Persn {name: 'ann'})-[:WORKZ_AT]->(c) RETURN p";
+    let notes: string[];
+    try {
+      notes = (await checkedCypher(g, query)).warnings;
+    } catch (exc) {
+      if (!(exc instanceof StoreError)) throw exc;
+      notes = [exc.message];
+    }
+    const text = notes.join(" ");
+    expect(text).toContain("label 'Persn' is not stored");
+    expect(text).toContain("stored: Company, Person");
+    expect(text).toContain("relationship type 'WORKZ_AT' is not stored");
+    expect(text).toContain("is named 'ann', but one is named 'Ann'");
+    expect(counted.rows).toBeLessThan(50);
   });
 
   it("reads the strings an etype filter compares", () => {

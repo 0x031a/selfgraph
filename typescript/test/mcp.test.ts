@@ -35,7 +35,7 @@ const READS = ["MATCH (n) RETURN n.set AS x;", "RETURN 1; MATCH (n) RETURN n"];
 
 const TOOL_NAMES =
   `certify_relation check_answerable check_citations check_readiness code_impact correct_relation create_decision create_entity create_preference
-  create_relation delete_decision delete_entity delete_preference delete_relation draft_schema_from_tables entity_evidence entity_merges
+  create_relation delete_decision delete_entity delete_preference delete_relation draft_schema_from_tables end_relation entity_evidence entity_merges
   find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff index_code insert_facts insert_text
   list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations maintenance_duplicate_entities
   maintenance_migrate_attributes maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve retype_entity run_cypher search suggest_schema sync_folder uncertify_relation unmerge_entity
@@ -369,6 +369,13 @@ describe("MCP run_cypher guard", () => {
       ...errorLinks("unknown_key"),
       tool: "update_relation",
     });
+    expect(await mcpError("find_entities", { query: "Priya" })).toMatchObject({
+      error:
+        "unknown option 'query' for find_entities; did you mean 'name'? " +
+        "(valid options: name, external_id, type, fuzzy, limit)",
+      code: "unknown_key",
+      field: "query",
+    });
   });
 });
 
@@ -624,6 +631,24 @@ describe("MCP tools over Kuzu", () => {
     );
   });
 
+  it("1777 gives insert_text the insert_facts schema for facts", async () => {
+    await configure({ namespace: "mcp_1777" });
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const [server, client] = [await buildServer(), new Client({ name: "test", version: "0" })];
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverSide);
+    await client.connect(clientSide);
+    try {
+      const tools = Object.fromEntries(
+        (await client.listTools()).tools.map((t) => [t.name, t.inputSchema.properties as { facts: unknown }]),
+      );
+      expect(tools.insert_text!.facts).toEqual({ anyOf: [tools.insert_facts!.facts, { type: "null" }] });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("ranks entities with search", async () => {
     await configure({ namespace: "mcp_search" });
     const entities = [
@@ -637,6 +662,15 @@ describe("MCP tools over Kuzu", () => {
       k: 1,
     });
     expect(found.hits.map((h) => h.id)).toEqual(["function:billing.chargecard"]);
+  });
+
+  it("skips a decision in search, and the search description points to retrieve", async () => {
+    await configure({ namespace: "mcp_search_decision" });
+    await mcpOk("insert_facts", { facts: { decisions: [{ title: "Use Postgres for billing" }] } });
+    expect((await mcpOk<{ hits: unknown[] }>("search", { query: "billing" })).hits).toEqual([]);
+    const description = mcpTool("search").description;
+    expect(description).toContain("Decisions, preferences, and relations are not hits");
+    expect(description).toContain("no hits does not mean the graph holds nothing on the topic: call retrieve for them");
   });
 
   it("merges two stored entities with merge_entities and lists the manual record", async () => {
@@ -659,7 +693,7 @@ describe("MCP tools over Kuzu", () => {
     await configure();
     const keys = (name: string) => Object.keys(mcpTool(name).input).sort();
     expect(keys("insert_text")).toEqual(
-      "chunking contradiction event_time facts force full_result instructions metadata prompts replace_source resolver schema schema_mode source_id text".split(
+      "chunking contradiction event_time facts force full_result instructions metadata prompts replace_source resolver restate schema schema_mode source_id text".split(
         " ",
       ),
     );
@@ -709,6 +743,14 @@ describe("MCP tools over Kuzu", () => {
       "decisions.update cannot both set and clear 'summary'",
     );
     expect(await mcpOk("create_decision", { title: "No steps" })).toMatchObject({ steps: [] });
+    const ended = await mcpOk("end_relation", {
+      id: rel.id,
+      at: "2099-01-01",
+      evidence: [{ source_id: "doc:mail", quote: "Ann quit" }],
+    });
+    expect([ended.invalidated_at, ended.invalidated_by]).toEqual(["2099-01-01T00:00:00Z", null]);
+    const endEvidence = await mcpOk<{ items: Array<{ quote: string }> }>("relation_evidence", { id: rel.id });
+    expect(endEvidence.items.map((e) => e.quote)).toContain("Ann quit");
     const calls: unknown[] = [];
     const fake = { preferences: { update: async (...args: unknown[]) => calls.push(args) } } as never;
     await mcpTool("update_preference").run(fake, { id: "preference:p", clear: ["strength", "about_entity"] });
@@ -1022,6 +1064,8 @@ describe("MCP tools over Kuzu", () => {
       expect(hints.sync_folder).toMatchObject({ destructiveHint: false, idempotentHint: true });
       expect(hints.list_namespaces).toMatchObject({ readOnlyHint: true });
       expect(hints.use_namespace).toMatchObject({ destructiveHint: false, idempotentHint: true });
+      expect(hints.insert_text).toMatchObject({ openWorldHint: false });
+      expect(tools.every((t) => t.annotations?.openWorldHint === false)).toBe(true);
       for (const [tool, args, message, field, links] of [
         [
           "get_schema",

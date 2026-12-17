@@ -114,7 +114,9 @@ A derived entity id slugs both the type and name:
   so full-width, ligature, and case variants (`Ａｃｍｅ`, `Straße`, `STRASSE`,
   `İstanbul`) share one form;
 - whitespace runs turned into one hyphen;
-- `+` and `#` spelled out as the words `plus` and `sharp`;
+- `+`, `#`, `%`, and `!` spelled out as the words `plus`, `sharp`, `percent`,
+  and `bang`, and a minus sign (`-` or `−`) at the start of a word and before a
+  digit spelled out as `minus`;
 - a single dot that starts a word, before a letter or a digit, spelled out as
   the word `dot`;
 - each run of symbols and emoji kept as a word of its own, except the marks
@@ -132,8 +134,13 @@ gives `language:net`. A dot inside a word is dropped as before, so `ASP.NET`
 gives `language:asp-net` and `Node.js` gives `language:node-js`. A dot after
 another dot, as in `..NET` or `...Then`, is dropped too. The dot rule runs after
 NFKC, so the full-width `．NET` also gives `language:dot-net`, and `…NET`, which
-NFKC turns into `...NET`, gives `language:net`. A name with nothing else left
-keeps its punctuation (`person:!!!`).
+NFKC turns into `...NET`, gives `language:net`. `-5` and `−5` give
+`value:minus-5` and `5` gives `value:5`, `-5°C` gives `temperature:minus-5-°-c`,
+`Churn 50%` gives `metric:churn-50-percent`, `!=` gives `operator:bang-=`, and
+`Yahoo!` gives `company:yahoo-bang`. A hyphen inside a word or between numbers
+is dropped as before, so `COVID-19` gives `thing:covid-19` and `5-10` gives
+`thing:5-10`. A decimal point inside a number is dropped too, so `1.5` and `1-5`
+share an id. A name with nothing else left keeps its punctuation (`person:...`).
 
 **Migration.** A graph written before names were NFKC-normalized and casefolded
 holds `Straße` under `person:straße` and `Bob 😀` under `person:bob`, and keeps
@@ -153,6 +160,12 @@ In the same way, a graph written before a word-leading dot was spelled out holds
 `entities.get(entity_id("Language", ".NET"))` now looks for `language:dot-net`
 and finds nothing, while an insert still lands on the old entity by name in every
 mode but `exact`.
+
+A graph written before a minus sign, `%`, and `!` were spelled out holds `-5°C`
+under `temperature:5-°-c` and `!=` under `operator:=`, and keeps those ids, with
+any name that shared the id, such as `5°C`, stored as an alias. An insert of
+`-5°C` still lands on the old entity by name in every mode but `exact`, while
+`entity_id("Temperature", "-5°C")` now gives `temperature:minus-5-°-c`.
 
 Both SDKs take what counts as a letter, a digit, a symbol, or a combining mark,
 and the lowercase, uppercase, and case-folding mappings, from fixed tables of
@@ -302,7 +315,13 @@ Page through evidence with `entities.evidence(id, cursor=None, limit=50)` or
   source version, chunk, and quote. Re-inserting a source adds nothing.
 - An entity or relation carries `source_count`, the number of distinct sources
   behind it. A write that adds a source sets it from the stored evidence, so
-  retrying a write that failed partway counts each source once.
+  retrying a write that failed partway counts each source once. When an entity
+  or relation has 16 or more sources, the write reads only its evidence from
+  the new sources and adds to the stored count. A `SourceCountWitness` node
+  records the last count and the evidence it added. When that evidence is
+  missing or the count changed since, the write reads all the evidence and
+  counts again. So an insert that names a much-mentioned entity costs the same
+  as any other insert.
 - Evidence from a [replaced or removed](inserting.md#replacing-a-source) source
   version stays listed but no longer counts in `source_count`, so a source that
   is removed, or replaced by text that no longer states the fact, stops
@@ -399,6 +418,38 @@ fixed.changed    # ids whose validity changed, such as the Acme relation
   `event_time`, which keeps no versions, so it matches
   `decisions.update(id, event_time=)`.
 
+### Ending a relation
+
+A relation can stop being true with nothing replacing it, such as a board seat
+someone left or a contract that expired. `end(id, at=T)` retires its current
+version at T, keeping its history:
+
+```python
+seat = await graph.relations.create("person:ann", "BOARD_MEMBER_OF", "org:acme", event_time="2001-03-01")
+ended = await graph.relations.end(
+    seat.id, at="2004-03-01", evidence=[{"source_id": "doc:filing", "quote": "Ann resigned from the board"}]
+)
+ended.invalidated_at   # 2004-03-01, with no invalidated_by
+```
+
+- `evidence` takes the same records as `update`, such as the quote saying it
+  ended. They are added to the relation's evidence, listed by
+  `relations.evidence(id)`, and counted in the ended version's `source_count`.
+- `as_of` and range reads (`valid_from`, `valid_to`) after T, and `retrieve`
+  with `as_of`, no longer return it. Reads before T still do.
+- It no longer holds a [max_count](schema.md#contradictions) slot, so a later
+  relation at that endpoint retires nothing. The relations it retired stay
+  retired.
+- `at` defaults to now. A T in the future keeps the relation current until then.
+  A T at or before the version's start fails with `invalid_argument` and
+  `field="at"`. Ending a retired relation fails with `relation_invalidated`.
+- Inserting it again with a later `event_time` makes it current again as the
+  next revision. One with an earlier `event_time` restates history and leaves it
+  ended.
+- `unmerge` moves an ended relation back ended.
+- TypeScript: `graph.relations.end(id, { at, evidence })`. CLI:
+  `selfgraph relation end ID [--at T] [--evidence JSON]`. MCP: `end_relation` (write profile).
+
 ## Preferences
 
 A preference records that a subject prefers or avoids a value entity along a key.
@@ -475,6 +526,10 @@ await graph.decisions.create(
   it keeps, or through its actor, outcome, or an alternative entity it reaches.
   A reversed decision is still collected, and its context line carries the
   `[reversed]` header mark.
+- Each status change, by an update or a [source that stops stating
+  it](inserting.md#replacing-a-source), appends the old status and when the new
+  one was written to `status_history`, oldest first. `as_of` and `known_at`
+  reads before a change show the status it replaced.
 - `status` defaults to `"completed"`.
 - `summary` and `rationale` are free text and may hold tabs and line breaks.
   Any other control character, or an unpaired surrogate, raises

@@ -229,9 +229,10 @@ await graph.retrieve(
 )
 ```
 
-These raise `ValidationError`: an empty `query` (`query cannot be empty`),
-both or neither of `query` and `entity_ids`, a negative `depth`, or a `k`,
-`max_nodes`, or `budget_tokens` below 1.
+`query` and `entity_ids` are mutually exclusive. Supply exactly one.
+Passing both or neither raises `ValidationError`, as does an empty `query`
+(`query cannot be empty`), a negative `depth`, or a `k`, `max_nodes`, or
+`budget_tokens` below 1.
 
 ## Which one do I want: neighbors or retrieve from entity ids?
 
@@ -333,7 +334,8 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
   record's mark, so `2.1M` passes against `$2.1M` while `$1.2M` fails against
   `€1.2M` and `5%` against `5`. `%` matches `percent`, `$` and `US$` match
   `USD`, `€` matches `EUR`, and `£` matches `GBP`, written right before or
-  after the number; other currency marks match only themselves. A sign written
+  after the number, with or without one space between, so `€ 25` reads as
+  `€25`; other currency marks match only themselves. A sign written
   only as a word is not read: `loss of $2.1M` fails against `-$2.1M`.
 - An entity record holds only a name and type. When every cited record is an
   entity record, only the cited one holding the most checked words supports
@@ -439,7 +441,9 @@ Use `graph.entities.find` when you have a name, alias, or external id and want
 its identity matches. Name matching ignores case; `fuzzy=True` also allows
 similar names. Use `graph.search` for ranked relevance to a phrase such as
 `who leads payments`. Search hits cover entities and source passages only;
-relations, preferences, and decisions are not search hit kinds.
+relations, preferences, and decisions are not search hit kinds. A search with
+no hits does not mean the graph holds nothing on the topic, so call `retrieve`
+to find a decision or preference.
 
 ## Which one do I want: search or retrieve?
 
@@ -523,8 +527,8 @@ await graph.relations.list(from_entity="person:ann", as_of="2025-06-01")
 |--------|-------------------|
 | Relations and preferences | Among the versions with an effective time at or before T, the highest revision wins. It is valid unless the first invalidation recorded on it, or a later revision, happened at or before T. With no version by T, it is left out. |
 | Preferences (also) | Left out when the subject or value entity no longer exists. |
-| Decisions | The trace's effective time is at or before T, and every entity it names is visible at T. |
-| Entities | First stored by T, or an endpoint, subject, value, or about entity of a relation or preference version valid at T. |
+| Decisions | The trace's effective time is at or before T, and every entity it names is visible at T. Its status is the one stored at T, from `status_history`. |
+| Entities | First stored by T, or named by a relation, preference, or decision valid at T. |
 | Entity properties | The properties stored at T. A property change takes effect when it is written, so it has no `event_time`. |
 | Passages | Their source version's effective time (the insert's `event_time`, else when it was stored) is at or before T, and no [replacing version](inserting.md#replacing-a-source) took effect by T. |
 
@@ -615,15 +619,16 @@ With `known_at`, the `as_of` rules apply only to what was written by then:
 | A start time correction | The `event_time` in force at `known_at`, from the version's `corrections`; a correction made later is not applied. |
 | `source_count` | Counts the sources whose evidence was recorded by `known_at`, from a version not [replaced](inserting.md#replacing-a-source) as known then. |
 | Entities and decisions | Their `created_at` is at or before `known_at`. |
+| A decision's status | The status stored at `known_at`, or at `as_of` when that is earlier, from `status_history`. A decision reversed later reads with its earlier status and no `[reversed]` mark. |
 | Entity properties | The properties stored at `known_at`, or at `as_of` when that is earlier. |
 | Passages | Their source version was stored by `known_at`, and a [replacement](inserting.md#replacing-a-source) counts only while it was in force then. A passage reached through an entity also needs the evidence linking it to the entity to be recorded by then. |
 
 `check_answerable` takes `known_at` too. Changes that keep no record are not
-undone: a merge or unmerge, a decay score, a decision update, or an entity's
-changed name, aliases, or external ids read as they are now. A deleted entity or
-relation is gone at every `known_at`, while a relation the delete restored still
-reads as retired before the delete. If B superseded A and B is deleted, a
-`known_at` read from while B was current shows neither.
+undone: a merge or unmerge, a decay score, a decision update other than its
+status, or an entity's changed name, aliases, or external ids read as they are
+now. A deleted entity or relation is gone at every `known_at`, while a relation
+the delete restored still reads as retired before the delete. If B superseded A
+and B is deleted, a `known_at` read from while B was current shows neither.
 
 For an indexed codebase, `retrieve`, `neighbors`, and `code.impact` also take
 `at_commit`, a git commit SHA that sets `known_at` to when the graph held that
@@ -648,7 +653,7 @@ await graph.relations.list(valid_from="2024-07-01", valid_to="2024-10-01", valid
 |--------|--------------|
 | Relations and preferences (`overlaps`, the default) | A version is valid, by the `as_of` rules, at some time in the range: from its effective time to the first invalidation recorded on it or a later revision, or open while still valid. The last such version in the range is returned, one per id. |
 | Relations and preferences (`starts`) | A version took effect in the range: its effective time is in it, and it is the version valid at that time. The last one is returned. |
-| Entities, entity properties, decisions, and passages | Read as `as_of` at `valid_to`, or at `known_at` or now when the range has no end. An entity is also visible as an endpoint, subject, value, or about entity of a matched version. |
+| Entities, entity properties, decisions, and passages | Read as `as_of` at `valid_to`, or at `known_at` or now when the range has no end. An entity is also visible when named by a matched relation, preference, or decision. |
 
 `known_at` works with a range, so "what did the graph hold on 2024-10-15 about
 Q3" is one call. `at_commit` sets `known_at`, so it works with a range too.
@@ -692,6 +697,12 @@ path = await graph.find_path("person:ann", "company:globex")         # how Ann a
 
 **`neighbors(entity_id, *, depth=1, direction="both", types=None, limit=100, as_of=None, known_at=None)`**
 lists the entities within `depth` hops (1 to 4).
+
+`types` filters the relations the walk follows. For a `Company` connected to
+a `Filing` by `FILED`, use `direction="out", types=["FILED"]` from the
+company. `types=["Filing"]` would look for a relation named `Filing`.
+To select neighbors by entity type, filter the returned entries on
+`entity.type` after the walk has applied `limit`.
 
 | Field | Holds |
 |-------|-------|
@@ -891,7 +902,8 @@ for moving a namespace to another store.
   writes them again as it writes the edges.
 - The namespace's write tokens (`WriteGeneration` nodes, which the seed index
   checks) are not exported either; every write stores a new one, and
-  `drop_namespace` deletes them.
+  `drop_namespace` deletes them. The same holds for `SourceCountWitness` nodes
+  (see [evidence](resources.md)); a write that finds none counts again.
 - The stored schema travels as a `GraphSchema` node row. A namespace that
   stores only its schema counts as empty. When the importing graph has a schema,
   passed or stored, it keeps that one and skips the snapshot's; otherwise it

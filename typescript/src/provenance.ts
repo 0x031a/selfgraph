@@ -1,7 +1,7 @@
 import { type Chunking, chunkBy, loadTokenizer } from "./chunking.js";
 import * as ids from "./ids.js";
 import { casefold } from "./internal/casefold.js";
-import { PY_WS_CLASS, pyJsonDumps, pyRepr, pyStr, utf8 } from "./internal/py.js";
+import { PY_WS_CLASS, pyJsonDumps, pyRepr, pyStr } from "./internal/py.js";
 import { toIso } from "./internal/time.js";
 import { childEdgeId, L_CHUNK, L_SOURCE, L_SOURCE_VERSION, R_HAS_CHUNK, R_HAS_VERSION } from "./labels.js";
 import {
@@ -38,7 +38,7 @@ export function versionFields(
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
- * @param args ({ source_id: string; parsed_text: string; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean }): the source id, parsed text, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, and whether a chunk failed extraction, which marks the version incomplete until linkVersion.
+ * @param args ({ source_id: string; parsed_text: string; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean; sizes?: [number, number] | null }): the source id, parsed text, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, whether a chunk failed extraction, which marks the version incomplete until linkVersion, and the chunk size and overlap from chunkSizes, or null for the defaults.
  * @return ([string, Evidence[]]): the source version id and the base evidence.
  */
 export async function recordSource(
@@ -53,10 +53,11 @@ export async function recordSource(
     event_time?: Date | null;
     chunking?: Chunking;
     incomplete?: boolean;
+    sizes?: [number, number] | null;
   },
 ): Promise<[string, Evidence[]]> {
   const { source_id: sourceId, parsed_text: text } = args;
-  const sv = ids.sourceVersionId(sourceId, ids.contentHash(utf8(text)));
+  const sv = ids.textVersionId(sourceId, text, args.sizes ?? null);
   const sourceNode = ids.sourceNodeId(sourceId);
 
   await runner.upsertNode(ns, L_SOURCE, sourceNode, { id: sourceNode, ns, source_id: sourceId });
@@ -77,7 +78,7 @@ export async function recordSource(
   }
 
   await loadTokenizer();
-  const chunks: NodeRow[] = chunkBy(text, args.chunking ?? "tokens").map((chunk) => {
+  const chunks: NodeRow[] = chunkBy(text, args.chunking ?? "tokens", args.sizes ?? null).map((chunk) => {
     const cid = ids.chunkId(sv, chunk.index);
     return [
       cid,
@@ -208,6 +209,7 @@ function findQuote(
  * @param sourceId (string): the source the text is stored under.
  * @param text (string): the text as stored.
  * @param chunking (Chunking): how the text is chunked.
+ * @param sizes ([number, number] | null): the chunk size and overlap from chunkSizes, or null for the defaults.
  * @return (Promise<[ParsedExtraction, InsertWarning[]]>): the facts with each found quote's text, chunk, and offsets
  *   taken from the source, and a "quote_not_in_source" warning per quote that was dropped.
  */
@@ -216,14 +218,15 @@ export async function checkQuotes(
   sourceId: string,
   text: string,
   chunking: Chunking,
+  sizes: [number, number] | null,
 ): Promise<[ParsedExtraction, InsertWarning[]]> {
   const cited = facts.relations.some((rel) => rel.evidence.some((ev) => ev.source_id === sourceId && ev.quote));
   if (!cited) return [facts, []];
   const [foldedText, at] = folded(text);
   const cps = Array.from(text);
-  const version = ids.sourceVersionId(sourceId, ids.contentHash(utf8(text)));
+  const version = ids.textVersionId(sourceId, text, sizes);
   await loadTokenizer();
-  const chunks = chunkBy(text, chunking);
+  const chunks = chunkBy(text, chunking, sizes);
   const warnings: InsertWarning[] = [];
   const locate = (ev: ParsedEvidenceInput): ParsedEvidenceInput => {
     if (ev.source_id !== sourceId || !ev.quote) return ev;

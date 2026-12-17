@@ -73,6 +73,15 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
             "language:dot-net",
             "language:net",
             "language:asp-net",
+            "language:minus-5",
+            "language:5",
+            "language:minus-5",
+            "language:churn-50-percent",
+            "language:churn-50",
+            "language:bang-=",
+            "language:=",
+            "language:yahoo-bang",
+            "language:5-10",
           ]);
           expect(
             (snapshot as { canonical_fact_ids: { decision_context: string } }).canonical_fact_ids.decision_context,
@@ -183,6 +192,7 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
         }
         rmSync(evidence, { recursive: true, force: true });
       },
+      300_000,
     );
   }
 });

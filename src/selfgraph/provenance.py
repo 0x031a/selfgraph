@@ -42,6 +42,7 @@ async def record_source(
     event_time: datetime | None = None,
     chunking: Chunking = "tokens",
     incomplete: bool = False,
+    sizes: tuple[int, int] | None = None,
 ) -> tuple[str, list[Evidence]]:
     """Write the source, content-addressed version, and chunks, leaving the version unlinked until link_version.
 
@@ -55,9 +56,10 @@ async def record_source(
     @param event_time (datetime | None): when the content took effect, stored on the version node when set.
     @param chunking (Chunking): "tokens", or "markdown" to split on headings and store each chunk's section.
     @param incomplete (bool): a chunk failed extraction, so the version is marked incomplete until link_version.
+    @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
     @return (tuple[str, list[Evidence]]): the source version id and one source-level evidence (chunk_id None).
     """
-    sv = _ids.source_version_id(source_id, _ids.content_hash(parsed_text.encode("utf-8")))
+    sv = _ids.text_version_id(source_id, parsed_text, sizes)
     source_node = _ids.source_node_id(source_id)
 
     await runner.upsert_node(ns, L_SOURCE, source_node, {"id": source_node, "ns": ns, "source_id": source_id})
@@ -81,7 +83,7 @@ async def record_source(
         await runner.upsert_node(ns, L_SOURCE_VERSION, sv, {**stored, "incomplete": True})
 
     chunks = []
-    for chunk in chunk_by(parsed_text, chunking):
+    for chunk in chunk_by(parsed_text, chunking, sizes):
         cid = _ids.chunk_id(sv, chunk.index)
         chunks.append(
             (
@@ -189,7 +191,7 @@ def _find_quote(folded: str, at: list[int], quote: str, start: int | None, end: 
 
 
 def check_quotes(
-    facts: Extraction, source_id: str, text: str, chunking: Chunking
+    facts: Extraction, source_id: str, text: str, chunking: Chunking, sizes: tuple[int, int] | None
 ) -> tuple[Extraction, list[InsertWarning]]:
     """Locate every relation evidence quote that cites an inserted text, and drop the ones the text does not hold.
 
@@ -197,6 +199,7 @@ def check_quotes(
     @param source_id (str): the source the text is stored under.
     @param text (str): the text as stored.
     @param chunking (Chunking): how the text is chunked.
+    @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
     @return (tuple[Extraction, list[InsertWarning]]): the facts with each found quote's text, chunk, and offsets taken
         from the source, and a "quote_not_in_source" warning per quote that was dropped.
     """
@@ -204,8 +207,8 @@ def check_quotes(
     if not cited:
         return facts, []
     folded, at = _folded(text)
-    version = _ids.source_version_id(source_id, _ids.content_hash(text.encode("utf-8")))
-    chunks = chunk_by(text, chunking)
+    version = _ids.text_version_id(source_id, text, sizes)
+    chunks = chunk_by(text, chunking, sizes)
     warnings: list[InsertWarning] = []
 
     def locate(ev: EvidenceInput) -> EvidenceInput:

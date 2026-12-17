@@ -117,6 +117,7 @@ import {
   misspeltEnvText,
   namespaceListing,
   parseJson,
+  privateDefault,
   readJson,
   readText,
   resolvedKind,
@@ -227,6 +228,8 @@ type GlobalOptions = {
   uri?: string;
   auth?: string;
   database?: string;
+  tenant?: string;
+  subTenant?: string;
   namespace?: string;
   llmProvider?: string;
   llmModel?: string;
@@ -507,7 +510,7 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
   const flags = cmd.optsWithGlobals();
   for (const key of ignored) {
     if (flags[flag(key) as keyof GlobalOptions] !== undefined)
-      process.stderr.write(`warning: --${key} is ignored by store ${resolvedKind(settings)}\n`);
+      process.stderr.write(`warning: --${key.replaceAll("_", "-")} is ignored by store ${resolvedKind(settings)}\n`);
   }
   return { ...settings, ...Object.fromEntries(ignored.map((key) => [key, null])) };
 }
@@ -888,19 +891,21 @@ export async function copyGraph(
  *
  * @param from (string | undefined): the Kuzu or SQLite file, default this project's SQLite file, else its Kuzu file, else ~/.selfgraph/default.kuzu.
  * @param to (string | undefined): a new or empty SQLite file to copy into instead of this project's HydraDB node, or the LadybugDB file with toStore ladybug (default this project's).
- * @param start (boolean): start the project's node with graph-node or Docker when none runs.
+ * @param start (boolean | "volume"): start the project's node with graph-node or Docker when none runs.
  * @param toStore (string | undefined): ladybug to copy into a LadybugDB file, else undefined.
  * @param into (GraphSettings | undefined): the store settings to copy into instead, its namespaces kept apart from the target's others; no migrated marker is written.
  * @param only (string | undefined): with into, the one namespace to copy, else every one.
+ * @param scope (GraphSettings | undefined): the settings whose database, tenant, and sub_tenant scope this project's HydraDB node, so the copy lands where later commands read; undefined for the node's default database.
  * @return (Promise<Record<string, unknown>>): the source path, the target path or URI, and the nodes and edges written per namespace.
  */
 async function migrateGraph(
   from: string | undefined,
   to: string | undefined,
-  start: boolean,
+  start: boolean | "volume",
   toStore?: string,
   into?: GraphSettings,
   only?: string,
+  scope?: GraphSettings,
 ): Promise<Record<string, unknown>> {
   if (into && (to !== undefined || toStore !== undefined)) {
     const flag = to !== undefined ? "--to" : "--to-store";
@@ -940,9 +945,19 @@ async function migrateGraph(
   const ladybug = toStore === "ladybug";
   const open = (path: string): GraphStore => (ladybug ? new LadybugStore(path) : new SQLiteStore(path));
   const sidecars = ladybug ? ["", ".wal"] : ["", "-wal", "-shm"];
-  if (ladybug) to ||= defaultStorePath("ladybug");
+  if (ladybug && !to) {
+    to = defaultStorePath("ladybug");
+    privateDefault(to, "ladybug");
+  }
   if (!to) {
-    const local = new LocalHydraDBStore(defaultStorePath("hydradb"), null, start);
+    privateDefault(defaultStorePath("hydradb"), "hydradb");
+    const local = new LocalHydraDBStore(
+      defaultStorePath("hydradb"),
+      scope?.database ?? null,
+      start,
+      scope?.tenant ?? null,
+      scope?.sub_tenant ?? null,
+    );
     const uri = `bolt://127.0.0.1:${local.port}`;
     const copied = await copyGraph(
       reader,
@@ -1016,6 +1031,8 @@ type SyncFlags = {
   resolver?: string;
   contradiction?: string;
   chunking?: Chunking;
+  chunkSize?: number;
+  chunkOverlap?: number;
 };
 
 /**
@@ -1071,6 +1088,8 @@ async function syncCliFiles(
       resolver: (o.resolver as ResolverMode | undefined) ?? null,
       contradiction: o.contradiction as ContradictionMode | undefined,
       chunking: o.chunking,
+      chunk_size: o.chunkSize ?? null,
+      chunk_overlap: o.chunkOverlap ?? null,
       force: o.force === true,
     });
   } finally {
@@ -1525,6 +1544,14 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
       emit(cmd, (g) => g.relations.correct(id, { event_time: o.eventTime, revision: o.revision ?? null })),
     );
   rel
+    .command("end <id>")
+    .description("end a relation at a time with nothing replacing it, keeping its history")
+    .option("--at <iso>", `when it stopped being true (default: now; ${ISO})`, timeArg("at"))
+    .option("--evidence <JSON>", `add ${EVIDENCE_HELP}`, collect, [])
+    .action((id, o, cmd) =>
+      emit(cmd, (g) => g.relations.end(id, { at: o.at ?? null, evidence: evidenceOf(o.evidence) })),
+    );
+  rel
     .command("certify <id>")
     .description("mark a current relation as verified, so nothing retires it automatically")
     .requiredOption("--by <name>", "who verified it")
@@ -1890,6 +1917,8 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--database <db>",
       "Bolt: database name (default: server default); FalkorDB: graph name (default selfgraph); ignored by kuzu, ladybug, and sqlite",
     )
+    .option("--tenant <tenant>", "HydraDB tenant that scopes the database; ignored by every other store")
+    .option("--sub-tenant <subTenant>", "HydraDB sub-tenant within --tenant; ignored by every other store")
     .option("--namespace <ns>", `graph namespace (default '${DEFAULT_SETTINGS.namespace}')`)
     .option("--llm-provider <provider>", "an AI SDK provider, e.g. anthropic, openai, google, ollama")
     .option("--llm-model <model>", "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider")
@@ -2070,9 +2099,9 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .option(
       "--tools <profile>",
-      "tool profile the server serves: core, write, admin, or all (default: the entry's, else core)",
+      "tool profile the server serves: core, write, admin, or all (default: a global entry's or core)",
     )
-    .option("--read-only", "serve only the read tools; an entry that already is stays read-only")
+    .option("--read-only", "serve only the read tools; a global entry that already is stays read-only")
     .option("--force", "overwrite skill files edited since install wrote them")
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {
@@ -2279,7 +2308,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       const start = startLocalSetting(settings.start_local);
       const only = cmd.optsWithGlobals().namespace || process.env.SELFGRAPH_NAMESPACE;
       const into = settings.store ? settings : undefined;
-      await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only), started);
+      await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only, settings), started);
     });
   program
     .command("check-answerable <question...>")
@@ -2632,10 +2661,24 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--replace-source", "the text replaces --source-id's earlier versions: retire relations only they stated")
     .option("--facts <path>", "a facts JSON file to store with the text instead of extracting, or '-' for stdin")
     .option(
+      "--no-restate",
+      "with --replace-source and --facts, finish a version written over several calls: keep what they wrote",
+    )
+    .option(
       "--force",
       "extract the text again, even when --source-id already holds it with the same event time, metadata, and extraction settings",
     )
     .addOption(chunkingOption())
+    .option(
+      "--chunk-size <n>",
+      "most tokens per chunk (default 512); another size stores the text as a version of its own",
+      intArg("--chunk-size"),
+    )
+    .option(
+      "--chunk-overlap <n>",
+      "tokens consecutive chunks share (default min(64, chunk size / 4))",
+      intArg("--chunk-overlap"),
+    )
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((text, o, cmd) =>
@@ -2649,8 +2692,11 @@ export function buildParser(): Command<[], GlobalOptions> {
             contradiction: o.contradiction as ContradictionMode | undefined,
             replace_source: o.replaceSource === true,
             chunking: o.chunking,
+            chunk_size: o.chunkSize ?? null,
+            chunk_overlap: o.chunkOverlap ?? null,
             facts: o.facts === undefined ? undefined : (readJson(o.facts, "facts") as FactsInput),
             force: o.force === true,
+            restate: o.restate !== false,
           })
           .then(inserted),
       ),
@@ -2705,6 +2751,16 @@ export function buildParser(): Command<[], GlobalOptions> {
       "print each insert result in full instead of the first 50 ids of each list and their counts",
     )
     .addOption(chunkingOption())
+    .option(
+      "--chunk-size <n>",
+      "most tokens per chunk (default 512); another size stores the text as a version of its own",
+      intArg("--chunk-size"),
+    )
+    .option(
+      "--chunk-overlap <n>",
+      "tokens consecutive chunks share (default min(64, chunk size / 4))",
+      intArg("--chunk-overlap"),
+    )
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((directory, o, cmd) => syncCommand(cmd, directory, o));
@@ -2732,7 +2788,9 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
   codeGroup
     .command("impact [id]")
-    .description("follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first")
+    .description(
+      "follow CALLS, CONSTRUCTS, and REFERENCES, into constructors, from a code entity transitively, nearest first",
+    )
     .option("--diff <RANGE>", "start from the declarations that git diff RANGE changes")
     .option("--since <REF>", "start from the declarations changed since REF: --diff REF...HEAD")
     .option("--out", "follow what it reaches instead of what reaches it")

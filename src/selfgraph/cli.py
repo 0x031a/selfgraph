@@ -134,8 +134,8 @@ _MAINTENANCE_PRUNE_HELP = (
     "no criterion, orphans and history retired over 30d ago); plans only unless dry_run is false"
 )
 _TOOLS_HELP = "tool profile to serve: core, write, admin, or all (default $SELFGRAPH_TOOLS, else core)"
-_INSTALL_TOOLS_HELP = "tool profile the server serves: core, write, admin, or all (default: the entry's, else core)"
-_INSTALL_READ_ONLY_HELP = "serve only the read tools; an entry that already is stays read-only"
+_INSTALL_TOOLS_HELP = "tool profile the server serves: core, write, admin, or all (default: a global entry's or core)"
+_INSTALL_READ_ONLY_HELP = "serve only the read tools; a global entry that already is stays read-only"
 _NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"
 _OBJECT_TYPES = {
     "entities": "Entity",
@@ -857,6 +857,8 @@ async def _sync_files(graph, args, folder: Path, scan: FolderScan, changed: Coll
             resolver=args.call_resolver,
             contradiction=args.call_contradiction,
             chunking=args.chunking,
+            chunk_size=args.chunk_size,
+            chunk_overlap=args.chunk_overlap,
             force=args.force,
         )
     finally:
@@ -1203,9 +1205,9 @@ def _add_call_overrides(p: argparse.ArgumentParser) -> None:
 
 
 def _add_chunking(p: argparse.ArgumentParser) -> None:
-    """Add the --chunking flag of the commands that store source text.
+    """Add the --chunking, --chunk-size, and --chunk-overlap flags of the commands that store source text.
 
-    @param p (argparse.ArgumentParser): the parser to add it to.
+    @param p (argparse.ArgumentParser): the parser to add them to.
     @return (None): nothing.
     """
     p.add_argument(
@@ -1213,6 +1215,18 @@ def _add_chunking(p: argparse.ArgumentParser) -> None:
         default="tokens",
         choices=CHUNKINGS,
         help="how source text is chunked: tokens, or markdown to split on headings and keep each chunk's section",
+    )
+    p.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="most tokens per chunk (default 512); another size stores the text as a version of its own",
+    )
+    p.add_argument(
+        "--chunk-overlap",
+        type=int,
+        default=None,
+        help="tokens consecutive chunks share (default min(64, chunk size / 4))",
     )
 
 
@@ -1253,6 +1267,8 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
                 "ignored by kuzu, ladybug, and sqlite"
             },
         ),
+        ("--tenant", {"help": "HydraDB tenant that scopes the database; ignored by every other store"}),
+        ("--sub-tenant", {"help": "HydraDB sub-tenant within --tenant; ignored by every other store"}),
         ("--namespace", {"help": "graph namespace (default 'default')"}),
         ("--llm-provider", {"help": "any litellm provider, e.g. anthropic, openai, ollama"}),
         ("--llm-model", {"help": "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider"}),
@@ -1485,6 +1501,7 @@ def build_parser() -> argparse.ArgumentParser:
             a.to_store,
             a.settings if a.settings.store else None,
             a.only_namespace,
+            a.settings,
         )
     )
     ca = sub.add_parser(
@@ -1743,6 +1760,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     it.add_argument("--facts", help="a facts JSON file to store with the text instead of extracting, or '-' for stdin")
     it.add_argument(
+        "--no-restate",
+        dest="restate",
+        action="store_false",
+        help="with --replace-source and --facts, finish a version written over several calls: keep what they wrote",
+    )
+    it.add_argument(
         "--force",
         action="store_true",
         help=(
@@ -1764,8 +1787,11 @@ def build_parser() -> argparse.ArgumentParser:
                 contradiction=a.call_contradiction,
                 replace_source=a.replace_source,
                 chunking=a.chunking,
+                chunk_size=a.chunk_size,
+                chunk_overlap=a.chunk_overlap,
                 facts=None if a.facts is None else read_json(a.facts, "facts"),
                 force=a.force,
+                restate=a.restate,
             )
         )
 
@@ -1883,7 +1909,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ci.set_defaults(func=_code_index)
     cm = code.add_parser(
-        "impact", help="follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first"
+        "impact",
+        help="follow CALLS, CONSTRUCTS, and REFERENCES, into constructors, from a code entity transitively, "
+        "nearest first",
     )
     cm.add_argument("id", nargs="?")
     cm.add_argument(
@@ -2087,6 +2115,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rco.add_argument("--revision", type=int, help="the revision to correct (default: the current one)")
     rco.set_defaults(func=lambda g, a: g.relations.correct(a.id, event_time=a.event_time, revision=a.revision))
+    ren = rel.add_parser("end", help="end a relation at a time with nothing replacing it, keeping its history")
+    ren.add_argument("id")
+    ren.add_argument("--at", type=_time("at"), help=f"when it stopped being true (default: now; {_ISO})")
+    _add_evidence(ren, "add ")
+    ren.set_defaults(func=lambda g, a: g.relations.end(a.id, at=a.at, evidence=_evidence(a.evidence)))
     rce = rel.add_parser("certify", help="mark a current relation as verified, so nothing retires it automatically")
     rce.add_argument("id")
     rce.add_argument("--by", required=True, help="who verified it")
@@ -2409,7 +2442,7 @@ def _env_store(given: Mapping[str, str], settings: GraphSettings) -> dict[str, s
     }
 
 
-_INHERITED_KEYS = ("store", "uri", "database", "read_only")
+_INHERITED_KEYS = ("store", "uri", "database", "tenant", "sub_tenant", "read_only")
 
 
 def server_settings(entry: Mapping[str, str]) -> GraphSettings:
@@ -2424,6 +2457,8 @@ def server_settings(entry: Mapping[str, str]) -> GraphSettings:
         store=entry.get("store"),
         uri=entry.get("uri"),
         database=entry.get("database"),
+        tenant=entry.get("tenant"),
+        sub_tenant=entry.get("sub_tenant"),
         namespace="default" if namespace is None else namespace,
         read_only=entry.get("read_only"),
     )
@@ -2445,7 +2480,15 @@ def check_server_store(settings: GraphSettings, cwd: Any = None) -> None:
         store another process holds, such as the server install set up before, passes.
     """
     kind = store_kind(settings)
-    values = (settings.store, settings.uri, settings.database, settings.namespace, settings.read_only)
+    values = (
+        settings.store,
+        settings.uri,
+        settings.database,
+        settings.tenant,
+        settings.sub_tenant,
+        settings.namespace,
+        settings.read_only,
+    )
     server = kind in STORES and kind not in _CHECKED_STORES
     default = settings.store is None and settings.uri is None
     omitted = (settings.store is None and settings.uri is not None) or (
@@ -2645,7 +2688,7 @@ def main(argv: list[str] | None = None) -> int:
     ignored = ignored_settings(settings) if args.command not in ("version", "migrate") else []
     for key in ignored:
         if getattr(args, key, None) is not None:
-            print(f"warning: --{key} is ignored by store {args.store}", file=sys.stderr)
+            print(f"warning: --{key.replace('_', '-')} is ignored by store {args.store}", file=sys.stderr)
     settings = dataclasses.replace(settings, **dict.fromkeys(ignored))
     misspelt = misspelt_env(settings.llm_api_key_env)
     try:

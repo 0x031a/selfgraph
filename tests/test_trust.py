@@ -501,6 +501,45 @@ def test_readiness_counts_and_lints_the_namespace():
     assert "unsupported_fact" in {i.code for i in run(g.readiness()).lint}
 
 
+def test_readiness_lints_stored_facts_that_break_a_schema_added_later():
+    g = fresh_graph("ready-schema")
+    facts = {
+        "entities": [
+            {"type": "Person", "name": "Ann", "properties": {"age": "unknown"}},
+            {"type": "Person", "name": "Bob"},
+            {"type": "Company", "name": "Acme"},
+            {"type": "Company", "name": "Globex"},
+        ],
+        "relations": [
+            {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"},
+            {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex"},
+            {"from_entity": "company:acme", "type": "WORKS_AT", "to_entity": "person:bob"},
+            {"from_entity": "person:cy", "type": "WORKS_AT", "to_entity": "company:acme"},
+            {"from_entity": "person:cy", "type": "WORKS_AT", "to_entity": "company:globex"},
+        ],
+    }
+    inserted = run(g.insert.facts(facts, source_id="crm", placeholders=True)).relations
+    wrong_way = next(r.id for r in inserted if r.from_entity == "company:acme")
+    schema = {
+        "entities": [
+            {"name": "Person", "properties": [{"name": "age", "type": "integer", "required": True}]},
+            {"name": "Company"},
+        ],
+        "relations": [
+            {"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Company"]}}
+        ],
+    }
+    strict = SelfGraph(g.store, namespace=g.namespace, schema=schema, schema_mode="strict")
+    assert {i.code: (i.count, i.sample) for i in run(strict.readiness()).lint} == {
+        "missing_required_property": (1, ["person:bob"]),
+        "property_type_mismatch": (1, ["person:ann"]),
+        "endpoint_type_violation": (1, [wrong_way]),
+        "cardinality_violation": (1, ["person:ann"]),
+        "unresolved_placeholder": (1, ["person:cy"]),
+    }
+    assert [i.code for i in run(g.readiness()).lint] == ["unresolved_placeholder"]
+
+
 def test_readiness_reports_an_unreachable_store():
     g = SelfGraph(Neo4jStore("bolt://127.0.0.1:1", auth=("neo4j", "x")))
     report = run(g.readiness())
@@ -680,6 +719,46 @@ def test_checked_cypher_explains_an_empty_or_failed_query():
     if RAW_CYPHER:
         found = run(checked_cypher(g, "MATCH (p:Person) RETURN p.name AS name", None))
         assert found.rows and found.warnings == []
+
+
+def test_checked_cypher_notes_do_not_read_every_entity():
+    g = employment_graph("notes-rows")
+    if getattr(g.store, "catalog", None) is None:
+        pytest.skip("the store has no catalog read")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": f"filler{i}"} for i in range(200)]}))
+    run(g.insert.facts({"relations": [works_at("acme")]}))
+    counted = {"rows": 0}
+    store = g.store
+    for name in ("match_nodes", "match_edges"):
+        original = getattr(store, name)
+
+        async def counting(*args, _original=original, **kwargs):
+            rows = await _original(*args, **kwargs)
+            counted["rows"] += len(rows)
+            return rows
+
+        setattr(store, name, counting)
+    for name in ("iter_nodes", "iter_edges"):
+        stream = getattr(store, name, None)
+        if stream is None:
+            continue
+
+        async def counting_stream(*args, _stream=stream, **kwargs):
+            async for rows in _stream(*args, **kwargs):
+                counted["rows"] += len(rows)
+                yield rows
+
+        setattr(store, name, counting_stream)
+    query = "MATCH (p:Persn {name: 'ann'})-[:WORKZ_AT]->(c) RETURN p"
+    try:
+        notes = run(checked_cypher(g, query, None)).warnings
+    except StoreError as exc:
+        notes = [str(exc)]
+    text = " ".join(notes)
+    assert "label 'Persn' is not stored" in text and "stored: Company, Person" in text
+    assert "relationship type 'WORKZ_AT' is not stored" in text
+    assert "is named 'ann', but one is named 'Ann'" in text
+    assert counted["rows"] < 50
 
 
 def test_checked_cypher_points_a_typed_edge_at_the_store_relation_edge():
@@ -1311,6 +1390,21 @@ def test_check_answerable_checks_the_sign_currency_and_percent_mark_of_a_number(
         ("Was the low -$5?", ["-$5"]),
     ):
         assert run(marked.check_answerable(question)).missing == missing, question
+
+
+def test_check_answerable_reads_a_currency_mark_spaced_from_its_number():
+    facts = {"entities": [{"name": "Acme", "type": "Company"}]}
+    for record, term, missing in (
+        ("Acme charges € 25.", "$ 25", ["$ 25"]),
+        ("Acme charges €25.", "$ 25", ["$ 25"]),
+        ("Acme charges $ 25.", "$25", []),
+        ("Acme charges $ 25.", "USD 25", []),
+        ("Acme charges € 25.", "25", []),
+        ("Acme charges £ 25.", "¥ 25", ["¥ 25"]),
+    ):
+        g = fresh_graph("trust")
+        run(g.insert.text(record, source_id="d1", facts=facts))
+        assert run(g.check_answerable("Acme", terms=["Acme", term])).missing == missing, (record, term)
 
 
 def test_check_answerable_keeps_a_number_whole_in_a_question_without_terms():

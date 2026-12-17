@@ -717,8 +717,9 @@ async def insert_text(
     prompts: dict | None = None,
     replace_source: StrictBool = False,
     chunking: Chunking = "tokens",
-    facts: dict | None = None,
+    facts: Facts | None = None,
     force: StrictBool = False,
+    restate: StrictBool = True,
     full_result: StrictBool = False,
 ) -> dict[str, Any]:
     """Extract and upsert facts from text. Uses the
@@ -742,8 +743,9 @@ async def insert_text(
     instructions and prompt templates for this call.
     replace_source (needs source_id and the write tool profile) treats the text as the new content of that source:
     relations only its older versions stated are retired, and source_diff lists the kept, added, and retired relation
-    ids. chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows
-    above its passages.
+    ids. restate false, with replace_source and facts, finishes a version written over several calls with the same
+    text: only what older versions stated is retired. chunking markdown splits the stored text on headings and keeps
+    each chunk's section, which retrieve shows above its passages.
     The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
     warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
     list in counts, and sets truncated when a list was cut; full_result returns every full record.
@@ -767,6 +769,7 @@ async def insert_text(
                 chunking=chunking,
                 facts=facts,
                 force=force,
+                restate=restate,
             )
         )
     )
@@ -905,10 +908,10 @@ async def code_impact(
     changes: str | dict[str, list[list[int]]] | None = None,
     at_commit: str | None = None,
 ) -> dict[str, Any]:
-    """Follow CALLS and CONSTRUCTS from a code entity, such as a function id from index_code, transitively and
-    beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact of a change, and out
-    what it reaches. A constructed class reaches its constructor, and a constructor is reached from its class.
-    types follows these relation types instead. max_depth bounds the hops (default: until nothing
+    """Follow CALLS, CONSTRUCTS, and REFERENCES from a code entity, such as a function id from index_code,
+    transitively and beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact of
+    a change, and out what it reaches. A constructed class reaches its constructor, and a constructor is reached from
+    its class. types follows these relation types instead. max_depth bounds the hops (default: until nothing
     new is reached). reached lists {entity, distance, via}, nearest first, then by id, where via is the relation
     that first reached it; truncated is true when limit cut the list. as_of and known_at read the graph at a time,
     as in retrieve. Instead of entity_id, changes takes unified diff text, such as git diff prints, or each path's
@@ -1163,6 +1166,17 @@ async def correct_relation(id: str, event_time: str, revision: PositiveInteger |
     changed."""
     g = await _graph_handle()
     return to_jsonable(await g.relations.correct(id, event_time=event_time, revision=revision))
+
+
+async def end_relation(id: str, at: str | None = None, evidence: list[dict] | None = None) -> dict[str, Any]:
+    """End a relationship at a time (at, ISO 8601 or relative such as 7d; default now) when it stopped being true and
+    nothing replaced it, such as a role someone left. The current version is retired with invalidated_at set to the
+    end and history kept, so reads as_of or over a range after it no longer return it, and it frees its max_count
+    slot. Inserting it again with a later event_time makes it current again. evidence lists records {source_id,
+    chunk_id?, quote?, start_offset?, end_offset?, confidence?} saying it ended; existing evidence is kept. Returns
+    the ended version."""
+    g = await _graph_handle()
+    return to_jsonable(await g.relations.end(id, **present(at=at, evidence=evidence)))
 
 
 async def certify_relation(id: str, by: str) -> dict[str, Any]:
@@ -1494,8 +1508,9 @@ async def search(
     """Rank the entities and source passages matching a query, best first, without walking the graph or building
     context. Each hit has kind (entity or passage), id, score, matched (the query words it holds), and the entity or
     passage. kinds limits the hit kinds and types the entity types. seeds and rerank are tiers as in retrieve. Use it
-    to find ids for neighbors, find_path, or retrieve with entity_ids. as_of, known_at, valid_from, valid_to, and
-    valid_mode work as in retrieve."""
+    to find ids for neighbors, find_path, or retrieve with entity_ids. Decisions, preferences, and relations are not
+    hits, so no hits does not mean the graph holds nothing on the topic: call retrieve for them. as_of, known_at,
+    valid_from, valid_to, and valid_mode work as in retrieve."""
     g = await _graph_handle()
     return to_jsonable(
         await g.search(
@@ -1768,6 +1783,7 @@ TOOLS = [
     list_relations,
     update_relation,
     correct_relation,
+    end_relation,
     relation_versions,
     relation_evidence,
     certify_relation,
@@ -1896,18 +1912,23 @@ READ_ONLY_INSTRUCTIONS = (
 )
 
 
-def _annotations(name: str, tools: str = "core") -> dict[str, bool]:
-    """The MCP behavior hints for a tool: read-only, destructive, and idempotent.
+def _annotations(name: str, tools: str = "core", remote: bool = False) -> dict[str, bool]:
+    """The MCP behavior hints for a tool: read-only, destructive, idempotent, and open world.
 
     @param name (str): the tool name.
     @param tools (str): the tool profile, since insert_text can replace a source from the write profile up.
-    @return (dict[str, bool]): readOnlyHint for a read, else destructiveHint and idempotentHint.
+    @param remote (bool): whether the server allows remote code, so index_code can fetch remote git URLs.
+    @return (dict[str, bool]): openWorldHint, plus readOnlyHint, or destructiveHint and idempotentHint.
     """
     if name in _READ_ONLY or name.startswith(("get_", "list_")) or name.endswith("_versions"):
-        return {"readOnlyHint": True}
+        return {"readOnlyHint": True, "openWorldHint": False}
     replaces = name in ("insert_text", "upsert_text") and tools != "core"
     destructive = name.startswith("delete_") or name in _DESTRUCTIVE or replaces
-    return {"destructiveHint": destructive, "idempotentHint": name.startswith("delete_") or name in _IDEMPOTENT}
+    return {
+        "destructiveHint": destructive,
+        "idempotentHint": name.startswith("delete_") or name in _IDEMPOTENT,
+        "openWorldHint": remote and name == "index_code",
+    }
 
 
 def _profile_rank(name: str) -> int:
@@ -2094,12 +2115,13 @@ def build_server(name: str = "selfgraph"):
     options = inspect.signature(server.tool).parameters
     hinted: set[str] = set()
     profile, pinned = _tool_profile(settings.tools), _pinned_namespace(settings)
+    remote = _switch(settings.allow_remote_code, "allow_remote_code")
     for fn in _served_tools(read_only, profile, pinned):
         kwargs: dict[str, Any] = {"structured_output": True} if "structured_output" in options else {}
         if "annotations" in options:
             from mcp.types import ToolAnnotations
 
-            kwargs["annotations"] = ToolAnnotations(**_annotations(fn.__name__, profile))
+            kwargs["annotations"] = ToolAnnotations(**_annotations(fn.__name__, profile, remote))
         server.tool(**kwargs)(_tool(fn, hinted, profile))
         _check_arguments(server, fn.__name__, hinted)
     _check_tool_name(server, hinted, lambda name: _unknown_tool(name, read_only, profile, pinned))

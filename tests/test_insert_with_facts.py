@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from helpers import fresh_graph, json_file, kuzu_main, mcp_session, run
+from helpers import extracting_llm, fresh_graph, json_file, kuzu_main, mcp_session, run
 
 from selfgraph import Extraction, ValidationError
 from selfgraph import ids as _ids
@@ -30,6 +30,21 @@ def test_text_with_facts_stores_the_source_without_extracting():
     retrieved = run(g.retrieve("who leads payments", numbered=True))
     assert retrieved.context.splitlines()[0] == f"SOURCE #1 | {TEXT}"
     assert [record.kind for record in retrieved.evidence][0] == "passage"
+
+
+def test_extract_writes_nothing_and_its_facts_store_as_insert_text_would():
+    llm = extracting_llm([("Person", "Ann Lee"), ("Team", "Payments")], [("Ann Lee", "LEADS", "Payments")])
+    g = fresh_graph("extract-only", llm=llm)
+    facts = run(g.insert.extract(TEXT, source_id="doc1"))
+    assert [(e.type, e.name) for e in facts.entities] == [("Person", "Ann Lee"), ("Team", "Payments")]
+    assert run(g.entities.list()).items == [] and run(g.sources.list()).items == []
+    calls = len(llm.calls)
+    stored = run(g.insert.text(TEXT, source_id="doc1", facts=json.loads(facts.model_dump_json())))
+    assert len(llm.calls) == calls
+    direct = fresh_graph("extract-direct", llm=llm)
+    extracted = run(direct.insert.text(TEXT, source_id="doc1"))
+    assert [r.id for r in stored.relations] == [r.id for r in extracted.relations]
+    assert evidence_of(g, stored.relations[0].id) == evidence_of(direct, extracted.relations[0].id)
 
 
 def test_facts_evidence_takes_the_call_source_id_unless_it_names_one():
@@ -93,6 +108,37 @@ def test_replace_source_back_to_an_older_text_retires_what_the_facts_no_longer_s
     ]
     assert run(g.relations.get(y)) is None
     assert {rid: run(g.relations.get(rid)).source_count for rid in (x, w)} == {x: 1, w: 1}
+
+
+def works_at(*names):
+    people = [{"type": "Person", "name": n} for n in names]
+    relations = [{"from_entity": f"person:{n.lower()}", "type": "WORKS_AT", "to_entity": "company:acme"} for n in names]
+    return {"entities": [{"type": "Company", "name": "Acme"}, *people], "relations": relations}
+
+
+def test_a_version_written_over_several_calls_keeps_every_part_with_restate_off():
+    g = fresh_graph("replace-parts")
+    first = run(g.insert.text("v1", source_id="doc", facts=works_at("Ann", "Bob", "Cy", "Dee", "Eve", "Fay")))
+    fay = next(r.id for r in first.relations if r.from_entity == "person:fay")
+    run(g.insert.text("v2", source_id="doc", facts=works_at("Ann", "Bob")))
+    run(g.insert.text("v2", source_id="doc", facts=works_at("Cy", "Dee")))
+    last = run(g.insert.text("v2", source_id="doc", replace_source=True, restate=False, facts=works_at("Eve")))
+    assert last.source_diff.retired == [fay]
+    current = sorted(r.from_entity for r in run(g.relations.list()).items)
+    assert current == ["person:ann", "person:bob", "person:cy", "person:dee", "person:eve"]
+    assert {len(run(g.relations.versions(r.id))) for r in first.relations} == {1}
+
+
+@pytest.mark.parametrize("extra", [{"facts": FACTS}, {"replace_source": True}])
+def test_restate_off_needs_replace_source_and_facts(extra):
+    g = fresh_graph("restate-guard")
+    with pytest.raises(ValidationError) as caught:
+        run(g.insert.text(TEXT, source_id="doc1", restate=False, **extra))
+    assert (caught.value.code, caught.value.field) == ("invalid_argument", "restate")
+    assert str(caught.value) == (
+        "restate needs replace_source and facts: it finishes a version written over several insert.text calls"
+    )
+    assert run(g.entities.list()).items == []
 
 
 MEMORY = {
@@ -267,6 +313,12 @@ def test_cli_and_mcp_take_facts_with_the_text(tmp_path, capsys):
         result = run(server.insert_text(TEXT, source_id="doc1", facts=FACTS))
         [relation_id] = result["relations"]
         assert run(server.get_relation(relation_id))["type"] == "LEADS"
+        with pytest.raises(ValidationError) as caught:
+            run(server.insert_text(TEXT, source_id="doc1", facts=FACTS, restate=False))
+        assert (caught.value.field, str(caught.value)) == (
+            "restate",
+            "restate needs replace_source and facts: it finishes a version written over several insert.text calls",
+        )
 
 
 def test_a_source_that_drops_a_hand_written_preference_or_decision_leaves_it_current():
@@ -418,6 +470,22 @@ def test_a_quote_takes_the_chunk_that_holds_it_and_none_when_it_spans_two():
         ("doc1", across, None, 7, 39),
         ("doc1", later, _ids.chunk_id(result.source_version, 1), 40, 64),
     ]
+
+
+@pytest.mark.parametrize("extracted", [False, True])
+def test_a_quote_takes_a_chunk_of_the_version_stored_at_a_custom_chunk_size(extracted):
+    class Quoting:
+        async def extract(self, document):
+            return Extraction.model_validate(with_evidence({"source_id": "doc1", "quote": "Bob Diaz joined Payments"}))
+
+    text = "The team met again. " * 40 + "Bob Diaz joined Payments."
+    g = fresh_graph(f"quote-sizes-{extracted}", **({"extractor": Quoting()} if extracted else {}))
+    facts = None if extracted else with_evidence({"quote": "Bob Diaz joined Payments"})
+    result = run(g.insert.text(text, source_id="doc1", facts=facts, chunk_size=32))
+    sv = result.source_version
+    rows = run(g.store.child_nodes(g.namespace, "SourceVersion", sv, "HAS_CHUNK", "Chunk", order_by="index"))
+    holding = [row["id"] for row in rows if "Bob Diaz joined Payments" in row["text"]]
+    assert located(g, result.relations[0].id)[0][2] == holding[0] != _ids.chunk_id(sv, 0)
 
 
 def test_sync_and_the_mcp_insert_text_tool_report_a_quote_the_text_does_not_hold():

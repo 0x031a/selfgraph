@@ -75,6 +75,11 @@ links, and an [MCP error result](mcp.md#errors) carries them as fields.
 
 An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range.
 
+For entity content errors in `insert.facts` and the `facts` argument of
+`insert.text`, `field` identifies the zero-based batch entry, for example
+`entities[13]`. The message includes a short preview of its type and name.
+Shape errors can point to a more specific key such as `entities[13].bogus`.
+
 A time takes an ISO 8601 value such as `2024-01-02T03:04:05Z`, `2024-01-02`,
 `2024-01`, or `2024` within years 1 to 9999, and the message says so when a time is at fault.
 
@@ -411,6 +416,10 @@ applied before the retry runs it again.
 #### `invalid_stored_data`
 
 A stored node or edge is malformed. Repair the document identified by the message in its namespace before reading it again.
+
+A persisted field that holds JSON (a name ending in `_json`) is never read as empty when it does not parse or
+holds the wrong shape: the error names that field, and a write that would replace it fails before touching the
+record. A missing field still takes its default.
 
 #### `graph_closed`
 

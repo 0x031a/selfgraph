@@ -1,9 +1,9 @@
 import { z } from "zod";
 
-import { ConflictError, ExtractionError, NotFoundError, needsLlm, ValidationError } from "./errors.js";
+import { ConflictError, ExtractionError, NotFoundError, needsLlm, storedDataError, ValidationError } from "./errors.js";
 import { FALLBACK_TYPE } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
-import { dumps, loads } from "./internal/json.js";
+import { dumps, loads, loadsStored } from "./internal/json.js";
 import { contextPayload } from "./internal/payload.js";
 import { comparePy, cpLen, deepEqual, pyFloatRepr, pyRepr, pySplit, pyStrip } from "./internal/py.js";
 import { epochMicros, fromIso, jsonIso, now, sleep, toIso } from "./internal/time.js";
@@ -76,7 +76,11 @@ const SCORE_SLICE_MS = 10;
 const GENERATIONAL = new Set(["jr", "sr"]);
 const DETERMINERS = new Set(["the", "a", "an", "this", "that", "these", "those"]);
 const ROMAN = /^x{0,3}(?:ix|iv|v?i{0,3})$/;
-const SYMBOL_WORDS = new Set([...ids.SYMBOL_WORDS.map(([, word]) => word.trim()), ids.DOT_WORD.trim()]);
+const SYMBOL_WORDS = new Set([
+  ...ids.SYMBOL_WORDS.map(([, word]) => word.trim()),
+  ids.DOT_WORD.trim(),
+  ids.SIGN_WORD.trim(),
+]);
 const LLM_SYSTEM =
   "You decide whether two mentions name the same real-world entity. Answer same=true only when you are " +
   "confident they are the same entity; different entities with similar names are not the same.";
@@ -2129,20 +2133,24 @@ async function loadEntries(runner: Runner, ns: string, records: readonly Props[]
 function decodeMerge(props: Props, entries: readonly Props[] = []): MergeRecord {
   const listed: Record<string, unknown[]> = { source: [], rewrite: [] };
   for (const row of [...entries].sort((a, b) => Number(a.seq) - Number(b.seq))) {
-    listed[row.kind as string]!.push(loads<unknown>(row.value_json, null));
+    const value = loadsStored<unknown>(row, "value_json", null);
+    if (row.kind === "source" && typeof value !== "string") throw storedDataError(row, "value_json", "a string");
+    if (row.kind === "rewrite" && (value === null || Array.isArray(value) || typeof value !== "object"))
+      throw storedDataError(row, "value_json", "a JSON object");
+    listed[row.kind as string]!.push(value);
   }
   return {
     id: props.id as string,
     survivor_id: props.survivor_id as string,
     absorbed_id: props.absorbed_id as string,
-    absorbed: loads<JsonObject>(props.absorbed_json, {}),
+    absorbed: loadsStored<JsonObject>(props, "absorbed_json", {}, "object"),
     reason: (props.reason as string | null) || "",
     confidence: Number(props.confidence ?? 0) || 0,
     source_id: (props.source_id as string | null | undefined) ?? null,
     source_ids: listed.source as string[],
-    added_aliases: loads<string[]>(props.added_aliases_json, []),
-    added_external_ids: loads<string[]>(props.added_external_ids_json, []),
-    added_properties: loads<string[]>(props.added_properties_json, []),
+    added_aliases: loadsStored<string[]>(props, "added_aliases_json", [], "array"),
+    added_external_ids: loadsStored<string[]>(props, "added_external_ids_json", [], "array"),
+    added_properties: loadsStored<string[]>(props, "added_properties_json", [], "array"),
     rewrites: (listed.rewrite as MergeRewrite[]).map((rw) => ({
       kind: rw.kind,
       id: rw.id,
@@ -3114,6 +3122,8 @@ async function partRetired(
     }
     out.taken = (await storedVersions(runner, ns, rw.kind, out.stayId)).length > 0;
   }
+  if ("source_count" in props)
+    await ops.dropWitnesses(runner, ns, [...new Set([rw.id, rw.original.id as string, out.stayId])]);
   return out;
 }
 
@@ -3468,6 +3478,7 @@ function splitEvidence(rows: Props[], statement: string, mergeId: string, earlie
  * @return (Promise<void>): nothing.
  */
 async function leaveEvidence(runner: Runner, ns: string, relationId: string, split: Split): Promise<void> {
+  await ops.dropWitnesses(runner, ns, [relationId]);
   const edge = await runner.getCurrentEdge(ns, relationId);
   if (edge !== null && edge.props.source_count !== split.sources.size) {
     await runner.updateCurrentEdge(ns, relationId, { source_count: split.sources.size });
@@ -3506,6 +3517,7 @@ async function writeSplit(runner: Runner, ns: string, split: Split): Promise<voi
  * @return (Promise<void>): nothing.
  */
 async function leaveEntityEvidence(runner: Runner, ns: string, entityId: string, split: Split): Promise<void> {
+  await ops.dropWitnesses(runner, ns, [entityId]);
   const props = await runner.getNode(ns, L_ENTITY, entityId);
   if (props !== null && props.source_count !== split.sources.size) {
     await runner.upsertNodes(ns, L_ENTITY, [[entityId, { ...props, source_count: split.sources.size }]], {
@@ -3850,11 +3862,23 @@ function originalIds(rec: MergeRecord, kind: "relation" | "preference"): Map<str
 }
 
 /**
+ * Whether a moved relation goes back retired: relations.end ended it, or a replaced source retired it.
+ *
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @param latest (Relation): its newest version before the unmerge.
+ * @return (boolean): true when it stays retired.
+ */
+async function staysRetired(runner: Runner, ns: string, latest: Relation): Promise<boolean> {
+  return latest.invalidated_by == null || runner.nodeExists(ns, L_SOURCE_VERSION, latest.invalidated_by);
+}
+
+/**
  * Reverse one merge: recreate the absorbed entity, drop what it added to the survivor, and move references back.
  *
  * The record is replayed exactly: the absorbed entity gets back the created_at of the merge and the evidence the merge wrote on the survivor, which restores its source_count and leaves the survivor the evidence it had without the merge, a relation the merge dropped as a self-loop is restored with the evidence its rewrite recorded, and a relation the merge created on the survivor is removed with all its
  * versions, and its original is written back as the current relation of the absorbed entity, or retired again when a
- * replaced source retired its last version, so an unmerge never reasserts a withdrawn fact, while one stated by hand after its source withdrew it stays current; one a contradiction retired comes back current, since the conflict came from the merged identity. Each evidence row records the merges whose
+ * replaced source retired or relations.end ended its last version, so an unmerge never reasserts a withdrawn fact, while one stated by hand after its source withdrew it stays current; one a contradiction retired comes back current, since the conflict came from the merged identity. Each evidence row records the merges whose
  * rewrite wrote it, so the restored relation takes exactly the rows this merge carried, and a survivor relation that a
  * direct statement or another live merge still backs stays, with its other evidence, its recounted source_count, and
  * its decision steps. A relation that existed before the merge goes back to the revision it had when only the merge wrote after it, and a survivor relation or preference a removed one retired is current again. An object an earlier rewrite of this merge created is this merge's to undo even where a repeat
@@ -3972,6 +3996,8 @@ export async function unmerge(
     };
   }
   const madeAt = held !== null ? at : rec.created_at;
+  const restoring = rec.rewrites.filter((rw) => rw.kind === "relation").map((rw) => rw.original.id as string);
+  await ops.dropWitnesses(runner, ns, [absorbedId, ...restoring]);
   const [entity] = await ops.upsertEntities(
     runner,
     ns,
@@ -4105,9 +4131,9 @@ export async function unmerge(
       deleted.set(rw.id, rel!.id);
     }
     const withdrawn = latest !== undefined && !latest.is_current && !existed;
-    if (withdrawn && (await runner.nodeExists(ns, L_SOURCE_VERSION, latest.invalidated_by!))) {
+    if (withdrawn && (await staysRetired(runner, ns, latest))) {
       const edge = await runner.getCurrentEdge(ns, rel!.id);
-      [rel] = await ops.retireRelations(runner, ns, [[edge!, latest.invalidated_by!, latest.invalidated_at!]], at);
+      [rel] = await ops.retireRelations(runner, ns, [[edge!, latest!.invalidated_by, latest!.invalidated_at!]], at);
     }
     if (withdrawn) superseded.push([rel!, latest]);
     const rewrote = latest?.is_current && !keep ? toIso(latest.created_at)! : mergedAt;
