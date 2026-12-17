@@ -22,12 +22,14 @@ import {
   kuzuStatements,
   kuzuValues,
   kuzuVersions,
+  localNode,
   misspeltEnvCases,
   nodePortOrder,
   pgStore,
   pinnedUnicode,
   SUPERSEDE_SCHEMA,
   schemaWarnings,
+  sqliteBusyTimeout,
   sqliteRead,
   sqliteRows,
   sqliteWrite,
@@ -57,6 +59,12 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     ]);
   });
 
+  it("starts the local node with the same Docker command and certificate in both languages", () => {
+    const result = localNode();
+    expect(result).toEqual(py("local_node", "-", "-"));
+    expect(result[0]![1]).toContain("GRAPH_TLS_CERTIFICATE=/data/tls/node.crt");
+  });
+
   it.skipIf(!live.get("sqlite"))("writes byte-identical SQLite files that the other SDK reads", async () => {
     const [tsPath, pyPath] = [join(SQLITE_DIR, "ts.sqlite"), join(SQLITE_DIR, "py.sqlite")];
     await sqliteWrite(tsPath);
@@ -70,6 +78,18 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         { type: "KNOWS", props: { note: "replaced", revision: 2, is_current: false } },
         { type: "LIKES", props: { tags: ["x", { y: 1 }] } },
       ],
+    });
+  });
+
+  it.skipIf(!live.get("sqlite"))("parses sqlite busy timeouts and locks identically in both languages", async () => {
+    const [tsPath, pyPath] = [join(SQLITE_DIR, "busy-ts"), join(SQLITE_DIR, "busy-py")];
+    const result = py("sqlite_busy_timeout", pyPath, "-") as Record<string, unknown>;
+    expect(await sqliteBusyTimeout(tsPath)).toEqual(result);
+    expect(result).toMatchObject({
+      frac: 1.5,
+      big: 1234567,
+      neg: { code: "invalid_setting", field: "busy_timeout" },
+      locked: { code: "write_conflict" },
     });
   });
 
@@ -246,6 +266,8 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
   it("matches sync globs the same in both languages, without backtracking", () => {
     const result = syncGlobs();
     expect(result[5]).toEqual([true, false]);
+    expect(result[6]).toEqual([true, false, false]);
+    expect(result[7]).toEqual([true, true, false]);
     expect(result).toEqual(py("sync_globs", "-", "-"));
   });
 
@@ -300,6 +322,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         [],
         [],
         ["2025"],
+        ["🚀".repeat(500)],
       ]);
       expect(result).toEqual(py("term_folding", "-", "-"));
     },
@@ -496,6 +519,21 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       };
       expect(reasserted.reasserted_earlier.x![0]).toEqual([3, false, "relation:y", "2020-08-28T00:00:00Z"]);
       expect(reasserted.reasserted_earlier_valid).toEqual(["relation:y"]);
+      const tie = fromTs as {
+        delete_tie: { restored: number; current: string[]; versions: Record<string, unknown[][]> };
+      };
+      const tieGlobex = ids.relationId("person:tara", "WORKS_AT", "company:globex");
+      const tieInitech = ids.relationId("person:tara", "WORKS_AT", "company:initech");
+      const tieAcme = ids.relationId("person:tara", "WORKS_AT", "company:acme");
+      expect(tie.delete_tie.restored).toBe(1);
+      expect(tie.delete_tie.current).toEqual([tieInitech]);
+      expect(tie.delete_tie.versions).toEqual({
+        [tieGlobex]: [[1, false, tieInitech, "2023-01-01T00:00:00Z"]],
+        [tieInitech]: [
+          [2, true, null, null],
+          [1, false, tieAcme, "2023-01-01T00:00:00Z"],
+        ],
+      });
     });
   }
 

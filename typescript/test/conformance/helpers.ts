@@ -22,6 +22,7 @@ export function py(
     | "exit_codes"
     | "cli_usage_errors"
     | "hydradb_versions"
+    | "local_node"
     | "code_hooks"
     | "insert_with_facts"
     | "code_ignore"
@@ -51,6 +52,7 @@ export function py(
     | "kuzu_statements"
     | "kuzu_cut_update"
     | "kuzu_cut_delete"
+    | "kuzu_cut_source_restore"
     | "kuzu_values"
     | "kuzu_scheme_errors"
     | "kuzu_params"
@@ -61,7 +63,8 @@ export function py(
     | "stored_schema"
     | "token_chunks"
     | "node_port_order"
-    | "sqlite_files",
+    | "sqlite_files"
+    | "sqlite_busy_timeout",
   store: string,
   ns: string,
 ): unknown {
@@ -101,6 +104,7 @@ const MASKED: Record<string, string> = {
   invalidated_known_at: "<ts>",
   reverted_at: "<ts>",
   deleted_at: "<ts>",
+  at: "<ts>",
   since: "<ts>",
   until: "<ts>",
   ns: "<ns>",

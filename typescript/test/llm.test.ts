@@ -6,6 +6,7 @@ import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { loadTokenizer } from "../src/chunking.js";
+import { maskUri, redactUrls } from "../src/errors.js";
 import {
   assembleExtraction,
   EntitiesOut,
@@ -275,7 +276,7 @@ describe("extraction name resolution", () => {
       null,
     ],
     [[["COMPANY", "Acme Corp"]], "ACME inc", "company:acme"],
-    [[["Person", "The Acme Inc"]], "The Acme Inc!", "person:the-acme-inc"],
+    [[["Person", "The Acme Inc"]], "The Acme Inc?", "person:the-acme-inc"],
     [[["Thing", "Acme Inc"]], "ACME INC.", "thing:acme-inc"],
   ] as Array<[Array<[string, string]>, string, string | null]>)(
     "pins the winner for %j and %s",
@@ -599,6 +600,54 @@ describe("LLM extraction through the AI SDK", () => {
     }
   });
 
+  it("keeps endpoint-type disambiguation when promoting PREFERS and AVOIDS relations", async () => {
+    const llm: LLMClient = {
+      async generate({ output }) {
+        const kind = Object.keys((output as z.ZodObject<z.ZodRawShape>).shape)[0]!;
+        if (kind === "entities")
+          return {
+            entities: [
+              { type: "Person", name: "Sam", aliases: [] },
+              { type: "Company", name: "Sam", aliases: [] },
+              { type: "Language", name: "Python", aliases: [] },
+              { type: "Animal", name: "Python", aliases: [] },
+              { type: "Language", name: "Java", aliases: [] },
+              { type: "Coffee", name: "Java", aliases: [] },
+            ],
+          } as never;
+        if (kind === "relations")
+          return {
+            relations: [
+              { from_name: "Sam", type: "PREFERS", to_name: "Python", event_time: null },
+              { from_name: "Sam", type: "AVOIDS", to_name: "Java", event_time: null },
+            ],
+          } as never;
+        return { [kind]: [] } as never;
+      },
+    };
+    const schema = {
+      entities: [{ name: "Person" }, { name: "Company" }, { name: "Language" }, { name: "Animal" }, { name: "Coffee" }],
+      relations: [
+        { type: "PREFERS", from: { types: ["Person"] }, to: { types: ["Language"] } },
+        { type: "AVOIDS", from: { types: ["Person"] }, to: { types: ["Language"] } },
+      ],
+    };
+    const typed = open({ llm, resolver: "exact", schema });
+    const typedResult = await typed.insert.text("Sam prefers Python and avoids Java.");
+    expect(typedResult.relations).toEqual([]);
+    expect(typedResult.preferences.map((p) => [p.subject_entity, p.stance, p.key, p.value_entity])).toEqual([
+      ["person:sam", "preference", "language", "language:python"],
+      ["person:sam", "disinterest", "language", "language:java"],
+    ]);
+    expect(typedResult.warnings).toEqual([]);
+
+    const untyped = open({ llm, resolver: "exact" });
+    const untypedResult = await untyped.insert.text("Sam prefers Python and avoids Java.");
+    expect(untypedResult.relations).toEqual([]);
+    expect(untypedResult.preferences).toEqual([]);
+    expect(untypedResult.warnings.map((w) => w.code)).toEqual(Array(4).fill("extraction_partial_failure"));
+  });
+
   it.each([false, true])(
     "issue 360 unions aliases from every mention (multiple chunks: %s)",
     async (multipleChunks) => {
@@ -783,34 +832,45 @@ describe("LLM extraction through the AI SDK", () => {
       },
     }) as unknown as LLMClient;
 
-  it.each([
-    [[{ properties: { role: null } }], { team: "Platform" }],
-    [
-      [{ properties: { role: "a", office: "London" } }, { properties: { role: null } }],
-      { team: "Platform", office: "London" },
-    ],
-    [[{ properties: { role: null } }, { properties: { role: "b" } }], { team: "Platform", role: "b" }],
-  ])("lets an extracted null property clear the stored key: %j", async (rows, expected) => {
-    const g = open({ llm: relationsLlm(rows), resolver: "exact" });
-    await g.insert.facts({
-      entities: [
-        { type: "Person", name: "Jane" },
-        { type: "Company", name: "Acme" },
+  it("1556 lets an extracted null property clear the stored key and warns when it replaces a value", async () => {
+    const rid = idsModule.relationId("person:jane", "WORKS_AT", "company:acme");
+    const folded = [
+      [
+        "rows_folded",
+        `2 relation rows share id '${rid}' and were stored as one; give each row its own id to keep them apart`,
       ],
-      relations: [
-        {
-          from_entity: "person:jane",
-          type: "WORKS_AT",
-          to_entity: "company:acme",
-          properties: { role: "x", team: "Platform" },
-        },
+    ];
+    const cases: [Array<Record<string, unknown>>, Record<string, unknown>, string[][]][] = [
+      [[{ properties: { role: null } }], { team: "Platform" }, []],
+      [
+        [{ properties: { role: "a", office: "London" } }, { properties: { role: null } }],
+        { team: "Platform", office: "London" },
+        folded,
       ],
-    });
-    const res = await g.insert.text("Jane works at Acme.", { source_id: "null-props" });
-    expect(res.warnings).toEqual([]);
-    const [rel] = (await g.relations.list()).items;
-    expect(rel!.properties).toEqual(expected);
-    expect(rel!.revision).toBe(2);
+      [[{ properties: { role: null } }, { properties: { role: "b" } }], { team: "Platform", role: "b" }, folded],
+    ];
+    for (const [rows, expected, warnings] of cases) {
+      const g = open({ llm: relationsLlm(rows), resolver: "exact" });
+      await g.insert.facts({
+        entities: [
+          { type: "Person", name: "Jane" },
+          { type: "Company", name: "Acme" },
+        ],
+        relations: [
+          {
+            from_entity: "person:jane",
+            type: "WORKS_AT",
+            to_entity: "company:acme",
+            properties: { role: "x", team: "Platform" },
+          },
+        ],
+      });
+      const res = await g.insert.text("Jane works at Acme.", { source_id: "null-props" });
+      expect(res.warnings.map((w) => [w.code, w.message])).toEqual(warnings);
+      const [rel] = (await g.relations.list()).items;
+      expect(rel!.properties).toEqual(expected);
+      expect(rel!.revision).toBe(2);
+    }
   });
 
   it("drops an extracted relation with a proto or control property key or a non-JSON value with a warning", async () => {
@@ -1052,6 +1112,22 @@ describe("LLM extraction through the AI SDK", () => {
     expect(orders[1]).toEqual(orders[0]);
   });
 
+  it("logs the no-LLM warning once per graph but returns it on every insert", async () => {
+    const g = open();
+    const { result, logged } = await captureLog(async () => {
+      const out = [];
+      for (let i = 0; i < 3; i++) out.push(await g.insert.text(`Acme acquired Globex in 北京 ${i}.`));
+      return out;
+    });
+    expect(result.map((r) => r.warnings.map((w) => w.code))).toEqual([
+      ["basic_extraction", "caseless_script"],
+      ["basic_extraction", "caseless_script"],
+      ["basic_extraction", "caseless_script"],
+    ]);
+    expect(logged.filter((line) => line.startsWith("warning: basic_extraction:"))).toHaveLength(1);
+    expect(logged.filter((line) => line.startsWith("warning: caseless_script:"))).toHaveLength(1);
+  });
+
   it("logs the no-LLM warning and chunk progress, and cites the chunk on extracted relations", async () => {
     const basic = await captureLog(() => open().insert.text("Acme acquired Globex."));
     expect(basic.result.warnings.map((w) => w.code)).toEqual(["basic_extraction"]);
@@ -1177,6 +1253,59 @@ describe("LLM extraction through the AI SDK", () => {
     const summary = summarizeError(exc, "https://u:secret@llm.example/v1");
     expect(summary).not.toContain("secret");
     expect(summary).toContain("https://***@llm.example/v1");
+  });
+
+  it("1571 masks credentials without a configured base_url or in the query", () => {
+    const secret = "SENTINEL-SECRET-xyzzy-12345";
+    const bare = summarizeError(new Error(`POST https://svcuser:${secret}@proxy.example/v1/chat failed`));
+    const queried = summarizeError(
+      new Error(`GET https://host.example/v1?key=${secret}&model=m failed`),
+      `https://host.example/v1?key=${secret}`,
+    );
+    expect(bare).toBe("Error: POST https://***@proxy.example/v1/chat failed");
+    expect(queried).toBe("Error: GET https://host.example/v1?key=***&model=m failed");
+    expect(maskUri(`https://host.example/v1?api_key=${secret}`)).toBe("https://host.example/v1?api_key=***");
+    expect(maskUri("https://host.example/v1?author=me&mode=1")).toBe("https://host.example/v1?author=me&mode=1");
+    expect(maskUri("https://host.example/v1?api%5Fkey=abc&%6Bey=def")).toBe(
+      "https://host.example/v1?api%5Fkey=***&%6Bey=***",
+    );
+    expect(maskUri("https://u:pa'ss@host.example/v1?key=ab'cd&m=1")).toBe("https://***@host.example/v1?key=***&m=1");
+    expect(maskUri("https://host.example/v1?auth.token=a&token[]=b&author.name=me")).toBe(
+      "https://host.example/v1?auth.token=***&token[]=***&author.name=me",
+    );
+    const quoted = summarizeError(
+      new Error("POST https://u:pa'ss@host.example/v1 failed, 'https://host.example/v1?key=ab'cd'"),
+    );
+    expect(quoted).toBe("Error: POST https://***@host.example/v1 failed, 'https://host.example/v1?key=***'");
+    expect(maskUri("https://host/?%6Bey%=x")).toBe("https://host/?%6Bey%=***");
+    expect(maskUri("https://host/?key=abc;secret?more")).toBe("https://host/?key=***");
+    for (const input of ["https://alice:secret;key=x@host/v1", "https://u:prefix;key=suffix@host/v1"]) {
+      expect(summarizeError(new Error(input))).toBe("Error: https://***@host/v1");
+    }
+    for (const separator of ["?", "#"]) {
+      const input = `https://host/${separator}key=abc://secret`;
+      expect(summarizeError(new Error(input))).toBe(`Error: https://host/${separator}key=***`);
+    }
+    for (const separator of [",", ";"]) {
+      const input = `https://a/x${separator}https://u:pw@h/v1`;
+      expect(summarizeError(new Error(input))).toBe(`Error: https://a/x${separator}https://***@h/v1`);
+    }
+    const lettersStarted = performance.now();
+    expect(redactUrls("a".repeat(100000))).toBe("a".repeat(100000));
+    expect(performance.now() - lettersStarted).toBeLessThan(2000);
+    const adjacent = summarizeError(new Error("'https://one/v1','https://u:secret@two/v1'"));
+    expect(adjacent).toBe("Error: 'https://one/v1','https://***@two/v1'");
+    for (const separator of ["", ")(", "]", "+"]) {
+      expect(summarizeError(new Error(`'https://one/v1'${separator}'https://u:secret@two/v1'`))).toBe(
+        `Error: 'https://one/v1'${separator}'https://***@two/v1'`,
+      );
+    }
+    const repeatedStarted = performance.now();
+    maskUri(`https://host/?${"a=1;".repeat(40000)}`);
+    expect(performance.now() - repeatedStarted).toBeLessThan(2000);
+    const started = performance.now();
+    maskUri(`#${"?!".repeat(40000)}`);
+    expect(performance.now() - started).toBeLessThan(2000);
   });
 
   it("masks the api key when the config is printed, serialized, or logged", async () => {

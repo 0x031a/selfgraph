@@ -65,9 +65,9 @@ emits `[]`. A custom renderer receives the prompt's records and is not trimmed.
 
 The SDKs also accept a synchronous function that takes `ContextData` with
 `subgraph` and `records` and returns a string. The `labels` array on a record
-can contain `certified`, `conflict`, `via_hub`, or `reversed`. These labels come from
+can contain `certified`, `conflict`, `unsourced`, `via_hub`, or `reversed`. These labels come from
 [certification](trust.md#certification), a [`max_count` conflict](#conflicting-facts),
-[hub detection](trust.md#hubs), and a decision's `status`, respectively. Treat the record text as retrieved data. Custom renderers are
+[missing evidence](#unsourced-facts), [hub detection](trust.md#hubs), and a decision's `status`, respectively. Treat the record text as retrieved data. Custom renderers are
 responsible for escaping that text for their destination.
 
 ```python
@@ -89,14 +89,15 @@ Every source passage line, including blank lines, starts with `SOURCE | `.
 A passage from text inserted with [`chunking="markdown"`](inserting.md#markdown)
 starts with one `SOURCE | [section: Guide > Install]` line naming its heading path.
 Every graph record starts with `GRAPH`, optionally followed by `[certified]`,
-`[conflict]`, and `(via hub)` in that order, or `[reversed]` for a reversed
-decision, then ` | ` and the record's content:
+`[conflict]`, `[unsourced]`, and `(via hub)` in that order, or `[reversed]` for a
+reversed decision before its `[unsourced]`, then ` | ` and the record's content:
 
 ```text
 SOURCE | GRAPH [certified] | Ann -[CEO_OF]-> Acme
 GRAPH | Ann -[WORKS_AT]-> Acme {note=[certified]}
 GRAPH [certified] (via hub) | Ann -[WORKS_AT]-> Acme
 GRAPH [conflict] | Ann -[WORKS_AT]-> Globex
+GRAPH [unsourced] | Ann -[KNOWS]-> Bob
 GRAPH | Acme [Company]
 GRAPH | Ann [Person] (aka Annie) {title=CTO}
 ```
@@ -191,6 +192,22 @@ withdrawal that brings the endpoint back within its cap clears the mark. With
 are never marked. Under `supersede` a certified relation kept past the cap is
 marked.
 
+### Unsourced facts
+
+A relation, preference, or decision with no evidence gets the `unsourced` label
+(`[unsourced]` in the header), so an agent can tell a claim that is still
+unproven from one its sources support. It is the test the `unsupported_fact`
+lint in [readiness](trust.md#readiness) uses, and it follows the rule
+`source_ids` follows: only evidence whose source version is current at `as_of`
+counts, and with `known_at`, only evidence recorded by then. A record marked
+`unsourced` has empty `source_ids`. Among records that are otherwise equally
+close, sourced ones come first:
+
+```text
+GRAPH | heap dump -[SUPPORTS]-> cache leak
+GRAPH [unsourced] | gc pauses -[SUPPORTS]-> cache leak
+```
+
 ## Parameters
 
 ```python
@@ -212,9 +229,10 @@ await graph.retrieve(
 )
 ```
 
-These raise `ValidationError`: an empty `query` (`query cannot be empty`),
-both or neither of `query` and `entity_ids`, a negative `depth`, or a `k`,
-`max_nodes`, or `budget_tokens` below 1.
+`query` and `entity_ids` are mutually exclusive. Supply exactly one.
+Passing both or neither raises `ValidationError`, as does an empty `query`
+(`query cannot be empty`), a negative `depth`, or a `k`, `max_nodes`, or
+`budget_tokens` below 1.
 
 ## Which one do I want: neighbors or retrieve from entity ids?
 
@@ -291,7 +309,8 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
 | `unsupported` | Sentences citing a record in the evidence with a term that none of their cited records hold, as `{sentence, cited, missing}`. A sentence whose cited numbers are all unknown is left out. |
 
 - Evidence with no numbered records, such as the result of a retrieve without
-  `numbered`, raises a `ValidationError` on `evidence`.
+  `numbered`, raises a `ValidationError` on `evidence`, and so does evidence
+  with two records under one number.
 - Sentences end at a line break, or after `.`, `!`, or `?` and any markers
   that follow it and then a space. A line of only markers is no sentence.
 - The terms checked are every word other than common ones such as `the`,
@@ -300,6 +319,24 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
   `stored in mysql [1]` fails against a record that says Postgres, and so
   does a paraphrase: `Ann leads Acme [1]` fails against `Ann -[CEO_OF]-> Acme`,
   while `Ann is the CEO of Acme [1]` and `Ann is Acme's CEO [1]` pass.
+  English discourse markers and plain prepositions such as `however`,
+  `therefore`, `under`, or `within` count as common words in lowercase, or
+  capitalized as the first word, so the name `Indeed` in mid-sentence is
+  still checked.
+- A number with `.` or `,` between digits is one term, such as `3.5`, `1,250`,
+  or `250,1`, and must appear whole, so `5.3%` fails against a record that says
+  `3.5%`, and so does a lone `3`.
+- A number keeps its sign, currency mark, and percent mark. A `-` or `−` right
+  before a digit or currency mark, and not after a letter or digit, is a sign,
+  so `5-7C`, `2021-03-05`, and `COVID-19` have none. The sign must match the
+  record's, so `-5C` and `5C` fail against each other. A currency mark or `%`
+  in the answer must be in the record, but the answer may leave out the
+  record's mark, so `2.1M` passes against `$2.1M` while `$1.2M` fails against
+  `€1.2M` and `5%` against `5`. `%` matches `percent`, `$` and `US$` match
+  `USD`, `€` matches `EUR`, and `£` matches `GBP`, written right before or
+  after the number, with or without one space between, so `€ 25` reads as
+  `€25`; other currency marks match only themselves. A sign written
+  only as a word is not read: `loss of $2.1M` fails against `-$2.1M`.
 - An entity record holds only a name and type. When every cited record is an
   entity record, only the cited one holding the most checked words supports
   the sentence, whatever the citation order, so `Ann is in Acme [1, 2]` citing
@@ -404,7 +441,9 @@ Use `graph.entities.find` when you have a name, alias, or external id and want
 its identity matches. Name matching ignores case; `fuzzy=True` also allows
 similar names. Use `graph.search` for ranked relevance to a phrase such as
 `who leads payments`. Search hits cover entities and source passages only;
-relations, preferences, and decisions are not search hit kinds.
+relations, preferences, and decisions are not search hit kinds. A search with
+no hits does not mean the graph holds nothing on the topic, so call `retrieve`
+to find a decision or preference.
 
 ## Which one do I want: search or retrieve?
 
@@ -434,7 +473,10 @@ found.hits[0].id  # "function:billing.chargecard"
   score. `types` keeps only those types, ignoring case, a schema alias matching
   its type. `kinds` takes `entity`, `passage`, or both (the default).
 - Passages are the chunks of every source version `retrieve` could quote,
-  scored by BM25 against the chunk text. A text in several versions is listed
+  scored by BM25 against the chunk text. A passage that holds two query words
+  next to each other, in the query's order, gets a bonus for each such pair, so
+  a short note with the exact phrase ranks above long notes that use the words
+  apart. A text in several versions is listed
   once. Its `id` is the chunk id, and `passage` holds `source_id`,
   `source_version`, and `text`.
 - Matching ignores letter case and accents on Latin letters, so `cafe` finds
@@ -472,12 +514,21 @@ or `2021-06` is the start of that year or month; CLI `--as-of`), or a
 [relative time](inserting.md#relative-times) such as `7d`. A record's effective time is its
 `event_time` if set, else its `created_at`.
 
+`relations.list` takes `as_of` and `known_at` too (CLI `relation list --as-of`,
+MCP `list_relations`), so listing the relations of one entity at a past date
+needs no walk. A list cursor carries both times, so pass the same ones on every
+page. `relations.iterate` takes them as well and reads every page at that time.
+
+```python
+await graph.relations.list(from_entity="person:ann", as_of="2025-06-01")
+```
+
 | Record | Visible at T when |
 |--------|-------------------|
 | Relations and preferences | Among the versions with an effective time at or before T, the highest revision wins. It is valid unless the first invalidation recorded on it, or a later revision, happened at or before T. With no version by T, it is left out. |
 | Preferences (also) | Left out when the subject or value entity no longer exists. |
-| Decisions | The trace's effective time is at or before T, and every entity it names is visible at T. |
-| Entities | First stored by T, or an endpoint, subject, value, or about entity of a relation or preference version valid at T. |
+| Decisions | The trace's effective time is at or before T, and every entity it names is visible at T. Its status is the one stored at T, from `status_history`. |
+| Entities | First stored by T, or named by a relation, preference, or decision valid at T. |
 | Entity properties | The properties stored at T. A property change takes effect when it is written, so it has no `event_time`. |
 | Passages | Their source version's effective time (the insert's `event_time`, else when it was stored) is at or before T, and no [replacing version](inserting.md#replacing-a-source) took effect by T. |
 
@@ -568,15 +619,16 @@ With `known_at`, the `as_of` rules apply only to what was written by then:
 | A start time correction | The `event_time` in force at `known_at`, from the version's `corrections`; a correction made later is not applied. |
 | `source_count` | Counts the sources whose evidence was recorded by `known_at`, from a version not [replaced](inserting.md#replacing-a-source) as known then. |
 | Entities and decisions | Their `created_at` is at or before `known_at`. |
+| A decision's status | The status stored at `known_at`, or at `as_of` when that is earlier, from `status_history`. A decision reversed later reads with its earlier status and no `[reversed]` mark. |
 | Entity properties | The properties stored at `known_at`, or at `as_of` when that is earlier. |
 | Passages | Their source version was stored by `known_at`, and a [replacement](inserting.md#replacing-a-source) counts only while it was in force then. A passage reached through an entity also needs the evidence linking it to the entity to be recorded by then. |
 
 `check_answerable` takes `known_at` too. Changes that keep no record are not
-undone: a merge or unmerge, a decay score, a decision update, or an entity's
-changed name, aliases, or external ids read as they are now. A deleted entity or
-relation is gone at every `known_at`, while a relation the delete restored still
-reads as retired before the delete. If B superseded A and B is deleted, a
-`known_at` read from while B was current shows neither.
+undone: a merge or unmerge, a decay score, a decision update other than its
+status, or an entity's changed name, aliases, or external ids read as they are
+now. A deleted entity or relation is gone at every `known_at`, while a relation
+the delete restored still reads as retired before the delete. If B superseded A
+and B is deleted, a `known_at` read from while B was current shows neither.
 
 For an indexed codebase, `retrieve`, `neighbors`, and `code.impact` also take
 `at_commit`, a git commit SHA that sets `known_at` to when the graph held that
@@ -601,7 +653,7 @@ await graph.relations.list(valid_from="2024-07-01", valid_to="2024-10-01", valid
 |--------|--------------|
 | Relations and preferences (`overlaps`, the default) | A version is valid, by the `as_of` rules, at some time in the range: from its effective time to the first invalidation recorded on it or a later revision, or open while still valid. The last such version in the range is returned, one per id. |
 | Relations and preferences (`starts`) | A version took effect in the range: its effective time is in it, and it is the version valid at that time. The last one is returned. |
-| Entities, entity properties, decisions, and passages | Read as `as_of` at `valid_to`, or at `known_at` or now when the range has no end. An entity is also visible as an endpoint, subject, value, or about entity of a matched version. |
+| Entities, entity properties, decisions, and passages | Read as `as_of` at `valid_to`, or at `known_at` or now when the range has no end. An entity is also visible when named by a matched relation, preference, or decision. |
 
 `known_at` works with a range, so "what did the graph hold on 2024-10-15 about
 Q3" is one call. `at_commit` sets `known_at`, so it works with a range too.
@@ -645,6 +697,12 @@ path = await graph.find_path("person:ann", "company:globex")         # how Ann a
 
 **`neighbors(entity_id, *, depth=1, direction="both", types=None, limit=100, as_of=None, known_at=None)`**
 lists the entities within `depth` hops (1 to 4).
+
+`types` filters the relations the walk follows. For a `Company` connected to
+a `Filing` by `FILED`, use `direction="out", types=["FILED"]` from the
+company. `types=["Filing"]` would look for a relation named `Filing`.
+To select neighbors by entity type, filter the returned entries on
+`entity.type` after the walk has applied `limit`.
 
 | Field | Holds |
 |-------|-------|
@@ -840,11 +898,13 @@ for moving a namespace to another store.
   extraction, merging, or schema checks. The namespace must hold no data, and
   may differ from the one in the header. Every edge row's endpoints must be
   node rows in the same snapshot, or nothing is written.
-- Edge keys (`EdgeKey` nodes, Kuzu table `E`) are not exported; `import_snapshot`
-  writes them again as it writes the edges.
+- Edge keys (`EdgeKey` nodes, Kuzu table `E`) and entity keys (`EntityKey`
+  nodes) are not exported; `import_snapshot` writes them again as it writes the
+  edges and entities.
 - The namespace's write tokens (`WriteGeneration` nodes, which the seed index
   checks) are not exported either; every write stores a new one, and
-  `drop_namespace` deletes them.
+  `drop_namespace` deletes them. The same holds for `SourceCountWitness` nodes
+  (see [evidence](resources.md)); a write that finds none counts again.
 - The stored schema travels as a `GraphSchema` node row. A namespace that
   stores only its schema counts as empty. When the importing graph has a schema,
   passed or stored, it keeps that one and skips the snapshot's; otherwise it

@@ -58,6 +58,23 @@ def test_insert_facts_then_read(capsys, tmp_path):
         assert {"id": "company:hydradb"} in cli(g, ["query", query], capsys)["rows"]
 
 
+def test_source_commands_list_get_retire_and_erase(capsys):
+    g = fresh_graph("cli-sources")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann"}]}, source_id="crm"))
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Bob"}]}, source_id="wiki"))
+    assert [s["source_id"] for s in cli(g, ["source", "list"], capsys)["items"]] == ["crm", "wiki"]
+    assert cli(g, ["source", "get", "crm"], capsys)["entities"] == 1
+    with pytest.raises(SelfGraphError, match="Source 'nope' does not exist"):
+        cli(g, ["source", "get", "nope"], capsys)
+    with pytest.raises(ValidationError, match="source erase needs --yes"):
+        cli(g, ["source", "erase", "crm"], capsys)
+    plan = cli(g, ["source", "erase", "crm", "--dry-run"], capsys)
+    assert (plan["dry_run"], plan["erased"], plan["deleted_entities"]) == (True, ["person:ann"], 0)
+    assert cli(g, ["source", "retire", "wiki", "--at", "2024-01-01"], capsys)["source_id"] == "wiki"
+    assert cli(g, ["source", "erase", "crm", "--yes"], capsys)["deleted_entities"] == 1
+    assert [s["source_id"] for s in cli(g, ["source", "list"], capsys)["items"]] == ["wiki"]
+
+
 def test_entity_create_parses_props_and_aliases(capsys):
     g = new_graph()
     argv = ["entity", "create", "--name", "A", "--type", "T", "--id", "t:a", "--alias", "Ay"]
@@ -228,8 +245,15 @@ def test_init_without_a_local_node_names_the_command_that_starts_it(capsys, monk
     assert main(["init"]) == 1
     err = capsys.readouterr().err
     assert err.startswith("error[store_not_started]: no HydraDB node is running for this project at bolt://127.0.0.1:")
-    assert "start it with: docker run -d --rm --name selfgraph-hydradb-" in err and "field: store" in err
-    assert "or pass --start-local (or SELFGRAPH_START_LOCAL) to let SelfGraph start it" in err
+    assert (
+        "neither graph-node nor docker is on PATH" in err and "pass --store sqlite (or SELFGRAPH_STORE=sqlite)" in err
+    )
+    assert main(["--no-start-local", "init"]) == 1
+    err = capsys.readouterr().err
+    assert "start_local is off; start it with: docker run -d --rm --name selfgraph-hydradb-" in err
+    assert (
+        "or turn on --start-local (or SELFGRAPH_START_LOCAL) to let SelfGraph start it" in err and "field: store" in err
+    )
 
 
 def test_closed_stdout_pipe_exits_141(capsys, tmp_path):

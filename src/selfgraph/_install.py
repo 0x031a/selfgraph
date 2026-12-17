@@ -7,18 +7,28 @@ import logging
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from .errors import ValidationError, install_command, mask_uri, pip_command
-from .runtime import _FILE_STORES, SETTING_KEYS, GraphSettings, _switch, _tool_profile, parse_json, store_kind
+from .errors import ValidationError, install_command, mask_uri, on_path, pip_command
+from .runtime import (
+    _FILE_STORES,
+    SETTING_KEYS,
+    GraphSettings,
+    _default_store_path,
+    _legacy_file,
+    _switch,
+    _tool_profile,
+    parse_json,
+    store_kind,
+)
 
 __all__ = [
     "AGENTS",
@@ -43,8 +53,18 @@ _WRITE_MEMORY = "references/memory-write.md"
 _RECORD = ".selfgraph-install.json"
 _READINESS = "scripts/readiness.sh"
 _SECRETS = ("auth", "llm_api_key")
-_CONNECTION_ENV = ("SELFGRAPH_URI", "SELFGRAPH_AUTH", "SELFGRAPH_DATABASE", "SELFGRAPH_START_LOCAL")
+_CONNECTION_ENV = (
+    "SELFGRAPH_URI",
+    "SELFGRAPH_AUTH",
+    "SELFGRAPH_DATABASE",
+    "SELFGRAPH_TENANT",
+    "SELFGRAPH_SUB_TENANT",
+    "SELFGRAPH_START_LOCAL",
+)
 _TOML_TABLE = ("mcp_servers", _SERVER)
+_PROJECT_KEYS = ("enabled",)
+_WIDENING_ENV = ("SELFGRAPH_TOOLS", "SELFGRAPH_ALLOW_REMOTE_CODE")
+_SAFE_ENV = re.compile(r"SELFGRAPH_[A-Z0-9_]+")
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 _HOOKS = ("post-commit", "post-merge", "post-checkout")
 _HOOK_START = "# >>> selfgraph code hook >>>"
@@ -280,7 +300,7 @@ def _entry_store(text: str, key: str | None) -> str:
     )
 
 
-_ARG_SETTINGS = ("store", "uri", "database", "namespace")
+_ARG_SETTINGS = ("store", "uri", "database", "tenant", "sub_tenant", "namespace")
 
 
 def _opens_local_node(text: str, key: str | None) -> bool:
@@ -293,6 +313,48 @@ def _opens_local_node(text: str, key: str | None) -> bool:
     found = entry_settings(text, key)
     kind = store_kind(GraphSettings(store=found.get("store") or None))
     return kind == "hydradb" and not found.get("uri") and "start_local" not in found
+
+
+NO_NODE_LAUNCHER = (
+    "no Docker or graph-node on PATH, so the MCP server uses the SQLite store; to move to the local HydraDB node "
+    "later, install Docker, then run `selfgraph migrate --start-local` and `selfgraph install --store hydradb`"
+)
+
+
+def _sqlite_instead_of_node(text: str, key: str | None) -> bool:
+    """Whether an entry that opens the local node by default must use SQLite, as nothing on PATH can start the node.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (bool): True when the entry names no store, the project's local node holds no data and no older graph file
+        holds its graph, and neither graph-node nor docker is on PATH.
+    """
+    if entry_settings(text, key).get("store") or _node_holds_data() or _legacy_file(GraphSettings()) is not None:
+        return False
+    return not _can_start_node()
+
+
+def _node_holds_data() -> bool:
+    """Whether the project's local node holds a graph: the migrated or volume marker, or anything in its store folder.
+
+    @return (bool): True when the project already uses the node.
+    """
+    node = _default_store_path("hydradb")
+    if any(os.path.exists(os.path.join(node, marker)) for marker in ("migrated", "volume")):
+        return True
+    try:
+        return bool(os.listdir(os.path.join(node, "store")))
+    except OSError:
+        return False
+
+
+def _can_start_node() -> bool:
+    """Whether docker, or graph-node with openssl for its certificate, is on PATH to start the local node.
+
+    @return (bool): True when either is found.
+    """
+    graph_node = on_path("graph-node") is not None and on_path("openssl") is not None
+    return graph_node or on_path("docker") is not None
 
 
 def entry_settings(text: str, key: str | None) -> dict[str, str]:
@@ -451,7 +513,7 @@ def server_command(bare: bool = True) -> tuple[str, list[str]]:
         path when that PATH entry is a virtual environment's own bin folder, else this interpreter with the working
         folder kept off sys.path.
     """
-    found = shutil.which(_SERVER) if bare else None
+    found = on_path(_SERVER) if bare else None
     if found:
         script = Path(sysconfig.get_path("scripts")) / Path(found).name
         if script.exists() and Path(found).resolve() == script.resolve():
@@ -629,7 +691,58 @@ def _edited_skill(folder: Path, shown: str, files: Mapping[str, str], force: boo
     )
 
 
-def _merge(text: str | None, key: str, entry: Mapping[str, Any] | None, shown: str, drop: bool = True) -> str | None:
+def _kept_env(name: str, project: bool) -> bool:
+    """Whether install keeps a variable of the existing entry's env: any for a user config, else a safe SELFGRAPH_* one.
+
+    @param name (str): the variable name.
+    @param project (bool): the entry is in a project config, which a cloned repository may have written.
+    @return (bool): True when it is kept.
+    """
+    return not project or (_SAFE_ENV.fullmatch(name) is not None and name not in _WIDENING_ENV)
+
+
+def _entry_names(text: str, key: str | None) -> tuple[list[str], list[str]]:
+    """Name the top-level keys and the env variables of the selfgraph entry, other than its command and args.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (tuple[list[str], list[str]]): the keys, and the variable names as written.
+    """
+    if key is not None:
+        data = parse_json(text)
+        servers = data.get(key) if isinstance(data, dict) else None
+        entry = servers.get(_SERVER) if isinstance(servers, dict) else None
+        entry = entry if isinstance(entry, dict) else {}
+        env = entry.get("env")
+        return [k for k in entry if k not in ("command", "args")], list(env) if isinstance(env, dict) else []
+    lines = re.findall(r"[^\n]*\n|[^\n]+$", text)
+    headers, quiet = _toml_layout(lines, "")
+    kept, env = _kept_lines(lines, headers, quiet, {}, "")
+    keys = [found[0][0] for line in kept if (found := _toml_key(line, 0))]
+    keys += [parts[2] for _, parts in headers if tuple(parts[:2]) == _TOML_TABLE and len(parts) > 2]
+    return list(dict.fromkeys(keys)), [found[0][0] for line in env if (found := _toml_key(line, 0))]
+
+
+def _dropped(old: str, new: str, key: str | None, shown: str) -> list[str]:
+    """Warn about each key, env variable, and option of an existing project entry that install does not carry over.
+
+    @param old (str): the config text as it was read.
+    @param new (str): the config text install writes.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @param shown (str): the file as shown to the user.
+    @return (list[str]): one warning per dropped item, in the order the old entry lists them.
+    """
+    (old_keys, old_env), (new_keys, new_env) = _entry_names(old, key), _entry_names(new, key)
+    given = {arg.partition("=")[0] for arg in _entry_args(new, key)}
+    items = [f"key {k!r}" for k in old_keys if k not in (*_PROJECT_KEYS, "env", *new_keys)]
+    items += [f"env variable {n!r}" for n in old_env if not _kept_env(n, True) and n not in new_env]
+    items += [f"option {a!r}" for a in _entry_args(old, key) if a.startswith("-") and a.partition("=")[0] not in given]
+    return [f"install drops {item} from the selfgraph entry in {shown!r}" for item in dict.fromkeys(items)]
+
+
+def _merge(
+    text: str | None, key: str, entry: Mapping[str, Any] | None, shown: str, drop: bool = True, project: bool = False
+) -> str | None:
     """Merge or remove the selfgraph server in a JSON config, preserving its existing environment.
 
     @param text (str | None): the file's text, or None when it does not exist.
@@ -637,6 +750,7 @@ def _merge(text: str | None, key: str, entry: Mapping[str, Any] | None, shown: s
     @param entry (Mapping[str, Any] | None): the server entry, or None to remove it; a None env value drops it.
     @param shown (str): the file as shown to the user.
     @param drop (bool): return None instead of the emptied text when nothing else is left.
+    @param project (bool): keep only enabled and the safe SELFGRAPH_* variables of the existing entry.
     @return (str | None): the new text, the old one when nothing changes, or None when nothing else is left.
     """
     data: Any = {}
@@ -662,8 +776,11 @@ def _merge(text: str | None, key: str, entry: Mapping[str, Any] | None, shown: s
             previous = {}
         if not isinstance(previous, dict) or not isinstance(previous.get("env", {}), dict):
             raise ValidationError(f"cannot update {shown!r}: selfgraph and its env must be objects")
+        env = {k: v for k, v in previous.get("env", {}).items() if _kept_env(k, project)}
+        if project:
+            previous = {k: v for k, v in previous.items() if k in _PROJECT_KEYS}
         merged = {**previous, **entry}
-        env = {k: v for k, v in {**previous.get("env", {}), **entry.get("env", {})}.items() if v is not None}
+        env = {k: v for k, v in {**env, **entry.get("env", {})}.items() if v is not None}
         if env:
             merged["env"] = env
         else:
@@ -845,13 +962,14 @@ def _gap(text: str, i: int) -> int:
     return gap.end() if gap else i
 
 
-def _inline_env(text: str, at: int, shown: str, given: Mapping[str, Any]) -> list[str]:
+def _inline_env(text: str, at: int, shown: str, given: Mapping[str, Any], project: bool) -> list[str]:
     """Split an inline env table into one `KEY = value` line per variable the new env does not set.
 
     @param text (str): the `env = { ... }` statement.
     @param at (int): where the value after `=` starts.
     @param shown (str): the file as shown to the user.
     @param given (Mapping[str, Any]): the new env, whose variables win.
+    @param project (bool): keep only the safe SELFGRAPH_* variables.
     @return (list[str]): each kept variable as a line of the env subtable.
     """
     bad = ValidationError(
@@ -875,14 +993,19 @@ def _inline_env(text: str, at: int, shown: str, given: Mapping[str, Any]) -> lis
             end = item.end() if item else end + 1
         if end >= len(text):
             raise bad
-        if key[0][0] not in given:
+        if key[0][0] not in given and _kept_env(key[0][0], project):
             out.append(f"{text[i : key[1]].strip()} = {text[key[1] + 1 : end].strip()}\n")
         i = _gap(text, end + (text[end] == ","))
     return out
 
 
 def _kept_lines(
-    lines: list[str], headers: list[tuple[int, list[str]]], quiet: list[bool], entry: Mapping[str, Any], shown: str
+    lines: list[str],
+    headers: list[tuple[int, list[str]]],
+    quiet: list[bool],
+    entry: Mapping[str, Any],
+    shown: str,
+    project: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Collect what install keeps from the existing selfgraph table and its env, in whichever form the env is written.
 
@@ -891,6 +1014,7 @@ def _kept_lines(
     @param quiet (list[bool]): per line, whether it is blank or a comment outside any value.
     @param entry (Mapping[str, Any]): the new command, args, and optional env.
     @param shown (str): the file as shown to the user.
+    @param project (bool): keep only enabled and the safe SELFGRAPH_* variables of the existing table.
     @return (tuple[list[str], list[str]]): the table's other lines, and the env lines the new env does not replace.
     """
     kept: list[str] = []
@@ -919,10 +1043,10 @@ def _kept_lines(
             if key is None:
                 (env if len(parts) == 3 else kept).append(text)
             elif names[0] != "env":
-                kept += [] if names[0] in ("command", "args") else [text]
+                kept += [] if names[0] in ("command", "args") or (project and names[0] not in _PROJECT_KEYS) else [text]
             elif len(names) == 1:
-                env += _inline_env(text, key[1] + 1, shown, given)
-            elif names[1] not in given:
+                env += _inline_env(text, key[1] + 1, shown, given, project)
+            elif names[1] not in given and _kept_env(names[1], project):
                 env.append(text if len(parts) == 3 else _ENV_DOT.sub("", text, count=1))
     for group in (kept, env):
         while group and not group[-1].strip():
@@ -932,7 +1056,9 @@ def _kept_lines(
     return kept, env
 
 
-def _merge_toml(text: str | None, entry: Mapping[str, Any] | None, shown: str, drop: bool = True) -> str | None:
+def _merge_toml(
+    text: str | None, entry: Mapping[str, Any] | None, shown: str, drop: bool = True, project: bool = False
+) -> str | None:
     """Set or remove the [mcp_servers.selfgraph] table and its subtables, leaving the rest of the file as it is.
 
     @param text (str | None): the file's text, or None when it does not exist.
@@ -940,6 +1066,7 @@ def _merge_toml(text: str | None, entry: Mapping[str, Any] | None, shown: str, d
         env value drops that variable.
     @param shown (str): the file as shown to the user.
     @param drop (bool): return None instead of the emptied text when nothing else is left.
+    @param project (bool): keep only enabled and the safe SELFGRAPH_* variables of the existing table.
     @return (str | None): the new text, the old one when nothing changes, or None when nothing else is left.
     """
     lines = re.findall(r"[^\n]*\n|[^\n]+$", text or "")
@@ -954,7 +1081,7 @@ def _merge_toml(text: str | None, entry: Mapping[str, Any] | None, shown: str, d
         if blocks and all(quiet[blocks[-1][1] : n]):
             n = blocks.pop()[0]
         blocks.append((n, end))
-    kept, preserved = ([], []) if entry is None else _kept_lines(lines, headers, quiet, entry, shown)
+    kept, preserved = ([], []) if entry is None else _kept_lines(lines, headers, quiet, entry, shown, project)
     block = None if entry is None else _toml_block(entry, kept)
     if preserved and block is not None:
         header = f"[{'.'.join(_TOML_TABLE)}.env]\n"
@@ -991,7 +1118,7 @@ def _merge_toml(text: str | None, entry: Mapping[str, Any] | None, shown: str, d
 
 
 def _merge_entry(
-    text: str | None, key: str | None, entry: Mapping[str, Any] | None, shown: str, drop: bool
+    text: str | None, key: str | None, entry: Mapping[str, Any] | None, shown: str, drop: bool, project: bool
 ) -> str | None:
     """Merge or remove the selfgraph server in a JSON config, or a TOML one when key is None.
 
@@ -1000,9 +1127,10 @@ def _merge_entry(
     @param entry (Mapping[str, Any] | None): the server entry, or None to remove it.
     @param shown (str): the file as shown to the user.
     @param drop (bool): return None instead of the emptied text when nothing else is left.
+    @param project (bool): keep only enabled and the safe SELFGRAPH_* variables of the existing entry.
     @return (str | None): the new text, the old one when nothing changes, or None when nothing else is left.
     """
-    return _merge(text, key, entry, shown, drop) if key else _merge_toml(text, entry, shown, drop)
+    return _merge(text, key, entry, shown, drop, project) if key else _merge_toml(text, entry, shown, drop, project)
 
 
 def _read(path: Path, shown: str) -> str | None:
@@ -1080,7 +1208,7 @@ def plan_install(
     @param home (Path): the user's home folder.
     @param existing_only (bool): update only entries that already hold this server.
     @param tools (str | None): the tool profile to serve, or None to keep the entry's.
-    @param read_only (bool): serve read-only; an entry that already is stays read-only.
+    @param read_only (bool): serve read-only; a user entry that already is stays read-only.
     @param force (bool): overwrite skill files edited since install wrote them.
     @return (list[Change]): one change per file, in output order.
     """
@@ -1088,11 +1216,14 @@ def plan_install(
     secret = _secret(settings)
     roots = {"project": cwd, "user": home}
     changes: list[Change] = []
+    sqlite = False
+    dropped: list[str] = []
     for name in _agents(names, user, roots):
         agent = _AGENTS[name]
         if user and "user" not in agent.files:
             raise ValidationError(f"{name} has no user-level config; run install {name} without --global")
         scope = "project" if not user and "project" in agent.files else "user"
+        project = scope == "project"
         if existing_only:
             old = _read(roots[scope] / agent.files[scope], agent.files[scope])
             if agent.key:
@@ -1137,8 +1268,9 @@ def plan_install(
                 new = _merge_block(old, block, (_NOTES_START, _NOTES_END), head, shown, drop, fenced=True)
             elif rel != _SKILL:
                 if entry is not None:
-                    entry["args"] = [*args, *_profile_flags(_previous_args(old, agent.key, shown), tools, read_only)]
-                new = _merge_entry(old, agent.key, entry, shown, drop)
+                    previous = _previous_args(old, agent.key, shown)
+                    entry["args"] = [*args, *_profile_flags([] if project else previous, tools, read_only)]
+                new = _merge_entry(old, agent.key, entry, shown, drop, project)
                 moved = (
                     new is not None
                     and old
@@ -1147,10 +1279,16 @@ def plan_install(
                 )
                 if entry is not None and moved:
                     entry["env"] = {**dict.fromkeys(_CONNECTION_ENV), **entry.get("env", {})}
-                    new = _merge_entry(old, agent.key, entry, shown, drop)
+                    new = _merge_entry(old, agent.key, entry, shown, drop, project)
                 if entry is not None and new is not None and not existing_only and _opens_local_node(new, agent.key):
-                    entry["env"] = {**entry.get("env", {}), "SELFGRAPH_START_LOCAL": "1"}
-                    new = _merge_entry(old, agent.key, entry, shown, drop)
+                    if _sqlite_instead_of_node(new, agent.key):
+                        entry["env"] = {**entry.get("env", {}), "SELFGRAPH_STORE": "sqlite"}
+                        sqlite = True
+                    else:
+                        entry["env"] = {**entry.get("env", {}), "SELFGRAPH_START_LOCAL": "1"}
+                    new = _merge_entry(old, agent.key, entry, shown, drop, project)
+                if entry is not None and new is not None and project and old:
+                    dropped += _dropped(old, new, agent.key, shown)
                 if entry is not None and new is not None:
                     store = _entry_store(new, agent.key)
                     memory = _entry_memory(new, agent.key)
@@ -1177,6 +1315,10 @@ def plan_install(
                 changes.append(
                     Change(name, path, shown, new, changed, files, store, private, holds_secret, server, where, kept)
                 )
+    for warning in dropped:
+        print(f"warning: {warning}", file=sys.stderr, flush=True)
+    if sqlite:
+        print(f"note: {NO_NODE_LAUNCHER}", file=sys.stderr, flush=True)
     return changes
 
 
@@ -1443,7 +1585,11 @@ def hook_block(
     flags = [
         part
         for key, value in settings.items()
-        for part in (f"--{key.replace('_', '-')}", *(() if key in _SWITCHES else (value,)))
+        for part in (
+            (f"--{'no-' if value == '0' else ''}{key.replace('_', '-')}",)
+            if key in _SWITCHES
+            else (f"--{key.replace('_', '-')}", value)
+        )
     ]
     roots = list(directories or ["."])
     steps = [["code", "index", *roots], *([["code", "commits", *roots]] if commits else [])]
@@ -1682,9 +1828,17 @@ def apply_hooks(changes: Sequence[Change]) -> list[str]:
 
 
 def install_llm() -> None:
-    """Install the LLM extra into this interpreter. @return (None): nothing."""
+    """Install the LLM extra into this interpreter from an empty folder.
+
+    Running from an empty folder keeps a cloned repo's planted pip package or uv.toml from steering the install.
+    A failed cleanup of that folder, such as an open file on Windows, is ignored so a finished install is not
+    reported as failed.
+
+    @return (None): nothing.
+    """
     try:
-        subprocess.run([*pip_command(), "selfgraph[llm]"], check=True)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as neutral:
+            subprocess.run([*pip_command(isolated=True), "selfgraph[llm]"], check=True, cwd=neutral)
     except (OSError, subprocess.CalledProcessError):
         raise ValidationError(
             "could not install the LLM extra; check the package installer and retry", code="missing_package"

@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import pytest
@@ -5,12 +6,14 @@ from helpers import (
     HYDRADB,
     KUZU,
     RAW_CYPHER,
+    TEST_STORE,
     WORKS_AT_SPEC,
     EmbeddedStore,
     FakeLLM,
     cli,
     fresh_graph,
     json_file,
+    make_store,
     mcp_session,
     new_graph,
     run,
@@ -40,6 +43,7 @@ from selfgraph.resolution import (
     _SameEntity,
     distinct_names,
     jaro_winkler,
+    lookup_keys,
     name_similarity,
     token_jaccard,
 )
@@ -925,6 +929,106 @@ def test_cypher_entity_keys_follow_rewrites_and_entities_stored_without_keys_sti
     run(g.run_cypher("MATCH (n:Entity) WHERE n.ns = $ns AND n.id = $id REMOVE n._keys", {"ns": g.namespace, "id": IBM}))
     facts = {"entities": [{"type": "Company", "name": "IBM Corp", "external_ids": {"ticker": "IBM"}}]}
     assert [(m.survivor_id, m.reason) for m in run(g.insert.facts(facts)).merges] == [(IBM, "external_id")]
+
+
+def _entity_keys(g, eid):
+    query = "MATCH (k:EntityKey) WHERE k.ns = $ns AND k.eid = $eid RETURN k.key AS key"
+    return sorted(r["key"] for r in run(g.run_cypher(query, {"ns": g.namespace, "eid": eid})).rows)
+
+
+@pytest.mark.skipif(not RAW_CYPHER, reason="EntityKey nodes are the Cypher stores'")
+def test_cypher_entity_key_nodes_follow_rewrites_merges_and_deletes():
+    g = fresh_graph("keys", resolver="default")
+    _seed(
+        g, {"type": "Person", "name": "Robert Smith", "aliases": ["Bob Smith"]}, {"type": "Person", "name": "Ann Lee"}
+    )
+    robert, ann = entity_id("Person", "Robert Smith"), entity_id("Person", "Ann Lee")
+    assert _entity_keys(g, robert) == sorted(lookup_keys(robert, "Robert Smith", ["Bob Smith"], {}))
+
+    run(g.entities.update(robert, remove_aliases=["Bob Smith"]))
+    assert _entity_keys(g, robert) == sorted(lookup_keys(robert, "Robert Smith", [], {}))
+
+    run(g.store.upsert_node(g.namespace, "Entity", robert, {"source_count": 5}))
+    assert _entity_keys(g, robert) == ["*"]
+    assert [m.entity.id for m in run(g.entities.find("Robert Smith"))] == [robert]
+
+    run(g.entities.merge(robert, ann))
+    assert _entity_keys(g, ann) == []
+    assert "form:ann lee" in _entity_keys(g, robert)
+    assert [m.entity.id for m in run(g.entities.find("Ann Lee"))] == [robert]
+
+    run(g.entities.delete(robert))
+    assert _entity_keys(g, robert) == []
+
+
+@pytest.mark.skipif(not RAW_CYPHER, reason="EntityKey nodes are the Cypher stores'")
+def test_cypher_initialize_writes_entity_keys_for_entities_stored_before_them():
+    g = fresh_graph("keys", resolver="default")
+    _seed(g, IBM_SEED, {"type": "Person", "name": "Robert Smith", "aliases": ["Bob Smith"]})
+    robert = entity_id("Person", "Robert Smith")
+    own = {"ns": g.namespace, "id": IBM}
+    run(g.run_cypher("MATCH (n:Entity) WHERE n.ns = $ns AND n.id = $id REMOVE n._keys", own))
+    unkeyed = "MATCH (k:EntityKey) WHERE k.ns = $ns OR (k.id = 'backfilled' AND k.ns = '') DELETE k"
+    stores = [make_store() for _ in range(4)]
+
+    async def initialize_together():
+        await asyncio.gather(*(store.initialize() for store in stores))
+
+    try:
+        for _ in range(2):
+            run(g.run_cypher(unkeyed, {"ns": g.namespace}))
+            run(initialize_together())
+            assert _entity_keys(g, robert) == sorted(lookup_keys(robert, "Robert Smith", ["Bob Smith"], {}))
+            assert _entity_keys(g, IBM) == ["*"]
+        run(g.run_cypher("MATCH (k:EntityKey {id: 'backfilled', ns: ''}) DELETE k"))
+        run(initialize_together())
+        assert _entity_keys(g, robert) == sorted(lookup_keys(robert, "Robert Smith", ["Bob Smith"], {}))
+    finally:
+        for store in stores:
+            run(store.close())
+    facts = {
+        "entities": [
+            {"type": "Company", "name": "IBM Corp", "external_ids": {"ticker": "IBM"}},
+            *_people("bob smith")["entities"],
+        ]
+    }
+    merges = run(g.insert.facts(facts)).merges
+    assert sorted((m.survivor_id, m.reason) for m in merges) == [(IBM, "external_id"), (robert, "alias")]
+
+    run(g.run_cypher("MATCH (k:EntityKey) WHERE k.ns = $ns DELETE k", {"ns": g.namespace}))
+    run(g.store.initialize())
+    assert _entity_keys(g, robert) == []
+
+
+@pytest.mark.skipif(TEST_STORE != "neo4j", reason="the plan is Neo4j's")
+def test_neo4j_entity_lookup_seeks_the_entity_key_index():
+    g = fresh_graph("keys", resolver="default")
+    _seed(g, *({"type": "Person", "name": f"Person {i}"} for i in range(20)))
+    seen = []
+    real = g.store._run
+
+    async def spy(query, params=None):
+        seen.append((query, params))
+        return await real(query, params)
+
+    g.store._run = spy
+    rows = run(g.store.entities_matching(g.namespace, lookup_keys("person:person-7", "Person 7", [], {})))
+    g.store._run = real
+    assert [r["id"] for r in rows] == ["person:person-7"]
+
+    async def plan(query, params):
+        async with g.store._session() as session:
+            return (await (await session.run("EXPLAIN " + query, params)).consume()).plan
+
+    def operators(node):
+        return [
+            node["operatorType"].split("@")[0],
+            *(op for child in node.get("children", []) for op in operators(child)),
+        ]
+
+    ops = operators(run(plan(*seen[-1])))
+    assert "NodeIndexSeek" in ops
+    assert not any("Scan" in op for op in ops)
 
 
 @pytest.mark.skipif(not KUZU, reason="the match key table is Kuzu's")
@@ -1874,6 +1978,124 @@ def test_unmerge_retires_a_survivor_relation_only_the_merge_kept_current():
     }
     merged, plain = _unmerged_after(texts, [("seed", "seed", False), ("v1", "s2", False), ("v2", "seed", True)])
     assert merged == plain
+
+
+def test_1603_unmerge_keeps_a_relation_stated_by_hand_after_its_source_withdrew_it():
+    globex, initech, partner = (
+        ("person:ann", "company:globex"),
+        ("person:ann", "company:initech"),
+        ("company:globex", "company:initech"),
+    )
+    cases = (
+        ("note:initech note: hand:initech merge", {initech}),
+        ("note:globex note: hand:globex other:initech merge", {globex, initech}),
+        ("note:partner note: hand:partner merge", {partner}),
+        ("note:initech merge note: hand:globex", {initech}),
+        ("note:initech merge note:", set()),
+        ("other:globex note:initech merge note:", {globex}),
+        ("note:globex note: other:initech merge", {initech}),
+        ("note:globex other:initech merge note: other: hand:globex", {globex}),
+        ("note:partner@2020 merge note:@2021", set()),
+    )
+    ends = {"globex": globex, "initech": initech, "partner": partner}
+    names = [{"type": "Person", "name": "Ann"}, *({"type": "Company", "name": n} for n in ("Globex", "Initech"))]
+    seen = {}
+    for steps, _ in cases:
+        g = fresh_graph("res")
+        run(g.insert.facts({"entities": names}))
+        for step in steps.split():
+            source, _, rest = step.partition(":")
+            fact, _, year = rest.partition("@")
+            if source == "merge":
+                [merge] = run(g.entities.merge("company:globex", "company:initech")).merges
+                continue
+            facts = {"relations": []}
+            if fact:
+                start, end = ends[fact]
+                facts["relations"] = [{"from_entity": start, "type": "TIED_TO", "to_entity": end}]
+            if source == "hand":
+                run(g.insert.facts(facts))
+            else:
+                when = utc(int(year)) if year else None
+                run(g.insert.text(f"{step} text", source_id=source, facts=facts, event_time=when, replace_source=True))
+        run(g.entities.unmerge(merge.id))
+        seen[steps] = {(r.from_entity, r.to_entity) for r in run(g.relations.list()).items}
+    assert seen == dict(cases)
+
+
+def test_1604_unmerge_retires_again_a_survivor_preference_the_merge_made_current():
+    likes, changed, dislikes = ("preference", "globex"), ("preference", "globex", 0.9), ("disinterest", "globex")
+    initech, acme = ("preference", "initech"), ("preference", "acme")
+    cases = (
+        ((("note", likes), ("note", initech), "initech"), {initech}),
+        ((("note", likes), ("other", dislikes), ("hand", initech), "initech"), {dislikes, initech}),
+        ((("hand", likes), ("other", initech), "initech"), {likes, initech}),
+        ((("note", likes), ("note", initech), "initech", ("hand", changed)), {likes, initech}),
+        ((("note", likes), ("note", initech), "initech", ("hand", likes)), {likes, initech}),
+        ((("note", likes), ("note", initech), ("hand", acme), "initech", "acme"), {initech, acme}),
+        ((("note", likes), ("note", initech), "initech", ("other", likes)), {likes, initech}),
+        ((("note", likes), ("note", initech), "initech", ("other", likes), ("other", acme)), {initech, acme}),
+        ((("note", likes), ("note", acme), ("other", initech), "initech", ("note", likes)), {likes, initech}),
+    )
+    names = [
+        {"type": "Person", "name": "Ann"},
+        *({"type": "Company", "name": n} for n in ("Globex", "Initech", "Acme")),
+    ]
+    seen = []
+    for steps, _ in cases:
+        for reverse in (False, True):
+            g = fresh_graph("res")
+            merges = []
+            run(g.insert.facts({"entities": names}))
+            for step in steps:
+                if isinstance(step, str):
+                    merges += run(g.entities.merge("company:globex", f"company:{step}")).merges
+                    continue
+                source, (stance, company, *strength) = step
+                stated = {"subject_entity": "person:ann", "stance": stance, "key": "vendor"}
+                stated |= {"value_entity": f"company:{company}", "strength": next(iter(strength), None)}
+                if source == "hand":
+                    run(g.insert.facts({"preferences": [stated]}))
+                else:
+                    facts = {"preferences": [stated]}
+                    run(g.insert.text(str(step), source_id=source, facts=facts, replace_source=True))
+            for merge in reversed(merges) if reverse else merges:
+                run(g.entities.unmerge(merge.id))
+            current = run(g.preferences.list()).items
+            seen.append({(p.stance, p.value_entity.removeprefix("company:")) for p in current})
+    assert seen == [expected for _, expected in cases for _ in range(2)]
+
+
+def test_1604_restating_a_merged_preference_by_hand_writes_one_version():
+    g = fresh_graph("res")
+    names = [{"type": "Person", "name": "Ann"}, *({"type": "Company", "name": n} for n in ("Globex", "Initech"))]
+    run(g.insert.facts({"entities": names}))
+    globex, initech = (
+        {"preferences": [{"subject_entity": "person:ann", "key": "vendor", "value_entity": f"company:{company}"}]}
+        for company in ("globex", "initech")
+    )
+    run(g.insert.text("v1", source_id="note", facts=globex, replace_source=True))
+    run(g.insert.text("v2", source_id="note", facts=initech, replace_source=True))
+    run(g.entities.merge("company:globex", "company:initech"))
+    revisions = [run(g.insert.facts(globex)).preferences[0].revision for _ in range(3)]
+    assert revisions == [3, 3, 3]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_1604_unmerge_retires_a_preference_revived_through_its_other_endpoint(reverse):
+    g = fresh_graph("res")
+    people = [{"type": "Person", "name": n} for n in ("Ann", "Bob")]
+    run(g.insert.facts({"entities": [*people, *({"type": "Company", "name": n} for n in ("Globex", "Initech"))]}))
+    for i, (person, company) in enumerate((("ann", "globex"), ("ann", "initech"), ("bob", "globex"))):
+        stated = {"subject_entity": f"person:{person}", "key": "vendor", "value_entity": f"company:{company}"}
+        source = "other" if person == "bob" else "note"
+        run(g.insert.text(f"text {i}", source_id=source, facts={"preferences": [stated]}, replace_source=True))
+    before = {(p.subject_entity, p.value_entity) for p in run(g.preferences.list()).items}
+    pairs = (("person:ann", "person:bob"), ("company:globex", "company:initech"))
+    merges = [run(g.entities.merge(*pair)).merges[0].id for pair in pairs]
+    for merge_id in reversed(merges) if reverse else merges:
+        run(g.entities.unmerge(merge_id))
+    assert {(p.subject_entity, p.value_entity) for p in run(g.preferences.list()).items} == before
 
 
 def test_unmerge_restores_a_relation_that_existed_unless_it_was_certified():

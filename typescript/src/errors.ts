@@ -90,7 +90,7 @@ export const HINTS = {
   store_migration_required:
     "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.",
   store_not_started:
-    "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any, then run the start command in the message, or set `start_local` (`--start-local`, `SELFGRAPH_START_LOCAL=1`) so SelfGraph starts the node with HydraDB's `graph-node` or Docker from PATH, then reconnect. Do not switch the store to `sqlite` unless the user asks.",
+    "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node (`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks.",
   store_auth_failed:
     "The backend credentials are missing or were rejected. Supply valid credentials with `auth`, `--auth`, or `SELFGRAPH_AUTH`, then reconnect. Keep credentials out of source code and error reports.",
   unsupported_store_version: "Upgrade HydraDB to at least the version named in the error, then reconnect.",
@@ -154,6 +154,8 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "A replaced source no longer states a relation, preference, or decision, so it was retired, or marked reversed for a decision. Nothing to fix if the source changed on purpose.",
   placeholder_created:
     "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under that id. Insert or create the entity with that id to fill it in.",
+  duplicate_name:
+    "An entity was renamed to a name another entity of the same type already has, so a lookup by that name finds both. Merge them with `entities.merge` if they are one entity, or give one of them another name.",
   rows_folded:
     "Differing entity or relation rows in one insert share an id, so they were stored as one and later properties won. Give each row its own `id` to keep them apart, or merge the rows yourself.",
   extraction_partial_failure:
@@ -185,6 +187,57 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
   redacted:
     "Text that looked like a secret, or a `<private>` block, was masked before it was stored or sent to the LLM. The message counts the masks; the values are not kept anywhere. If a masked span was not secret, ask the user whether to insert that text with `redact` off.",
 };
+const MCP_WARNING_HINTS: Readonly<Record<string, string>> = {
+  basic_extraction:
+    "Text was extracted with the built-in regex extractor, without an LLM. Pass the entities and relations you see in the text as `facts` to `insert_text`; nothing is extracted then.",
+  ner_extraction:
+    "Text was extracted with spaCy NER, without an LLM (Python only). Pass the entities and relations you see in the text as `facts` to `insert_text`; nothing is extracted then.",
+  caseless_script:
+    "The built-in regex extractor finds names by their capital letters, so it skipped text in a script without them, such as Chinese, Japanese, Arabic, or Hindi. Pass the entities and relations you see in the text as `facts` to `insert_text`; nothing is extracted then.",
+  prompts_ignored:
+    "`instructions` and `prompts` were ignored, because extraction ran without an LLM. They apply only when the server has an LLM; ask the user to configure one, or pass the entities and relations you see in the text as `facts` to `insert_text`.",
+  redacted:
+    "Text that looked like a secret, or a `<private>` block, was masked before it was stored or sent to the LLM. The message counts the masks; the values are not kept anywhere. The tools cannot turn redaction off; if a masked span was not secret, ask the user to restart the server with `--redact false`.",
+  relation_reasserted:
+    "A write recreated a relation a contradiction retired, as its next revision. Nothing to fix if the fact holds again.",
+  dropped_off_schema:
+    "In strict mode, an insert dropped an extracted item that breaks the schema or references a dropped one. The item was not stored; insert it as facts that match the schema if it matters.",
+  merge_self_loop:
+    "A merge would have joined both ends of a relation, so the relation was dropped. Unmerge it with `unmerge_entity` to restore the relation.",
+  duplicate_name:
+    "An entity was renamed to a name another entity of the same type already has, so a lookup by that name finds both. Merge them with `merge_entities` if they are one entity, or give one of them another name.",
+  source_skipped:
+    "A sync skipped a directory or file that cannot be read, a file that is not valid UTF-8 or holds a NUL character, or a directory or file whose name is not valid UTF-8 or holds a control character, and left its sources as they are. Fix its permissions, save the file as UTF-8 text, or rename it, or narrow `globs` to leave a file out.",
+  source_failed:
+    "A source could not be synced, so it was left as it is and `remove_missing` retired nothing in that call. The message names the source and the failure. Sync again once the cause is fixed.",
+  extraction_settings_changed:
+    "Sync extracted sources whose text had not changed again, because they were last extracted with other extraction settings, and what the new extraction no longer yields was retired. Sync a graph with the same settings everywhere: pin `extraction` on every host, to `regex` when Python and TypeScript share it, since spaCy runs only in Python. After a change you made on purpose, this shows once.",
+  source_unchanged:
+    "The insert made no extraction and no writes, because a current, complete version of its `source_id` already holds this exact text, with the same `event_time` and metadata, extracted with the same extraction settings. Pass `force` to extract it again.",
+};
+const CORE_WARNING_HINTS: Readonly<Record<string, string>> = {
+  contradiction:
+    "A relation breaks `max_count` against the graph, and both relations stay current. Decide which fact holds; the older fact stays current, and the user can restart the server with `--tools write` to retire it.",
+  preference_value_changed:
+    "A preference gave a subject's key a new value, and the preferences with other values stay current. Decide which holds; the older preference stays current, and the user can restart the server with `--tools write` to delete it.",
+  entity_merged:
+    "Entity resolution folded an entity into another. Use the survivor's id. Unmerging needs the write tool profile: the user can restart the server with `--tools write` if the two are different things.",
+  duplicate_name:
+    "An entity was renamed to a name another entity of the same type already has, so a lookup by that name finds both. Merging needs the write tool profile: the user can restart the server with `--tools write` if they are one entity, or give one of them another name.",
+  merge_self_loop:
+    "A merge would have joined both ends of a relation, so the relation was dropped. Restoring the relation needs the write tool profile: the user can restart the server with `--tools write`.",
+};
+
+/**
+ * The warning hints an MCP server sends, worded for the tools and arguments its profile serves.
+ *
+ * @param tools (string): the tool profile: core, write, admin, or all.
+ * @return (Record<string, string>): the hint by warning code.
+ */
+export function mcpWarningHints(tools: string): Record<string, string> {
+  return { ...WARNING_HINTS, ...MCP_WARNING_HINTS, ...(tools === "core" ? CORE_WARNING_HINTS : {}) };
+}
+
 /** Only a dev build is unreleased; a release candidate links to its own tag, as in Python. */
 const DOCS_REF = version.includes("-dev") ? "main" : `ts-v${version}`;
 const DOCS_URL = `https://github.com/hydra-db/selfgraph/blob/${DOCS_REF}/docs/errors.md`;
@@ -356,11 +409,19 @@ export class StoreError extends SelfGraphError {
   static override readonly code: ErrorCode = "query_failed";
 }
 
-/** Identify a malformed stored record without exposing its contents. */
-export function storedDataError(props: Record<string, unknown>): StoreError {
+/**
+ * Identify a malformed stored record without exposing its contents.
+ *
+ * @param props (Record<string, unknown>): the stored record, whose id and namespace the message names.
+ * @param field (string): the stored field at fault, or "doc" when the whole document is.
+ * @param holds (string | undefined): the JSON the field should hold, such as "a JSON object", when it is a known field.
+ * @return (StoreError): the error, with code invalid_stored_data and the field at fault.
+ */
+export function storedDataError(props: Record<string, unknown>, field = "doc", holds?: string): StoreError {
+  const detail = holds === undefined ? "" : `: ${field} does not hold ${holds}`;
   return new StoreError(
-    `stored document ${pyRepr(props.id ?? null)} in namespace ${pyRepr(props.ns ?? null)} is malformed`,
-    { code: "invalid_stored_data", field: "doc" },
+    `stored document ${pyRepr(props.id ?? null)} in namespace ${pyRepr(props.ns ?? null)} is malformed${detail}`,
+    { code: "invalid_stored_data", field },
   );
 }
 
@@ -568,19 +629,51 @@ function uriUserinfo(uri: string): [number, string] {
   return [uri.length - rest.length, authority.slice(0, Math.max(end, 0))];
 }
 
+const URL_WITH_PARAMS = /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"<>]+/g;
+const URL_TEXT =
+  /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/(?:(?!(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/)(?:[^\s"'<>]|'(?![^A-Za-z0-9\s"'<>]*'[A-Za-z][A-Za-z0-9+.-]*:\/\/)(?=[^\s"<>])))+/g;
+const SECRET_NAME = /(?:key|token|secret|password|passwd|pwd|signature|sig|auth|credential)s?$/;
+
 /**
- * Hide the user and password of a URI so a message can show it.
+ * Replace the value of each query or fragment parameter whose decoded name looks like a credential with ***.
  *
- * @param uri (string): the URI, such as redis://user:pass@host:6379.
- * @return (string): the URI with its userinfo replaced by ***, such as redis://***@host:6379.
+ * @param text (string): a URI, or text that holds one.
+ * @return (string): the text with those values hidden; a parameter name is read after percent-decoding, text is kept.
  */
-export function maskUri(uri: string): string {
-  const [start, userinfo] = uriUserinfo(uri);
-  return userinfo ? `${uri.slice(0, start)}***${uri.slice(start + userinfo.length)}` : uri;
+function maskParams(text: string): string {
+  const param = /[?&#;]([^?&#;=\s'"]*)=/g;
+  const value = /(?:[^&#\s"']|'(?=[^&#\s"]))+/y;
+  let out = "";
+  let kept = 0;
+  for (let found = param.exec(text); found; found = param.exec(text)) {
+    const name = found[1]!.replace(/%[0-9a-f]{2}/gi, (encoded) => String.fromCharCode(parseInt(encoded.slice(1), 16)));
+    if (!SECRET_NAME.test(name.toLowerCase().replace(/[^a-z0-9]/g, ""))) continue;
+    value.lastIndex = param.lastIndex;
+    const held = value.exec(text);
+    if (held) {
+      out += `${text.slice(kept, param.lastIndex)}***`;
+      kept = value.lastIndex;
+      param.lastIndex = kept;
+    }
+  }
+  return out + text.slice(kept);
 }
 
 /**
- * Replace the user and password of a URI with *** wherever a message shows them, raw or escaped.
+ * Hide the user and password of a URI, and the value of a credential query parameter, so a message can show it.
+ *
+ * @param uri (string): the URI, such as a Redis address with a user and password, or an https address ending in ?key=abc.
+ * @return (string): the URI with its userinfo replaced by ***, and the value of each
+ *   parameter named like a key, token, secret, password, signature, or auth replaced by ***.
+ */
+export function maskUri(uri: string): string {
+  const [start, userinfo] = uriUserinfo(uri);
+  const hidden = userinfo ? `${uri.slice(0, start)}***${uri.slice(start + userinfo.length)}` : uri;
+  return maskParams(hidden);
+}
+
+/**
+ * Replace the user, password, and credential query values of a URI with *** wherever a message shows them.
  *
  * @param text (string): the message, which may quote the URI or repeat a driver's text about it.
  * @param uri (string | null | undefined): the configured URI.
@@ -589,16 +682,28 @@ export function maskUri(uri: string): string {
  */
 export function redactUri(text: string, uri: string | null | undefined): string {
   if (!uri) return text;
-  const [start, userinfo] = uriUserinfo(uri);
-  if (!userinfo) return text;
   const masked = maskUri(uri);
+  if (masked === uri) return text;
   const renders = [pyRepr, JSON.stringify, String] as ((value: string) => string)[];
   const whole = renders.reduce((out, render) => out.replaceAll(render(uri), () => render(masked)), text);
+  const [start, userinfo] = uriUserinfo(uri);
+  if (!userinfo) return whole;
   const at = uri.charAt(start + userinfo.length);
   return [userinfo, pyRepr(userinfo).slice(1, -1), JSON.stringify(userinfo).slice(1, -1)].reduce(
     (out, form) => out.replaceAll(`${form}${at}`, () => `***${at}`),
     whole,
   );
+}
+
+/**
+ * Mask the credentials of every URI a message quotes, whether or not the caller knows which URI it configured.
+ *
+ * @param text (string): the message.
+ * @return (string): the message with the userinfo and the credential query values of each URI with a scheme replaced
+ *   by *** (see maskUri).
+ */
+export function redactUrls(text: string): string {
+  return text.replace(URL_WITH_PARAMS, (found) => maskUri(found)).replace(URL_TEXT, (found) => maskUri(found));
 }
 
 /**

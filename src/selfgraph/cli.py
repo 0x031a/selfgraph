@@ -13,6 +13,7 @@ import re
 import sys
 import time
 from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
+from contextvars import ContextVar
 from operator import attrgetter
 from pathlib import Path
 from typing import Any, NoReturn, get_args
@@ -39,7 +40,7 @@ from ._install import (
 )
 from .citations import check_citations
 from .code._changes import git_diff
-from .code._files import SKIPPED_RULES, ignore_rules
+from .code._files import SKIPPED_RULES, check_roots, ignore_rules, is_directory, outer_rules
 from .code._ignore import ignored, parse_rules
 from .code._remote import _inside, remote_name
 from .errors import (
@@ -133,8 +134,8 @@ _MAINTENANCE_PRUNE_HELP = (
     "no criterion, orphans and history retired over 30d ago); plans only unless dry_run is false"
 )
 _TOOLS_HELP = "tool profile to serve: core, write, admin, or all (default $SELFGRAPH_TOOLS, else core)"
-_INSTALL_TOOLS_HELP = "tool profile the server serves: core, write, admin, or all (default: the entry's, else core)"
-_INSTALL_READ_ONLY_HELP = "serve only the read tools; an entry that already is stays read-only"
+_INSTALL_TOOLS_HELP = "tool profile the server serves: core, write, admin, or all (default: a global entry's or core)"
+_INSTALL_READ_ONLY_HELP = "serve only the read tools; a global entry that already is stays read-only"
 _NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"
 _OBJECT_TYPES = {
     "entities": "Entity",
@@ -146,6 +147,7 @@ _CONTRADICTION_HELP = "how to handle a contradicting relation; llm also judges w
 _RETIRED_HINT = "use relation versions or relation list --include-invalidated"
 _NEO4J_KEYS = ("node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes")
 _LOGGED_WARNINGS = ("basic_extraction", "ner_extraction", "caseless_script", "extraction_partial_failure")
+_HOLD_LOGGED: ContextVar[bool] = ContextVar("selfgraph_hold_logged", default=False)
 _SCHEMA_HELP = """schema: print the active schema (--schema FILE), or null
 schema import [--from neo4j] FILE: convert a Neo4j graph schema
 schema codegen FILE: generate Python models from schema JSON
@@ -737,6 +739,33 @@ async def _drop_namespace(graph, args):
     return await graph.drop_namespace(dry_run=args.dry_run, confirm=confirm)
 
 
+async def _get_source(graph, args):
+    """Print one stored source, failing with not_found when the namespace never stored it.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed command, with id.
+    @return (SourceInfo): the source.
+    """
+    found = await graph.sources.get(args.id)
+    if found is None:
+        raise NotFoundError("Source", args.id, namespace=graph.namespace)
+    return found
+
+
+async def _erase_source(graph, args):
+    """Erase a source for good, or list what would go with --dry-run.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed command, with id, yes, and dry_run.
+    @return (SourceEraseResult): what was erased, or would be.
+    """
+    if not args.dry_run and not args.yes:
+        raise ValidationError(
+            "source erase needs --yes to erase the source, or --dry-run to list what it would delete", field="yes"
+        )
+    return await graph.sources.erase(args.id, dry_run=args.dry_run)
+
+
 _VAULT_MANIFEST = ".selfgraph-export.json"
 
 
@@ -834,7 +863,8 @@ def _interval(value: str) -> int:
 
 
 async def _sync_files(graph, args, folder: Path, scan: FolderScan, changed: Collection[str]) -> SyncResult:
-    """Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
+    """Sync the changed files of a folder, leaving the others as they are, and print each distinct warning on stderr
+    once, with the number of files that gave it when more than one did.
 
     @param graph (SelfGraph): the open graph.
     @param args (argparse.Namespace): the parsed sync command.
@@ -843,18 +873,30 @@ async def _sync_files(graph, args, folder: Path, scan: FolderScan, changed: Coll
     @param changed (Collection[str]): the files to read and sync.
     @return (SyncResult): the result, with a source_skipped warning per directory or file that could not be read.
     """
-    result = await sync_files(
-        graph,
-        folder,
-        scan,
-        changed,
-        remove_missing=args.remove_missing,
-        resolver=args.call_resolver,
-        contradiction=args.call_contradiction,
-        chunking=args.chunking,
-        force=args.force,
-    )
-    return _inserted(result)
+    held = _HOLD_LOGGED.set(True)
+    try:
+        result = await sync_files(
+            graph,
+            folder,
+            scan,
+            changed,
+            remove_missing=args.remove_missing,
+            resolver=args.call_resolver,
+            contradiction=args.call_contradiction,
+            chunking=args.chunking,
+            chunk_size=args.chunk_size,
+            chunk_overlap=args.chunk_overlap,
+            force=args.force,
+        )
+    finally:
+        _HOLD_LOGGED.reset(held)
+    sources: dict[tuple[str, str], set[str | None]] = {}
+    for w in surfaced(result).warnings:
+        sources.setdefault((w.code, w.message), set()).add(w.source_id)
+    for (code, message), given in sources.items():
+        files = len(given - {None})
+        logging.getLogger("selfgraph").warning("%s: %s", code, f"{files} files: {message}" if files > 1 else message)
+    return result
 
 
 def _changed_line(status: str, name: str, diff: SourceDiff | None) -> str:
@@ -965,19 +1007,33 @@ def _code_stamps(roots: list[str], patterns: list[str]) -> dict[str, tuple[int, 
     @return (dict[str, tuple[int, int]]): each file's path and its mtime and size.
     """
     found: dict[str, tuple[int, int]] = {}
-    extra = parse_rules("\n".join(patterns), "")
-    pending = [(root, "", list(SKIPPED_RULES)) for root in roots]
+    pending = []
+    real, _ = check_roots(roots)
+    for root in real:
+        try:
+            lead, outer, excluded, _unread, depends = outer_rules(root)
+        except OSError:
+            lead, outer, excluded, depends = "", [], False, []
+        for path in depends:
+            try:
+                info = os.stat(path)
+                found[os.path.abspath(path)] = (info.st_mtime_ns, info.st_size)
+            except OSError:
+                found[os.path.abspath(path)] = (-1, -1)
+        if not excluded:
+            extra = parse_rules("\n".join(patterns), lead)
+            pending.append((root, "", [*SKIPPED_RULES, *outer], lead + "/" if lead else "", extra))
     while pending:
-        directory, rel, rules = pending.pop()
+        directory, rel, rules, at, extra = pending.pop()
         try:
             with os.scandir(directory) as listing:
                 entries = list(listing)
-            local = [*rules, *ignore_rules(directory, rel, [entry.name for entry in entries])[0]]
+            local = [*rules, *ignore_rules(directory, (at + rel).rstrip("/"), [entry.name for entry in entries])[0]]
             for entry in entries:
                 child = f"{rel}/{entry.name}" if rel else entry.name
-                if entry.is_dir(follow_symlinks=False):
-                    if not entry.name.startswith(".") and not ignored([*local, *extra], child, True):
-                        pending.append((entry.path, child, local))
+                if is_directory(entry):
+                    if not entry.name.startswith(".") and not ignored([*local, *extra], at + child, True):
+                        pending.append((entry.path, child, local, at, extra))
                 elif entry.is_file(follow_symlinks=False):
                     stat = entry.stat(follow_symlinks=False)
                     found[entry.path] = (stat.st_mtime_ns, stat.st_size)
@@ -1189,9 +1245,9 @@ def _add_call_overrides(p: argparse.ArgumentParser) -> None:
 
 
 def _add_chunking(p: argparse.ArgumentParser) -> None:
-    """Add the --chunking flag of the commands that store source text.
+    """Add the --chunking, --chunk-size, and --chunk-overlap flags of the commands that store source text.
 
-    @param p (argparse.ArgumentParser): the parser to add it to.
+    @param p (argparse.ArgumentParser): the parser to add them to.
     @return (None): nothing.
     """
     p.add_argument(
@@ -1199,6 +1255,18 @@ def _add_chunking(p: argparse.ArgumentParser) -> None:
         default="tokens",
         choices=CHUNKINGS,
         help="how source text is chunked: tokens, or markdown to split on headings and keep each chunk's section",
+    )
+    p.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="most tokens per chunk (default 512); another size stores the text as a version of its own",
+    )
+    p.add_argument(
+        "--chunk-overlap",
+        type=int,
+        default=None,
+        help="tokens consecutive chunks share (default min(64, chunk size / 4))",
     )
 
 
@@ -1239,6 +1307,8 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
                 "ignored by kuzu, ladybug, and sqlite"
             },
         ),
+        ("--tenant", {"help": "HydraDB tenant that scopes the database; ignored by every other store"}),
+        ("--sub-tenant", {"help": "HydraDB sub-tenant within --tenant; ignored by every other store"}),
         ("--namespace", {"help": "graph namespace (default 'default')"}),
         ("--llm-provider", {"help": "any litellm provider, e.g. anthropic, openai, ollama"}),
         ("--llm-model", {"help": "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider"}),
@@ -1279,8 +1349,9 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
         (
             "--start-local",
             {
-                "action": "store_true",
-                "help": "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL)",
+                "action": argparse.BooleanOptionalAction,
+                "help": "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL, "
+                "else on)",
             },
         ),
         (
@@ -1293,6 +1364,13 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
         ),
         ("--quiet", {"action": "store_true", "help": "print only ids, or nothing, on success; keep errors"}),
         ("--verbose", {"action": "count", "help": "add warnings, tiers, and timings to text; -vv adds debug logs"}),
+        (
+            "--sqlite-busy-timeout",
+            {
+                "help": "seconds a SQLite statement waits for another writer's lock before write_conflict "
+                "(default 5; 0 waits not at all)"
+            },
+        ),
     ]
     for flag, options in flags:
         names = (_SHORT_FLAGS[flag], flag) if flag in _SHORT_FLAGS else (flag,)
@@ -1463,6 +1541,7 @@ def build_parser() -> argparse.ArgumentParser:
             a.to_store,
             a.settings if a.settings.store else None,
             a.only_namespace,
+            a.settings,
         )
     )
     ca = sub.add_parser(
@@ -1721,6 +1800,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     it.add_argument("--facts", help="a facts JSON file to store with the text instead of extracting, or '-' for stdin")
     it.add_argument(
+        "--no-restate",
+        dest="restate",
+        action="store_false",
+        help="with --replace-source and --facts, finish a version written over several calls: keep what they wrote",
+    )
+    it.add_argument(
         "--force",
         action="store_true",
         help=(
@@ -1742,8 +1827,11 @@ def build_parser() -> argparse.ArgumentParser:
                 contradiction=a.call_contradiction,
                 replace_source=a.replace_source,
                 chunking=a.chunking,
+                chunk_size=a.chunk_size,
+                chunk_overlap=a.chunk_overlap,
                 facts=None if a.facts is None else read_json(a.facts, "facts"),
                 force=a.force,
+                restate=a.restate,
             )
         )
 
@@ -1861,7 +1949,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ci.set_defaults(func=_code_index)
     cm = code.add_parser(
-        "impact", help="follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first"
+        "impact",
+        help="follow CALLS, CONSTRUCTS, and REFERENCES, into constructors, from a code entity transitively, "
+        "nearest first",
     )
     cm.add_argument("id", nargs="?")
     cm.add_argument(
@@ -2012,6 +2102,8 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--type")
     rl.add_argument("--to", dest="to_entity")
     rl.add_argument("--include-invalidated", action="store_true", help="also list relations a contradiction retired")
+    rl.add_argument("--as-of", type=_time("as_of"), help=f"list the relations valid at this time ({_ISO})")
+    rl.add_argument("--known-at", type=_time("known_at"), help=f"list only what the graph held at this time ({_ISO})")
     _add_window(rl)
     _add_list_paging(rl)
     rl.set_defaults(
@@ -2022,6 +2114,8 @@ def build_parser() -> argparse.ArgumentParser:
             cursor=a.cursor,
             limit=a.limit,
             include_invalidated=a.include_invalidated,
+            as_of=a.as_of,
+            known_at=a.known_at,
             **_window(a),
         )
     )
@@ -2061,6 +2155,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rco.add_argument("--revision", type=int, help="the revision to correct (default: the current one)")
     rco.set_defaults(func=lambda g, a: g.relations.correct(a.id, event_time=a.event_time, revision=a.revision))
+    ren = rel.add_parser("end", help="end a relation at a time with nothing replacing it, keeping its history")
+    ren.add_argument("id")
+    ren.add_argument("--at", type=_time("at"), help=f"when it stopped being true (default: now; {_ISO})")
+    _add_evidence(ren, "add ")
+    ren.set_defaults(func=lambda g, a: g.relations.end(a.id, at=a.at, evidence=_evidence(a.evidence)))
     rce = rel.add_parser("certify", help="mark a current relation as verified, so nothing retires it automatically")
     rce.add_argument("id")
     rce.add_argument("--by", required=True, help="who verified it")
@@ -2134,6 +2233,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_versions(pref, "preferences", "preference")
     _id_command(pref, "preferences", "delete", help="delete a preference and its versions")
+
+    src = sub.add_parser("source", help="list/get/retire/erase what one source wrote").add_subparsers(
+        dest="action", required=True
+    )
+    sl = src.add_parser("list", help="list stored sources with their versions and counts of what each backs")
+    _add_list_paging(sl)
+    sl.set_defaults(func=lambda g, a: g.sources.list(cursor=a.cursor, limit=a.limit))
+    sg = src.add_parser("get", help="print one source")
+    sg.add_argument("id")
+    sg.set_defaults(func=_get_source)
+    sr = src.add_parser("retire", help="retire a source: what only it states stops counting, history is kept")
+    sr.add_argument("id")
+    sr.add_argument("--at", type=_time("at"), help=f"when the source stopped stating its facts (default now; {_ISO})")
+    sr.set_defaults(func=lambda g, a: g.sources.retire(a.id, at=a.at))
+    se = src.add_parser("erase", help="erase a source, its passages, and the facts no other source backs, for good")
+    se.add_argument("id")
+    se.add_argument("--yes", action="store_true", help="confirm the erase, which cannot be undone")
+    se.add_argument("--dry-run", action="store_true", help="list what the erase would delete and write nothing")
+    se.set_defaults(func=_erase_source)
 
     dec = sub.add_parser("decision", help="create/get/list/update/delete decision traces").add_subparsers(
         dest="action", required=True
@@ -2244,7 +2362,8 @@ def _shown(result: Any, args: argparse.Namespace, seconds: float) -> str:
 
 class _StderrHandler(logging.Handler):
     def __init__(self, level: int) -> None:
-        """A handler that prints library diagnostics, with a warning code's hint the first time the code appears.
+        """A handler that prints library diagnostics, with a warning code's hint the first time the code appears, and
+        holds back the warnings the library logs per file while a sync runs, since the sync prints them once.
 
         @param level (int): the lowest level to print.
         """
@@ -2259,6 +2378,8 @@ class _StderrHandler(logging.Handler):
         """
         message = record.getMessage()
         code = message.partition(": ")[0]
+        if code in _LOGGED_WARNINGS and _HOLD_LOGGED.get():
+            return
         hint = "" if code in self._hinted or code not in WARNING_HINTS else f"\nhint: {WARNING_HINTS[code]}"
         self._hinted.add(code)
         print(f"selfgraph: {surface_hint(message)}{hint}", file=sys.stderr, flush=True)
@@ -2380,7 +2501,7 @@ def _env_store(given: Mapping[str, str], settings: GraphSettings) -> dict[str, s
     }
 
 
-_INHERITED_KEYS = ("store", "uri", "database", "read_only")
+_INHERITED_KEYS = ("store", "uri", "database", "tenant", "sub_tenant", "read_only")
 
 
 def server_settings(entry: Mapping[str, str]) -> GraphSettings:
@@ -2395,6 +2516,8 @@ def server_settings(entry: Mapping[str, str]) -> GraphSettings:
         store=entry.get("store"),
         uri=entry.get("uri"),
         database=entry.get("database"),
+        tenant=entry.get("tenant"),
+        sub_tenant=entry.get("sub_tenant"),
         namespace="default" if namespace is None else namespace,
         read_only=entry.get("read_only"),
     )
@@ -2416,7 +2539,15 @@ def check_server_store(settings: GraphSettings, cwd: Any = None) -> None:
         store another process holds, such as the server install set up before, passes.
     """
     kind = store_kind(settings)
-    values = (settings.store, settings.uri, settings.database, settings.namespace, settings.read_only)
+    values = (
+        settings.store,
+        settings.uri,
+        settings.database,
+        settings.tenant,
+        settings.sub_tenant,
+        settings.namespace,
+        settings.read_only,
+    )
     server = kind in STORES and kind not in _CHECKED_STORES
     default = settings.store is None and settings.uri is None
     omitted = (settings.store is None and settings.uri is not None) or (
@@ -2616,7 +2747,7 @@ def main(argv: list[str] | None = None) -> int:
     ignored = ignored_settings(settings) if args.command not in ("version", "migrate") else []
     for key in ignored:
         if getattr(args, key, None) is not None:
-            print(f"warning: --{key} is ignored by store {args.store}", file=sys.stderr)
+            print(f"warning: --{key.replace('_', '-')} is ignored by store {args.store}", file=sys.stderr)
     settings = dataclasses.replace(settings, **dict.fromkeys(ignored))
     misspelt = misspelt_env(settings.llm_api_key_env)
     try:
@@ -2649,7 +2780,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 run_stdio(settings, **schedule)
             return 0
-        given = {key: "1" if v is True else v for key, v in flags.items() if v is not None and key not in ignored}
+        given: dict[str, str] = {
+            key: ("1" if v else "0") if isinstance(v, bool) else v
+            for key, v in flags.items()
+            if v is not None and key not in ignored
+        }
         if args.command in ("llm", "install"):
             with _diagnostics(args):
                 return _enable_llm(args, given) if args.command == "llm" else _install(args, given, settings)

@@ -1,19 +1,24 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { StoreError, ValidationError } from "./errors.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
 import {
   L_CHUNK,
   L_EDGE_KEY,
   L_ENTITY,
+  L_ENTITY_KEY,
   L_EVIDENCE,
   L_PROFILE,
   L_SCHEMA,
   L_SOURCE,
+  L_SOURCE_COUNT,
   L_SOURCE_VERSION,
   L_TOMBSTONE,
   L_TRACE,
   L_WRITE_GENERATION,
   LABELS,
   preferenceStanceOf,
+  R_HAS_PROFILE,
 } from "./labels.js";
 import type { DropNamespaceResult } from "./models.js";
 import * as ops from "./ops.js";
@@ -22,7 +27,10 @@ import { decodeEntity, decodeEvidence, decodeSourceVersion, decodeTombstone, dec
 import { typeName } from "./validate.js";
 
 const SNAPSHOT_VERSION = 1;
-const SNAPSHOT_LABELS = LABELS.filter((label) => label !== L_EDGE_KEY && label !== L_WRITE_GENERATION);
+const DERIVED_LABELS = [L_WRITE_GENERATION, L_SOURCE_COUNT];
+const SNAPSHOT_LABELS = LABELS.filter(
+  (label) => label !== L_EDGE_KEY && label !== L_ENTITY_KEY && !DERIVED_LABELS.includes(label),
+);
 const NODE_DECODERS: Readonly<Record<string, (props: Props) => unknown>> = {
   [L_ENTITY]: decodeEntity,
   [L_EVIDENCE]: decodeEvidence,
@@ -87,22 +95,68 @@ function local(props: Props): Props {
 export async function snapshotRows(reader: GraphPrimitives, ns: string): Promise<SnapshotRow[]> {
   const rows: SnapshotRow[] = [{ kind: "snapshot", version: SNAPSHOT_VERSION, namespace: ns }];
   const held: string[] = [];
+  const labelsOf = new Map<string, Set<string>>();
   for (const label of SNAPSHOT_LABELS) {
-    const nodes = await ops.scan(ops.nodeListing(reader, ns, label, {}));
+    const nodes: Props[] = [];
+    for await (const page of ops.scanNodes(reader, ns, label)) nodes.push(...page);
     if (nodes.length) held.push(label);
-    for (const props of nodes) rows.push({ kind: "node", label, props: local(props) });
+    for (const props of nodes) {
+      const labels = labelsOf.get(props.id as string) ?? new Set<string>();
+      labels.add(label);
+      labelsOf.set(props.id as string, labels);
+      rows.push({ kind: "node", label, props: local(props) });
+    }
   }
   for (const from_label of held) {
-    for (const to_label of held) {
-      const edges = await ops.scan((skip, limit) => reader.matchEdges(ns, { from_label, to_label, skip, limit }));
-      for (const edge of edges) {
-        const { type, from_id, to_id } = edge;
-        rows.push({ kind: "edge", type, from_label, from_id, to_label, to_id, props: local(edge.props) });
-      }
-    }
+    for (const row of await labelPairEdges(reader, ns, from_label, held, labelsOf)) rows.push(row);
   }
   const count = (kind: string) => rows.filter((row) => row.kind === kind).length;
   return [...rows, { kind: "end", nodes: count("node"), edges: count("edge") }];
+}
+
+/**
+ * Read the edges stored from one label, grouped by their target label.
+ *
+ * @param reader (GraphPrimitives): the store.
+ * @param ns (string): the namespace.
+ * @param from_label (string): the label edges are read from.
+ * @param held (string[]): the labels holding nodes.
+ * @param labelsOf (Map<string, Set<string>>): each node id and the labels holding it.
+ * @return (Promise<SnapshotEdge[]>): the edges, by target label in held order.
+ */
+async function labelPairEdges(
+  reader: GraphPrimitives,
+  ns: string,
+  from_label: string,
+  held: string[],
+  labelsOf: ReadonlyMap<string, ReadonlySet<string>>,
+): Promise<SnapshotEdge[]> {
+  const edges = await ops.scan((skip, limit) => reader.matchEdges(ns, { from_label, skip, limit }));
+  const byTo = new Map<string, typeof edges>();
+  const refetch = new Set<string>();
+  for (const edge of edges) {
+    const candidates = labelsOf.get(edge.to_id);
+    if (!candidates?.size) continue;
+    if (candidates.size === 1) {
+      const toLabel = [...candidates][0]!;
+      const bucket = byTo.get(toLabel);
+      if (bucket) bucket.push(edge);
+      else byTo.set(toLabel, [edge]);
+    } else {
+      for (const label of candidates) refetch.add(label);
+    }
+  }
+  const grouped: SnapshotEdge[] = [];
+  for (const to_label of held) {
+    const pairEdges = refetch.has(to_label)
+      ? await ops.scan((skip, limit) => reader.matchEdges(ns, { from_label, to_label, skip, limit }))
+      : (byTo.get(to_label) ?? []);
+    for (const edge of pairEdges) {
+      const { type, from_id, to_id } = edge;
+      grouped.push({ kind: "edge", type, from_label, from_id, to_label, to_id, props: local(edge.props) });
+    }
+  }
+  return grouped;
 }
 
 /**
@@ -251,6 +305,85 @@ export async function holdsRows(runner: GraphPrimitives, ns: string): Promise<bo
   return false;
 }
 
+/** Ignore top-level null properties, which native Cypher removes on write. */
+function fingerprint(...parts: unknown[]): string {
+  const props = parts.pop() as Props;
+  parts.push(Object.fromEntries(Object.entries(props).filter(([, value]) => value !== null)));
+  const value = JSON.stringify(parts, (_, item) =>
+    isPlainObject(item)
+      ? Object.fromEntries(
+          Object.keys(item)
+            .sort()
+            .map((key) => [key, item[key]]),
+        )
+      : item,
+  );
+  return createHash("sha256").update(value).digest("hex");
+}
+
+/** Track attempted batches and match only persisted rows during rollback. */
+export class ImportReceipt {
+  readonly nodes = new Set<string>();
+  readonly edges = new Set<string>();
+
+  /** Record a pending node batch. */
+  recordNodes(label: string, rows: NodeRow[]): void {
+    for (const [, props] of rows) this.nodes.add(fingerprint(label, local(props)));
+  }
+
+  /** Record a pending edge batch. */
+  recordEdges(from: string, to: string, rows: EdgeWrite[]): void {
+    for (const [type, src, dst, props] of rows) {
+      this.edges.add(fingerprint(from, to, type, src, dst, local(props)));
+    }
+  }
+
+  /** Remove unchanged imported rows without detaching another writer's edges. */
+  async undo(tx: GraphPrimitives, ns: string): Promise<void> {
+    if (!this.nodes.size) return;
+    const nodes = new Map<string, string>();
+    const protectedIds = new Set<string>();
+    const imported: SnapshotEdge[] = [];
+    for (const row of await snapshotRows(tx, ns)) {
+      if (row.kind === "node" && this.nodes.has(fingerprint(row.label, row.props))) {
+        nodes.set(row.props.id as string, row.label);
+      } else if (row.kind === "edge") {
+        const key = fingerprint(row.from_label, row.to_label, row.type, row.from_id, row.to_id, row.props);
+        if (!this.edges.has(key)) {
+          protectedIds.add(row.from_id);
+          protectedIds.add(row.to_id);
+        } else {
+          imported.push(row);
+        }
+      }
+    }
+    if (!nodes.size && !imported.length) return;
+    for (const edge of imported) {
+      const { id, revision } = edge.props;
+      if (edge.type === R_HAS_PROFILE && (protectedIds.has(edge.to_id) || !nodes.has(edge.to_id))) {
+        protectedIds.add(edge.from_id);
+      } else if (typeof id === "string" && typeof revision === "number") {
+        await tx.deleteEdges(ns, id, [revision]);
+      }
+    }
+    for (const id of protectedIds) nodes.delete(id);
+    await this.deleteNodes(tx, ns, nodes);
+    await ops.bumpWriteGeneration(tx, ns);
+  }
+
+  /** Group unchanged nodes by label for deletion. */
+  private async deleteNodes(tx: GraphPrimitives, ns: string, nodes: Map<string, string>): Promise<void> {
+    const batches = new Map<string, string[]>();
+    for (const [id, label] of nodes) {
+      if (!batches.has(label)) batches.set(label, []);
+      batches.get(label)!.push(id);
+    }
+    for (const [label, ids] of batches) await tx.deleteNodes(ns, label, ids);
+  }
+}
+
+export const migrationReceipt = new AsyncLocalStorage<ImportReceipt>();
+
 /**
  * Write checked snapshot rows into an empty namespace as stored, keeping a schema the namespace already stores.
  *
@@ -291,9 +424,15 @@ export async function restoreRows(
   }
   for (const group of nodes.values()) ops.precheckNodes(runner, ns, group.label, group.rows);
   for (const group of edges.values()) ops.precheckEdges(runner, ns, group.from, group.to, group.rows);
-  for (const group of nodes.values())
+  const receipt = migrationReceipt.getStore();
+  for (const group of nodes.values()) {
+    receipt?.recordNodes(group.label, group.rows);
     await runner.upsertNodes(ns, group.label, group.rows, { extra_label: group.extra });
-  for (const group of edges.values()) await runner.createEdges(ns, group.from, group.to, group.rows);
+  }
+  for (const group of edges.values()) {
+    receipt?.recordEdges(group.from, group.to, group.rows);
+    await runner.createEdges(ns, group.from, group.to, group.rows);
+  }
   const count = (groups: Map<string, { rows: unknown[] }>) =>
     [...groups.values()].reduce((n, g) => n + g.rows.length, 0);
   return { nodes: count(nodes), edges: count(edges) };
@@ -326,11 +465,15 @@ export async function dropRows(
   dryRun = false,
 ): Promise<Omit<DropNamespaceResult, "namespace">> {
   const edges = await dropEdgeCounts(runner, ns);
-  if (!dryRun) await runner.deleteNodesBy(ns, L_WRITE_GENERATION, {});
-  const held = new Map<string, number>();
-  for (const label of SNAPSHOT_LABELS) {
-    if (!dryRun) held.set(label, await runner.deleteNodesBy(ns, label, {}));
-    else held.set(label, await runner.countNodesInNs(ns, label));
+  let held = new Map<string, number>();
+  if (dryRun) {
+    for (const label of SNAPSHOT_LABELS) held.set(label, await runner.countNodesInNs(ns, label));
+  } else if (runner.deleteNamespaceNodes) {
+    held = await runner.deleteNamespaceNodes(ns, [...DERIVED_LABELS, ...SNAPSHOT_LABELS]);
+    for (const label of DERIVED_LABELS) held.delete(label);
+  } else {
+    for (const label of DERIVED_LABELS) await runner.deleteNodesBy(ns, label, {});
+    for (const label of SNAPSHOT_LABELS) held.set(label, await runner.deleteNodesBy(ns, label, {}));
   }
   const count = (label: string) => held.get(label) ?? 0;
   return {

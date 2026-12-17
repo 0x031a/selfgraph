@@ -43,7 +43,7 @@ namespace.
 | `ref` | remote default branch | Branch, tag or commit for every remote root; rejected when all roots are local. |
 | `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`; `typescript` also selects `.tsx` files. Files of other languages are skipped as `not_selected`. |
 | `ignore` | none | Extra patterns in `.gitignore` syntax, applied at each root after its `.gitignore` and `.selfgraphignore` files. |
-| `remove_missing` | `True` | Retire the files indexed before that this run did not index, except the ones skipped for their language or grammar. See [Incremental runs](#incremental-runs). |
+| `remove_missing` | `True` | Retire the files indexed before that this run did not index, except the ones skipped for their language, grammar, or being unreadable, and files under an unreadable directory. See [Incremental runs](#incremental-runs). |
 | `limits` | `files` 5000, `file_bytes` 1 MiB, `total_bytes` 50 MiB, `entries` 200000, `entities` 200000, `relations` 500000 | Bounds on the run. Pass only the ones to change. A file over `file_bytes` is skipped; going over any other bound raises before anything is written. |
 
 ## Remote repositories
@@ -144,10 +144,11 @@ what the parser recovered, and each error line is reported as a notice.
 | `CONTAINS` | a file, or the declaration a declaration is nested in | the declaration | `line` |
 | `USES_MODULE` | a file | a module it imports | `lines` |
 | `IMPORTS` | a file | an indexed file one of its imports names | `lines`, `resolution` |
-| `REEXPORTS` | a file | an indexed file it re-exports from, as in `export * from "./helpers"` | `lines`, `resolution` |
+| `REEXPORTS` | a file | an indexed file it re-exports from, as in `export * from "./helpers"` or `export * as ns from "./helpers"` | `lines`, `resolution` |
 | `CALL_SITE` | the innermost declaration around the call, or the file for top-level code | the call site | `lines` |
 | `CALLS` | the caller, as for `CALL_SITE` | the function or method the call reaches | `lines`, `resolution` |
 | `CONSTRUCTS` | the caller, as for `CALL_SITE` | the class or other type the call builds | `lines`, `resolution` |
+| `REFERENCES` | the innermost declaration around a function passed as an argument or assigned by name, as in `map(helper, xs)` or `p.then(helper)`, or the file for top-level code | the function or method the name resolves to | `lines`, `resolution` |
 | `EXTENDS` | a type | an indexed type it names as a base | `lines`, `resolution` |
 | `MAPS` | a recognized model class | its table | `lines`, `resolution` (`declaration`) |
 | `READS`, `WRITES` | a function or method | a table reached through a recognized model surface | `lines`, `resolution` (`member`) |
@@ -192,8 +193,9 @@ target: a plain name such as `helper()` resolves to the nearest declaration of
 that name in an enclosing scope, and `resolution` is `scope`. When the nearest
 binding is an import, such as `from a import helper` or
 `import make, { Widget } from "./widget"`, the call follows it to the
-declaration that file binds at its top level, through re-exports and
-`export *`, and `resolution` is `import`. A Python decorator is a call too:
+declaration that file binds at its top level, through re-exports,
+`export *`, and `export * as ns` (so `bar.ns.helper()` reaches `helper`), and
+`resolution` is `import`. A Python decorator is a call too:
 `@logged` calls `logged` the way `@deco_arg(3)` calls `deco_arg`. A name bound to a variable in a
 nearer scope resolves only when every assignment to it there names the same
 declaration, as in `f = helper`. A parameter and a name neither declared nor
@@ -287,8 +289,8 @@ A call on another call's result, such as `make().render()` or
 
 ## Impact
 
-`graph.code.impact` follows `CALLS` and `CONSTRUCTS` from a code entity to a
-fixpoint, past the 4 hops of `neighbors`: with `direction="in"` (the default)
+`graph.code.impact` follows `CALLS`, `CONSTRUCTS`, and `REFERENCES` from a code
+entity to a fixpoint, past the 4 hops of `neighbors`: with `direction="in"` (the default)
 it lists everything that reaches the entity, which is what a change to it can
 break, and with `"out"` everything it reaches. While it follows `CONSTRUCTS`,
 the walk also takes the `CONTAINS` relation between a class and its
@@ -311,7 +313,7 @@ const callees = await graph.code.impact("function:src/app/main.py:main", { direc
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `direction` | `"in"` | `"in"` for what reaches the entity, `"out"` for what it reaches. |
-| `types` | `CALLS`, `CONSTRUCTS` | The relation types to follow instead, such as `["CALLS", "IMPORTS"]`; with a schema, an alias matches its type. |
+| `types` | `CALLS`, `CONSTRUCTS`, `REFERENCES` | The relation types to follow instead, such as `["CALLS", "IMPORTS"]`; with a schema, an alias matches its type. |
 | `max_depth` | none | The most hops. Without it the walk goes on until nothing new is reached. |
 | `limit` | 500 | The most entities to return. `truncated` is true when more were reachable. |
 | `as_of`, `known_at` | now | Walk the relations valid then, or only what the graph held then, as `neighbors` does. |
@@ -457,7 +459,10 @@ const result = await graph.code.commits("./myapp", { revisions: "main..HEAD" });
   working tree raises `ValidationError` "code root 'DIR' is not in a git working
   tree". Git reads only `safe.directory`, `core.autocrlf`, and `core.eol` from
   your system and global config, with global precedence, so a repository's own
-  setting wins. Diff drivers (`textconv`, external diffs) never run.
+  setting wins. Diff drivers (`textconv`, external diffs) never run, nor do
+  hooks, `core.fsmonitor`, signature programs (`gpg.program`), or filter
+  drivers that the repository's or a submodule's config names, and git never
+  fetches missing objects, so a partial clone reads only what it holds.
 - `pull_request` takes a pull request the caller read from its host: `number`,
   `title`, and an optional `body`. It becomes the source `pullrequest:<number>`
   with the title and body as text, and its `PullRequest` entity links with
@@ -480,12 +485,15 @@ relation from its handler, whose evidence quotes the line that registers it:
 | Python | `@<router>.get`, `.post`, `.put`, `.patch`, `.delete`, or `.route` on a function, such as `@app.get("/items/{id}")` | the decorator name; `route` reads `methods=[...]` and is `GET` without it |
 | JavaScript, TypeScript | `app.get("/p", handler)` and `router.get(...)`, and `post`, `put`, `patch`, `delete`, on `app`, `router`, or any name the file binds to a call of `express`, `express.Router`, or `Router` as imported from `"express"`, such as `const api = express.Router()`; also each of those verbs chained off `.route("/p")` on such a name, as in `app.route("/p").get(h).post(h)` | the method name |
 | Java | `@GetMapping`, `@PostMapping`, `@PutMapping`, `@PatchMapping`, `@DeleteMapping`, `@RequestMapping` on a method, after the class's `@RequestMapping` path | the annotation; `@RequestMapping` reads `method = RequestMethod.X` |
-| Go | `http.HandleFunc("/p", h)`, `mux.HandleFunc`, and `Handle` on any receiver | a `"GET /p"` pattern, or `.Methods("GET")` chained on the call |
+| Go | `http.HandleFunc("/p", h)`, `mux.HandleFunc`, and `Handle` on any receiver | a `"GET /p"` pattern, or `.Methods("GET")` or `.Methods(http.MethodGet)` chained on the call |
 
 The path comes from the first string literal, a JavaScript template literal
-without `${...}`, or `value =` or `path =` in a Java annotation. Parameters
-written `:name`, `<name>`, or `<int:name>` become `{name}`, so `/users/:id` and
-`/users/<int:id>` both give `/users/{id}`. An Express router the same file
+without `${...}`, or `value =` or `path =` in a Java annotation. A Java mapping
+that lists its paths, such as `@GetMapping({"/", "/home"})`, gives a route for
+each, and so does each path a class `@RequestMapping` lists. Parameters written
+`:name`, `<name>`, `<int:name>`, or with a pattern as `{name:[0-9]+}` or
+`{name:path}` become `{name}`, so `/users/:id`, `/users/<int:id>`, and
+`/users/{id:[0-9]+}` all give `/users/{id}`. An Express router the same file
 mounts with `app.use("/api", api)` serves its routes under that prefix, so
 `api.get("/items", h)` gives `/api/items`. Middleware before the router, as in
 `app.use("/api", auth, api)`, is skipped, a list of paths mounts it at each, a
@@ -497,13 +505,16 @@ can give one, such as `flag ? "/a" : "/b"` or `BASE || "/api"`. Anything else
 first, such as a name, a call, `new`, or `await`, as in `app.use(auth, api)`,
 `app.use(express.json(), api)`, or `app.use([cors()], api)`, is read as
 middleware, so the router is mounted at the root, even when the name holds a
-path. A route that takes every method, such as
-`http.HandleFunc` without a method or `@RequestMapping` without `method`, has
-the method `ANY`. Nothing is guessed: a route whose path, methods,
-or prefix is not a plain literal, such as an f-string, a template with
-`${...}`, or `methods=METHODS`, gives no endpoint. A Java path without a leading
-`/` gets one, as the mapping annotations add it; in other languages such a path
-is not a route.
+path. A route that takes every method, such as `http.HandleFunc` without a
+method or `@RequestMapping` without `method`, has the method `ANY`. Nothing is
+guessed: a route whose path, methods, or prefix is not a plain literal, such as
+an f-string, a template with `${...}`, or `methods=METHODS`, gives no endpoint.
+A Java path without a leading `/` gets one, as the mapping annotations add it;
+in other languages such a path is not a route. A Java mapping that sets no path,
+such as `@PostMapping()` or `@GetMapping(produces = "application/json")`, serves
+the class path, and a class `@RequestMapping` with no path, such as
+`@RequestMapping(produces = "application/json")`, adds nothing to the paths of
+its routes.
 
 A literal `prefix` on the FastAPI `APIRouter` or `url_prefix` on the Flask
 `Blueprint` a route is registered on starts its path, when the file that
@@ -654,11 +665,12 @@ Run `graph.code.index` again after an edit and only what changed is written:
 - A new file is `added`.
 - With `remove_missing` (the default), a file indexed before that this run did
   not index, because it was deleted, renamed, ignored, or skipped as
-  `too_large`, `binary`, `not_utf8`, `unreadable`, or `unparsable`, is
+  `too_large`, `binary`, `not_utf8`, or `unparsable`, is
   `removed`: its source is retired like a replaced source with no facts. Its
   entities stay, but no current relation reaches them through it, and `search`,
   `retrieve`, and `entities.find` leave out one that nothing else still states.
-- A file this run skipped as `not_selected`, `no_grammar`, or `grammar_missing`
+- A file this run skipped as `not_selected`, `no_grammar`, `grammar_missing`, or
+  `unreadable`, or any file under a directory that raised `unreadable_directory`,
   keeps what an earlier run indexed for it, since its text was not read.
 
 Each file that retired relations adds one `fact_retired_by_source` warning that
@@ -672,7 +684,8 @@ and `as_of` still show the old code. Pass `remove_missing=False` to index part o
 a codebase, such as one folder, without retiring the rest.
 
 From the command line, `selfgraph code index DIR --watch` indexes again each time
-a file changes ([CLI](cli.md#code-index)), and `selfgraph code hook install`
+a file changes, including an ignore file above the root
+([CLI](cli.md#code-index)), and `selfgraph code hook install`
 writes git hooks that index again after each commit, merge, and checkout
 ([CLI](cli.md#code-hook-install)). The MCP `index_code` tool runs the same
 index on local directories inside the server's working directory or, when the server is started with
@@ -696,14 +709,22 @@ and must not overlap.
 | `entities` | 200,000 | The run fails before any write. |
 | `relations` | 500,000 | The run fails before any write. |
 
-Hidden files and folders and symbolic links are never read. Dependency and build
-folders (`node_modules`, `vendor`, `dist`, `build`, `coverage`, `venv`, `target`,
+Hidden files and folders, symbolic links, and Windows directory junctions are
+never read. Dependency and build folders (`node_modules`, `vendor`, `dist`,
+`build`, `coverage`, `venv`, `target`,
 `release`, `__pycache__`) are skipped at any depth by default patterns that come
 before every other rule, so a `!` pattern such as `!src/build/` keeps a source
 folder that has one of these names. Paths matched by a `.gitignore` or
 `.selfgraphignore` file in a root or below it, or by the `ignore` option, are not
 read either: the last matching pattern wins, `!` keeps a path again, and a file
-under an ignored directory cannot be kept again. Patterns are matched without backtracking, so
+under an ignored directory cannot be kept again. When a root sits inside a git
+repository, the ignore files in each directory from the repository root down to
+the root's parent apply too, anchored where they sit, along with the repository's
+`.git/info/exclude` and the global excludes file (`core.excludesFile`, else
+`$XDG_CONFIG_HOME/git/ignore`, which defaults to `~/.config/git/ignore`), so
+indexing a subfolder skips what indexing the repository root would skip. A root
+that an ignore rule above it excludes indexes nothing and raises an
+`ignored_root` notice. Patterns are matched without backtracking, so
 a long line of `*` wildcards costs time linear in the path length.
 
 ## Grammars

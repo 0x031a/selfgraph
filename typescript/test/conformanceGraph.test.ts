@@ -39,6 +39,16 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
           ]);
           expect(nearMiss.warnings.map((w) => w.code)).toEqual(["basic_extraction", "caseless_script"]);
         }
+        for (const ops of [pyOps, tsOps]) {
+          const openers = (ops as { opener_text: { entities: { id: string }[] } }).opener_text;
+          expect(openers.entities.map((entity) => entity.id)).toEqual([
+            "thing:evan-hall",
+            "thing:berlin",
+            "thing:bob-stone",
+            "thing:ann",
+            "thing:june-carter",
+          ]);
+        }
 
         const pyReadsPy = py("dump", store, nsPy);
         const tsReadsPy = await ts(store, nsPy, (g) => dump(g, nsPy));
@@ -63,6 +73,15 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
             "language:dot-net",
             "language:net",
             "language:asp-net",
+            "language:minus-5",
+            "language:5",
+            "language:minus-5",
+            "language:churn-50-percent",
+            "language:churn-50",
+            "language:bang-=",
+            "language:=",
+            "language:yahoo-bang",
+            "language:5-10",
           ]);
           expect(
             (snapshot as { canonical_fact_ids: { decision_context: string } }).canonical_fact_ids.decision_context,
@@ -153,6 +172,7 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
         }
         rmSync(evidence, { recursive: true, force: true });
       },
+      300_000,
     );
   }
 });

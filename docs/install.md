@@ -4,9 +4,9 @@ SelfGraph needs Python 3.10 or newer. The core gives you the library and the
 `selfgraph` command, and depends only on `pydantic` and the `neo4j` Bolt driver.
 It includes the HydraDB store, which is the default, and the embedded SQLite,
 Neo4j, and Memgraph stores. Other stores need an extra. The default store runs a
-[local HydraDB node per project](backends.md#the-local-hydradb-node). Start it
-with the command `readiness` prints, or set `SELFGRAPH_START_LOCAL=1` and put
-HydraDB's `graph-node` or Docker on `PATH` so SelfGraph starts it.
+[local HydraDB node per project](backends.md#the-local-hydradb-node). SelfGraph
+starts it with HydraDB's `graph-node` or Docker from `PATH`; with neither, run
+`selfgraph --store sqlite install` for embedded SQLite.
 
 ```bash
 pip install selfgraph
@@ -73,8 +73,8 @@ For TypeScript, run `npm install @hydradb/selfgraph`. See
 
 `selfgraph install` merges new settings into the existing server environment.
 Rerunning it with only LLM flags preserves the store, URI, namespace, and unrelated settings.
-When the flags move the entry to another store, the old store's `SELFGRAPH_URI`, `SELFGRAPH_AUTH`, and
-`SELFGRAPH_DATABASE` are dropped unless given again, so `--store kuzu` on a SQLite entry does not keep the `.sqlite` path.
+When the flags move the entry to another store, the old store's `SELFGRAPH_URI`, `SELFGRAPH_AUTH`,
+`SELFGRAPH_DATABASE`, `SELFGRAPH_TENANT`, and `SELFGRAPH_SUB_TENANT` are dropped unless given again, so `--store kuzu` on a SQLite entry does not keep the `.sqlite` path.
 `--dry-run` prints a unified diff and writes nothing. Credential values in the diff are masked.
 
 After an initial install, enable extraction with one command in either CLI:
@@ -89,7 +89,9 @@ The project config stores the variable name, never its value. Without `--api-key
 entry names no key variable and the provider's own one, such as `OPENAI_API_KEY`, is used.
 Pass agent names after the model to select entries, or `--global` to update existing user
 entries. `--dry-run` also skips package installation. Package installation uses the active interpreter or the
-server's package environment. Rerunning install preserves the capability launch arguments.
+server's package environment. Rerunning install keeps the tool profile of a `--global` entry; a
+project entry keeps only `enabled` and its safe `SELFGRAPH_*` settings, with a warning for each item dropped
+([MCP](mcp.md#quick-setup)).
 
 For a manual install, `--llm-api-key-env MY_KEY` writes
 `SELFGRAPH_LLM_API_KEY_ENV=MY_KEY` to the entry. At startup, the runtime reads the named

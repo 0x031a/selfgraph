@@ -18,7 +18,8 @@ query or `entity_ids`, not both. CLI: `selfgraph retrieve --entity ID` (repeatab
 To cite, pass `numbered=True`: each context record gets `#n` in its header (`GRAPH #3 | ...`) and
 `result.evidence` lists `{n, kind, id, text}`. Have the model cite `[n]`, then `await
 graph.check_citations(answer, result)` returns `ok`, `unknown` numbers, `uncited` sentences, and `unsupported`
-cited sentences with the words their records lack. No LLM. CLI: `retrieve --numbered`,
+cited sentences with the words their records lack. A fact marked `[unsourced]` in its header has no evidence;
+say it is not yet supported. No LLM. CLI: `retrieve --numbered`,
 `check-citations ANSWER_FILE --evidence FILE`; MCP: `retrieve` `numbered`.
 
 `strategy` is `"bfs"`, `"dfs"`, or `"ppr"` (personalized PageRank). `depth` is hops from each seed, `k` the
@@ -34,7 +35,8 @@ context records by relevance to the query before the budget cuts them; it is `of
 tiers) and source passages (BM25 over chunk text) for a query with no walk and no context: `result.hits` lists
 `{kind, id, score, matched, entity | passage}`, best first, then by id, and `rerank` rescores them. Matching
 splits camelCase words, so `charge card` finds `chargeCard` and `charge_card`. Use it to get ids; use
-`retrieve` for context to answer from. CLI: `selfgraph search QUERY [--type T] [--kind entity|passage]`; MCP:
+`retrieve` for context to answer from. Decisions, preferences, and relations are not search hits, so a search with
+no hits does not mean the graph holds nothing on the topic: `retrieve` returns them. CLI: `selfgraph search QUERY [--type T] [--kind entity|passage]`; MCP:
 `search`.
 
 

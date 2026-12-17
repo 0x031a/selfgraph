@@ -1,15 +1,16 @@
 import { z } from "zod";
-
 import { ValidationError } from "./errors.js";
 import { canonicalEntityId, entityId, normalizeRelType } from "./ids.js";
 import { comparePy, cpLen, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { parseIso, toIso } from "./internal/time.js";
 import { STANCES } from "./labels.js";
+import { Redactor } from "./redact.js";
 import {
   didYouMean,
   isBlank,
   isUnstorable,
   keyHint,
+  PROTO_KEY_ERROR,
   rejectProtoKeys,
   requireCleanJson,
   requireJsonDepth,
@@ -73,6 +74,8 @@ export type DateTimeInput = z.input<typeof DateTimeInput>;
 const nullable = <T extends z.ZodType>(schema: T) => schema.nullish().transform((v) => v ?? null);
 export const optString = nullable(z.string());
 const optNumber = nullable(z.number());
+/** Any number, NaN and infinity included, so the unit check reports them with the Python wording. */
+const optUnit = nullable(z.custom<number>((value) => typeof value === "number", { error: "Expected number" }));
 export const optInt = nullable(z.number().int());
 const optDate = nullable(DateTimeInput);
 const props = <V extends z.ZodType<JsonValue>>(label: string, values?: V) =>
@@ -177,6 +180,13 @@ export interface Correction {
   /** The event time the version had before. */
   event_time: Date | null;
   /** When the correction was written. */
+  at: Date;
+}
+
+export interface StatusChange {
+  /** The status the decision had before. */
+  status: Status;
+  /** When the new status was written. */
   at: Date;
 }
 
@@ -320,6 +330,8 @@ export interface DecisionTrace {
   created_at: Date;
   /** When the decision was last written. */
   updated_at: Date;
+  /** The statuses the decision had before, oldest first, with when each changed. */
+  status_history: StatusChange[];
 }
 
 export interface InsertWarning {
@@ -363,6 +375,10 @@ export interface MergeRewrite {
   evidence: Evidence[];
   /** For each evidence row, the merges that carried it; empty when all were direct. */
   evidence_via: string[][];
+  /** True when the relation had no current version and moved with every version and its evidence. */
+  retired: boolean;
+  /** For a retired record, each version the merge moved: its revision, creation time and ends. */
+  carried: JsonObject[];
 }
 
 export interface MergeRecord {
@@ -632,6 +648,15 @@ export interface DeleteResult {
   restored_relations: number;
 }
 
+export interface SourceEraseResult extends DeleteResult {
+  source_id: string;
+  dry_run: boolean;
+  erased: string[];
+  source_versions: number;
+  passages: number;
+  evidence: number;
+}
+
 export interface DecayResult {
   dry_run: boolean;
   half_life_days: number;
@@ -648,6 +673,8 @@ export interface PruneResult {
   relation_ids: string[];
   /** The certified relations kept, with the entities they connect, unless include_certified was set. */
   certified: string[];
+  /** The relations kept because a decision uses them as a step. */
+  decision_steps: string[];
   /** The live merge records a removed entity takes with it, whose unmerge is then lost. */
   merge_ids: string[];
   /** Each relation that keeps its newest version with how many older versions retired_before removes. */
@@ -754,7 +781,7 @@ export const EvidenceInput = z.strictObject({
   }),
   start_offset: nullable(z.number().int()),
   end_offset: nullable(z.number().int()),
-  confidence: nullable(z.number()).transform((value) => {
+  confidence: optUnit.transform((value) => {
     if (value !== null) requireUnit("evidence confidence", value, true);
     return value;
   }),
@@ -811,7 +838,7 @@ export const PreferenceInput = z.strictObject({
   key: noControl("preference key"),
   value_entity: entityRef,
   about_entity: nullable(entityRef),
-  strength: optNumber,
+  strength: optUnit,
   properties: props("preference property"),
   event_time: optDate,
 });
@@ -1042,7 +1069,7 @@ export type CitationEvidence =
 
 type CitationRecord = Pick<ContextEvidence, "n" | "text"> & Partial<Pick<ContextEvidence, "kind" | "id">>;
 
-export type ContextLabel = "certified" | "conflict" | "via_hub" | "reversed";
+export type ContextLabel = "certified" | "conflict" | "unsourced" | "via_hub" | "reversed";
 
 export interface ContextRecord {
   kind: ContextEvidence["kind"];
@@ -1195,6 +1222,10 @@ export interface LintIssue {
     | "unsupported_fact"
     | "stale_decision_step"
     | "type_off_schema"
+    | "missing_required_property"
+    | "property_type_mismatch"
+    | "endpoint_type_violation"
+    | "cardinality_violation"
     | "unresolved_placeholder"
     | "missing_trgm_index";
   count: number;
@@ -1322,6 +1353,32 @@ function unknownKey(schema: z.core.$ZodType, value: unknown, label: string, path
 }
 
 /**
+ * Locate a facts error without printing the full entity.
+ *
+ * @param error (unknown): the original failure.
+ * @param index (number): zero-based position in the batch.
+ * @param entity (object): supplied entity identity.
+ * @return (ValidationError): the failure with a bounded identity preview.
+ */
+export function entityError(
+  error: unknown,
+  index: number,
+  entity: { type?: unknown; name?: unknown },
+): ValidationError {
+  if (!(error instanceof ValidationError)) throw error;
+  const redactor = new Redactor();
+  const [type, name] = [entity.type, entity.name].map((value) => {
+    const text = typeof value === "string" ? redactor.mask(value)[0] : "?";
+    const chars = Array.from(text);
+    return pyRepr(chars.length > 40 ? `${chars.slice(0, 40).join("")}...` : text);
+  });
+  return new ValidationError(`${error.message} (type=${type}, name=${name})`, {
+    code: error.code,
+    field: `entities[${index}]`,
+  });
+}
+
+/**
  * Parse a value with a zod schema, raising SelfGraph's ValidationError on failure.
  *
  * @param schema (z.ZodType<T>): the schema.
@@ -1332,7 +1389,31 @@ function unknownKey(schema: z.core.$ZodType, value: unknown, label: string, path
 export function parseOrThrow<T>(schema: z.ZodType<T>, value: unknown, what: string): T {
   const unknown = unknownKey(schema, value, what);
   if (unknown !== null) throw unknown;
-  const result = schema.safeParse(value);
+  let result: z.ZodSafeParseResult<T>;
+  try {
+    result = schema.safeParse(value);
+  } catch (error) {
+    if (
+      Object.is(schema, Extraction) &&
+      what === "facts" &&
+      error instanceof ValidationError &&
+      error.field == null &&
+      error.message !== PROTO_KEY_ERROR &&
+      isPlainObject(value) &&
+      Array.isArray(value.entities)
+    ) {
+      for (const [i, raw] of value.entities.entries()) {
+        if (!isPlainObject(raw)) continue;
+        try {
+          EntityInput.safeParse(raw);
+        } catch (item) {
+          if (item instanceof ValidationError && item.message === error.message) throw entityError(error, i, raw);
+          break;
+        }
+      }
+    }
+    throw error;
+  }
   if (result.success) return result.data;
   throw validationError(`invalid ${what}`, result.error, value);
 }

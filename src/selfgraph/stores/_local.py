@@ -10,16 +10,21 @@ import secrets
 import shlex
 import shutil
 import socket
+import ssl
 import subprocess
+import sys
+import tempfile
 import time
 
-from ..errors import StoreError, TransientError, setting_hint
+from ..errors import STORE_SQLITE_HINT, StoreError, TransientError, ValidationError, on_path, setting_hint
 from .hydradb import HydraDBStore
 
-__all__ = ["LocalHydraDBStore", "node_port", "node_token"]
+__all__ = ["LocalHydraDBStore", "node_cert", "node_port", "node_token", "node_volume", "on_path"]
 
-IMAGE = "ghcr.io/hydra-db/hydradb:0.5.0"
+IMAGE = "ghcr.io/hydra-db/hydradb:0.6.0"
 _START_SECONDS = 60
+_PULL_SECONDS = 600
+_DOCKER_SECONDS = 120
 _POLL_SECONDS = 0.25
 _NOT_WRITABLE_MARKERS = (
     "notaleader",
@@ -32,14 +37,30 @@ _PORT_MIN = 21000
 _PORT_COUNT = 9000
 _PORT_TRIES = 100
 _NAME_IN_USE = "is already in use"
+_LEFTOVER_LEASE = "internal query execution error"
 _HANDSHAKE = bytes.fromhex("6060b01700000405000000040000000000000000")
 _NODE_ENV = {
     "CLOUD_PROVIDER": "local",
-    "GRAPH_ALLOW_PLAINTEXT": "true",
     "GRAPH_NODE_LOG": "warn",
     "RUST_MIN_STACK": "33554432",
+    "GRAPH_GRACEFUL_SHUTDOWN_MS": "5000",
+    "GRAPH_WAL_FLUSH_INTERVAL_MS": "1",
 }
 _LEASES = ("store", "graph", "data", "namespaces", "*", "graphs", "*", "_writer_leases", "*", "*")
+_TLS = "tls"
+_VOLUME = "volume"
+_IMAGE_USER = "10001:10001"
+_VOLUME_SCRIPT = f'mkdir -p /vol/store /vol/cache && chown "$0" /vol/store /vol/cache && rm -f /vol/{"/".join(_LEASES)}'
+_CERT_ARGS = ("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "36500")
+_CERT_CONFIG = (
+    "[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n"
+    "[dn]\nCN = 127.0.0.1\n[ext]\nsubjectAltName = IP:127.0.0.1\n"
+)
+_CERT_SCRIPT = (
+    "[ -s /data/tls/node.crt ] || { t=$(mktemp -d /data/tls.XXXXXX) && "
+    f"openssl {' '.join(_CERT_ARGS)} -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 "
+    "-keyout $t/node.key -out $t/node.crt 2>/dev/null && mv -T $t /data/tls || rm -rf $t; }; exec graph-node"
+)
 
 
 def _container_name(port: int) -> str:
@@ -95,6 +116,49 @@ def node_port(folder: str) -> int:
     return _PORT_MIN + int(hashlib.sha256(folder.encode("utf-8", "surrogateescape")).hexdigest()[:8], 16) % _PORT_COUNT
 
 
+def node_volume(folder: str) -> str:
+    """The Docker volume that holds the store of a project whose node keeps it in a volume.
+
+    @param folder (str): the project's HydraDB folder.
+    @return (str): the volume name.
+    """
+    return "selfgraph-hydradb-" + hashlib.sha256(folder.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def _uses_volume(folder: str) -> bool:
+    return os.path.exists(os.path.join(folder, _VOLUME))
+
+
+def _store_place(folder: str) -> str:
+    """Name where the project's node keeps its store, for a message.
+
+    @param folder (str): the project's HydraDB folder.
+    @return (str): the Docker volume, or the quoted store folder.
+    """
+    return f"the Docker volume {node_volume(folder)}" if _uses_volume(folder) else repr(os.path.join(folder, "store"))
+
+
+def _choose_volume(folder: str) -> None:
+    """Record that the project's node keeps its store in a Docker volume, refusing when the folder already holds one.
+
+    @param folder (str): the project's HydraDB folder.
+    @return (None): nothing; raises ValidationError when the project's store is already in the folder.
+    """
+    if _uses_volume(folder):
+        return
+    store = os.path.join(folder, "store")
+    if os.path.isdir(store) and os.listdir(store):
+        raise ValidationError(
+            f"start_local volume keeps a new store in a Docker volume, but this project's HydraDB store is already in "
+            f"{store!r}; leave start_local on without volume to keep using it, or export a snapshot, move that folder "
+            "away, and import the snapshot with start_local volume",
+            code="invalid_setting",
+            field="start_local",
+        )
+    with open(os.path.join(folder, _VOLUME), "w", encoding="utf-8") as marker:
+        marker.write(node_volume(folder) + "\n")
+
+
 def node_token(folder: str) -> str:
     """Read the project's node token, first creating the folder, its store and cache directories, and the token.
 
@@ -116,7 +180,8 @@ def node_token(folder: str) -> str:
 
 
 def start_command(folder: str, port: int) -> list[str]:
-    """The Docker command that starts the project's node with its data and token in the project's folder.
+    """The Docker command that starts the project's node with its token in the project's folder, and its data there too
+    unless the project keeps its store in a Docker volume.
 
     @param folder (str): the project's HydraDB folder.
     @param port (int): the node's Bolt port.
@@ -128,11 +193,31 @@ def start_command(folder: str, port: int) -> list[str]:
         "LOCAL_PATH": "/data/store",
         "GRAPH_DATA_CACHE_DIR": "/data/cache",
         "GRAPH_AUTH_TOKEN_FILE": "/data/auth-token",
+        "GRAPH_TLS_CERTIFICATE": "/data/tls/node.crt",
+        "GRAPH_TLS_PRIVATE_KEY": "/data/tls/node.key",
     }
-    flags = [part for key, value in env.items() for part in ("-e", f"{key}={value}")]
     mount = 'type=bind,"src={}",dst=/data'.format(folder.replace('"', '""'))
     ports = ["-p", f"127.0.0.1:{port}:7687", "--mount", mount]
-    return ["docker", "run", "-d", "--rm", "--name", _container_name(port), *user, *ports, *flags, IMAGE]
+    if _uses_volume(folder):
+        env.update(LOCAL_PATH="/vol/store", GRAPH_DATA_CACHE_DIR="/vol/cache")
+        ports += ["--mount", f"type=volume,src={node_volume(folder)},dst=/vol"]
+    flags = [part for key, value in env.items() for part in ("-e", f"{key}={value}")]
+    name = ["--name", _container_name(port)]
+    return [
+        "docker",
+        "run",
+        "-d",
+        "--rm",
+        *name,
+        *user,
+        *ports,
+        *flags,
+        "--entrypoint",
+        "sh",
+        IMAGE,
+        "-c",
+        _CERT_SCRIPT,
+    ]
 
 
 def start_line(folder: str, port: int) -> str:
@@ -145,25 +230,93 @@ def start_line(folder: str, port: int) -> str:
     return " ".join(shlex.quote(part) for part in start_command(folder, port))
 
 
-def _listening(port: int) -> bool:
-    """Whether a Bolt server answers a handshake on the port, which a container's port proxy alone does not.
+def node_cert(folder: str) -> str:
+    """The path of the TLS certificate the project's node presents, which the client trusts and nothing else.
 
-    @param port (int): the port on 127.0.0.1.
-    @return (bool): True once the server replies with its Bolt version.
+    @param folder (str): the project's HydraDB folder.
+    @return (str): the certificate's path; the file exists once the node has started once.
     """
-    with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=1) as bolt:
-        bolt.sendall(_HANDSHAKE)
-        return len(bolt.recv(4)) == 4
-    return False
+    return os.path.join(folder, _TLS, "node.crt")
 
 
-def _free(port: int) -> bool:
-    """Whether nothing holds a port: no Bolt server answers on it and it can be bound on 127.0.0.1.
+def _make_cert(folder: str, openssl: str) -> None:
+    """Make the project's TLS key and certificate with openssl, in one rename so no reader sees half of them.
+
+    @param folder (str): the project's HydraDB folder.
+    @param openssl (str): the openssl executable.
+    @return (None): nothing; raises StoreError with code store_not_started when openssl fails.
+    """
+    draft = tempfile.mkdtemp(prefix=f"{_TLS}.", dir=folder)
+    try:
+        config = os.path.join(draft, "req.cnf")
+        with open(config, "w", encoding="utf-8") as out:
+            out.write(_CERT_CONFIG)
+        keys = ["-config", config, "-keyout", os.path.join(draft, "node.key"), "-out", os.path.join(draft, "node.crt")]
+        done = subprocess.run([openssl, *_CERT_ARGS, *keys], stdin=subprocess.DEVNULL, capture_output=True)
+        if done.returncode:
+            reason = " ".join(done.stderr.decode("utf-8", "replace").split()) or f"exit status {done.returncode}"
+            raise StoreError(
+                f"openssl could not make the TLS certificate of this project's HydraDB node: {reason}",
+                code="store_not_started",
+                field="store",
+            )
+        os.chmod(os.path.join(draft, "node.key"), 0o600)
+        os.remove(config)
+        with contextlib.suppress(OSError):
+            os.rename(draft, os.path.join(folder, _TLS))
+    finally:
+        shutil.rmtree(draft, ignore_errors=True)
+
+
+def _listening(port: int, folder: str) -> bool:
+    """Whether this project's node answers on the port: it proves the project's TLS certificate, then Bolt.
+
+    No Bolt message, and so never the token, goes to a server before it proves the certificate.
 
     @param port (int): the port on 127.0.0.1.
+    @param folder (str): the project's HydraDB folder, holding the certificate.
+    @return (bool): True once the node replies with its Bolt version, False while nothing completes a TLS
+        handshake; raises StoreError with code store_not_started when a server answers without the certificate.
+    """
+    try:
+        bolt = socket.create_connection(("127.0.0.1", port), timeout=1)
+    except OSError:
+        return False
+    with bolt:
+        cert = node_cert(folder)
+        known = os.path.exists(cert)
+        try:
+            context = ssl.create_default_context(cafile=cert if known else None)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            with context.wrap_socket(bolt, server_hostname="127.0.0.1") as tls:
+                if known:
+                    tls.sendall(_HANDSHAKE)
+                    return len(tls.recv(4)) == 4
+        except (ssl.SSLEOFError, ssl.SSLZeroReturnError, ConnectionError, TimeoutError):
+            return False
+        except ssl.SSLError:
+            pass
+    raise StoreError(
+        f"a server on bolt://127.0.0.1:{port} did not prove with this project's TLS certificate that it is this "
+        f"project's HydraDB node, so SelfGraph did not send it the project's token; another project's node or another "
+        f"service holds port {port}: stop it (a node SelfGraph started with docker is the container "
+        f"selfgraph-hydradb-{port}), then retry",
+        code="store_not_started",
+        field="store",
+    )
+
+
+def _free(port: int, folder: str) -> bool:
+    """Whether nothing holds a port: no server answers on it and it can be bound on 127.0.0.1.
+
+    @param port (int): the port on 127.0.0.1.
+    @param folder (str): the project's HydraDB folder, holding the certificate.
     @return (bool): True when the port is free.
     """
-    if _listening(port):
+    try:
+        if _listening(port, folder):
+            return False
+    except StoreError:
         return False
     with contextlib.suppress(OSError), socket.socket() as probe:
         probe.bind(("127.0.0.1", port))
@@ -180,7 +333,7 @@ def _free_port(folder: str, port: int) -> int | None:
     """
     for step in range(1, _PORT_TRIES + 1):
         candidate = _PORT_MIN + (port - _PORT_MIN + step) % _PORT_COUNT
-        if _free(candidate):
+        if _free(candidate, folder):
             _write_node(folder, candidate)
             return candidate
     return None
@@ -316,13 +469,46 @@ def _clear_leases(folder: str) -> None:
             os.remove(lease)
 
 
+def _docker(args: list[str], out, seconds: int, address: str, check: bool = True) -> int:
+    """Run one docker command with a time limit, its stderr going to the log.
+
+    @param args (list[str]): the command and its arguments.
+    @param out: the open log, or subprocess.DEVNULL, that takes the command's stdout.
+    @param seconds (int): the time limit.
+    @param address (str): the node's Bolt address, for the message.
+    @param check (bool): raise StoreError when the command fails.
+    @return (int): the exit status; raises StoreError with code store_not_started when the time limit passes, or
+        when check is set and the command fails.
+    """
+    try:
+        done = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        raise StoreError(
+            f"`docker {args[1]}` did not finish within {seconds} seconds, so the HydraDB node for this project at "
+            f"bolt://{address} did not start; check that Docker runs and can reach ghcr.io, then retry",
+            code="store_not_started",
+            field="store",
+        ) from None
+    if out is not subprocess.DEVNULL:
+        out.write(done.stderr)
+    if check and done.returncode:
+        reason = " ".join(done.stderr.decode("utf-8", "replace").split()) or f"exit status {done.returncode}"
+        raise StoreError(
+            f"docker could not start the HydraDB node for this project at bolt://{address}: {reason}",
+            code="store_not_started",
+            field="store",
+        )
+    return done.returncode
+
+
 def _launch(folder: str, port: int, log: str) -> bool:
     """Start the project's node in the background with graph-node from PATH, else with Docker, and record it.
 
     @param folder (str): the project's HydraDB folder.
     @param port (int): the node's Bolt port.
     @param log (str): the file that takes the launcher's output.
-    @return (bool): False when neither graph-node nor docker is on PATH; raises StoreError when docker run fails.
+    @return (bool): False when neither graph-node nor docker is on PATH; raises StoreError when docker fails or times
+        out.
     """
     address = f"127.0.0.1:{port}"
     env = {
@@ -330,16 +516,45 @@ def _launch(folder: str, port: int, log: str) -> bool:
         "LOCAL_PATH": os.path.join(folder, "store"),
         "GRAPH_DATA_CACHE_DIR": os.path.join(folder, "cache"),
         "GRAPH_AUTH_TOKEN_FILE": os.path.join(folder, "auth-token"),
+        "GRAPH_TLS_CERTIFICATE": node_cert(folder),
+        "GRAPH_TLS_PRIVATE_KEY": os.path.join(folder, _TLS, "node.key"),
         "GRAPH_BOLT_ADDR": address,
         "GRAPH_ADVERTISED_BOLT_ADDR": address,
         "GRAPH_HTTP_ADDR": "127.0.0.1:0",
         "GRAPH_ADMIN_ADDR": "127.0.0.1:0",
     }
-    node, docker = shutil.which("graph-node"), shutil.which("docker")
+    node, docker = on_path("graph-node"), on_path("docker")
+    openssl = on_path("openssl")
+    volume = _uses_volume(folder)
+    if volume:
+        if docker is None:
+            raise StoreError(
+                f"this project's HydraDB node keeps its store in the Docker volume {node_volume(folder)}, so it needs "
+                f"docker on PATH to start at bolt://{address}; install Docker and retry",
+                code="store_not_started",
+                field="store",
+            )
+        node = None
+    if node is not None and openssl is None and not os.path.exists(node_cert(folder)):
+        if docker is None:
+            raise StoreError(
+                f"graph-node needs openssl on PATH to make the TLS certificate of this project's HydraDB node at "
+                f"bolt://{address}; install OpenSSL, or Docker, and retry",
+                code="store_not_started",
+                field="store",
+            )
+        node = None
     if node is None and docker is None:
         return False
+    print(
+        f"selfgraph: starting this project's HydraDB node with {'graph-node' if node else 'docker'} at bolt://{address}",
+        file=sys.stderr,
+        flush=True,
+    )
     with open(log, "ab") as out:
         if node is not None:
+            if openssl is not None and not os.path.exists(node_cert(folder)):
+                _make_cert(folder, openssl)
             started = subprocess.Popen(
                 [node],
                 env={**os.environ, **env},
@@ -350,16 +565,19 @@ def _launch(folder: str, port: int, log: str) -> bool:
             )
             _write_node(folder, port, pid=started.pid)
         elif docker is not None:
-            run = [docker, *start_command(folder, port)[1:]]
-            done = subprocess.run(run, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE)
-            out.write(done.stderr)
-            reason = " ".join(done.stderr.decode("utf-8", "replace").split()) or f"exit status {done.returncode}"
-            if done.returncode and _NAME_IN_USE not in reason:
-                raise StoreError(
-                    f"docker could not start the HydraDB node for this project at bolt://{address}: {reason}",
-                    code="store_not_started",
-                    field="store",
-                )
+            if _docker([docker, "image", "inspect", IMAGE], subprocess.DEVNULL, _DOCKER_SECONDS, address, False):
+                print("selfgraph: pulling HydraDB image (~180 MB), first run only", file=sys.stderr, flush=True)
+                _docker([docker, "pull", IMAGE], out, _PULL_SECONDS, address)
+            if volume:
+                owner = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else _IMAGE_USER
+                mount = f"type=volume,src={node_volume(folder)},dst=/vol"
+                prepare = ["run", "--rm", "--user", "0:0", "--mount", mount, "--entrypoint", "sh", IMAGE]
+                _docker([docker, *prepare, "-c", _VOLUME_SCRIPT, owner], out, _DOCKER_SECONDS, address)
+            try:
+                _docker([docker, *start_command(folder, port)[1:]], out, _DOCKER_SECONDS, address)
+            except StoreError as exc:
+                if _NAME_IN_USE not in str(exc):
+                    raise
             _write_node(folder, port, container=_container_name(port))
     return True
 
@@ -387,45 +605,47 @@ def ensure_node(folder: str, port: int, start: bool = False) -> bool:
 
     @param folder (str): the project's HydraDB folder.
     @param port (int): the node's Bolt port.
-    @param start (bool): start a missing node with graph-node or Docker, as the start_local setting asks.
+    @param start (bool): start a missing node with graph-node or Docker, as the start_local setting (on by default)
+        asks.
     @return (bool): True when this call started the node, False when it was already listening; raises StoreError
         with code store_not_started when no node can be found or started.
     """
-    if _listening(port):
+    if _listening(port, folder):
         return False
     _clear_leases(folder)
     uri, log = f"bolt://127.0.0.1:{port}", os.path.join(folder, "node.log")
     command = start_line(folder, port)
     if not start:
         raise StoreError(
-            f"no HydraDB node is running for this project at {uri}; start it with: {command}, or pass "
-            f"{setting_hint('start_local')} to let SelfGraph start it with graph-node or docker",
+            f"no HydraDB node is running for this project at {uri} and start_local is off; start it with: {command}, "
+            f"or turn on {setting_hint('start_local')} to let SelfGraph start it with graph-node or docker",
             code="store_not_started",
             field="store",
         )
     deadline = time.monotonic() + _START_SECONDS
     held = _take_lock(folder)
-    while held is None and not _listening(port) and time.monotonic() < deadline:
+    while held is None and not _listening(port, folder) and time.monotonic() < deadline:
         time.sleep(_POLL_SECONDS)
         held = _take_lock(folder)
     if held is not None:
         try:
-            if _listening(port):
+            if _listening(port, folder):
                 return False
             if not _launch(folder, port, log):
                 raise StoreError(
                     f"no HydraDB node is running for this project at {uri}, and neither graph-node nor docker is "
-                    f"on PATH to start one; start it with: {command}",
+                    f"on PATH to start one; install Docker (https://docs.docker.com/get-docker/) and retry, or use a "
+                    f"SQLite file instead: {STORE_SQLITE_HINT}",
                     code="store_not_started",
                     field="store",
                 )
             while time.monotonic() < deadline:
-                if _listening(port):
+                if _listening(port, folder):
                     return True
                 time.sleep(_POLL_SECONDS)
         finally:
             _release_lock(folder, held)
-    if _listening(port):
+    if _listening(port, folder):
         return False
     raise StoreError(
         f"the HydraDB node for this project did not listen at {uri} within {_START_SECONDS} seconds; see {log!r}",
@@ -435,16 +655,38 @@ def ensure_node(folder: str, port: int, start: bool = False) -> bool:
 
 
 class LocalHydraDBStore(HydraDBStore):
-    def __init__(self, folder: str, *, database: str | None = None, start: bool = False) -> None:
+    def __init__(
+        self,
+        folder: str,
+        *,
+        database: str | None = None,
+        tenant: str | None = None,
+        sub_tenant: str | None = None,
+        start: bool | str = False,
+    ) -> None:
         """A HydraDB store on this project's local node, which initialize finds, or starts when allowed.
 
         @param folder (str): the project's HydraDB folder, holding the token and the node's data.
         @param database (str | None): the database, default "default".
-        @param start (bool): start a missing node with graph-node or Docker.
+        @param tenant (str | None): the HydraDB tenant that scopes the database, or None for none.
+        @param sub_tenant (str | None): the sub-tenant within the tenant, or None for none.
+        @param start (bool | str): start a missing node with graph-node or Docker, or "volume" to start it with
+            Docker and keep a new store in a Docker volume.
         """
-        self.folder, self.port, self.start = folder, node_port(folder), start
-        self.database = database
-        super().__init__(f"bolt://127.0.0.1:{self.port}", auth=node_token(folder), database=database)
+        from neo4j import TrustCustomCAs
+
+        self.folder, self.port, self.start = folder, node_port(folder), bool(start)
+        self._scope = {"database": database, "tenant": tenant, "sub_tenant": sub_tenant}
+        token = node_token(folder)
+        if start == "volume":
+            _choose_volume(folder)
+        super().__init__(
+            f"bolt://127.0.0.1:{self.port}",
+            auth=token,
+            **self._scope,
+            encrypted=True,
+            trusted_certificates=TrustCustomCAs(node_cert(folder)),
+        )
 
     def _rejected(self, exc: BaseException) -> StoreError:
         """The error for a node on this project's port that rejects its token, naming the node SelfGraph started.
@@ -473,9 +715,17 @@ class LocalHydraDBStore(HydraDBStore):
         @param port (int): the free port the project's node moves to.
         @return (None): nothing.
         """
+        from neo4j import TrustCustomCAs
+
         await self._driver.close()
         self.port = port
-        super().__init__(f"bolt://127.0.0.1:{port}", auth=node_token(self.folder), database=self.database)
+        super().__init__(
+            f"bolt://127.0.0.1:{port}",
+            auth=node_token(self.folder),
+            **self._scope,
+            encrypted=True,
+            trusted_certificates=TrustCustomCAs(node_cert(self.folder)),
+        )
         await asyncio.to_thread(ensure_node, self.folder, port, True)
 
     async def initialize(self) -> None:
@@ -512,6 +762,16 @@ class LocalHydraDBStore(HydraDBStore):
                     started, wait_for_writes, initialized = True, True, False
                     deadline = time.monotonic() + _START_SECONDS
                     continue
+                if initialized and _LEFTOVER_LEASE in str(exc).lower():
+                    raise StoreError(
+                        f"the HydraDB node for this project at {uri} answers but fails every write with an internal "
+                        f"error; {log!r} names the cause, most often a write lease that a node stopped without a clean "
+                        f"shutdown left in {_store_place(self.folder)}; for that, stop the node (a node "
+                        f"SelfGraph started with docker stops with: docker stop selfgraph-hydradb-{self.port}), and "
+                        f"SelfGraph deletes the lease and starts it again on the next call",
+                        code="store_not_started",
+                        field="store",
+                    ) from exc
                 if not wait_for_writes or not _starting_up(exc):
                     raise
                 if time.monotonic() >= deadline:

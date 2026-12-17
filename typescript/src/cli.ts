@@ -25,7 +25,7 @@ import { CHUNKINGS, type Chunking } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
 import { gitDiff } from "./code/changes.js";
-import { ignoreRules, SKIPPED_RULES } from "./code/files.js";
+import { checkRoots, ignoreRules, outerRules, SKIPPED_RULES } from "./code/files.js";
 import { ignored, parseRules, type Rule } from "./code/ignore.js";
 import { inside, remoteName } from "./code/remote.js";
 import { CONTEXT_FORMATS, type ContextFormat } from "./context.js";
@@ -75,6 +75,7 @@ import {
   type NeighborsResult,
   type PathResult,
   type SourceDiff,
+  type SourceEraseResult,
   Stance,
   Status,
   type SyncResult,
@@ -117,6 +118,7 @@ import {
   misspeltEnvText,
   namespaceListing,
   parseJson,
+  privateDefault,
   readJson,
   readText,
   resolvedKind,
@@ -126,6 +128,7 @@ import {
   scanFolder,
   scheduledPrune,
   settingsFromEnv,
+  startLocalSetting,
   storeKind,
   surfaced,
   switchSetting,
@@ -134,7 +137,7 @@ import {
 } from "./runtime.js";
 import { CONTRADICTION_MODES, type ContradictionMode, SCHEMA_MODES, type Schema } from "./schema.js";
 import { generateSchemaTypes } from "./schemaCodegen.js";
-import { holdsRows } from "./snapshot.js";
+import { holdsRows, ImportReceipt, migrationReceipt } from "./snapshot.js";
 import { parseAuth } from "./stores/bolt.js";
 import { databasePath, KuzuStore } from "./stores/kuzu.js";
 import { LadybugStore } from "./stores/ladybug.js";
@@ -178,6 +181,7 @@ const USAGE_CODES: ReadonlySet<string> = new Set([
 ]);
 const NEO4J_KEYS = ["node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes"];
 const LOGGED_WARNINGS = ["basic_extraction", "ner_extraction", "caseless_script", "extraction_partial_failure"];
+let holdLogged = false;
 const QUERY_EXAMPLES = `
 examples, scoped to one namespace (stored property names differ per backend):
   Neo4j, Memgraph, FalkorDB:
@@ -225,6 +229,8 @@ type GlobalOptions = {
   uri?: string;
   auth?: string;
   database?: string;
+  tenant?: string;
+  subTenant?: string;
   namespace?: string;
   llmProvider?: string;
   llmModel?: string;
@@ -248,6 +254,7 @@ type GlobalOptions = {
   color?: string;
   quiet?: true;
   verbose?: number | true;
+  sqliteBusyTimeout?: string;
 };
 
 const collect = (value: string, prev: string[] = []): string[] => [...prev, value];
@@ -503,8 +510,8 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
   const ignored = ignoredSettings(settings);
   const flags = cmd.optsWithGlobals();
   for (const key of ignored) {
-    if (flags[key] !== undefined)
-      process.stderr.write(`warning: --${key} is ignored by store ${resolvedKind(settings)}\n`);
+    if (flags[flag(key) as keyof GlobalOptions] !== undefined)
+      process.stderr.write(`warning: --${key.replaceAll("_", "-")} is ignored by store ${resolvedKind(settings)}\n`);
   }
   return { ...settings, ...Object.fromEntries(ignored.map((key) => [key, null])) };
 }
@@ -521,7 +528,10 @@ function givenSettings(
   settings = connectSettings(cmd),
 ): Record<string, string> {
   const given: Record<string, unknown> = cmd.optsWithGlobals();
-  const value = (key: string) => (given[flag(key)] === true ? "1" : given[flag(key)]);
+  const value = (key: string) => {
+    const raw = given[flag(key)];
+    return typeof raw === "boolean" ? (raw ? "1" : "0") : raw;
+  };
   const keys = SETTING_KEYS.filter(
     (key) => typeof value(key) === "string" && settings[key as keyof GraphSettings] !== null,
   );
@@ -745,18 +755,20 @@ function removeFiles(path: string, suffixes = ["", "-wal", "-shm"]): void {
   }
 }
 
+const NOT_READABLE = new Set(["EISDIR", "EACCES", "EPERM", "EBUSY"]);
+
 /**
  * Whether a path is a SQLite database file, by its header.
  *
  * @param path (string): the file or folder.
  * @return (boolean): true for a SQLite file.
  */
-function isSqlite(path: string): boolean {
+export function isSqlite(path: string): boolean {
   let fd: number;
   try {
     fd = openSync(path, "r");
   } catch (exc) {
-    if ((exc as NodeJS.ErrnoException).code === "EISDIR") return false;
+    if (NOT_READABLE.has((exc as NodeJS.ErrnoException).code ?? "")) return false;
     throw exc;
   }
   try {
@@ -764,6 +776,9 @@ function isSqlite(path: string): boolean {
     return (
       fstatSync(fd).isFile() && readSync(fd, head, 0, 16, 0) === 16 && head.toString("latin1") === "SQLite format 3\0"
     );
+  } catch (exc) {
+    if (NOT_READABLE.has((exc as NodeJS.ErrnoException).code ?? "")) return false;
+    throw exc;
   } finally {
     closeSync(fd);
   }
@@ -783,14 +798,14 @@ async function inNamespace<T>(store: GraphStore, namespace: string, call: (g: Se
  * Copy every namespace of one store, history included, into another that holds none, through snapshots.
  *
  * @param source (GraphStore): the store to read.
- * @param target (GraphStore): the store to write; the namespaces this call wrote are dropped when it fails or SIGINT stops it.
+ * @param target (GraphStore): the store to write; only unchanged imported rows are removed on failure or SIGINT.
  * @param to (string): the target's path or URI, for the error when it already holds data.
  * @param hint (string): how to proceed when the target already holds data.
  * @param only (string | undefined): the one namespace to copy, else every one.
  * @param shared (boolean): refuse only the copied namespaces the target holds, not every one it holds.
  * @return (Promise<Record<string, unknown>[]>): the nodes and edges written per namespace.
  */
-async function copyGraph(
+export async function copyGraph(
   source: GraphStore,
   target: GraphStore,
   to: string,
@@ -805,7 +820,7 @@ async function copyGraph(
     signal = got;
     process.off("SIGINT", stop);
   };
-  const written: string[] = [];
+  const written = new Map<string, ImportReceipt>();
   try {
     await reader.initialize();
     let names = (await reader.namespaces()).map((info) => info.namespace);
@@ -837,7 +852,9 @@ async function copyGraph(
       });
     }
     const undo = async () => {
-      for (const ns of written) await inNamespace(target, ns, (g) => g.dropNamespace()).catch(() => {});
+      for (const [ns, receipt] of written) {
+        if (receipt.nodes.size) await target.transaction((tx) => receipt.undo(tx, ns)).catch(() => {});
+      }
     };
     const copied: Record<string, unknown>[] = [];
     process.on("SIGINT", stop);
@@ -845,8 +862,12 @@ async function copyGraph(
       for (const ns of names) {
         if (signal) break;
         const rows = await inNamespace(source, ns, (g) => g.exportSnapshot());
-        written.push(ns);
-        copied.push({ namespace: ns, ...(await inNamespace(target, ns, (g) => g.importSnapshot(rows))) });
+        const receipt = new ImportReceipt();
+        written.set(ns, receipt);
+        const counts = await migrationReceipt.run(receipt, () =>
+          inNamespace(target, ns, (g) => g.importSnapshot(rows)),
+        );
+        copied.push({ namespace: ns, ...counts });
       }
     } catch (exc) {
       process.off("SIGINT", stop);
@@ -871,19 +892,21 @@ async function copyGraph(
  *
  * @param from (string | undefined): the Kuzu or SQLite file, default this project's SQLite file, else its Kuzu file, else ~/.selfgraph/default.kuzu.
  * @param to (string | undefined): a new or empty SQLite file to copy into instead of this project's HydraDB node, or the LadybugDB file with toStore ladybug (default this project's).
- * @param start (boolean): start the project's node with graph-node or Docker when none runs.
+ * @param start (boolean | "volume"): start the project's node with graph-node or Docker when none runs.
  * @param toStore (string | undefined): ladybug to copy into a LadybugDB file, else undefined.
  * @param into (GraphSettings | undefined): the store settings to copy into instead, its namespaces kept apart from the target's others; no migrated marker is written.
  * @param only (string | undefined): with into, the one namespace to copy, else every one.
+ * @param scope (GraphSettings | undefined): the settings whose database, tenant, and sub_tenant scope this project's HydraDB node, so the copy lands where later commands read; undefined for the node's default database.
  * @return (Promise<Record<string, unknown>>): the source path, the target path or URI, and the nodes and edges written per namespace.
  */
 async function migrateGraph(
   from: string | undefined,
   to: string | undefined,
-  start: boolean,
+  start: boolean | "volume",
   toStore?: string,
   into?: GraphSettings,
   only?: string,
+  scope?: GraphSettings,
 ): Promise<Record<string, unknown>> {
   if (into && (to !== undefined || toStore !== undefined)) {
     const flag = to !== undefined ? "--to" : "--to-store";
@@ -923,9 +946,19 @@ async function migrateGraph(
   const ladybug = toStore === "ladybug";
   const open = (path: string): GraphStore => (ladybug ? new LadybugStore(path) : new SQLiteStore(path));
   const sidecars = ladybug ? ["", ".wal"] : ["", "-wal", "-shm"];
-  if (ladybug) to ||= defaultStorePath("ladybug");
+  if (ladybug && !to) {
+    to = defaultStorePath("ladybug");
+    privateDefault(to, "ladybug");
+  }
   if (!to) {
-    const local = new LocalHydraDBStore(defaultStorePath("hydradb"), null, start);
+    privateDefault(defaultStorePath("hydradb"), "hydradb");
+    const local = new LocalHydraDBStore(
+      defaultStorePath("hydradb"),
+      scope?.database ?? null,
+      start,
+      scope?.tenant ?? null,
+      scope?.sub_tenant ?? null,
+    );
     const uri = `bolt://127.0.0.1:${local.port}`;
     const copied = await copyGraph(
       reader,
@@ -999,6 +1032,8 @@ type SyncFlags = {
   resolver?: string;
   contradiction?: string;
   chunking?: Chunking;
+  chunkSize?: number;
+  chunkOverlap?: number;
 };
 
 /**
@@ -1029,7 +1064,8 @@ function checkWatch(o: { watch?: true; watchInterval?: number }): void {
 }
 
 /**
- * Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
+ * Sync the changed files of a folder, leaving the others as they are, and print each distinct warning on stderr
+ * once, with the number of files that gave it when more than one did.
  *
  * @param graph (SelfGraph): the open graph.
  * @param folder (string): the synced folder.
@@ -1045,14 +1081,33 @@ async function syncCliFiles(
   scan: FolderScan,
   changed: ReadonlySet<string>,
 ): Promise<SyncResult> {
-  const result = await syncFiles(graph, folder, scan, changed, {
-    remove_missing: o.removeMissing === true,
-    resolver: (o.resolver as ResolverMode | undefined) ?? null,
-    contradiction: o.contradiction as ContradictionMode | undefined,
-    chunking: o.chunking,
-    force: o.force === true,
-  });
-  return inserted(result);
+  holdLogged = true;
+  let result: SyncResult;
+  try {
+    result = await syncFiles(graph, folder, scan, changed, {
+      remove_missing: o.removeMissing === true,
+      resolver: (o.resolver as ResolverMode | undefined) ?? null,
+      contradiction: o.contradiction as ContradictionMode | undefined,
+      chunking: o.chunking,
+      chunk_size: o.chunkSize ?? null,
+      chunk_overlap: o.chunkOverlap ?? null,
+      force: o.force === true,
+    });
+  } finally {
+    holdLogged = false;
+  }
+  const seen = new Map<string, { code: string; message: string; sources: Set<string | null> }>();
+  for (const w of surfaced(result).warnings) {
+    const key = `${w.code}\0${w.message}`;
+    const entry = seen.get(key) ?? { code: w.code, message: w.message, sources: new Set<string | null>() };
+    entry.sources.add(w.source_id ?? null);
+    seen.set(key, entry);
+  }
+  for (const { code, message, sources } of seen.values()) {
+    const files = [...sources].filter((source) => source !== null).length;
+    log(`${code}: ${files > 1 ? `${files} files: ${message}` : message}`);
+  }
+  return result;
 }
 
 /**
@@ -1177,20 +1232,40 @@ function codeOptions(o: CodeFlags) {
  */
 export function codeStamps(roots: string[], patterns: string[]): Map<string, string> {
   const found = new Map<string, string>();
-  const extra = parseRules(patterns.join("\n"), "");
-  const pending: [string, string, Rule[]][] = roots.map((root) => [root, "", [...SKIPPED_RULES]]);
+  const pending: [string, string, Rule[], string, Rule[]][] = [];
+  for (const root of roots) {
+    let lead = "";
+    let outer: Rule[] = [];
+    let excluded = false;
+    let depends: string[] = [];
+    try {
+      [lead, outer, excluded, , depends] = outerRules(root);
+    } catch {}
+    for (const path of depends) {
+      try {
+        const info = statSync(path, { bigint: true });
+        found.set(resolve(path), `${info.mtimeNs}:${info.size}`);
+      } catch {
+        found.set(resolve(path), "-1:-1");
+      }
+    }
+    if (!excluded) {
+      const extra = parseRules(patterns.join("\n"), lead);
+      pending.push([root, "", [...SKIPPED_RULES, ...outer], lead ? `${lead}/` : "", extra]);
+    }
+  }
   while (pending.length) {
-    const [directory, rel, rules] = pending.pop()!;
+    const [directory, rel, rules, at, extra] = pending.pop()!;
     try {
       const entries = readdirSync(directory, { withFileTypes: true });
       const names = entries.map((entry) => entry.name);
-      const local = [...rules, ...ignoreRules(directory, rel, names)[0]];
+      const local = [...rules, ...ignoreRules(directory, (at + rel).replace(/\/$/, ""), names)[0]];
       for (const entry of entries) {
         const path = join(directory, entry.name);
         const child = rel ? `${rel}/${entry.name}` : entry.name;
         if (entry.isDirectory()) {
-          if (!entry.name.startsWith(".") && !ignored([...local, ...extra], child, true)) {
-            pending.push([path, child, local]);
+          if (!entry.name.startsWith(".") && !ignored([...local, ...extra], at + child, true)) {
+            pending.push([path, child, local, at, extra]);
           }
         } else if (entry.isFile()) {
           const info = statSync(path, { bigint: true });
@@ -1214,7 +1289,8 @@ export async function* watchCode(graph: SelfGraph, directories: string[], o: Cod
   const seconds = o.watchInterval ?? 2;
   let seen: Map<string, string> | null = null;
   for (;;) {
-    const found = codeStamps(directories, o.ignore);
+    const [real] = await checkRoots(directories);
+    const found = codeStamps(real, o.ignore);
     if (seen === null || seen.size !== found.size || [...found].some(([path, stamp]) => seen!.get(path) !== stamp)) {
       for (const entry of inserted(await graph.code.index(directories, codeOptions(o))).files) {
         if (entry.status !== "unchanged") yield changedLine(entry.status, entry.path, entry.source_diff);
@@ -1428,6 +1504,8 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
       .option("--type <type>")
       .option("--to <id>")
       .option("--include-invalidated", "also list relations a contradiction retired")
+      .option("--as-of <iso>", `list the relations valid at this time (${ISO})`, timeArg("as_of"))
+      .option("--known-at <iso>", `list only what the graph held at this time (${ISO})`, timeArg("known_at"))
       .option("--valid-from <iso>", `inclusive start of an event-time range (${ISO})`, timeArg("valid_from"))
       .option("--valid-to <iso>", `exclusive end of the event-time range (${ISO})`, timeArg("valid_to"))
       .addOption(validModeOption()),
@@ -1440,6 +1518,8 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
         cursor: o.cursor,
         limit: o.limit,
         include_invalidated: o.includeInvalidated === true,
+        as_of: o.asOf,
+        known_at: o.knownAt,
         valid_from: o.validFrom,
         valid_to: o.validTo,
         valid_mode: o.validMode,
@@ -1483,6 +1563,14 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
     .option("--revision <n>", "the revision to correct (default: the current one)", intArg("--revision"))
     .action((id, o, cmd) =>
       emit(cmd, (g) => g.relations.correct(id, { event_time: o.eventTime, revision: o.revision ?? null })),
+    );
+  rel
+    .command("end <id>")
+    .description("end a relation at a time with nothing replacing it, keeping its history")
+    .option("--at <iso>", `when it stopped being true (default: now; ${ISO})`, timeArg("at"))
+    .option("--evidence <JSON>", `add ${EVIDENCE_HELP}`, collect, [])
+    .action((id, o, cmd) =>
+      emit(cmd, (g) => g.relations.end(id, { at: o.at ?? null, evidence: evidenceOf(o.evidence) })),
     );
   rel
     .command("certify <id>")
@@ -1570,6 +1658,48 @@ function preferenceCommands(program: Command<[], GlobalOptions>): void {
     .command("delete <id>")
     .description("delete a preference and its versions")
     .action((id, _o, cmd) => emit(cmd, (g) => g.preferences.delete(id)));
+}
+
+/**
+ * Erase a source for good, or list what would go with --dry-run.
+ *
+ * @param graph (SelfGraph): the open graph.
+ * @param id (string): the source id.
+ * @param opts ({ yes?: true; dryRun?: true }): the command's options.
+ * @return (Promise<SourceEraseResult>): what was erased, or would be.
+ */
+function eraseSource(graph: SelfGraph, id: string, opts: { yes?: true; dryRun?: true }): Promise<SourceEraseResult> {
+  if (!opts.dryRun && !opts.yes) {
+    throw new ValidationError(
+      "source erase needs --yes to erase the source, or --dry-run to list what it would delete",
+      {
+        field: "yes",
+      },
+    );
+  }
+  return graph.sources.erase(id, { dry_run: opts.dryRun ?? false });
+}
+
+function sourceCommands(program: Command<[], GlobalOptions>): void {
+  const src = program.command("source").description("list/get/retire/erase what one source wrote");
+  paging(
+    src.command("list").description("list stored sources with their versions and counts of what each backs"),
+  ).action((o, cmd) => emit(cmd, (g) => g.sources.list({ cursor: o.cursor, limit: o.limit })));
+  src
+    .command("get <id>")
+    .description("print one source")
+    .action((id, _o, cmd) => emit(cmd, (g) => g.sources.get(id).then(found(g, "Source", id))));
+  src
+    .command("retire <id>")
+    .description("retire a source: what only it states stops counting, history is kept")
+    .option("--at <iso>", `when the source stopped stating its facts (default now; ${ISO})`, timeArg("at"))
+    .action((id, o, cmd) => emit(cmd, (g) => g.sources.retire(id, { at: o.at })));
+  src
+    .command("erase <id>")
+    .description("erase a source, its passages, and the facts no other source backs, for good")
+    .option("--yes", "confirm the erase, which cannot be undone")
+    .option("--dry-run", "list what the erase would delete and write nothing")
+    .action((id, o, cmd) => emit(cmd, (g) => eraseSource(g, id, o)));
 }
 
 function decisionCommands(program: Command<[], GlobalOptions>): void {
@@ -1850,6 +1980,8 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--database <db>",
       "Bolt: database name (default: server default); FalkorDB: graph name (default selfgraph); ignored by kuzu, ladybug, and sqlite",
     )
+    .option("--tenant <tenant>", "HydraDB tenant that scopes the database; ignored by every other store")
+    .option("--sub-tenant <subTenant>", "HydraDB sub-tenant within --tenant; ignored by every other store")
     .option("--namespace <ns>", `graph namespace (default '${DEFAULT_SETTINGS.namespace}')`)
     .option("--llm-provider <provider>", "an AI SDK provider, e.g. anthropic, openai, google, ollama")
     .option("--llm-model <model>", "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider")
@@ -1891,7 +2023,11 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--redact <value>",
       "mask private blocks and secrets in inserted text before it is stored or sent to the LLM: true (default), false, or a JSON list of extra regular expressions",
     )
-    .option("--start-local", "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL)")
+    .option(
+      "--start-local",
+      "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL, else on)",
+    )
+    .option("--no-start-local", "never start this project's local HydraDB node")
     .addOption(
       new Option("--output <mode>", "auto: text on a terminal, else JSON (default $SELFGRAPH_OUTPUT, else auto)")
         .choices(OUTPUTS)
@@ -1908,6 +2044,10 @@ export function buildParser(): Command<[], GlobalOptions> {
       "add warnings, tiers, and timings to text; -vv adds debug logs",
       (_v: string, n: number) => n + 1,
       0,
+    )
+    .option(
+      "--sqlite-busy-timeout <seconds>",
+      "seconds a SQLite statement waits for another writer's lock before write_conflict (default 5; 0 waits not at all)",
     )
     .hook("preAction", (_program, action) => {
       const misspelt = misspeltEnv(settingsOf(action).llm_api_key_env);
@@ -2022,9 +2162,9 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .option(
       "--tools <profile>",
-      "tool profile the server serves: core, write, admin, or all (default: the entry's, else core)",
+      "tool profile the server serves: core, write, admin, or all (default: a global entry's or core)",
     )
-    .option("--read-only", "serve only the read tools; an entry that already is stays read-only")
+    .option("--read-only", "serve only the read tools; a global entry that already is stays read-only")
     .option("--force", "overwrite skill files edited since install wrote them")
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {
@@ -2228,10 +2368,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action(async (o, cmd) => {
       const started = performance.now();
       const settings = settingsOf(cmd);
-      const start = switchSetting(settings.start_local, "start_local");
+      const start = startLocalSetting(settings.start_local);
       const only = cmd.optsWithGlobals().namespace || process.env.SELFGRAPH_NAMESPACE;
       const into = settings.store ? settings : undefined;
-      await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only), started);
+      await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only, settings), started);
     });
   program
     .command("check-answerable <question...>")
@@ -2584,10 +2724,24 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--replace-source", "the text replaces --source-id's earlier versions: retire relations only they stated")
     .option("--facts <path>", "a facts JSON file to store with the text instead of extracting, or '-' for stdin")
     .option(
+      "--no-restate",
+      "with --replace-source and --facts, finish a version written over several calls: keep what they wrote",
+    )
+    .option(
       "--force",
       "extract the text again, even when --source-id already holds it with the same event time, metadata, and extraction settings",
     )
     .addOption(chunkingOption())
+    .option(
+      "--chunk-size <n>",
+      "most tokens per chunk (default 512); another size stores the text as a version of its own",
+      intArg("--chunk-size"),
+    )
+    .option(
+      "--chunk-overlap <n>",
+      "tokens consecutive chunks share (default min(64, chunk size / 4))",
+      intArg("--chunk-overlap"),
+    )
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((text, o, cmd) =>
@@ -2601,8 +2755,11 @@ export function buildParser(): Command<[], GlobalOptions> {
             contradiction: o.contradiction as ContradictionMode | undefined,
             replace_source: o.replaceSource === true,
             chunking: o.chunking,
+            chunk_size: o.chunkSize ?? null,
+            chunk_overlap: o.chunkOverlap ?? null,
             facts: o.facts === undefined ? undefined : (readJson(o.facts, "facts") as FactsInput),
             force: o.force === true,
+            restate: o.restate !== false,
           })
           .then(inserted),
       ),
@@ -2657,6 +2814,16 @@ export function buildParser(): Command<[], GlobalOptions> {
       "print each insert result in full instead of the first 50 ids of each list and their counts",
     )
     .addOption(chunkingOption())
+    .option(
+      "--chunk-size <n>",
+      "most tokens per chunk (default 512); another size stores the text as a version of its own",
+      intArg("--chunk-size"),
+    )
+    .option(
+      "--chunk-overlap <n>",
+      "tokens consecutive chunks share (default min(64, chunk size / 4))",
+      intArg("--chunk-overlap"),
+    )
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((directory, o, cmd) => syncCommand(cmd, directory, o));
@@ -2684,7 +2851,9 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
   codeGroup
     .command("impact [id]")
-    .description("follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first")
+    .description(
+      "follow CALLS, CONSTRUCTS, and REFERENCES, into constructors, from a code entity transitively, nearest first",
+    )
     .option("--diff <RANGE>", "start from the declarations that git diff RANGE changes")
     .option("--since <REF>", "start from the declarations changed since REF: --diff REF...HEAD")
     .option("--out", "follow what it reaches instead of what reaches it")
@@ -2767,6 +2936,7 @@ export function buildParser(): Command<[], GlobalOptions> {
   entityCommands(program);
   relationCommands(program);
   preferenceCommands(program);
+  sourceCommands(program);
   decisionCommands(program);
   return program;
 }
@@ -2791,7 +2961,8 @@ function errorText(exc: SelfGraphError, command: string, color = false): string 
 }
 
 /**
- * Print a library diagnostic on stderr, with a warning code's hint the first time the code appears.
+ * Print a library diagnostic on stderr, with a warning code's hint the first time the code appears, holding back the
+ * warnings the library logs per file while a sync runs, since the sync prints them once.
  *
  * @return ((message: string) => void): the logger.
  */
@@ -2799,6 +2970,7 @@ function stderrLogger(): (message: string) => void {
   const hinted = new Set<string>();
   return (message) => {
     const code = message.split(": ")[0]!;
+    if (holdLogged && LOGGED_WARNINGS.includes(code)) return;
     const hint = hinted.has(code) || WARNING_HINTS[code] === undefined ? "" : `\nhint: ${WARNING_HINTS[code]}`;
     hinted.add(code);
     process.stderr.write(`selfgraph: ${surfaceHint(message)}${hint}\n`);

@@ -20,6 +20,7 @@ from ._cypher_guard import (
     check_cypher_limits,
     check_run_limits,
     cypher_rows_error,
+    cypher_writes,
 )
 from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._embedding_cache import EmbeddingCache
@@ -51,11 +52,10 @@ from .extraction.prompts import check_prompts
 from .ids import (
     _require_namespace,
     canonical_entity_id,
-    content_hash,
     decision_id,
     entity_id,
     source_node_id,
-    source_version_id,
+    text_version_id,
     type_name,
 )
 from .insert import Insert
@@ -101,12 +101,13 @@ from .resolution import (
     merge_warnings,
     plan_resolution,
     require_resolver,
+    revise_restated,
     save_merges,
     trim_resolution,
 )
 from .resources import Decisions, Entities, Maintenance, Preferences, Relations, Sources
 from .resources._common import page_limit
-from .retrieval import KINDS, first_number, followed, require_hops
+from .retrieval import KINDS, MAX_TERM_CHARS, MAX_TERMS, first_number, followed, require_hops
 from .retrieval import check_answerable as _check_answerable
 from .retrieval import find_path as _find_path
 from .retrieval import neighbors as _neighbors
@@ -165,6 +166,14 @@ async def release_store(store: Any, every: bool = False) -> None:
         await close()
 
 
+async def _wrote_raw(_tx: Any) -> None:
+    """Write nothing: the transaction around a raw Cypher write stores only the namespace's new write token.
+
+    @param _tx (Any): the transaction.
+    @return (None): nothing.
+    """
+
+
 @cache
 def _warm_write_patterns() -> None:
     """Compile the name patterns a write uses before its transaction, so a first write does not hold a lock for it."""
@@ -220,6 +229,8 @@ class _ConnectionOptions(TypedDict, total=False):
     uri: str | None
     auth: str | tuple[str, str] | None
     database: str | None
+    tenant: str | None
+    sub_tenant: str | None
     namespace: str
     llm_provider: str | None
     llm_model: str | None
@@ -244,6 +255,7 @@ class _ConnectionOptions(TypedDict, total=False):
     tools: str | None
     start_local: bool | str | None
     redact: bool | str | Sequence[str] | None
+    sqlite_busy_timeout: float | str | None
 
 
 class _GraphOptions(TypedDict, total=False):
@@ -414,6 +426,8 @@ class SelfGraph:
         )
         self._embeddings = EmbeddingCache()
         self._seed_index: dict[str, tuple[str | None, list | None]] = {}
+        self._answer_index: dict[str, tuple[str | None, tuple]] = {}
+        self._schedule: dict[str, tuple[tuple[str, str], dict | None]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
             tiers.require_tier("extraction", extraction)
@@ -421,6 +435,7 @@ class SelfGraph:
             opted_in = default_llm is not None or any(tasks.get(name, {}).get("enabled") is True for name in PASSES)
             extraction = "llm" if opted_in else preset["extraction"]
         self._extraction = None if extraction is None else tiers.clamp("extraction", extraction, max_tier)
+        self._extraction_logged: set[str] = set()
         self._llm = default_llm
         extracts = self._extraction == "llm" and extractor is None
         self._passes = resolved_passes(tasks, default_llm, llm) if extracts else {}
@@ -715,7 +730,8 @@ class SelfGraph:
         if at_commit is not None:
             known = await commit_known_at(reader, self.namespace, at_commit, known_at)
             at = _ops.parse_as_of(as_of, known, valid_from, valid_to, valid_mode)
-        return await _ops.read_at(reader, self.namespace, at)
+        held = self._schedule if getattr(self.store, "seed_candidates", None) is None else None
+        return await _ops.read_at(reader, self.namespace, at, held)
 
     async def close(self) -> None:
         """Wait for running writes, close the store if no other open SelfGraph holds it; later calls fail."""
@@ -759,7 +775,8 @@ class SelfGraph:
         writes. The MCP run_cypher tool, by contrast, rejects write clauses. The query sees each
         backend's physical storage, including internal fields, and what it accepts differs per
         backend; see docs/backends.md. A query that runs past `timeout` or returns more than
-        `max_rows` rows raises StoreError with code cypher_run_limit.
+        `max_rows` rows raises StoreError with code cypher_run_limit. A query that writes stores a new
+        write token for this graph's namespace, so other graphs on the store drop what they cached.
 
         Args:
             query: the Cypher statement.
@@ -782,10 +799,16 @@ class SelfGraph:
         check_run_limits(timeout, max_rows)
         max_rows = int(max_rows)
         await self._ensure_ready()
+        writes = cypher_writes(query)
         try:
             result = await self.store.run_cypher(query, params, timeout=timeout, max_rows=max_rows)
+            writes = writes or bool(result.counters)
         finally:
             self._seed_index.clear()
+            self._answer_index.clear()
+            self._schedule.clear()
+            if writes:
+                await self._in_tx(_wrote_raw)
         if len(result.rows) > max_rows:
             raise cypher_rows_error(max_rows)
         return result
@@ -829,7 +852,7 @@ class SelfGraph:
         See also search for ranked hits without context, and neighbors for a filtered walk from one entity.
 
         Args:
-            query: the natural-language query to seed from; give this or entity_ids.
+            query: the natural-language query to seed from. Supply exactly one of query and entity_ids.
             entity_ids: the entities to start from instead, each a seed at score 1.0 kept in
                 seeds whatever k is; ids are canonicalized as neighbors does, and a missing one raises NotFoundError.
             strategy: "bfs" or "dfs" traversal order, "ppr" for personalized PageRank ranking, or
@@ -963,8 +986,8 @@ class SelfGraph:
         **options: Unpack[_NoOptions],
     ) -> SearchResult:
         """Rank the entities and source passages that match a query, without walking the graph or building context.
-        See also entities.find for identity lookup, retrieve for context, and check_answerable for coverage rather than
-        ranked relevance.
+        Decisions, preferences, and relations are not hits; retrieve returns them. See also entities.find for identity
+        lookup, retrieve for context, and check_answerable for coverage rather than ranked relevance.
 
         Args:
             query: the query.
@@ -1059,10 +1082,16 @@ class SelfGraph:
             if not terms or not all(isinstance(t, str) and t.strip() for t in terms):
                 raise ValidationError("terms must be a non-empty list of non-empty strings")
             terms = list(dict.fromkeys(t.strip() for t in terms))
-        _ops._require_int("depth", depth)
+            if len(terms) > MAX_TERMS:
+                raise ValidationError(f"terms must name at most {MAX_TERMS} phrases, got {len(terms)}", field="terms")
+            long = next((t for t in terms if len(t) > MAX_TERM_CHARS), None)
+            if long is not None:
+                raise ValidationError(
+                    f"a term is too long ({len(long)} characters); keep terms at most {MAX_TERM_CHARS} characters",
+                    field="terms",
+                )
+        require_hops("depth", depth)
         depth = int(depth)
-        if depth < 1:
-            raise ValidationError(f"depth must be >= 1, got {depth}", field="depth")
         as_of = await self._read_at(as_of, known_at)
         report = await _check_answerable(self, question, terms=terms, as_of=as_of, depth=depth)
         if report.missing and self._seeds == "embeddings":
@@ -1095,8 +1124,8 @@ class SelfGraph:
             entity_id: the entity to start from.
             depth: the most hops, from 1 to 4.
             direction: "out" for what it points at, "in" for what points at it, or "both".
-            types: follow only relations of these types; with a schema, an alias matches its
-                type. None follows every type.
+            types: relation types to follow (e.g. FILED for Company to Filing). Entity types do not
+                filter the results here. Schema aliases match their relation type. None follows all types.
             limit: the most entities to return, nearest first, then by id.
             as_of: walk the relations valid at this time (naive means UTC), as retrieve
                 does, or None for the current ones.
@@ -1321,7 +1350,7 @@ class SelfGraph:
         reader = await self._reader()
         ns = self.namespace
         evidence: dict[str, list] = {}
-        for row in await _ops._paged(partial(reader.match_nodes, ns, L_EVIDENCE, order_by="id")):
+        for row in [r async for chunk in _ops.scan_nodes(reader, ns, L_EVIDENCE) for r in chunk]:
             evidence.setdefault(row["target_id"], []).append(decode_evidence(row))
         return facts_document(
             await scan_entities(reader, ns),
@@ -1447,6 +1476,8 @@ class SelfGraph:
                 await asyncio.sleep(random.uniform(0, backoff))
             finally:
                 self._seed_index.clear()
+                self._answer_index.clear()
+                self._schedule.clear()
 
     async def _write(self, op: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
         """Run an _ops write inside a transaction with the namespace injected.
@@ -1550,6 +1581,7 @@ class SelfGraph:
         schema: Schema | None = None,
         source_id: str | None = None,
         chunking: Chunking = "tokens",
+        sizes: tuple[int, int] | None = None,
     ) -> Extractor:
         """Choose the extractor for one insert: custom, then LLM when the extraction tier is llm, then the fallback.
 
@@ -1558,6 +1590,7 @@ class SelfGraph:
         @param schema (Schema | None): the per-call schema, or None for the graph's.
         @param source_id (str | None): the source id the warnings belong to.
         @param chunking (Chunking): how the LLM extractor splits the text, the same way the source is stored.
+        @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
         @return (Extractor): the extractor.
         """
         if self._extractor is not None:
@@ -1565,7 +1598,7 @@ class SelfGraph:
         if self._extraction != "llm":
             from .extraction.basic import NERExtractor
 
-            return NERExtractor(engine=self._extraction or "spacy")
+            return NERExtractor(engine=self._extraction or "spacy", logged=self._extraction_logged)
         return LLMExtractor(
             self._llm,
             llm_tasks=self._passes,
@@ -1576,7 +1609,24 @@ class SelfGraph:
             schema=schema if schema is not None else self._schema,
             source_id=source_id,
             chunking=chunking,
+            sizes=sizes,
+            stored=self._stored_names,
         )
+
+    async def _stored_names(self, names: list[str]) -> list[str]:
+        """Keep the names a stored entity has as its name or an alias, folded the way a Thing merges into it.
+
+        @param names (list[str]): the names to look up.
+        @return (list[str]): the names some stored entity matches.
+        """
+        found = []
+        for name in names:
+            try:
+                if any(m.score == 1.0 for m in await self.entities.find(name, limit=1)):
+                    found.append(name)
+            except ValidationError:
+                continue
+        return found
 
     async def _apply_facts(
         self,
@@ -1600,6 +1650,7 @@ class SelfGraph:
         chunking: Chunking = "tokens",
         fingerprint: str | None = None,
         held: frozenset[str] | None = None,
+        sizes: tuple[int, int] | None = None,
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -1624,6 +1675,7 @@ class SelfGraph:
         @param fingerprint (str | None): the extraction settings that produced the facts, stored on the source version.
         @param held (frozenset[str] | None): the lowercased names an item dropped from extraction named, whose facts an
             incomplete version keeps; None keeps every fact of an incomplete version.
+        @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
         @return (InsertResult): the insert result.
         """
         await self._ensure_ready()
@@ -1678,6 +1730,9 @@ class SelfGraph:
                 await _ops.require_max_count(tx, ns, caps, resolved.relations, default_event_time, created_at)
             await _ops.require_relation_identities(tx, ns, resolved.relations)
             await _ops.require_preference_identities(tx, ns, resolved.preferences)
+            replaced = source_id if replace_source else None
+            prior = await _ops.source_targets(tx, ns, replaced) if replaced else set()
+            returned = await _ops.returned_targets(tx, ns, replaced, prior, resolved)
             judgment = None
             if judged and self._judge_llm is not None:
                 planned = await _ops.upsert_relations(
@@ -1688,6 +1743,7 @@ class SelfGraph:
                     created_at=created_at,
                     contradiction=conflicts,
                     caps=caps,
+                    returned=returned,
                     dry_run=True,
                 )
                 judgment = await judge_contradictions(
@@ -1701,14 +1757,15 @@ class SelfGraph:
                 )
             source_version: str | None = None
             base_evidence = []
-            prior = await _ops.source_targets(tx, ns, source_id) if replace_source and source_id else set()
             had = await _ops.current_versions(tx, ns, source_id) if source_id is not None else []
-            restates = False
-            if restated and source_id is not None:
-                version = source_version_id(source_id, content_hash((parsed_text or "").encode("utf-8")))
-                restates = await tx.get_node(ns, L_SOURCE_VERSION, version) is not None
+            before = None
+            if source_id is not None:
+                version = text_version_id(source_id, parsed_text or "", sizes)
+                before = await tx.get_node(ns, L_SOURCE_VERSION, version)
+            restates = restated and before is not None
 
             incomplete = any(w.code == "extraction_partial_failure" and w.chunk_id is not None for w in warnings)
+            completes = not incomplete and before is not None and bool(before.get("incomplete"))
             if source_id is not None:
                 source_version, base_evidence = await record_source(
                     tx,
@@ -1721,6 +1778,7 @@ class SelfGraph:
                     event_time=default_event_time,
                     chunking=chunking,
                     incomplete=incomplete,
+                    sizes=sizes,
                 )
 
             await _ops.preserve_entity_writes(
@@ -1770,6 +1828,7 @@ class SelfGraph:
                 caps=caps,
                 warnings=found,
                 via=None if resolution is None else [[resolution.statements(rel)] * len(ev) for rel, ev in items],
+                returned=returned,
             )
             if judgment is not None:
                 found.extend(await judgment(created_at))
@@ -1781,7 +1840,9 @@ class SelfGraph:
                 default_event_time=default_event_time,
                 created_at=created_at,
                 warnings=found,
+                returned=returned,
             )
+            preferences = await revise_restated(tx, ns, source_id, preferences, created_at)
 
             decisions = []
             for dec in resolved.decisions:
@@ -1824,24 +1885,38 @@ class SelfGraph:
                     created_at=created_at,
                 )
             diff = None
-            if replace_source and source_id is not None and source_version is not None:
+            completes = completes and (replace_source or source_version in had)
+            if (replace_source or completes) and source_id is not None and source_version is not None:
+                if not replace_source:
+                    prior = await _ops.source_targets(tx, ns, source_id, only=source_version)
                 produced = {r.id for r in relations}
                 at = aware(default_event_time or created_at)
                 stale = prior - produced - stated
                 kept = await _ops.held_targets(tx, ns, stale, held) if incomplete and held is not None else set()
                 if kept:
                     await _ops.record_evidence(tx, ns, kept, base_evidence, created_at)
-                retired, notes = (
-                    ([], [])
+                retired, notes, marks = (
+                    ([], [], [])
                     if incomplete and held is None
                     else await _ops.replace_source(
-                        tx, ns, source_id, source_version, stale - kept, at, created_at, restates, source_version in had
+                        tx,
+                        ns,
+                        source_id,
+                        source_version,
+                        stale - kept,
+                        at,
+                        created_at,
+                        restates or completes,
+                        source_version in had,
                     )
                 )
                 found.extend(notes)
                 if conflicts == "supersede" and caps:
                     relations = await _ops.restore_stated(tx, ns, source_id, retired, relations, caps, created_at)
-                diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
+                if replace_source:
+                    if marks:
+                        await tx.upsert_nodes(ns, L_SOURCE_VERSION, marks)
+                    diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
 
             if source_id is not None and source_version is not None:
                 await link_version(tx, ns, source_id, source_version, fingerprint, incomplete)

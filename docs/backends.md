@@ -24,7 +24,7 @@ HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"))
 | `KuzuStore` | Embedded Kuzu, in process, no server. | `kuzu` |
 | `LadybugStore` | Embedded LadybugDB, the maintained fork of Kuzu, in process, no server ([details](#ladybugdb)). | `ladybug` |
 | `SQLiteStore` | Embedded SQLite, in process, no server ([details](#sqlite)). | core |
-| `HydraDBStore` | HydraDB 0.5.0 or newer. | core |
+| `HydraDBStore` | HydraDB 0.6.0 or newer. | core |
 | `PgHydraDBStore` | Postgres tables that a pg_hydradb graph registers, read-only ([details](#postgres-tables-read-only)). | `postgres` |
 
 Neo4j and Memgraph are tested on Bolt.
@@ -152,10 +152,21 @@ same ids and records as every other store.
 - It runs in write-ahead log mode, so other processes can open and read the
   file while one writes. Opening a file that already has its tables only reads
   it; processes that open a new file together wait for the first to create
-  them. A second writer waits up to 5 seconds for the first (in
+  them. A second writer waits up to the busy timeout for the first (in
   TypeScript without blocking the event loop), then raises
-  [`write_conflict`](errors.md#write_conflict) naming the file. SelfGraph does
-  not retry it, so the whole wait stays about 5 seconds.
+  [`write_conflict`](errors.md#write_conflict) naming the file and the setting.
+  SelfGraph does not retry it, so the whole wait stays about that long. The
+  timeout is 5 seconds by default and 0 waits not at all: pass
+  `busy_timeout` in Python (`SQLiteStore(path, busy_timeout=30)`) or
+  `busyTimeout` in TypeScript (`new SQLiteStore(path, { busyTimeout: 30 })`),
+  or set `--sqlite-busy-timeout` / `SELFGRAPH_SQLITE_BUSY_TIMEOUT` for stores
+  the CLI, MCP server, or settings open.
+- A write connection sets `synchronous = NORMAL`, the setting SQLite
+  recommends for write-ahead log mode. A commit does not wait for the disk to
+  sync the log, so an insert is about 3 to 4 times faster than with `FULL`. A
+  process that crashes or is killed loses no committed write. A power loss or
+  an operating system crash can lose the last commits, but the file is never
+  corrupted.
 - `transaction()` is a SQLite transaction, so a failed insert rolls back as one
   unit. Write groups in one process run one at a time.
 - In Python, a store runs its SQLite calls on one worker thread, so a long write
@@ -170,8 +181,8 @@ same ids and records as every other store.
   could match instead of every entity. Opening a file made before the table
   existed fills it once; a read-only file without it reads every entity. An
   entity another writer changed is re-keyed by the same notes as
-  `entity_terms_v2` below before the next lookup.
-- An `entity_terms_v2` table holds the folded names, word stems, and multi-word
+  `entity_terms_v3` below before the next lookup.
+- An `entity_terms_v3` table holds the folded names, word stems, and multi-word
   phrases of each entity's name and aliases, and the first two characters of a
   name in Chinese, Japanese, Thai, Lao, Khmer, or Burmese, so a question word
   that runs a name into other words still finds it. `check_answerable` without
@@ -203,10 +214,20 @@ node:
 
 - Its folder is the project's default store path with a `.hydradb` extension
   ([below](#from-settings)). It holds `auth-token`, the node's data in `store/`
-  and `cache/`, `node.log`, `node.json`, which records the port and the node
-  SelfGraph started, and `node.lock` while a process is starting a node.
+  and `cache/`, `tls/`, `node.log`, `node.json`, which records the port and the
+  node SelfGraph started, and `node.lock` while a process is starting a node.
   SelfGraph writes a random 64-character token there, readable only by you, the
   first time it opens the store.
+- The node serves Bolt over TLS with a certificate that belongs to the project.
+  Its key and certificate are in `tls/`, which only you can read. The node's
+  container makes them with `openssl` the first time it starts. With
+  `graph-node`, SelfGraph makes them with `openssl` from `PATH`. Both SDKs trust
+  only that certificate. Any local user can open the port first, so SelfGraph
+  sends the token only to a server that proves it holds the project's key. Any
+  other server on the port gets no Bolt message, and SelfGraph raises
+  [`store_not_started`](errors.md#store_not_started). A node that an earlier
+  SelfGraph started without TLS does not prove the key: stop it once
+  (`docker stop selfgraph-hydradb-<port>`), and SelfGraph starts it again with TLS.
 - Its Bolt port is `127.0.0.1:<port>`, with the port from 21000 to 29999. The
   port in `node.json` wins, so a project keeps the port it started on; with no
   `node.json`, for example on a project that has never started a node, the port
@@ -224,11 +245,13 @@ node:
   the store unreachable with the same message. The message holds the
   `docker run` command that starts the node with this project's folder and port.
   SelfGraph never falls back to SQLite.
-- With `start_local` set (`start_local=True`, `--start-local`, or
-  `SELFGRAPH_START_LOCAL=1`), it starts a missing node in the background
+- With `start_local` on, the default (turn it off with `start_local=False`,
+  `--no-start-local`, or `SELFGRAPH_START_LOCAL=0`), it starts a missing node in the background
   instead: HydraDB's `graph-node` when it is on `PATH`, else the
-  `ghcr.io/hydra-db/hydradb:0.5.0` image with Docker, as a container named
-  `selfgraph-hydradb-<port>`. It waits up to 60 seconds for the node and raises
+  `ghcr.io/hydra-db/hydradb:0.6.0` image with Docker, as a container named
+  `selfgraph-hydradb-<port>`. It prints one line on stderr when it starts the
+  node, and pulls a missing image first with a note on stderr and a 10-minute
+  limit. It waits up to 60 seconds for the node and raises
   `store_not_started` when neither is on `PATH`, `docker run` fails for any
   reason other than a container name already in use, the node does not answer,
   or another node on the port rejects the token. Processes that start one
@@ -236,11 +259,43 @@ node:
   and a `docker run` that finds the container name in use waits for the node the
   other process started instead of failing. The node keeps running after the
   process exits; stop it like any other process or container.
+- On Docker Desktop (macOS, Windows) every read and write of a store in the
+  project's folder crosses the host file sharing layer, which can make inserts
+  about 5 times slower than on a Docker volume. Measured on Docker Desktop for
+  Windows 11 with HydraDB 0.5.0, 40 `insert.text` calls took 33.1 s and 35.7 s
+  (1.2 and 1.1 per second) with the store in the folder, and 7.5 s and 6.4 s
+  (5.3 and 6.3 per second) with it on a Docker volume. Set `start_local="volume"`
+  (or `SELFGRAPH_START_LOCAL=volume`) on a project that has no store yet to keep
+  its store and cache in the Docker volume `selfgraph-hydradb-<hash>` instead,
+  named in the folder's `volume` file. The token, `tls/`, and `node.log` stay in
+  the folder. From then on the project's node always starts with Docker on that
+  volume, whatever `start_local` says, and SelfGraph clears leftover write
+  leases there too. A project whose `store/` already holds data refuses the
+  setting with [`invalid_setting`](errors.md#invalid_setting): export a
+  snapshot, move the folder away, and import it into the new node. Back up a
+  volume store with `export_snapshot`, and delete it with
+  `docker volume rm selfgraph-hydradb-<hash>` once the node is stopped.
 - A node killed without a clean shutdown (`docker kill`, an OOM kill, power
   loss) leaves its write lease in `store/`, and a new node cannot take it over,
   so it would fail every write. Whenever no node answers, SelfGraph first
   deletes those leftover leases, so the next node, started by SelfGraph or by
   hand, writes again with the graph intact.
+- SelfGraph starts the node with `GRAPH_GRACEFUL_SHUTDOWN_MS=5000`. A stop or
+  restart (`docker stop`, `docker restart`, Docker Desktop) then ends cleanly
+  within Docker's 10-second stop timeout, also while an MCP server or another
+  client stays connected, so the node keeps writing after a restart. If a node
+  that answers still fails every write with an internal error, the first call
+  raises [`store_not_started`](errors.md#store_not_started) that names
+  `node.log` and the `docker stop` command that clears a leftover lease.
+- A node SelfGraph started on 0.5.0 keeps running and fails `initialize` with
+  [`unsupported_store_version`](errors.md#unsupported_store_version). A 0.6.0
+  node started on a store that 0.5.0 wrote still reads it, but relations stored
+  before this release have no list order, so an unfiltered relation list in
+  that namespace falls back to a slower full read. To upgrade, export the graph
+  with `export_snapshot` from the SelfGraph release you ran on 0.5.0, stop the
+  container `selfgraph-hydradb-<port>`, move `store/` out of the project's
+  HydraDB folder, and import the snapshot into the new node with
+  `import_snapshot`.
 
 To use your own HydraDB server, pass its URI and token as below.
 
@@ -342,19 +397,43 @@ pass `None` (`null` in TypeScript) to wait for ever.
 **`HydraDBStore`** takes its token bare or in the second slot of a pair.
 See [Run HydraDB locally](quickstart.md#run-hydradb-locally) for the address
 and token setup. On initialization, a server that reports a HydraDB version
-below 0.5.0 raises [`unsupported_store_version`](errors.md#unsupported_store_version).
+below 0.6.0 raises [`unsupported_store_version`](errors.md#unsupported_store_version).
 If the server does not report a recognizable HydraDB version, the connection
 probe still runs.
+
+`tenant` (and an optional `sub_tenant`) puts the graph in that HydraDB tenant
+scope, a separate graph inside the node, so a large tenant's reads never scan
+another tenant's nodes. The store connects to the scoped database
+`{database}.scope1.{tenant}.{sub_tenant}`, each id as URL-safe base64 without
+padding and `_` for no sub-tenant, the name HydraDB itself builds. A tenant that
+is empty or holds a control character or a lone surrogate, a `sub_tenant`
+without a `tenant`, or a name over 255 bytes raises
+[`invalid_setting`](errors.md#invalid_setting) naming the setting, when the
+settings are checked and before any connection opens, so `selfgraph install`
+writes nothing for them. In settings they are `tenant` and `sub_tenant`
+(`SELFGRAPH_TENANT`, `SELFGRAPH_SUB_TENANT`, `--tenant`, `--sub-tenant`), which
+also scope this project's local node, `selfgraph migrate` included; every other
+store ignores them.
+
+```python
+HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"), tenant="acme")  # default.scope1.YWNtZQ._
+# TypeScript: new HydraDBStore("bolt://127.0.0.1:7687", { auth: ["neo4j", "<token>"], tenant: "acme" })
+```
+
+For large imports, split `insert.facts` into batches and record progress after
+each successful call. If HydraDB reports a query timeout, reduce the batch
+size and check the server's query time limit. The graph's `cypher_timeout`
+applies to `run_cypher` and does not extend an insert.
 
 Each node or edge row goes in one Bolt message, which HydraDB caps at 2 MiB, so a row
 may take at most 2 MiB minus 64 KiB. A larger row raises `StoreError` before
 it is written. Batches are split to stay under the cap.
 
-For HydraDB 0.5.0, setting `GRAPH_WAL_FLUSH_INTERVAL_MS=1` in the server's
-container environment reduces the wait for a durable write. The default is
-10 ms and the minimum is 1 ms. The server still waits for its WAL flush before
-acknowledging writes. More frequent flushes can increase object-storage requests.
-Batch operations share this cost across records.
+Every HydraDB write waits for a WAL flush, every 10 ms by default. The local
+node SelfGraph starts sets `GRAPH_WAL_FLUSH_INTERVAL_MS=1`, the minimum, which
+cuts a single-entity insert by about a third. Set it in your own server's
+environment for the same effect. More frequent flushes can increase
+object-storage requests. Batch operations share this cost across records.
 
 **`FalkorDBStore`** passes extra keyword arguments to the FalkorDB client and
 rejects unknown ones. The TypeScript store accepts a
@@ -425,7 +504,7 @@ SelfGraph.connect(store="neo4j", uri="bolt://localhost:7687", auth="neo4j:passwo
 | `uri` | HydraDB: the Bolt URI; unset means the project's local node, which ignores `auth`. Kuzu and SQLite: the file path. A path-like URI with a server store fails with a hint: `store="kuzu"` for a `.kuzu` path such as `graph.kuzu`, else `store="sqlite"` (a `.sqlite` or `.db` file, `:memory:`, or any path with a separator). FalkorDB: see below. An empty URI is a `ValidationError`. |
 | `auth` | FalkorDB: `user:password`, or a bare password for the default user. FalkorDB takes no tokens. It wins over credentials in the URI. |
 | `database` | FalkorDB: the graph name, default `selfgraph` (the `graph=` argument of `FalkorDBStore`). The graph is created on first use. Postgres: the pg_hydradb graph name, required. |
-| `start_local` | HydraDB with no URI: start the project's [local node](#the-local-hydradb-node) with `graph-node` or Docker when none answers. Off by default. Takes a boolean, or `1`, `true`, `yes`, `on`, `0`, `false`, `no`, `off`. |
+| `start_local` | HydraDB with no URI: start the project's [local node](#the-local-hydradb-node) with `graph-node` or Docker when none answers. On by default. Takes a boolean, or `1`, `true`, `yes`, `on`, `0`, `false`, `no`, `off`, or `volume` to start it with Docker and keep a new store in a Docker volume. |
 | `namespace` | Unset means `default`. An empty or blank one is a `ValidationError`, as for `SelfGraph(namespace="")`. |
 
 The default file belongs to the project: the working directory, or the
@@ -447,6 +526,11 @@ local HydraDB folder that does not exist, or a FalkorDB graph that does not exis
 [`database_not_found`](errors.md#database_not_found) instead of being created
 empty.
 
+SelfGraph creates `~/.selfgraph`, `~/.selfgraph/projects`, and a project's
+`.hydradb` folder readable only by you (mode 0700), and a new default SQLite
+file with mode 0600. It leaves folders and files that already exist as they are.
+To make a folder from an earlier release private, run `chmod 700 ~/.selfgraph`.
+
 A FalkorDB `uri` is `host:port`, or a `redis://`, `rediss://`, `falkor://`, or
 `falkors://` URL such as `redis://user:password@host:port`. `rediss://` and
 `falkors://` connect over TLS. Any other scheme, such as `bolt://`, is a
@@ -464,6 +548,7 @@ before writing anything.
 | A failed batch | Rolls back as one unit. | Rolls back as one unit. | Can leave some of its writes in place. HydraDB runs writes that do not depend on each other concurrently, so they need not be the earlier ones. An update cut off between retiring a relation's or preference's current version and writing the next leaves no current version, and the next update or insert of it completes the write. One that finds a write of it still running in the same process, in a task that shares its outer transaction, raises `TransientError` instead. A decision update leaves the steps alone when they are unchanged, and writes new steps before it deletes stale ones, so a cut off update never loses a step. |
 | A failed insert with a `source_id` | Rolls back as one unit. | Rolls back as one unit. | Retires what the source no longer states and links the new version to its source as its last writes, so a failed insert never leaves its new version as the source's only current one, and `insert.sync` writes the text again in full. |
 | A supersede write cut off by a crash | Rolls back as one unit. | Rolls back as one unit. | Writes the retirements ahead of the new versions, so a cut off write can leave a `max_count` endpoint with fewer current relations than before, never with more than `max_count`. Run the same insert again to complete it. |
+| A `sources.retire` or `replace_source` cut off before restore | Rolls back as one unit. | Rolls back as one unit. | Retires the source's relations before restoring displaced `max_count` relations and marks old source versions replaced last, so retrying sees what this source already retired and finishes the restore. |
 | An `entities.merge`, `entities.retype`, or `maintenance.rename_type` cut off part way | Rolls back as one unit. | Rolls back as one unit. | Writes every relation, preference, and decision at its new id before it deletes the old one, and deletes the absorbed or retyped entity last, so a cut off call loses nothing. Run the same call again to finish it: a merge record or new entity that a cut off call already wrote is read as that call, not as a conflict. |
 | Writers in one process | Serialized per subject node. | One write at a time per file, across every store object on it. | One write at a time per store object. Kuzu shares one queue across every store object on the same path, FalkorDB one lease per graph, and HydraDB one lease per database (next row). |
 | Writers in separate processes | Each keeps its own version. A loser under heavy contention raises `TransientError` to retry. | One write at a time per file. A write holds the file's write lock from its first read to its commit, so `max_count` and merges hold. A writer that waits too long for the lock raises [`write_conflict`](errors.md#write_conflict), as [SQLite](#sqlite) describes. | Kuzu lets only one process open a database for writing. FalkorDB runs one write at a time per graph: a write holds a lease on the Redis key `selfgraph:write-lock:<graph>` from its first read to its last write, so `max_count` and merges hold and each relation keeps one current version. A writer waits up to 5 seconds per try for the lease and then raises [`write_conflict`](errors.md#write_conflict), which SelfGraph retries. A writer that dies holding the lease frees it after 10 seconds. HydraDB does the same with a lease on one `_SgWriteLock` node per database, which a writer takes with HydraDB's atomic guarded upsert. Every namespace in a database shares that lease, so HydraDB runs one write at a time across the whole database. A live holder renews the lease every few seconds, and a waiter treats it as dead once it has seen no renewal for 10 seconds on its own clock, so clock differences between machines do not matter. A write that stalled for longer than that, so its lease may have been taken over, stops before its next write statement and raises [`write_conflict`](errors.md#write_conflict), which SelfGraph retries. |
@@ -569,6 +654,12 @@ scanning every relationship. A relationship written with raw Cypher has no key, 
 by its id does not find it. The first writable open of a graph stored before edge keys writes
 the missing keys once, then records a marker so later opens skip it. A Kuzu file opened
 `read_only` before that writes nothing, so its lookups by relationship id scan the relationships instead.
+They also keep one `EntityKey` node per entity match key, holding `k.ns`, `k.key`, and the entity id in
+`k.eid`, indexed on the namespace with the key and with the entity id, so entity resolution seeks the
+entities that share a key instead of scanning them all. Its `k.id` is the entity id and the key joined by
+a newline, so writers that run at the same time store each key once. The first writable open of a graph
+stored before entity keys writes them once from each entity's `_keys`, then records a marker so later opens skip it;
+until then `entities.find` on a `read_only` store finds nothing.
 The entity type is the `type` property. Neo4j, Memgraph, and FalkorDB also add it
 as a second label. HydraDB adds it only when HydraDB accepts it as a label, that is
 when it uses ASCII letters, digits, `_`, `.`, or `-`.
@@ -588,11 +679,11 @@ when it uses ASCII letters, digits, `_`, `.`, or `-`.
   which Neo4j, Memgraph, and FalkorDB keep on locked nodes. `RETURN n._lock`
   still reads it.
 - Neo4j, Memgraph, and FalkorDB also keep an internal `_keys` list on each
-  entity: its folded name, aliases, and external ids, which entity resolution
-  filters on instead of reading every entity. Returned nodes omit it too. An
-  entity written with raw Cypher has no `_keys`, so resolution reads it on
-  every insert until SelfGraph rewrites it; a raw Cypher change to the name,
-  aliases, or external ids of an entity leaves its `_keys` out of date.
+  entity: its folded name, aliases, and external ids, which SelfGraph writes
+  to the entity's `EntityKey` nodes. Returned nodes omit it too. An entity
+  written with raw Cypher has no `EntityKey` nodes, so resolution does not find
+  it until SelfGraph rewrites it; a raw Cypher change to the name, aliases, or
+  external ids of an entity leaves its keys out of date.
 - Kuzu rejects a parameter the statement does not use. Its `json_extract` returns
   JSON text, so a string compares against its quoted form (`'"Person"'`).
 - HydraDB runs a narrow openCypher subset. `RETURN` accepts only `alias.property`
