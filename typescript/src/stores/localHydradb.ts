@@ -864,10 +864,9 @@ const pause = () => new Promise((done) => setTimeout(done, POLL_MS));
  *
  * @param folder (string): the project's HydraDB folder.
  * @param given (number): the port the caller looked on.
- * @param deadline (number): the time, in ms since the epoch, the node must listen by.
  * @return (Promise<[boolean, number]>): whether this call started the node, and the port it listens on.
  */
-async function startHeld(folder: string, given: number, deadline: number): Promise<[boolean, number]> {
+async function startHeld(folder: string, given: number): Promise<[boolean, number]> {
   const log = join(folder, "node.log");
   let port = recordedPort(folder) ?? given;
   const answer = await answers(port, folder);
@@ -877,6 +876,7 @@ async function startHeld(folder: string, given: number, deadline: number): Promi
     if (moved === null) throw notThisNode(port);
     port = moved;
   }
+  clearLeases(folder);
   if (!(await launch(folder, port, log))) {
     throw new StoreError(
       `no HydraDB node is running for this project at bolt://127.0.0.1:${port}, and neither graph-node nor docker ` +
@@ -885,6 +885,7 @@ async function startHeld(folder: string, given: number, deadline: number): Promi
       { code: "store_not_started", field: "store" },
     );
   }
+  const deadline = Date.now() + START_SECONDS * 1000;
   while (Date.now() < deadline) {
     if (await listening(port, folder)) return [true, port];
     await pause();
@@ -896,7 +897,9 @@ async function startHeld(folder: string, given: number, deadline: number): Promi
  * Find the project's node listening on its port, else, when allowed, start it and wait until it listens.
  *
  * Under the project's node.lock it reads the port node.json records, which another process may have moved the node
- * to, and moves the node to the next free port, recorded in node.json, when another server holds its port.
+ * to, moves the node to the next free port, recorded in node.json, when another server holds its port, and deletes
+ * leftover write leases before it starts the node. Waiting for the lock and waiting for the started node to listen
+ * each have START_SECONDS.
  *
  * @param folder (string): the project's HydraDB folder.
  * @param port (number): the node's Bolt port.
@@ -908,7 +911,15 @@ export async function ensureNode(folder: string, port: number, start = false): P
   const log = join(folder, "node.log");
   if (!start) {
     if (await listening(port, folder)) return [false, port];
-    clearLeases(folder);
+    const held = takeLock(folder);
+    if (held !== null) {
+      try {
+        if (await listening(port, folder)) return [false, port];
+        clearLeases(folder);
+      } finally {
+        releaseLock(folder, held);
+      }
+    }
     throw new StoreError(
       `no HydraDB node is running for this project at bolt://127.0.0.1:${port} and start_local is off; start it ` +
         `with: ${startLine(folder, port)}, or turn on ${settingHint("start_local")} to let SelfGraph start it ` +
@@ -917,7 +928,6 @@ export async function ensureNode(folder: string, port: number, start = false): P
     );
   }
   if (await answers(port, folder)) return [false, port];
-  clearLeases(folder);
   const deadline = Date.now() + START_SECONDS * 1000;
   let held = takeLock(folder);
   while (held === null) {
@@ -928,7 +938,7 @@ export async function ensureNode(folder: string, port: number, start = false): P
     held = takeLock(folder);
   }
   try {
-    return await startHeld(folder, port, deadline);
+    return await startHeld(folder, port);
   } finally {
     releaseLock(folder, held);
   }

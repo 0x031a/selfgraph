@@ -486,6 +486,24 @@ it("waits for the lock another process holds", async () => {
   expect((raised as StoreError).message).toContain("neither graph-node nor docker is on PATH");
 });
 
+it("leaves the write lease of a node another process is starting", async () => {
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  nodeToken(folder);
+  const lease = join(folder, "store", "graph", "data", "namespaces", "default", "graphs", "default", "_writer_leases");
+  mkdirSync(join(lease, "v2"), { recursive: true });
+  writeFileSync(join(lease, "v2", "cell-0"), "graph-node-0\nactive\n");
+  const lock = join(folder, "node.lock");
+  writeFileSync(lock, `{"pid":${process.pid},"at":${Math.floor(Date.now() / 1000)}}`);
+  await expect(ensureNode(folder, port)).rejects.toThrow("start_local is off");
+  const started = ensureNode(folder, port, true).catch((exc: unknown) => exc);
+  await new Promise((done) => setTimeout(done, 1000));
+  expect(existsSync(join(lease, "v2", "cell-0"))).toBe(true);
+  unlinkSync(lock);
+  expect(((await started) as StoreError).message).toContain("neither graph-node nor docker is on PATH");
+  expect(existsSync(join(lease, "v2", "cell-0"))).toBe(false);
+});
+
 it.skipIf(process.platform === "win32" || !openssl)(
   "takes over a lock that cannot be parsed only once it is old",
   async () => {

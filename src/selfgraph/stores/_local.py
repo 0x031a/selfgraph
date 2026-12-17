@@ -660,7 +660,9 @@ def ensure_node(folder: str, port: int, start: bool = False) -> tuple[bool, int]
     """Find the project's node listening on its port, else, when allowed, start it and wait until it listens.
 
     Under the project's node.lock it reads the port node.json records, which another process may have moved the
-    node to, and moves the node to the next free port, recorded in node.json, when another server holds its port.
+    node to, moves the node to the next free port, recorded in node.json, when another server holds its port, and
+    deletes leftover write leases before it starts the node. Waiting for the lock and waiting for the started node
+    to listen each have _START_SECONDS.
 
     @param folder (str): the project's HydraDB folder.
     @param port (int): the node's Bolt port.
@@ -673,7 +675,14 @@ def ensure_node(folder: str, port: int, start: bool = False) -> tuple[bool, int]
     if not start:
         if _listening(port, folder):
             return False, port
-        _clear_leases(folder)
+        held = _take_lock(folder)
+        if held is not None:
+            try:
+                if _listening(port, folder):
+                    return False, port
+                _clear_leases(folder)
+            finally:
+                _release_lock(folder, held)
         raise StoreError(
             f"no HydraDB node is running for this project at bolt://127.0.0.1:{port} and start_local is off; start it "
             f"with: {start_line(folder, port)}, or turn on {setting_hint('start_local')} to let SelfGraph start it "
@@ -683,7 +692,6 @@ def ensure_node(folder: str, port: int, start: bool = False) -> tuple[bool, int]
         )
     if _answers(port, folder):
         return False, port
-    _clear_leases(folder)
     deadline = time.monotonic() + _START_SECONDS
     held = _take_lock(folder)
     while held is None:
@@ -704,6 +712,7 @@ def ensure_node(folder: str, port: int, start: bool = False) -> tuple[bool, int]
             if moved is None:
                 raise _not_this_node(port)
             port = moved
+        _clear_leases(folder)
         if not _launch(folder, port, log):
             raise StoreError(
                 f"no HydraDB node is running for this project at bolt://127.0.0.1:{port}, and neither graph-node nor "
@@ -712,6 +721,7 @@ def ensure_node(folder: str, port: int, start: bool = False) -> tuple[bool, int]
                 code="store_not_started",
                 field="store",
             )
+        deadline = time.monotonic() + _START_SECONDS
         while time.monotonic() < deadline:
             if _listening(port, folder):
                 return True, port

@@ -829,6 +829,28 @@ def test_a_start_waits_for_the_lock_another_process_holds(project, monkeypatch):
     assert "neither graph-node nor docker is on PATH" in str(raised.value)
 
 
+def test_a_start_leaves_the_write_lease_of_a_node_another_process_is_starting(project, monkeypatch):
+    folder = runtime._default_store_path("hydradb")
+    port = node_port(folder)
+    node_token(folder)
+    monkeypatch.setattr(_local, "_START_SECONDS", 0.5)
+    lease = os.path.join(folder, "store", "graph", "data", "namespaces", "default", "graphs", "default")
+    lease = os.path.join(lease, "_writer_leases", "v2", "cell-0")
+    os.makedirs(os.path.dirname(lease))
+    with open(lease, "w") as out:
+        out.write("graph-node-0\nactive\n")
+    with open(os.path.join(folder, "node.lock"), "w") as out:
+        out.write(f'{{"pid":{os.getpid()},"at":{int(time.time())}}}')
+    for start in (True, False):
+        with pytest.raises(StoreError):
+            ensure_node(folder, port, start=start)
+        assert os.path.exists(lease), start
+    os.remove(os.path.join(folder, "node.lock"))
+    with pytest.raises(StoreError):
+        ensure_node(folder, port)
+    assert not os.path.exists(lease)
+
+
 def test_a_lock_that_cannot_be_parsed_is_taken_over_only_once_it_is_old(project, monkeypatch):
     folder = runtime._default_store_path("hydradb")
     port = node_port(folder)
