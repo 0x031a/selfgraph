@@ -270,6 +270,7 @@ def test_drop_namespace_deletes_a_populated_graph_and_leaves_other_namespaces(ca
     run(g.insert.facts({"entities": ENTITIES}))
     held = run(_stored(g.store, g.namespace))
     assert held.pop("WriteGeneration") >= 1
+    held.pop("EntityKey", None)
     assert held == {L_ENTITY: 2, L_SCHEMA: 1}
     with pytest.raises(ValidationError, match="^drop-namespace needs --yes to drop the namespace") as err:
         cli(g, ["drop-namespace"], capsys)
@@ -285,7 +286,9 @@ def test_drop_namespace_dry_run_counts_each_kind_and_writes_nothing(capsys, monk
     held = run(_stored(g.store, g.namespace))
     counts = {
         "namespace": g.namespace,
-        "nodes": sum(n for key, n in held.items() if "->" not in key and key not in ("WriteGeneration", "EdgeKey")),
+        "nodes": sum(
+            n for key, n in held.items() if "->" not in key and key not in ("WriteGeneration", "EdgeKey", "EntityKey")
+        ),
         "entities": held[L_ENTITY],
         "relations": 1,
         "relation_history": held[f"{L_ENTITY}->{L_ENTITY}"] - 1,

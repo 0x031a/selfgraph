@@ -208,7 +208,7 @@ function suite(spec: StoreSpec) {
     expect(await g.exportSnapshot()).toEqual(rows);
     expect((await g.dropNamespace()).nodes).toBe(nodes);
     await g.insert.facts({ entities: [ANN, ACME] });
-    const { WriteGeneration: tokens, ...after } = await stored(g);
+    const { WriteGeneration: tokens, EntityKey: _, ...after } = await stored(g);
     expect(tokens).toBeGreaterThanOrEqual(1);
     expect(after).toEqual({ [L_ENTITY]: 2, [L_SCHEMA]: 1 });
   });
@@ -224,7 +224,7 @@ function suite(spec: StoreSpec) {
     const counts = {
       namespace: g.namespace,
       nodes: Object.entries(held)
-        .filter(([key]) => !key.includes("->") && !["WriteGeneration", "EdgeKey"].includes(key))
+        .filter(([key]) => !key.includes("->") && !["WriteGeneration", "EdgeKey", "EntityKey"].includes(key))
         .reduce((n, [, c]) => n + c, 0),
       entities: held[L_ENTITY],
       relations: 1,

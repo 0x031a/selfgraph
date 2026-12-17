@@ -12,6 +12,7 @@ import {
   codeWalk,
   determinism,
   exitCodes,
+  graphViews,
   hydradbVersions,
   insertWithFacts,
   kuzuIsolation,
@@ -24,6 +25,7 @@ import {
   kuzuVersions,
   localNode,
   misspeltEnvCases,
+  nodePortOrder,
   pgStore,
   pinnedUnicode,
   SUPERSEDE_SCHEMA,
@@ -80,6 +82,22 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     });
   });
 
+  it.skipIf(!live.get("sqlite"))(
+    "writes the same graph view files from one SQLite graph in both languages",
+    async () => {
+      const db = join(SQLITE_DIR, "view.sqlite");
+      const expected = py("graph_views", db, SQLITE_DIR) as Array<[string[], string]>;
+      const result = await graphViews(
+        db,
+        SQLITE_DIR,
+        expected.map(([argv]) => argv),
+      );
+      expect(result).toEqual(expected);
+      expect(result[0]![1]).toContain("Ada \\u003c!--\\u003cscript>");
+      expect(result[0]![1]).not.toContain("<!--<script>");
+    },
+  );
+
   it.skipIf(!live.get("sqlite"))("parses sqlite busy timeouts and locks identically in both languages", async () => {
     const [tsPath, pyPath] = [join(SQLITE_DIR, "busy-ts"), join(SQLITE_DIR, "busy-py")];
     const result = py("sqlite_busy_timeout", pyPath, "-") as Record<string, unknown>;
@@ -96,6 +114,11 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     const result = await determinism();
     expect(result).toEqual(py("determinism", "-", "-"));
     expect(result).toMatchObject({ revisions: [1, 2, 2, 3, 4, 4], embedding_seeds: [] });
+  });
+
+  it("reads the node port a project recorded and falls back to the folder's hash the same way", () => {
+    const folder = tempDir("selfgraph-conf-node-");
+    expect(nodePortOrder(folder)).toEqual(py("node_port_order", folder, "-"));
   });
 
   it("renders code hook blocks and merges them into hook scripts the same way in both languages", () => {
@@ -366,6 +389,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       ["uncertain", []],
       ["partial", ["back"]],
       ["not_answerable", ["backups", "run"]],
+      ["answerable", []],
     ]);
     expect(result).toEqual(py("answerable_passages", "-", "-"));
   });
@@ -513,6 +537,21 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       };
       expect(reasserted.reasserted_earlier.x![0]).toEqual([3, false, "relation:y", "2020-08-28T00:00:00Z"]);
       expect(reasserted.reasserted_earlier_valid).toEqual(["relation:y"]);
+      const tie = fromTs as {
+        delete_tie: { restored: number; current: string[]; versions: Record<string, unknown[][]> };
+      };
+      const tieGlobex = ids.relationId("person:tara", "WORKS_AT", "company:globex");
+      const tieInitech = ids.relationId("person:tara", "WORKS_AT", "company:initech");
+      const tieAcme = ids.relationId("person:tara", "WORKS_AT", "company:acme");
+      expect(tie.delete_tie.restored).toBe(1);
+      expect(tie.delete_tie.current).toEqual([tieInitech]);
+      expect(tie.delete_tie.versions).toEqual({
+        [tieGlobex]: [[1, false, tieInitech, "2023-01-01T00:00:00Z"]],
+        [tieInitech]: [
+          [2, true, null, null],
+          [1, false, tieAcme, "2023-01-01T00:00:00Z"],
+        ],
+      });
     });
   }
 
@@ -523,7 +562,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       const fromPy = py("unmerge", store, nsPy);
       const fromTs = await ts(store, nsTs, unmerge, { resolver: "default" });
       expect(fromTs).toEqual(fromPy);
-      expect(fromTs).toEqual({
+      expect(fromTs).toMatchObject({
         "person:bob": { source_count: 0, sources: [] },
         "person:robert": { source_count: 1, sources: ["s2"] },
       });

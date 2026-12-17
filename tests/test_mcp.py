@@ -27,6 +27,7 @@ from helpers import (
 
 import selfgraph
 import selfgraph.mcp.server as srv
+from selfgraph import neighbors_mermaid
 from selfgraph.errors import HINTS, WARNING_HINTS, ValidationError, mcp_warning_hints
 from selfgraph.models import CypherResult, DecisionTraceInput, EntityInput, PreferenceInput, RelationInput
 from selfgraph.runtime import check_settings
@@ -85,6 +86,28 @@ def test_namespace_tools_list_switch_and_scope_every_tool():
             with pytest.raises(ValidationError, match=f"^namespace {message}$"):
                 run(srv.use_namespace(bad))
         assert run(srv.list_namespaces())["active"] == first
+
+
+def test_an_empty_namespace_names_one_that_differs_only_by_case_or_separators():
+    with mcp_session(prefix="Proj-A"):
+        held = run(srv.list_namespaces())["active"]
+        run(srv.insert_facts(AB_FACTS))
+        other = held.lower().replace("-", "_")
+        switched = run(srv.use_namespace(other))
+        assert switched == {
+            "namespace": other,
+            "previous": held,
+            "entities": 0,
+            "relations": 0,
+            "empty": True,
+            "similar": [held],
+        }
+        assert run(srv.check_readiness())["lint"] == [{"code": "similar_namespace", "count": 1, "sample": [held]}]
+        empty = run(srv.retrieve("A"))
+        assert (empty["reason"], empty["similar"]) == ("empty_graph", [held])
+        assert "similar" not in run(srv.use_namespace(held))
+        assert "similar_namespace" not in [issue["code"] for issue in run(srv.check_readiness())["lint"]]
+        assert "similar" not in run(srv.retrieve("nobody"))
 
 
 @needs_mcp
@@ -329,6 +352,23 @@ def test_event_time_and_metadata_reach_the_sdk_and_empty_updates_fail():
             run(srv.maintenance_decay(now="soon", dry_run=True))
 
 
+def test_source_tools_list_get_retire_and_erase():
+    with mcp_session():
+        run(srv.insert_facts({"entities": [{"type": "Person", "name": "Ann"}]}, source_id="crm"))
+        run(srv.insert_facts({"entities": [{"type": "Person", "name": "Bob"}]}, source_id="wiki"))
+        assert [s["source_id"] for s in run(srv.list_sources())["items"]] == ["crm", "wiki"]
+        assert run(srv.get_source("crm"))["entities"] == 1
+        assert run(srv.get_source("nope")) is None
+        plan = run(srv.forget_source("crm", "erase", dry_run=True))
+        assert (plan["dry_run"], plan["erased"], plan["deleted_entities"]) == (True, ["person:ann"], 0)
+        with pytest.raises(ValidationError, match="dry_run applies only to mode 'erase'"):
+            run(srv.forget_source("crm", "retire", dry_run=True))
+        assert run(srv.forget_source("wiki", "retire"))["source_id"] == "wiki"
+        assert run(srv.get_source("wiki"))["retired_at"] is not None
+        assert run(srv.forget_source("crm", "erase"))["deleted_entities"] == 1
+        assert [s["source_id"] for s in run(srv.list_sources())["items"]] == ["wiki"]
+
+
 @needs_mcp
 def test_server_metadata_tools_and_annotations(server):
     version = getattr(server, "version", None) or server._mcp_server.version
@@ -336,7 +376,7 @@ def test_server_metadata_tools_and_annotations(server):
     assert logging.getLogger("mcp").getEffectiveLevel() == logging.WARNING
     listed = run(server.list_tools())
     names = [t.name for t in listed]
-    assert len(names) == len(TOOL_NAMES) == 59
+    assert len(names) == len(TOOL_NAMES) == 63
     assert sorted(names) == sorted(TOOL_NAMES)
     tools = {t.name: t.annotations.model_dump(by_alias=True) for t in listed}
     for name in (
@@ -362,12 +402,25 @@ def test_server_metadata_tools_and_annotations(server):
         "maintenance_migrate_attributes",
     ):
         assert tools[name]["destructiveHint"] is True and tools[name]["idempotentHint"] is True
+    assert tools["forget_source"]["destructiveHint"] is True and tools["forget_source"]["idempotentHint"] is False
+    assert tools["get_source"]["readOnlyHint"] is True and tools["list_sources"]["readOnlyHint"] is True
     assert tools["create_entity"]["destructiveHint"] is False and tools["create_entity"]["idempotentHint"] is False
     assert tools["insert_facts"]["idempotentHint"] is True
     assert tools["sync_folder"]["destructiveHint"] is False and tools["sync_folder"]["idempotentHint"] is True
     assert tools["list_namespaces"]["readOnlyHint"] is True
     assert tools["use_namespace"]["destructiveHint"] is False and tools["use_namespace"]["idempotentHint"] is True
+    assert tools["insert_text"]["openWorldHint"] is False
+    assert all(hints["openWorldHint"] is False for hints in tools.values())
     assert "case or spacing" in srv.update_entity.__doc__
+
+
+@needs_mcp
+def test_search_skips_a_decision_and_its_description_points_to_retrieve(server):
+    run(srv.insert_facts({"decisions": [{"title": "Use Postgres for billing"}]}))
+    assert run(srv.search("billing"))["hits"] == []
+    doc = " ".join(srv.search.__doc__.split())
+    assert "Decisions, preferences, and relations are not hits" in doc
+    assert "no hits does not mean the graph holds nothing on the topic: call retrieve for them" in doc
 
 
 @needs_mcp
@@ -425,6 +478,13 @@ def test_call_tool_arguments_results_and_errors(server):
         **error_links("unknown_key"),
         "tool": "update_relation",
     }
+    query = tool_failure(server, "find_entities", {"query": "Priya"})
+    assert (query["error"], query["code"], query["field"]) == (
+        "unknown option 'query' for find_entities; did you mean 'name'? "
+        "(valid options: name, external_id, type, fuzzy, limit)",
+        "unknown_key",
+        "query",
+    )
     for tool, args, message in (
         ("get_schema", {"format": "bogus"}, "invalid arguments: format: expected 'selfgraph', 'neo4j' or 'ossie'"),
         ("create_entity", {"name": "a"}, "invalid arguments: type: field required"),
@@ -645,6 +705,13 @@ def test_1317_insert_facts_schema_is_typed_and_takes_endpoints_by_type_and_name(
 
 
 @needs_mcp
+def test_1777_insert_text_facts_schema_is_the_insert_facts_schema(server):
+    tools = {t.name: t.input_schema["properties"] for t in run(server.list_tools())}
+    typed, null = tools["insert_text"]["facts"]["anyOf"]
+    assert ({**typed, "title": "Facts"}, null) == (tools["insert_facts"]["facts"], {"type": "null"})
+
+
+@needs_mcp
 def test_937_graph_diff_timeline_returns_json_through_the_server(server):
     run(server.call_tool("create_entity", {"name": "A", "type": "Person"}))
     result = run(server.call_tool("graph_diff", {"since": "1d", "timeline": True}))
@@ -715,6 +782,8 @@ def test_mcp_warning_hints_name_only_what_the_served_profile_has():
         assert core[code] != WARNING_HINTS[code] and "--tools write" in core[code]
     assert "supersede" not in core["contradiction"]
     assert "delete_preference" not in core["preference_value_changed"]
+    for tools in ("core", "write", "admin", "all"):
+        assert "retrieve marks them as a conflict" in mcp_warning_hints(tools)["preference_value_changed"]
     assert "unmerge_entity" not in core["entity_merged"]
     assert "unmerge_entity" not in core["merge_self_loop"]
     assert "merge_entities" not in core["duplicate_name"] and "entities.merge" not in core["duplicate_name"]
@@ -944,6 +1013,22 @@ def test_retrieve_tool_sends_context_and_seed_ids_and_the_subgraph_only_on_reque
     assert list(result.structured_content) == ["query", "strategy", "seeds", "context", "tiers"]
     assert result.structured_content["seeds"] == [{"id": s.id, "score": s.score} for s in sdk.seeds]
     assert result.structured_content["context"] == sdk.context
+    diagram = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "format": "mermaid"}))
+    assert "diagram" in diagram.structured_content and "subgraph" not in diagram.structured_content
+    full_diagram = run(
+        server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "format": "mermaid", "include_subgraph": True})
+    )
+    assert "diagram" in full_diagram.structured_content and "subgraph" in full_diagram.structured_content
+    near = run(server.call_tool("neighbors", {"entity_id": "t:a", "format": "mermaid"}))
+    assert near.structured_content == {
+        "diagram": neighbors_mermaid(run(srv._graph.neighbors("t:a"))),
+        "truncated": False,
+    }
+    path = run(server.call_tool("find_path", {"from_id": "t:a", "to_id": "t:b", "format": "mermaid"}))
+    assert path.structured_content == {
+        "diagram": neighbors_mermaid(run(srv._graph.find_path("t:a", "t:b"))),
+        "truncated": False,
+    }
     full = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "include_subgraph": True}))
     assert full.structured_content == srv.compact(srv.to_jsonable(sdk))
     assert [r["id"] for r in full.structured_content["subgraph"]["relations"]] == ["relation:ab"]
