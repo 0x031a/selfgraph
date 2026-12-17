@@ -160,7 +160,7 @@ function suite(spec: StoreSpec) {
   it("reads a decision summary when seeding from records and in checkAnswerable", async () => {
     const g = open();
     await g.insert.facts({ decisions: [{ title: "Pick a DB", summary: "Postgres runs billing" }] });
-    expect((await g.retrieve("billing")).context).toContain("Decision: Pick a DB");
+    expect((await g.retrieve("billing")).context).toContain("Decision: Pick a DB; summary Postgres runs billing");
     expect((await g.checkAnswerable("billing")).verdict).toBe("answerable");
   });
 

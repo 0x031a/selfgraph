@@ -2779,6 +2779,7 @@ async function assemble(
     nearest(a, dist) - nearest(b, dist) || lacking(a.id) - lacking(b.id);
   for (const d of [...decisions].sort(byDecision)) {
     const parts = [`Decision: ${d.title}`];
+    if (d.summary) parts.push(`summary ${d.summary}`);
     if (d.outcome_entity) parts.push(`outcome ${nameOf(d.outcome_entity)}`);
     if (d.alternative_entities.length) parts.push(`alternatives ${d.alternative_entities.map(nameOf).join(", ")}`);
     if (d.rationale) parts.push(`rationale ${d.rationale}`);

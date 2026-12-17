@@ -104,8 +104,8 @@ GRAPH | Ann [Person] (aka Annie) {title=CTO}
 
 An entity record names the entity and its type, then its aliases after `aka`
 and its properties in braces, as a relation record shows its properties.
-A decision record reads `Decision: <title>`, then its outcome, alternatives, and
-rationale, separated by `; `. A reversed decision carries the `[reversed]` header
+A decision record reads `Decision: <title>`, then its summary, outcome,
+alternatives, and rationale, separated by `; `. A reversed decision carries the `[reversed]` header
 mark, as in `GRAPH [reversed] | Decision: Pick the database; outcome MySQL`, so a
 title that contains `status reversed` cannot pass for one. An `active` or
 `completed` decision shows no status. A reversed decision stays

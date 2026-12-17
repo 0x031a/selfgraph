@@ -373,7 +373,7 @@ def test_record_seeds_collect_unlinked_decisions_and_skip_records_not_yet_in_eff
 def test_record_seeds_and_check_answerable_read_a_decision_summary():
     g = new_graph()
     run(g.insert.facts({"decisions": [{"title": "Pick a DB", "summary": "Postgres runs billing"}]}))
-    assert "Decision: Pick a DB" in run(g.retrieve("billing")).context
+    assert "Decision: Pick a DB; summary Postgres runs billing" in run(g.retrieve("billing")).context
     assert run(g.check_answerable("billing")).verdict == "answerable"
 
 

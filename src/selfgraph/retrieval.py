@@ -2527,6 +2527,8 @@ async def _assemble(
 
     for d in sorted(decisions, key=lambda d: (_nearest(d, dist), d.id in unsourced)):
         parts = [f"Decision: {d.title}"]
+        if d.summary:
+            parts.append(f"summary {d.summary}")
         if d.outcome_entity:
             parts.append(f"outcome {names.get(d.outcome_entity, d.outcome_entity)}")
         if d.alternative_entities:
