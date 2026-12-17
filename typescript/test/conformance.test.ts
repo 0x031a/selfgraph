@@ -513,6 +513,21 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       };
       expect(reasserted.reasserted_earlier.x![0]).toEqual([3, false, "relation:y", "2020-08-28T00:00:00Z"]);
       expect(reasserted.reasserted_earlier_valid).toEqual(["relation:y"]);
+      const tie = fromTs as {
+        delete_tie: { restored: number; current: string[]; versions: Record<string, unknown[][]> };
+      };
+      const tieGlobex = ids.relationId("person:tara", "WORKS_AT", "company:globex");
+      const tieInitech = ids.relationId("person:tara", "WORKS_AT", "company:initech");
+      const tieAcme = ids.relationId("person:tara", "WORKS_AT", "company:acme");
+      expect(tie.delete_tie.restored).toBe(1);
+      expect(tie.delete_tie.current).toEqual([tieInitech]);
+      expect(tie.delete_tie.versions).toEqual({
+        [tieGlobex]: [[1, false, tieInitech, "2023-01-01T00:00:00Z"]],
+        [tieInitech]: [
+          [2, true, null, null],
+          [1, false, tieAcme, "2023-01-01T00:00:00Z"],
+        ],
+      });
     });
   }
 

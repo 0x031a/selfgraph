@@ -280,6 +280,11 @@ export class SelfGraph {
       options.cypher_max_rows ?? CYPHER_MAX_ROWS,
     ] as const;
     checkRunLimits(...cypherLimits, "cypher_");
+    if (store == null) {
+      throw new ValidationError("SelfGraph needs a store; use SelfGraph.fromEnv() to open the project's local graph", {
+        field: "store",
+      });
+    }
     const missing = STORE_METHODS.find((name) => typeof (store as Partial<GraphStore> | null)?.[name] !== "function");
     if (missing !== undefined) {
       throw new ValidationError(`store must have a ${missing} method, got ${typeName(store)}`, { field: "store" });
@@ -395,6 +400,7 @@ export class SelfGraph {
       prompts,
       extractor,
       redact,
+      stored: (names) => this.storedNames(names),
     });
     this.content = this.insert;
     this.code = new Code(this.graph, this.insert, redact);
@@ -446,6 +452,24 @@ export class SelfGraph {
   static connect(settings: Partial<GraphSettings> = {}): SelfGraph {
     checkOptions("connect", settings, SETTING_KEYS);
     return buildGraph({ ...DEFAULT_SETTINGS, ...settings });
+  }
+
+  /**
+   * Keep the names a stored entity has as its name or an alias, folded the way a Thing merges into it.
+   *
+   * @param names (string[]): the names to look up.
+   * @return (Promise<string[]>): the names some stored entity matches.
+   */
+  private async storedNames(names: string[]): Promise<string[]> {
+    const found: string[] = [];
+    for (const name of names) {
+      try {
+        if ((await this.entities.find(name, { limit: 1 })).some((m) => m.score === 1)) found.push(name);
+      } catch (error) {
+        if (!(error instanceof ValidationError)) throw error;
+      }
+    }
+    return found;
   }
 
   /**
@@ -610,6 +634,7 @@ export class SelfGraph {
 
   /**
    * Rank the entities and source passages that match a query, without walking the graph or building context.
+   * Decisions, preferences, and relations are not hits; retrieve returns them.
    * See also entities.find for identity lookup, retrieve for context, and checkAnswerable for coverage rather than ranked relevance.
    *
    * @param query (string): the query.

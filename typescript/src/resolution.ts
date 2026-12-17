@@ -76,7 +76,11 @@ const SCORE_SLICE_MS = 10;
 const GENERATIONAL = new Set(["jr", "sr"]);
 const DETERMINERS = new Set(["the", "a", "an", "this", "that", "these", "those"]);
 const ROMAN = /^x{0,3}(?:ix|iv|v?i{0,3})$/;
-const SYMBOL_WORDS = new Set([...ids.SYMBOL_WORDS.map(([, word]) => word.trim()), ids.DOT_WORD.trim()]);
+const SYMBOL_WORDS = new Set([
+  ...ids.SYMBOL_WORDS.map(([, word]) => word.trim()),
+  ids.DOT_WORD.trim(),
+  ids.SIGN_WORD.trim(),
+]);
 const LLM_SYSTEM =
   "You decide whether two mentions name the same real-world entity. Answer same=true only when you are " +
   "confident they are the same entity; different entities with similar names are not the same.";
@@ -2856,6 +2860,10 @@ export async function mergeEntities(
     new Set(),
     new Map([[survivorId, own.map((row) => ops.movedVia(row, [merges[0]!.id]))]]),
   );
+  if (found.get(absorbedId)!.manual) {
+    const kept = (await runner.getNode(ns, L_ENTITY, survivorId))!;
+    await runner.upsertNode(ns, L_ENTITY, survivorId, { ...kept, manual: true }, { extra_label: entity!.type });
+  }
   const items = [...evidence.values()].map((ev, i) => [rewritten.relations[i]!, ev] as const);
   const oldPids = [...prefs.keys()].sort(comparePy);
   const dids = rewritten.decisions.map(tidOf);
@@ -3953,11 +3961,23 @@ async function latestPreference(
 }
 
 /**
+ * Whether a moved relation goes back retired: relations.end ended it, or a replaced source retired it.
+ *
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @param latest (Relation): its newest version before the unmerge.
+ * @return (boolean): true when it stays retired.
+ */
+async function staysRetired(runner: Runner, ns: string, latest: Relation): Promise<boolean> {
+  return latest.invalidated_by == null || runner.nodeExists(ns, L_SOURCE_VERSION, latest.invalidated_by);
+}
+
+/**
  * Reverse one merge: recreate the absorbed entity, drop what it added to the survivor, and move references back.
  *
  * The record is replayed exactly: the absorbed entity gets back the created_at of the merge and the evidence the merge wrote on the survivor, which restores its source_count and leaves the survivor the evidence it had without the merge, a relation the merge dropped as a self-loop is restored with the evidence its rewrite recorded, and a relation the merge created on the survivor is removed with all its
  * versions, and its original is written back as the current relation of the absorbed entity, or retired again when a
- * replaced source retired its last version, so an unmerge never reasserts a withdrawn fact, while one stated by hand after its source withdrew it stays current; one a contradiction retired comes back current, since the conflict came from the merged identity. Each evidence row records the merges whose
+ * replaced source retired or relations.end ended its last version, so an unmerge never reasserts a withdrawn fact, while one stated by hand after its source withdrew it stays current; one a contradiction retired comes back current, since the conflict came from the merged identity. Each evidence row records the merges whose
  * rewrite wrote it, so the restored relation takes exactly the rows this merge carried, and a survivor relation that a
  * direct statement or another live merge still backs stays, with its other evidence, its recounted source_count, and
  * its decision steps. A relation that existed before the merge goes back to the revision it had when only the merge wrote after it, and a survivor relation or preference a removed one retired is current again. An object an earlier rewrite of this merge created is this merge's to undo even where a repeat
@@ -4210,9 +4230,9 @@ export async function unmerge(
       deleted.set(rw.id, rel!.id);
     }
     const withdrawn = latest !== undefined && !latest.is_current && !existed;
-    if (withdrawn && (await runner.nodeExists(ns, L_SOURCE_VERSION, latest.invalidated_by!))) {
+    if (withdrawn && (await staysRetired(runner, ns, latest))) {
       const edge = await runner.getCurrentEdge(ns, rel!.id);
-      [rel] = await ops.retireRelations(runner, ns, [[edge!, latest.invalidated_by!, latest.invalidated_at!]], at);
+      [rel] = await ops.retireRelations(runner, ns, [[edge!, latest!.invalidated_by, latest!.invalidated_at!]], at);
     }
     if (withdrawn) superseded.push([rel!, latest]);
     const rewrote = latest?.is_current && !keep ? toIso(latest.created_at)! : mergedAt;

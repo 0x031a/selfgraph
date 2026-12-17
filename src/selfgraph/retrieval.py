@@ -188,7 +188,7 @@ _CURRENCY = (
 )
 _NUMBER = LazyPattern(
     rf"(?:(?<![{WORD_CLASS}{MARK_CLASS}])|(?<={_UNSPACED._source}))(?<![{DECIMAL_CLASS}][.,/:])"
-    rf"(-?)((?:(?:us\$|usd|eur|gbp) ?|[{_CURRENCY}])?)"
+    rf"(-?)((?:(?:us\$|usd|eur|gbp|[{_CURRENCY}]) ?)?)"
     rf"([{DECIMAL_CLASS}]+(?:[-/:][{DECIMAL_CLASS}]+)+|[{DECIMAL_CLASS}]+(?:[.,][{DECIMAL_CLASS}]+)*)"
     rf"(?:( ?(?:%|percent|usd|eur|gbp)| ?[{_CURRENCY}])(?:(?![{WORD_CLASS}])|(?={_UNSPACED._source})))?"
 )
@@ -1686,8 +1686,8 @@ async def _visible_at(
 ) -> set[str]:
     """List the entities visible at a point in time on the valid-time axis.
 
-    An entity is visible when it was stored by then (and by as_of.known when set), or when it is an endpoint of a
-    relation version, or the subject, value, or about entity of a preference version, valid then.
+    An entity is visible when it was stored by then (and by as_of.known when set), or when it is named by a relation,
+    preference, or decision valid then.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to read.
@@ -1699,7 +1699,8 @@ async def _visible_at(
     referenced = {r for p in preferences for r in (p.subject_entity, p.value_entity, p.about_entity) if r}
     visible: set[str] = set()
     late: list[str] = []
-    for entity in entities:
+    by_id = {entity.id: entity for entity in entities}
+    for entity in by_id.values():
         if (
             entity.created_at <= as_of.valid and _ops._known_by(entity.created_at, as_of.known)
         ) or entity.id in referenced:
@@ -1710,6 +1711,17 @@ async def _visible_at(
         chunk = late[start : start + _PAGE]
         visible.update(r.from_entity for r in await _ops.relations_as_of(graph.store, ns, as_of, from_in=chunk))
         visible.update(r.to_entity for r in await _ops.relations_as_of(graph.store, ns, as_of, to_in=chunk))
+        traces = await _ops.get_traces(
+            graph.store, ns, sorted(await _ops._traces_naming_entities(graph.store, ns, chunk))
+        )
+        chunk_ids = set(chunk)
+        for trace in traces:
+            if _ops.effective_time(trace) > as_of.valid or not _ops._known_by(trace.created_at, as_of.known):
+                continue
+            for eid in (trace.actor_entity, trace.outcome_entity, *trace.alternative_entities):
+                entity = by_id.get(eid) if eid else None
+                if entity is not None and eid in chunk_ids and _ops._known_by(entity.created_at, as_of.known):
+                    visible.add(eid)
     return visible
 
 
@@ -1913,7 +1925,8 @@ async def _collect_decisions(
     @param ns (str): the namespace to search.
     @param relation_ids (set[str]): the relation ids collected during traversal.
     @param dist (dict[str, int]): each reached entity's closeness rank, matched as actor, outcome, or alternative.
-    @param as_of (AsOf | None): keep only traces effective by its valid time and written by its known time.
+    @param as_of (AsOf | None): keep only traces effective by its valid time and written by its known time, each with
+        the status it had then.
     @return (tuple[list[DecisionTrace], set[str]]): the matching traces, by nearest named entity then id, and the
         ids of those reached through a step.
     """
@@ -1927,7 +1940,7 @@ async def _collect_decisions(
         await _ops.get_traces(graph.store, ns, sorted(set(stepped) | named)), key=lambda t: (_nearest(t, dist), t.id)
     )
     visible = [
-        t
+        t if as_of is None else _ops.trace_as_of(t, as_of)
         for t in traces
         if as_of is None or (_ops.effective_time(t) <= as_of.valid and _ops._known_by(t.created_at, as_of.known))
     ]
@@ -1967,14 +1980,15 @@ async def decision_at(graph: SelfGraph, trace: DecisionTrace, as_of: AsOf) -> De
     @param graph (SelfGraph): the open graph.
     @param trace (DecisionTrace): the trace.
     @param as_of (AsOf): the valid time, and the time the graph knew it by.
-    @return (DecisionTrace | None): the trace, or None when it took effect later or names an entity not visible then.
+    @return (DecisionTrace | None): the trace with the status it had then, or None when it took effect later or names
+        an entity not visible then.
     """
     if _ops.effective_time(trace) > as_of.valid or not _ops._known_by(trace.created_at, as_of.known):
         return None
     known: dict[str, Entity] = {}
     await _load(graph, graph.namespace, known, _decision_refs(trace))
     visible = await _visible_ids(graph, list(known.values()), as_of)
-    return trace if all(r in visible for r in _decision_refs(trace)) else None
+    return _ops.trace_as_of(trace, as_of) if all(r in visible for r in _decision_refs(trace)) else None
 
 
 def _quotable(version: dict | None, as_of: AsOf | None) -> bool:
@@ -2007,24 +2021,32 @@ def _quotable(version: dict | None, as_of: AsOf | None) -> bool:
     )
 
 
-async def _chunk_texts(graph: SelfGraph, ns: str, versions: list[str]) -> dict[str, list[tuple[str, str]]]:
+async def _chunk_texts(
+    graph: SelfGraph, ns: str, versions: list[str], held: Mapping[str, list[tuple[str, str, str]]] | None = None
+) -> dict[str, list[tuple[str, str, str]]]:
     """Read the stripped, non-empty chunk texts of source versions in chunk order, a batch per query.
 
     @param graph (SelfGraph): the open graph to read.
     @param ns (str): the namespace to read.
     @param versions (list[str]): the source version ids.
+    @param held (Mapping[str, list[tuple[str, str, str]]] | None): chunk texts already read by version, not read again.
     @return (dict[str, list[tuple[str, str, str]]]): each source version's chunk sections, texts, and chunk ids, in
         chunk order.
     """
-    edges = await _ops._edges_into(graph.store, ns, L_SOURCE_VERSION, L_CHUNK, "from_in", versions, type=R_HAS_CHUNK)
+    held = held or {}
+    unread = [sv for sv in versions if sv not in held]
+    edges = await _ops._edges_into(graph.store, ns, L_SOURCE_VERSION, L_CHUNK, "from_in", unread, type=R_HAS_CHUNK)
     chunks = await _ops._nodes_by_id(graph.store, ns, L_CHUNK, [e["to_id"] for e in edges])
-    ordered: dict[str, list[tuple[int, str, str, str]]] = {sv: [] for sv in versions}
+    ordered: dict[str, list[tuple[int, str, str, str]]] = {sv: [] for sv in unread}
     for e in edges:
         chunk = chunks[e["to_id"]]
         text = (chunk.get("text") or "").strip()
         if text:
             ordered[e["from_id"]].append((int(chunk["index"]), chunk.get("section") or "", text, e["to_id"]))
-    return {sv: [(section, text, cid) for _, section, text, cid in sorted(found)] for sv, found in ordered.items()}
+    return {
+        sv: held[sv] if sv in held else [(section, text, cid) for _, section, text, cid in sorted(ordered[sv])]
+        for sv in versions
+    }
 
 
 async def _collect_passages(
@@ -2036,6 +2058,7 @@ async def _collect_passages(
     as_of: AsOf | None = None,
     pairs: Sequence[tuple[str, str]] = (),
     read: tuple[dict[str, list[dict]], dict[str, dict | None]] | None = None,
+    texts_read: dict[str, list[tuple[str, str, str]]] | None = None,
 ) -> dict[str, str]:
     """Gather the most query-relevant source passages behind the retrieved entities.
 
@@ -2050,6 +2073,8 @@ async def _collect_passages(
     @param read (tuple[dict[str, list[dict]], dict[str, dict | None]] | None): filled with the evidence records read
         by target and the source versions read by id (None for one not stored), so _evidence_sources and _attach_sources
         read them once.
+    @param texts_read (dict[str, list[tuple[str, str, str]]] | None): filled with the chunk texts read by source
+        version, so _passage_hits reads them once.
     @return (dict[str, str]): passage texts and their chunk ids, most query-relevant first; a version replaced by a
         newer one of its source (insert.text with replace_source) by then is skipped.
     """
@@ -2097,6 +2122,8 @@ async def _collect_passages(
     for batch in _ops._batches(list(sv_dist)):
         texts_by_version = await _chunk_texts(graph, ns, batch)
         retained.append(texts_by_version)
+        if texts_read is not None:
+            texts_read.update(texts_by_version)
         docs = []
         for texts in texts_by_version.values():
             for section, text, _ in texts:
@@ -2531,9 +2558,9 @@ async def retrieve(
     one that is not a seed is marked "(via hub)": a link through a hub is weak evidence of a real connection.
 
     With as_of, the graph is read on the valid-time axis: each relation and preference at its version valid then
-    (see version_as_of), and an entity when it was stored by then or is an endpoint, subject, value, or about
-    entity of one of those versions, so a backdated fact shows with its entities. Decisions effective by then are
-    kept unless they name an entity not visible then, and passages come from source versions stored by then. With
+    (see version_as_of), and an entity when it was stored by then or is named by one of those versions or a decision
+    effective then, so a backdated fact or decision shows with its entities. Decisions effective by then are kept
+    unless they name an entity not visible then, and passages come from source versions stored by then. With
     as_of.known, only what was written by that time counts: later versions, invalidations, certifications,
     entities, decisions, and source versions are left out, so the read shows what the graph held then.
 
@@ -2612,9 +2639,12 @@ async def retrieve(
     shown = {e.id: e for e in entities}
     pairs = _query_pairs(query, _stems(query_tokens)) if query is not None else []
     read: tuple[dict[str, list[dict]], dict[str, dict | None]] = ({}, {})
-    passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of, pairs, read)
+    texts_read: dict[str, list[tuple[str, str, str]]] = {}
+    passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of, pairs, read, texts_read)
     if query is not None:
-        namespace_hits = await _passage_hits(graph, ns, query_tokens, _MAX_PASSAGES, as_of, pairs=pairs)
+        namespace_hits = await _passage_hits(
+            graph, ns, query_tokens, _MAX_PASSAGES, as_of, pairs=pairs, held=texts_read
+        )
         passages = _fuse_passages(passages, namespace_hits)
     names = {e.id: _display_name(e) for e in entities}
     mentioned = {p.subject_entity for p in preferences} | {p.value_entity for p in preferences}
@@ -2707,6 +2737,7 @@ async def _passage_hits(
     as_of: AsOf | None,
     lone: bool = False,
     pairs: Sequence[tuple[str, str]] = (),
+    held: Mapping[str, list[tuple[str, str, str]]] | None = None,
 ) -> list[SearchHit]:
     """Score every quotable chunk in the namespace by BM25 against the query, one hit per text at its lowest chunk id.
 
@@ -2717,6 +2748,7 @@ async def _passage_hits(
     @param as_of (AsOf | None): read only the source versions quotable at this time, as retrieve does.
     @param lone (bool): also keep a chunk when it holds a lone unspaced-script query character.
     @param pairs (Sequence[tuple[str, str]]): the query's adjacent stem pairs, from _query_pairs, for the phrase bonus.
+    @param held (Mapping[str, list[tuple[str, str, str]]] | None): chunk texts already read by version, not read again.
     @return (list[SearchHit]): the best k passage hits, ties by chunk id.
     """
     terms, stats = _stems(query_tokens), None
@@ -2725,7 +2757,7 @@ async def _passage_hits(
     async for page in _ops.scan_nodes(graph.store, ns, L_SOURCE_VERSION):
         versions = {v["id"]: v for v in page if _quotable(v, as_of)}
         docs = []
-        for sv, chunks in (await _chunk_texts(graph, ns, list(versions))).items():
+        for sv, chunks in (await _chunk_texts(graph, ns, list(versions), held)).items():
             for section, text, cid in chunks:
                 doc = _passage_doc(section, text)
                 identity = f"{section}\n{text}"

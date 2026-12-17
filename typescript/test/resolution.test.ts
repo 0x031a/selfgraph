@@ -1,3 +1,4 @@
+import type { Plan, Session } from "neo4j-driver";
 import { describe, expect, it, vi } from "vitest";
 import type { z } from "zod";
 
@@ -18,8 +19,8 @@ import {
   settingsFromEnv,
   ValidationError,
 } from "../src/index.js";
-import { pySplitLines } from "../src/internal/py.js";
-import { distinctNames, nameSimilarity } from "../src/resolution.js";
+import { comparePy, pySplitLines } from "../src/internal/py.js";
+import { distinctNames, lookupKeys, nameSimilarity } from "../src/resolution.js";
 import { CypherPrimitives } from "../src/stores/cypherPrimitives.js";
 import { surrogateKey } from "../src/stores/hydradb.js";
 import {
@@ -2299,6 +2300,115 @@ function suite(spec: StoreSpec) {
       entities: [{ type: "Company", name: "IBM Corp", external_ids: { ticker: "IBM" } }],
     });
     expect(merges.map((m) => [m.survivor_id, m.reason])).toEqual([[IBM, "external_id"]]);
+  });
+
+  const entityKeyRows = async (g: SelfGraph, eid: string) => {
+    const query = "MATCH (k:EntityKey) WHERE k.ns = $ns AND k.eid = $eid RETURN k.key AS key";
+    const rows = (await g.runCypher(query, { ns: g.namespace, eid } as never)).rows;
+    return rows.map((r) => String(r.key)).sort(comparePy);
+  };
+  const sortedKeys = (eid: string, name: string, aliases: string[]) =>
+    [...lookupKeys(eid, name, aliases, {})].sort(comparePy);
+
+  it.runIf(CYPHER[spec.name])("keeps EntityKey nodes in step with rewrites, merges, and deletes", async () => {
+    const g = open({ resolver: "default" });
+    await seed(
+      g,
+      { type: "Person", name: "Robert Smith", aliases: ["Bob Smith"] },
+      { type: "Person", name: "Ann Lee" },
+    );
+    const [robert, ann] = [entityId("Person", "Robert Smith"), entityId("Person", "Ann Lee")];
+    expect(await entityKeyRows(g, robert)).toEqual(sortedKeys(robert, "Robert Smith", ["Bob Smith"]));
+
+    await g.entities.update(robert, { remove_aliases: ["Bob Smith"] });
+    expect(await entityKeyRows(g, robert)).toEqual(sortedKeys(robert, "Robert Smith", []));
+
+    await g.store.upsertNode(g.namespace, "Entity", robert, { source_count: 5 });
+    expect(await entityKeyRows(g, robert)).toEqual(["*"]);
+    expect((await g.entities.find("Robert Smith")).map((m) => m.entity.id)).toEqual([robert]);
+
+    await g.entities.merge(robert, ann);
+    expect(await entityKeyRows(g, ann)).toEqual([]);
+    expect(await entityKeyRows(g, robert)).toContain("form:ann lee");
+    expect((await g.entities.find("Ann Lee")).map((m) => m.entity.id)).toEqual([robert]);
+
+    await g.entities.delete(robert);
+    expect(await entityKeyRows(g, robert)).toEqual([]);
+  });
+
+  it.runIf(CYPHER[spec.name])(
+    "writes EntityKey nodes once for entities stored before them, under concurrent opens",
+    async () => {
+      const g = open({ resolver: "default" });
+      await seed(g, IBM_SEED, { type: "Person", name: "Robert Smith", aliases: ["Bob Smith"] });
+      const robert = entityId("Person", "Robert Smith");
+      await g.runCypher("MATCH (n:Entity) WHERE n.ns = $ns AND n.id = $id REMOVE n._keys", {
+        ns: g.namespace,
+        id: IBM,
+      } as never);
+      const unkeyed = "MATCH (k:EntityKey) WHERE k.ns = $ns OR (k.id = 'backfilled' AND k.ns = '') DELETE k";
+      const stores = Array.from({ length: 4 }, () => spec.make());
+      const initializeTogether = () => Promise.all(stores.map((store) => store.initialize()));
+      try {
+        for (let round = 0; round < 2; round++) {
+          await g.runCypher(unkeyed, { ns: g.namespace } as never);
+          await initializeTogether();
+          expect(await entityKeyRows(g, robert)).toEqual(sortedKeys(robert, "Robert Smith", ["Bob Smith"]));
+          expect(await entityKeyRows(g, IBM)).toEqual(["*"]);
+        }
+        await g.runCypher("MATCH (k:EntityKey {id: 'backfilled', ns: ''}) DELETE k");
+        await initializeTogether();
+        expect(await entityKeyRows(g, robert)).toEqual(sortedKeys(robert, "Robert Smith", ["Bob Smith"]));
+      } finally {
+        for (const store of stores) await store.close?.();
+      }
+      const { merges } = await g.insert.facts({
+        entities: [
+          { type: "Company", name: "IBM Corp", external_ids: { ticker: "IBM" } },
+          { type: "Person", name: "bob smith" },
+        ],
+      });
+      expect(merges.map((m) => [m.survivor_id, m.reason]).sort()).toEqual([
+        [IBM, "external_id"],
+        [robert, "alias"],
+      ]);
+
+      await g.runCypher("MATCH (k:EntityKey) WHERE k.ns = $ns DELETE k", { ns: g.namespace } as never);
+      await g.store.initialize();
+      expect(await entityKeyRows(g, robert)).toEqual([]);
+    },
+  );
+
+  it.runIf(spec.name === "neo4j")("looks entities up by an index seek on EntityKey", async () => {
+    const g = open({ resolver: "default" });
+    await seed(g, ...Array.from({ length: 20 }, (_, i) => ({ type: "Person", name: `Person ${i}` })));
+    const store = g.store as unknown as {
+      _run(query: string, params?: Record<string, unknown>): Promise<unknown>;
+      session(): Session;
+    };
+    const seen: [string, Record<string, unknown> | undefined][] = [];
+    const real = store._run.bind(store);
+    store._run = async (query, params) => {
+      seen.push([query, params]);
+      return real(query, params);
+    };
+    const rows = await g.store.entitiesMatching!(g.namespace, lookupKeys("person:person-7", "Person 7", [], {}));
+    store._run = real;
+    expect(rows.map((r) => r.id)).toEqual(["person:person-7"]);
+    const [query, params] = seen.at(-1)!;
+    const session = store.session();
+    try {
+      const { plan } = await session.run(`EXPLAIN ${query}`, params).summary();
+      const operators = (node: Plan): string[] => [
+        node.operatorType.split("@")[0]!,
+        ...node.children.flatMap(operators),
+      ];
+      const ops = operators(plan as Plan);
+      expect(ops).toContain("NodeIndexSeek");
+      expect(ops.filter((op) => op.includes("Scan"))).toEqual([]);
+    } finally {
+      await session.close();
+    }
   });
 
   it("offers a custom resolver only type-compatible candidates and checks its decision", async () => {
