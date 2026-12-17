@@ -6,8 +6,17 @@ import { readAtCommit } from "./code/git.js";
 import { constructs } from "./code/languages.js";
 import { type ContextFormat, type ContextRenderer, fitContext, promptLine, validateContextFormat } from "./context.js";
 import { ValidationError } from "./errors.js";
-import { canonicalEntityId, contentHash, embeddingKey, FORMAT, normalizeText, profileId, wordRuns } from "./ids.js";
-import { casefold } from "./internal/casefold.js";
+import {
+  canonicalEntityId,
+  contentHash,
+  embeddingKey,
+  FORMAT,
+  foldName,
+  normalizeText,
+  profileId,
+  TRADE_MARKS,
+  wordRuns,
+} from "./ids.js";
 import { loads, loadsStored } from "./internal/json.js";
 import { MARK_CLASS } from "./internal/marks.js";
 import { comparePy, cpLen, NON_ASCII, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
@@ -226,20 +235,20 @@ export const STRATEGIES = ["bfs", "dfs", "ppr"] as const;
 export const RETRIEVE_DEFAULTS = { strategy: "bfs", depth: 3, k: 20, max_nodes: 200, budget_tokens: 3000 } as const;
 
 /**
- * NFC-normalize and casefold text, so query and stored text compare in one form.
+ * Fold text as entity ids fold names, without trademark marks, so query and stored text compare in one form.
  *
  * @param text (string): the text to fold.
- * @return (string): the folded text.
+ * @return (string): the NFKC-normalized, casefolded text.
  */
 export function fold(text: string): string {
-  return normalizeText(casefold(normalizeText(text)));
+  return foldName(text.replace(TRADE_MARKS, ""));
 }
 
 /**
  * Fold text like fold and drop the accents U+0300 to U+036F on Latin letters, so cafe and café compare equal.
  *
  * @param text (string): the text to fold.
- * @return (string): the NFC-normalized, casefolded text without accents on its Latin letters.
+ * @return (string): the folded text without accents on its Latin letters.
  */
 export function plain(text: string): string {
   return normalizeText(fold(text).normalize("NFD").replace(ACCENT, "$1"));

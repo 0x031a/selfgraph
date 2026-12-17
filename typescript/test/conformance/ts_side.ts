@@ -2540,6 +2540,7 @@ const TERM_FOLDING_TEXTS = [
   "アクメ社のロケット iPhone手机 2025年 회사에서 일한다",
   "王\u{20001}\u{31350} 火 Đà Nẵng ǰ İstanbul Ёлка Ελλάδα",
   "Мой дом, мои книги. Thé à la menthe.",
+  "Ｈｙｄｒａ Ｌａｂｓ™",
 ];
 const TERM_FOLDING_QUERIES = [
   "cafe",
@@ -2555,6 +2556,8 @@ const TERM_FOLDING_QUERIES = [
   "thé",
   "мои",
   "мой",
+  "hydra",
+  "Ｈｙｄｒａ",
 ];
 const TERM_FOLDING_QUESTIONS = [
   "Where does Ann Lee work in 2025?",
