@@ -1925,7 +1925,8 @@ async def _collect_decisions(
     @param ns (str): the namespace to search.
     @param relation_ids (set[str]): the relation ids collected during traversal.
     @param dist (dict[str, int]): each reached entity's closeness rank, matched as actor, outcome, or alternative.
-    @param as_of (AsOf | None): keep only traces effective by its valid time and written by its known time.
+    @param as_of (AsOf | None): keep only traces effective by its valid time and written by its known time, each with
+        the status it had then.
     @return (tuple[list[DecisionTrace], set[str]]): the matching traces, by nearest named entity then id, and the
         ids of those reached through a step.
     """
@@ -1939,7 +1940,7 @@ async def _collect_decisions(
         await _ops.get_traces(graph.store, ns, sorted(set(stepped) | named)), key=lambda t: (_nearest(t, dist), t.id)
     )
     visible = [
-        t
+        t if as_of is None else _ops.trace_as_of(t, as_of)
         for t in traces
         if as_of is None or (_ops.effective_time(t) <= as_of.valid and _ops._known_by(t.created_at, as_of.known))
     ]
@@ -1979,14 +1980,15 @@ async def decision_at(graph: SelfGraph, trace: DecisionTrace, as_of: AsOf) -> De
     @param graph (SelfGraph): the open graph.
     @param trace (DecisionTrace): the trace.
     @param as_of (AsOf): the valid time, and the time the graph knew it by.
-    @return (DecisionTrace | None): the trace, or None when it took effect later or names an entity not visible then.
+    @return (DecisionTrace | None): the trace with the status it had then, or None when it took effect later or names
+        an entity not visible then.
     """
     if _ops.effective_time(trace) > as_of.valid or not _ops._known_by(trace.created_at, as_of.known):
         return None
     known: dict[str, Entity] = {}
     await _load(graph, graph.namespace, known, _decision_refs(trace))
     visible = await _visible_ids(graph, list(known.values()), as_of)
-    return trace if all(r in visible for r in _decision_refs(trace)) else None
+    return _ops.trace_as_of(trace, as_of) if all(r in visible for r in _decision_refs(trace)) else None
 
 
 def _quotable(version: dict | None, as_of: AsOf | None) -> bool:

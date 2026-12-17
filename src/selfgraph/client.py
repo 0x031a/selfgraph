@@ -1608,7 +1608,23 @@ class SelfGraph:
             schema=schema if schema is not None else self._schema,
             source_id=source_id,
             chunking=chunking,
+            stored=self._stored_names,
         )
+
+    async def _stored_names(self, names: list[str]) -> list[str]:
+        """Keep the names a stored entity has as its name or an alias, folded the way a Thing merges into it.
+
+        @param names (list[str]): the names to look up.
+        @return (list[str]): the names some stored entity matches.
+        """
+        found = []
+        for name in names:
+            try:
+                if any(m.score == 1.0 for m in await self.entities.find(name, limit=1)):
+                    found.append(name)
+            except ValidationError:
+                continue
+        return found
 
     async def _apply_facts(
         self,
@@ -1738,12 +1754,14 @@ class SelfGraph:
             source_version: str | None = None
             base_evidence = []
             had = await _ops.current_versions(tx, ns, source_id) if source_id is not None else []
-            restates = False
-            if restated and source_id is not None:
+            before = None
+            if source_id is not None:
                 version = source_version_id(source_id, content_hash((parsed_text or "").encode("utf-8")))
-                restates = await tx.get_node(ns, L_SOURCE_VERSION, version) is not None
+                before = await tx.get_node(ns, L_SOURCE_VERSION, version)
+            restates = restated and before is not None
 
             incomplete = any(w.code == "extraction_partial_failure" and w.chunk_id is not None for w in warnings)
+            completes = not incomplete and before is not None and bool(before.get("incomplete"))
             if source_id is not None:
                 source_version, base_evidence = await record_source(
                     tx,
@@ -1862,7 +1880,10 @@ class SelfGraph:
                     created_at=created_at,
                 )
             diff = None
-            if replace_source and source_id is not None and source_version is not None:
+            completes = completes and (replace_source or source_version in had)
+            if (replace_source or completes) and source_id is not None and source_version is not None:
+                if not replace_source:
+                    prior = await _ops.source_targets(tx, ns, source_id, only=source_version)
                 produced = {r.id for r in relations}
                 at = aware(default_event_time or created_at)
                 stale = prior - produced - stated
@@ -1873,15 +1894,24 @@ class SelfGraph:
                     ([], [], [])
                     if incomplete and held is None
                     else await _ops.replace_source(
-                        tx, ns, source_id, source_version, stale - kept, at, created_at, restates, source_version in had
+                        tx,
+                        ns,
+                        source_id,
+                        source_version,
+                        stale - kept,
+                        at,
+                        created_at,
+                        restates or completes,
+                        source_version in had,
                     )
                 )
                 found.extend(notes)
                 if conflicts == "supersede" and caps:
                     relations = await _ops.restore_stated(tx, ns, source_id, retired, relations, caps, created_at)
-                if marks:
-                    await tx.upsert_nodes(ns, L_SOURCE_VERSION, marks)
-                diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
+                if replace_source:
+                    if marks:
+                        await tx.upsert_nodes(ns, L_SOURCE_VERSION, marks)
+                    diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
 
             if source_id is not None and source_version is not None:
                 await link_version(tx, ns, source_id, source_version, fingerprint, incomplete)

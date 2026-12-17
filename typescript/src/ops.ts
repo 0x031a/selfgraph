@@ -67,6 +67,7 @@ import {
   type SourceInfo,
   Stance,
   Status,
+  type StatusChange,
   type Tombstone,
 } from "./models.js";
 import type {
@@ -2390,6 +2391,7 @@ async function pruneTraceAlternatives(
     event_time: trace.event_time,
     created_at: trace.created_at,
     updated_at: now(),
+    status_history: trace.status_history,
   });
   await runner.upsertNode(ns, L_TRACE, tid, props);
 }
@@ -3233,7 +3235,9 @@ function requireSameEnds(
  * @return (string): the description.
  */
 export const invalidatedNote = (rel: Relation | Preference): string =>
-  `${"stance" in rel ? "preference" : "relation"} ${rel.id} was invalidated by ${rel.invalidated_by} at ${jsonIso(rel.invalidated_at as Date)}`;
+  rel.invalidated_by == null
+    ? `${"stance" in rel ? "preference" : "relation"} ${rel.id} ended at ${jsonIso(rel.invalidated_at as Date)}`
+    : `${"stance" in rel ? "preference" : "relation"} ${rel.id} was invalidated by ${rel.invalidated_by} at ${jsonIso(rel.invalidated_at as Date)}`;
 
 /**
  * Return the highest revision of a relation, current or not.
@@ -4029,13 +4033,13 @@ export async function requireMaxCount(
  * Mark a relation version as no longer current because a newer relation superseded it.
  *
  * @param edge (EdgeRow): the edge row, current or already retired.
- * @param by (string): the id of the relation that superseded it.
+ * @param by (string | null): the id of the relation that superseded it, or null when relations.end ended it.
  * @param at (Date): the superseding relation's effective time.
  * @param known (Date): when the retirement is written, for reads with known_at.
  * @param inPlace (boolean): rewrite an already retired version under its own revision instead of adding one.
  * @return (EdgeRow): the edge row with its version retired.
  */
-function retiredEdge(edge: EdgeRow, by: string, at: Date, known: Date, inPlace = false): EdgeRow {
+function retiredEdge(edge: EdgeRow, by: string | null, at: Date, known: Date, inPlace = false): EdgeRow {
   const props: Record<string, unknown> = {
     ...edge.props,
     is_current: false,
@@ -4150,15 +4154,15 @@ export async function rivalRelations(
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param retirements (Iterable<readonly [EdgeRow, string, Date]>): each current edge row with what retired it (a
- * relation or source version id) and when.
+ * @param retirements (Iterable<readonly [EdgeRow, string | null, Date]>): each current edge row with what retired it
+ * (a relation or source version id, or null for an end) and when.
  * @param known (Date): the timestamp of the write that retires them.
  * @return (Relation[]): the retired versions.
  */
 export async function retireRelations(
   runner: Runner,
   ns: string,
-  retirements: Iterable<readonly [EdgeRow, string, Date]>,
+  retirements: Iterable<readonly [EdgeRow, string | null, Date]>,
   known: Date,
 ): Promise<Relation[]> {
   const gone = new Map<string, EdgeRow>();
@@ -5524,6 +5528,20 @@ export function knownBy(stamp: Date | null, known: Date | null): boolean {
 }
 
 /**
+ * Show a decision with the status stored at a point in time, undoing the status changes written after it.
+ *
+ * @param trace (DecisionTrace): the decision as stored now.
+ * @param asOf (AsOf): the valid time, and the time the graph knew it by.
+ * @return (DecisionTrace): the decision with the status stored at the earlier of asOf.valid and asOf.known.
+ */
+export function traceAsOf(trace: DecisionTrace, asOf: AsOf): DecisionTrace {
+  const cutoff = asOf.known !== null && asOf.known < asOf.valid ? asOf.known : asOf.valid;
+  const kept = trace.status_history.filter((c) => epochMicros(c.at) <= epochMicros(cutoff));
+  if (kept.length === trace.status_history.length) return trace;
+  return { ...trace, status: trace.status_history[kept.length]!.status, status_history: kept };
+}
+
+/**
  * Show a version with the event time it had at a known time, undoing the corrections written after it.
  *
  * @param version (T): the version.
@@ -6399,6 +6417,49 @@ async function writeCorrection(
 }
 
 /**
+ * Retire the current version of a relation at a time, with nothing replacing it, keeping its history.
+ *
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @param rid (string): relation id.
+ * @param at (unknown): when the relation stopped being true, or null for now.
+ * @param evidence (Evidence[] | null): evidence for the end, recorded on the relation as update records it.
+ * @return (Relation): the ended version; throws ValidationError for a retired relation or a time at or before its start.
+ */
+export async function endRelation(
+  runner: Runner,
+  ns: string,
+  rid: string,
+  at: unknown = null,
+  evidence: readonly Evidence[] | null = null,
+): Promise<Relation> {
+  const known = now();
+  const when = parseTime(at, "at") ?? known;
+  const current = await lockCurrent(runner, ns, rid, "relation", getRelationCurrent, newestRelation, (r) => [
+    L_ENTITY,
+    r.from_entity,
+  ]);
+  const start = current.event_time ?? current.created_at;
+  if (when.getTime() <= start.getTime()) {
+    throw new ValidationError(`relation ${rid} took effect at ${jsonIso(start)}, so it can only end after that`, {
+      field: "at",
+    });
+  }
+  const [records, counts] = await planEvidence(
+    runner,
+    ns,
+    (evidence ?? []).map((ev) => [rid, ev] as const),
+    new Set(),
+  );
+  const newest = newestEdge(await typedEdgeVersions(runner, ns, rid, isRelationType))!;
+  const count = counts.get(rid);
+  const edge = count === undefined ? newest : { ...newest, props: { ...newest.props, source_count: count } };
+  const [ended] = await retireRelations(runner, ns, [[edge, null, when]], known);
+  await writeEvidence(runner, ns, records, known);
+  return ended!;
+}
+
+/**
  * Move when a revision of a relation took effect, in place, settling its max_count endpoints again under supersede.
  *
  * The old event time stays in the revision's corrections, so a read with known_at before the correction still sees
@@ -6533,14 +6594,25 @@ const versionsOf = (runner: Runner, ns: string, sourceId: string): Promise<Props
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param sourceId (string): the source id.
+ * @param only (string | null): a version of the source, to list only the targets no other unreplaced version supports.
  * @return (Set<string>): the evidence target ids.
  */
-export async function sourceTargets(runner: Runner, ns: string, sourceId: string): Promise<Set<string>> {
+export async function sourceTargets(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  only: string | null = null,
+): Promise<Set<string>> {
   const versions = await versionsOf(runner, ns, sourceId);
   const replaced = new Set(versions.filter((row) => (row.replaced_by ?? null) !== null).map((row) => row.id as string));
-  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const listed = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const rows = listed.filter((row) => !replaced.has(row.source_version as string));
+  if (only === null) return new Set(rows.map((row) => row.target_id as string));
+  const others = new Set(rows.filter((row) => row.source_version !== only).map((row) => row.target_id as string));
   return new Set(
-    rows.filter((row) => !replaced.has(row.source_version as string)).map((row) => row.target_id as string),
+    rows
+      .filter((row) => row.source_version === only && !others.has(row.target_id as string))
+      .map((row) => row.target_id as string),
   );
 }
 
@@ -7348,7 +7420,10 @@ async function supersedeSource(
     const trace = traces.get(rid);
     if (trace !== undefined) {
       if (trace.status !== "reversed") {
-        await runner.upsertNode(ns, L_TRACE, rid, { ...trace, status: "reversed", updated_at: toIso(known) });
+        const was = { status: trace.status, at: toIso(known) };
+        const history = dumps([...loadsStored<unknown[]>(trace, "status_history_json", [], "array"), was]);
+        const props = { ...trace, status: "reversed", updated_at: toIso(known), status_history_json: history };
+        await runner.upsertNode(ns, L_TRACE, rid, props);
         warnings.push(insertWarning("fact_retired_by_source", `decision ${rid} was marked reversed: ${reason}`));
       }
       continue;
@@ -8376,6 +8451,9 @@ export async function upsertTrace(runner: Runner, ns: string, given: UpsertTrace
   ) {
     return existing;
   }
+  const stamp = args.updated_at ?? args.created_at;
+  const history: StatusChange[] = existing === null ? [] : [...existing.status_history];
+  if (existing !== null && existing.status !== args.status) history.push({ status: existing.status, at: stamp });
   const props = encodeTraceProps({
     ns,
     id: tid,
@@ -8388,7 +8466,8 @@ export async function upsertTrace(runner: Runner, ns: string, given: UpsertTrace
     alternative_entities: alternatives,
     event_time: args.event_time,
     created_at: existing !== null ? existing.created_at : args.created_at,
-    updated_at: args.updated_at ?? args.created_at,
+    updated_at: stamp,
+    status_history: history,
   });
   precheckNodes(runner, ns, L_TRACE, [[tid, props]]);
   const keepSteps =

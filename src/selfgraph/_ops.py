@@ -87,6 +87,7 @@ from .models import (
     SourceInfo,
     Stance,
     Status,
+    StatusChange,
     _entity_error,
     as_input,
     check_options,
@@ -2730,6 +2731,7 @@ async def _drop_alternatives(runner: Any, ns: str, tid: str, alternatives: set[s
         event_time=trace.event_time,
         created_at=trace.created_at,
         updated_at=now(),
+        status_history=trace.status_history,
     )
     await runner.upsert_node(ns, L_TRACE, tid, props)
 
@@ -3134,6 +3136,8 @@ def invalidated_note(rel: Relation | Preference) -> str:
     @return (str): the description.
     """
     kind = "preference" if isinstance(rel, Preference) else "relation"
+    if rel.invalidated_by is None:
+        return f"{kind} {rel.id} ended at {json_iso(rel.invalidated_at)}"
     return f"{kind} {rel.id} was invalidated by {rel.invalidated_by} at {json_iso(rel.invalidated_at)}"
 
 
@@ -3798,11 +3802,11 @@ async def require_max_count(
         admitted.add(rid)
 
 
-def _retired(edge: dict, by: str, at: datetime, known: datetime, *, in_place: bool = False) -> dict:
+def _retired(edge: dict, by: str | None, at: datetime, known: datetime, *, in_place: bool = False) -> dict:
     """Mark a relation version as no longer current because a newer relation superseded it.
 
     @param edge (dict): the edge row, current or already retired.
-    @param by (str): the id of the relation that superseded it.
+    @param by (str | None): the id of the relation that superseded it, or None when relations.end ended it.
     @param at (datetime): the superseding relation's effective time.
     @param known (datetime): when the retirement is written, for reads with known_at.
     @param in_place (bool): rewrite an already retired version under its own revision instead of adding one.
@@ -3960,14 +3964,14 @@ async def rival_relations(
 
 
 async def retire_relations(
-    runner: Any, ns: str, retirements: Iterable[tuple[dict, str, datetime]], known: datetime
+    runner: Any, ns: str, retirements: Iterable[tuple[dict, str | None, datetime]], known: datetime
 ) -> list[Relation]:
     """Retire current relations, each once, by the first retirement named for it.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
-    @param retirements (Iterable[tuple[dict, str, datetime]]): each current edge row with what retired it (a relation
-        or source version id) and when.
+    @param retirements (Iterable[tuple[dict, str | None, datetime]]): each current edge row with what retired it (a
+        relation or source version id, or None for an end) and when.
     @param known (datetime): the timestamp of the write that retires them.
     @return (list[Relation]): the retired versions.
     """
@@ -5406,6 +5410,20 @@ def _known_by(stamp: datetime | None, known: datetime | None) -> bool:
     return stamp is None or known is None or aware(stamp) <= known
 
 
+def trace_as_of(trace: DecisionTrace, as_of: AsOf) -> DecisionTrace:
+    """Show a decision with the status stored at a point in time, undoing the status changes written after it.
+
+    @param trace (DecisionTrace): the decision as stored now.
+    @param as_of (AsOf): the valid time, and the time the graph knew it by.
+    @return (DecisionTrace): the decision with the status stored at the earlier of as_of.valid and as_of.known.
+    """
+    cutoff = as_of.valid if as_of.known is None else min(as_of.valid, as_of.known)
+    kept = [c for c in trace.status_history if aware(c.at) <= cutoff]
+    if len(kept) == len(trace.status_history):
+        return trace
+    return trace.model_copy(update={"status": trace.status_history[len(kept)].status, "status_history": kept})
+
+
 def _as_known(version: Any, known: datetime | None) -> Any:
     """Show a version with the event time it had at a known time, undoing the corrections written after it.
 
@@ -6003,6 +6021,38 @@ async def correct_relation(
     return CorrectedRelation(relation=_relation_of(fresh), changed=changed)
 
 
+async def end_relation(
+    runner: Any, ns: str, rid: str, at: Any = None, evidence: list[Evidence] | None = None
+) -> Relation:
+    """Retire the current version of a relation at a time, with nothing replacing it, keeping its history.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rid (str): relation id.
+    @param at (Any): when the relation stopped being true, or None for now.
+    @param evidence (list[Evidence] | None): evidence for the end, recorded on the relation as update records it.
+    @return (Relation): the ended version; raises ValidationError for a retired relation or a time at or before its
+        start.
+    """
+    known = now()
+    when = parse_time(at, "at") or known
+    current = await _lock_current(
+        runner, ns, rid, "relation", get_relation_current, _is_relation_type, lambda rel: (L_ENTITY, rel.from_entity)
+    )
+    start = current.event_time or current.created_at
+    if when <= start:
+        raise ValidationError(
+            f"relation {rid} took effect at {json_iso(start)}, so it can only end after that", field="at"
+        )
+    records, counts = await _plan_evidence(runner, ns, [(rid, ev) for ev in evidence or []], new_targets=set())
+    edge = cast(dict, await _newest_edge(runner, ns, rid, _is_relation_type))
+    if rid in counts:
+        edge = {**edge, "props": {**edge["props"], "source_count": counts[rid]}}
+    [ended] = await retire_relations(runner, ns, [(edge, None, when)], known)
+    await _write_evidence(runner, ns, records, known)
+    return ended
+
+
 async def correct_preference(
     runner: Any, ns: str, pid: str, event_time: Any, revision: int | None = None
 ) -> CorrectedPreference:
@@ -6066,17 +6116,22 @@ async def _versions(runner: Any, ns: str, source_id: str) -> list[dict]:
     return await runner.child_nodes(ns, L_SOURCE, _ids.source_node_id(source_id), R_HAS_VERSION, L_SOURCE_VERSION)
 
 
-async def source_targets(runner: Any, ns: str, source_id: str) -> set[str]:
+async def source_targets(runner: Any, ns: str, source_id: str, only: str | None = None) -> set[str]:
     """List the entities and relations that have evidence from any unreplaced version of a source.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param source_id (str): the source id.
+    @param only (str | None): a version of the source, to list only the targets no other unreplaced version supports.
     @return (set[str]): the evidence target ids.
     """
     replaced = {row["id"] for row in await _versions(runner, ns, source_id) if row.get("replaced_by") is not None}
     fetch = partial(runner.match_nodes, ns, L_EVIDENCE, equals={"source_id": source_id}, order_by="id")
-    return {row["target_id"] for row in await _paged(fetch, page=_BATCH) if row.get("source_version") not in replaced}
+    rows = [row for row in await _paged(fetch, page=_BATCH) if row.get("source_version") not in replaced]
+    if only is None:
+        return {row["target_id"] for row in rows}
+    others = {row["target_id"] for row in rows if row.get("source_version") != only}
+    return {row["target_id"] for row in rows if row.get("source_version") == only} - others
 
 
 async def returned_targets(
@@ -6746,9 +6801,10 @@ async def _supersede_source(
     for rid in unstated:
         if rid in traces:
             if traces[rid]["status"] != "reversed":
-                await runner.upsert_node(
-                    ns, L_TRACE, rid, {**traces[rid], "status": "reversed", "updated_at": to_iso(known)}
-                )
+                was = {"status": traces[rid]["status"], "at": known_at}
+                history = _dumps([*_stored_json(traces[rid], "status_history_json", [], list), was])
+                props = {**traces[rid], "status": "reversed", "updated_at": known_at, "status_history_json": history}
+                await runner.upsert_node(ns, L_TRACE, rid, props)
                 message = f"decision {rid} was marked reversed: {reason}"
                 warnings.append(InsertWarning(code="fact_retired_by_source", message=message))
             continue
@@ -7713,6 +7769,10 @@ async def upsert_trace(
     ):
         return existing
     made_at = existing.created_at if existing is not None else created_at
+    stamp = updated_at or created_at
+    history = [] if existing is None else list(existing.status_history)
+    if existing is not None and existing.status != status:
+        history.append(StatusChange(status=existing.status, at=stamp))
     props = encode_trace_props(
         ns=ns,
         id=tid,
@@ -7725,7 +7785,8 @@ async def upsert_trace(
         alternative_entities=alternative_entities,
         event_time=event_time,
         created_at=made_at,
-        updated_at=updated_at or created_at,
+        updated_at=stamp,
+        status_history=history,
     )
     await _precheck_nodes(runner, ns, L_TRACE, [(tid, props)])
     keep_steps = existing is not None and existing.steps == steps and await _step_links_intact(runner, ns, existing)

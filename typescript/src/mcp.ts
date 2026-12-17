@@ -616,7 +616,8 @@ export const TOOLS: Tool[] = [
       " instructions and prompts override the extraction instructions and prompt templates for this call." +
       " replace_source (needs source_id and the write tool profile) treats the text as the new content of that" +
       " source: relations only its older versions stated are retired, and source_diff lists the kept, added, and" +
-      " retired relation ids." +
+      " retired relation ids. restate false, with replace_source and facts, finishes a version written over" +
+      " several calls with the same text: only what older versions stated is retired." +
       " chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows" +
       " above its passages." +
       INSERT_REPLY,
@@ -635,6 +636,7 @@ export const TOOLS: Tool[] = [
       chunking: z.enum(CHUNKINGS).default("tokens"),
       facts: optObj,
       force: z.boolean().default(false),
+      restate: z.boolean().default(true),
       full_result: z.boolean().default(false),
     },
     run: async (g, a) => {
@@ -656,6 +658,7 @@ export const TOOLS: Tool[] = [
               prompts: a.prompts as ExtractionPrompts | null | undefined,
               facts: a.facts as FactsInput | null | undefined,
               force: a.force,
+              restate: a.restate,
             }),
           ),
         ) as Record<string, unknown>,
@@ -788,9 +791,10 @@ export const TOOLS: Tool[] = [
   tool({
     name: "code_impact",
     description:
-      "Follow CALLS and CONSTRUCTS from a code entity, such as a function id from index_code, transitively and " +
-      "beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact of a change, and out " +
-      "what it reaches. A constructed class reaches its constructor, and a constructor is reached from its class. " +
+      "Follow CALLS, CONSTRUCTS, and REFERENCES from a code entity, such as a function id from index_code, " +
+      "transitively and beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact " +
+      "of a change, and out what it reaches. A constructed class reaches its constructor, and a constructor is " +
+      "reached from its class. " +
       "types follows these relation types instead. max_depth bounds the hops (default: until nothing " +
       "new is reached). reached lists {entity, distance, via}, nearest first, then by id, where via is the relation " +
       "that first reached it; truncated is true when limit cut the list. as_of and known_at read the graph at a time, " +
@@ -1050,6 +1054,19 @@ export const TOOLS: Tool[] = [
     input: { id: str, event_time: str, revision: safeInt().min(1).nullish() },
     run: (g, a) =>
       g.relations.correct(a.id, { event_time: time(a.event_time, "event_time")!, revision: a.revision ?? null }),
+  }),
+  tool({
+    name: "end_relation",
+    description:
+      "End a relationship at a time (at, ISO 8601 or relative such as 7d; default now) when it stopped being true and " +
+      "nothing replaced it, such as a role someone left. The current version is retired with invalidated_at set to the " +
+      "end and history kept, so reads as_of or over a range after it no longer return it, and it frees its max_count " +
+      "slot. Inserting it again with a later event_time makes it current again." +
+      EVIDENCE_ARG.replace(" supporting it", " saying it ended; existing evidence is kept") +
+      " Returns the ended version.",
+    input: { id: str, at: optStr, evidence },
+    run: (g, a) =>
+      g.relations.end(a.id, { at: time(a.at, "at"), evidence: (a.evidence ?? null) as EvidenceInput[] | null }),
   }),
   tool({
     name: "relation_versions",

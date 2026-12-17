@@ -148,6 +148,7 @@ what the parser recovered, and each error line is reported as a notice.
 | `CALL_SITE` | the innermost declaration around the call, or the file for top-level code | the call site | `lines` |
 | `CALLS` | the caller, as for `CALL_SITE` | the function or method the call reaches | `lines`, `resolution` |
 | `CONSTRUCTS` | the caller, as for `CALL_SITE` | the class or other type the call builds | `lines`, `resolution` |
+| `REFERENCES` | the innermost declaration around a function passed as an argument or assigned by name, as in `map(helper, xs)` or `p.then(helper)`, or the file for top-level code | the function or method the name resolves to | `lines`, `resolution` |
 | `EXTENDS` | a type | an indexed type it names as a base | `lines`, `resolution` |
 | `MAPS` | a recognized model class | its table | `lines`, `resolution` (`declaration`) |
 | `READS`, `WRITES` | a function or method | a table reached through a recognized model surface | `lines`, `resolution` (`member`) |
@@ -288,8 +289,8 @@ A call on another call's result, such as `make().render()` or
 
 ## Impact
 
-`graph.code.impact` follows `CALLS` and `CONSTRUCTS` from a code entity to a
-fixpoint, past the 4 hops of `neighbors`: with `direction="in"` (the default)
+`graph.code.impact` follows `CALLS`, `CONSTRUCTS`, and `REFERENCES` from a code
+entity to a fixpoint, past the 4 hops of `neighbors`: with `direction="in"` (the default)
 it lists everything that reaches the entity, which is what a change to it can
 break, and with `"out"` everything it reaches. While it follows `CONSTRUCTS`,
 the walk also takes the `CONTAINS` relation between a class and its
@@ -312,7 +313,7 @@ const callees = await graph.code.impact("function:src/app/main.py:main", { direc
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `direction` | `"in"` | `"in"` for what reaches the entity, `"out"` for what it reaches. |
-| `types` | `CALLS`, `CONSTRUCTS` | The relation types to follow instead, such as `["CALLS", "IMPORTS"]`; with a schema, an alias matches its type. |
+| `types` | `CALLS`, `CONSTRUCTS`, `REFERENCES` | The relation types to follow instead, such as `["CALLS", "IMPORTS"]`; with a schema, an alias matches its type. |
 | `max_depth` | none | The most hops. Without it the walk goes on until nothing new is reached. |
 | `limit` | 500 | The most entities to return. `truncated` is true when more were reachable. |
 | `as_of`, `known_at` | now | Walk the relations valid then, or only what the graph held then, as `neighbors` does. |

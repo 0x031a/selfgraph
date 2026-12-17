@@ -134,8 +134,8 @@ _MAINTENANCE_PRUNE_HELP = (
     "no criterion, orphans and history retired over 30d ago); plans only unless dry_run is false"
 )
 _TOOLS_HELP = "tool profile to serve: core, write, admin, or all (default $SELFGRAPH_TOOLS, else core)"
-_INSTALL_TOOLS_HELP = "tool profile the server serves: core, write, admin, or all (default: the entry's, else core)"
-_INSTALL_READ_ONLY_HELP = "serve only the read tools; an entry that already is stays read-only"
+_INSTALL_TOOLS_HELP = "tool profile the server serves: core, write, admin, or all (default: a global entry's or core)"
+_INSTALL_READ_ONLY_HELP = "serve only the read tools; a global entry that already is stays read-only"
 _NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"
 _OBJECT_TYPES = {
     "entities": "Entity",
@@ -1746,6 +1746,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     it.add_argument("--facts", help="a facts JSON file to store with the text instead of extracting, or '-' for stdin")
     it.add_argument(
+        "--no-restate",
+        dest="restate",
+        action="store_false",
+        help="with --replace-source and --facts, finish a version written over several calls: keep what they wrote",
+    )
+    it.add_argument(
         "--force",
         action="store_true",
         help=(
@@ -1769,6 +1775,7 @@ def build_parser() -> argparse.ArgumentParser:
                 chunking=a.chunking,
                 facts=None if a.facts is None else read_json(a.facts, "facts"),
                 force=a.force,
+                restate=a.restate,
             )
         )
 
@@ -1886,7 +1893,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ci.set_defaults(func=_code_index)
     cm = code.add_parser(
-        "impact", help="follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first"
+        "impact",
+        help="follow CALLS, CONSTRUCTS, and REFERENCES, into constructors, from a code entity transitively, "
+        "nearest first",
     )
     cm.add_argument("id", nargs="?")
     cm.add_argument(
@@ -2090,6 +2099,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rco.add_argument("--revision", type=int, help="the revision to correct (default: the current one)")
     rco.set_defaults(func=lambda g, a: g.relations.correct(a.id, event_time=a.event_time, revision=a.revision))
+    ren = rel.add_parser("end", help="end a relation at a time with nothing replacing it, keeping its history")
+    ren.add_argument("id")
+    ren.add_argument("--at", type=_time("at"), help=f"when it stopped being true (default: now; {_ISO})")
+    _add_evidence(ren, "add ")
+    ren.set_defaults(func=lambda g, a: g.relations.end(a.id, at=a.at, evidence=_evidence(a.evidence)))
     rce = rel.add_parser("certify", help="mark a current relation as verified, so nothing retires it automatically")
     rce.add_argument("id")
     rce.add_argument("--by", required=True, help="who verified it")

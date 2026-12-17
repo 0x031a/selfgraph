@@ -43,6 +43,7 @@ __all__ = [
     "Entity",
     "Certification",
     "Correction",
+    "StatusChange",
     "Relation",
     "CorrectedRelation",
     "CorrectedPreference",
@@ -553,6 +554,11 @@ class Correction(BaseModel):
     at: datetime = Field(description="When the correction was written.")
 
 
+class StatusChange(BaseModel):
+    status: Status = Field(description="The status the decision had before.")
+    at: datetime = Field(description="When the new status was written.")
+
+
 class Relation(BaseModel):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
@@ -667,6 +673,9 @@ class DecisionTrace(BaseModel):
     event_time: datetime | None = Field(default=None, description="When the decision was made, if known.")
     created_at: datetime = Field(description="When the decision was first stored.")
     updated_at: datetime = Field(description="When the decision was last written.")
+    status_history: list[StatusChange] = Field(
+        default_factory=list, description="The statuses the decision had before, oldest first, with when each changed."
+    )
 
 
 class MergeRewrite(BaseModel):
@@ -1683,6 +1692,10 @@ class LintIssue(BaseModel):
         "unsupported_fact",
         "stale_decision_step",
         "type_off_schema",
+        "missing_required_property",
+        "property_type_mismatch",
+        "endpoint_type_violation",
+        "cardinality_violation",
         "unresolved_placeholder",
         "missing_trgm_index",
     ]

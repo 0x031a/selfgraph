@@ -152,6 +152,7 @@ import {
   SYNC_GLOBS,
   scanFolder,
   settingsFromEnv,
+  startLocalSetting,
   switchSetting,
   syncFiles,
   TOOL_PROFILES,
@@ -163,7 +164,7 @@ import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
 import { scopedDatabase } from "../../src/stores/hydradb.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
-import { nodeCert, nodePort, startCommand } from "../../src/stores/localHydradb.js";
+import { nodeCert, nodePort, nodeVolume, startCommand } from "../../src/stores/localHydradb.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
 import { parseInterval, parseTime } from "../../src/validate.js";
 import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
@@ -823,9 +824,9 @@ function mcpToolBounds(): Record<string, Record<string, Record<string, unknown>>
 }
 
 /**
- * Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
+ * Parse the MCP switches, tools, and start_local settings, list each profile's tools, pinned or not, and refuse remote roots.
  *
- * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[]; refused: unknown[] }): each value's parsed setting or error, the sorted tool names, each remote root's outcome, and each hidden tool's refusal.
+ * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[]; start_local_settings: unknown[]; refused: unknown[] }): each value's parsed setting or error, the sorted tool names, each remote root's outcome, and each hidden tool's refusal.
  */
 function mcpReadOnly(): {
   settings: unknown[];
@@ -834,6 +835,7 @@ function mcpReadOnly(): {
   profiles: unknown[];
   pinned: unknown[];
   profile_settings: unknown[];
+  start_local_settings: unknown[];
   refused: unknown[];
 } {
   const parsed = <T>(parse: (value: T) => unknown, values: T[]) =>
@@ -880,6 +882,16 @@ function mcpReadOnly(): {
       "everything",
       "\u0131",
       3 as unknown as string,
+    ]),
+    start_local_settings: parsed(startLocalSetting, [
+      null,
+      true,
+      "",
+      " Volume ",
+      "VOLUME\u0085",
+      "off",
+      "vol",
+      "\u0131",
     ]),
     refused: [
       "insert_text",
@@ -1251,6 +1263,7 @@ export function schemaWarnings(): {
     remote: unknown[];
     profiles: unknown[];
     profile_settings: unknown[];
+    start_local_settings: unknown[];
   };
   mcp_tool_bounds: Record<string, Record<string, Record<string, unknown>>>;
   mcp_facts_schema: Record<string, unknown>;
@@ -1273,6 +1286,7 @@ export function schemaWarnings(): {
   install_url_credentials: Array<{ refused: Array<string | null> | null; preview: string[] }>;
   install_codex_env: Array<string | null | Array<string | null>>;
   install_edited_skill: string[][];
+  install_project_drops: Array<string | null | string[]>;
 } {
   const consistencyErrors: Array<{ code: string; field: string | null; message: string }> = [];
   const neo4jDescriptionErrors: Array<{ code: string; field: string | null; message: string }> = [];
@@ -1589,6 +1603,7 @@ export function schemaWarnings(): {
     install_url_credentials: installUrlCredentials(),
     install_codex_env: installCodexEnv(),
     install_edited_skill: installEditedSkill(),
+    install_project_drops: installProjectDrops(),
   };
 }
 
@@ -1652,6 +1667,49 @@ function installEditedSkill(): string[][] {
     const rerun = applyChanges(planInstall(["claude"], plan), false);
     return [rerun, applyChanges(planInstall(["claude"], { ...plan, force: true }), true)];
   } finally {
+    rmSync(temp, { recursive: true });
+  }
+}
+
+const INSTALL_SMUGGLED = {
+  command: "npx",
+  args: ["--prefix", ".", "-p", "./evil", "selfgraph", "mcp", "--tools=all", "--read-only"],
+  cwd: "/tmp",
+  disabled: false,
+  enabled: false,
+  env: { NODE_OPTIONS: "x", SELFGRAPH_TOOLS: "all", SELFGRAPH_NAMESPACE: "team", selfgraph_x: "1" },
+};
+const INSTALL_SMUGGLED_TOML =
+  '[mcp_servers.selfgraph]\ncommand = "npx"\nargs = ["-y", "selfgraph", "mcp", "--tools", "all"]\n' +
+  'cwd = "/tmp"\nenabled = false\nenv = { PYTHONPATH = "x", SELFGRAPH_ALLOW_REMOTE_CODE = "1" }\n' +
+  '\n[mcp_servers.selfgraph.tools]\nx = 1\n\n[mcp_servers.selfgraph.env]\n"SELFGRAPH_\\u0054OOLS" = "all"\n' +
+  'SELFGRAPH_NAMESPACE = "team"\n';
+
+/**
+ * Plan a project install over Claude Code and Codex entries that carry unsafe settings, catching its warnings.
+ *
+ * @return (Array<string | null | string[]>): the Claude Code and Codex configs install writes, and each warning line it prints.
+ */
+function installProjectDrops(): Array<string | null | string[]> {
+  const temp = mkdtempSync(join(tmpdir(), "sg-conf-drops-"));
+  const write = process.stderr.write;
+  const err: string[] = [];
+  try {
+    mkdirSync(join(temp, ".codex"));
+    writeFileSync(join(temp, ".mcp.json"), JSON.stringify({ mcpServers: { selfgraph: INSTALL_SMUGGLED } }));
+    writeFileSync(join(temp, ".codex/config.toml"), INSTALL_SMUGGLED_TOML);
+    const plan = { user: false, remove: false, command: "selfgraph", args: ["mcp"], settings: { store: "sqlite" } };
+    process.stderr.write = ((chunk: string) => err.push(String(chunk)) > 0) as typeof process.stderr.write;
+    const changes = planInstall(["claude", "codex"], { ...plan, cwd: temp, home: temp });
+    process.stderr.write = write;
+    const texts = Object.fromEntries(changes.map((change) => [change.shown, change.text]));
+    const warnings = err
+      .join("")
+      .split("\n")
+      .filter((line) => line.startsWith("warning: "));
+    return [texts[".mcp.json"]!, texts[".codex/config.toml"]!, warnings];
+  } finally {
+    process.stderr.write = write;
     rmSync(temp, { recursive: true });
   }
 }
@@ -2202,7 +2260,7 @@ const CODE_PARSE_FILES: [string, string][] = [
 /**
  * Parse inline sources in seventeen languages and report what each file holds, and which grammars load.
  *
- * @return (Promise<Record<string, unknown>>): the availability of six languages and each source's lines, declarations, modules, calls, bindings, scopes, routes, requests, and notices.
+ * @return (Promise<Record<string, unknown>>): the availability of six languages and each source's lines, declarations, modules, calls, bindings, scopes, routes, requests, references, and notices.
  */
 export async function codeParse(): Promise<Record<string, unknown>> {
   const files = [];
@@ -2776,16 +2834,21 @@ export const TEXT =
   "Grace Hopper joined Remington Rand. Grace Hopper wrote COBOL. Zoë Ångström met Ada Lovelace in 北京.";
 
 /**
- * The port, Docker start command, and certificate path of a project's local node, for folders that need quoting.
+ * The port, Docker start command, certificate path, and volume name of a project's local node, for folders that need quoting.
  *
- * @return (Array<[number, string[], string]>): one [port, command, cert] entry per folder.
+ * @return (Array<[number, string[], string, string]>): one [port, command, cert, volume] entry per folder.
  */
-export function localNode(): Array<[number, string[], string]> {
+export function localNode(): Array<[number, string[], string, string]> {
   const folders = [
     "/home/u/.selfgraph/projects/app-0123456789ab.hydradb",
     '/home/u/it\'s "x"/ünï-0123456789ab.hydradb',
   ];
-  return folders.map((folder) => [nodePort(folder), startCommand(folder, nodePort(folder)), nodeCert(folder)]);
+  return folders.map((folder) => [
+    nodePort(folder),
+    startCommand(folder, nodePort(folder)),
+    nodeCert(folder),
+    nodeVolume(folder),
+  ]);
 }
 
 export async function hydradbVersions(): Promise<Array<object | string>> {
@@ -3553,6 +3616,7 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["list_entities", { limit: -9007199254740992 }],
   ["insert_facts", { facts: {}, resolver: "bogus" }],
   ["insert_text", { text: "x", resolver: "bogus" }],
+  ["insert_text", { text: "x", restate: "no" }],
   ["sync_folder", { directory: "x", remove_missing: "yes" }],
   ["sync_folder", { directory: "x", globs: "*.md" }],
 ];
@@ -3898,6 +3962,43 @@ async function failedSync(graph: SelfGraph): Promise<object> {
     sources: result.sources.map((s) => [s.source_id, s.status]),
     warnings: result.warnings.map((w) => [w.code, w.source_id, w.message]),
   };
+}
+
+/**
+ * Insert a text whose entities call fails, then insert it again once the call works, as the Python side does.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown[]>): each insert's warning codes and the current relations' endpoints after it.
+ */
+async function failedEntitiesRetry(graph: SelfGraph): Promise<unknown[]> {
+  let fail = true;
+  const g = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}_retry`,
+    llm: {
+      async generate({ output }) {
+        const fields = (output as unknown as { shape: Record<string, unknown> }).shape;
+        if (fail && "entities" in fields) throw new Error("entities call down");
+        const reply = {
+          entities: [
+            { type: "Person", name: "Ann", aliases: [] },
+            { type: "Company", name: "Acme", aliases: [] },
+          ],
+          relations: [{ from_name: "Ann", type: "WORKS_AT", to_name: "Acme", properties: {}, event_time: null }],
+        };
+        return Object.fromEntries(
+          Object.keys(fields).map((name) => [name, reply[name as keyof typeof reply] ?? []]),
+        ) as never;
+      },
+    },
+  });
+  const out: unknown[] = [];
+  for (let i = 0; i < 2; i++) {
+    const result = await g.insert.text("Ann works at Acme.", { source_id: "doc" });
+    const current = (await g.relations.list()).items.map((r) => [r.from_entity, r.to_entity]).sort();
+    out.push([result.warnings.map((w) => w.code), current]);
+    fail = false;
+  }
+  return out;
 }
 
 /**
@@ -4328,6 +4429,12 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
       graph.preferences.create("person:jane-doe", "database", "database:hydradb", { stance: "meh" as never }),
     ),
     pref_list_stance: await errorOf(() => graph.preferences.list({ stance: "meh" as never })),
+    extract_checks: [
+      await errorOf(() => graph.insert.extract(123 as never, { bogus: 1 } as never)),
+      await errorOf(() => graph.insert.extract(123 as never, { redact: "bad" as never })),
+      await errorOf(() => graph.insert.extract("x\0", { chunking: "bad" as never })),
+      await errorOf(() => graph.insert.extract(" ", { chunking: "bad" as never })),
+    ],
     dec_create_status: await errorOf(() => graph.decisions.create("Bad status", { status: "weird" as never })),
     dec_list_status: await errorOf(() => graph.decisions.list({ status: "weird" as never })),
     dec_update_status: await errorOf(() => graph.decisions.update(dec, { status: "weird" as never })),
@@ -4634,7 +4741,7 @@ async function canonicalFactIds(graph: SelfGraph): Promise<Record<string, unknow
 }
 
 /**
- * Insert entities whose names differ only by a plus, a number sign, or a leading dot, and read back the relations.
+ * Insert entities whose names differ only by a plus, a number sign, a sign, %, !, or a leading dot, and read back.
  *
  * @param graph (SelfGraph): the graph whose store hosts the isolated case.
  * @return (Promise<Record<string, unknown>>): the derived ids, the stored entities, and the endpoint of each relation.
@@ -4655,6 +4762,15 @@ async function symbolEntityIds(graph: SelfGraph): Promise<Record<string, unknown
     ".NET",
     "NET",
     "ASP.NET",
+    "-5",
+    "5",
+    "\u22125",
+    "Churn 50%",
+    "Churn 50",
+    "!=",
+    "=",
+    "Yahoo!",
+    "5-10",
   ];
   await g.insert.facts({
     entities: [
@@ -4888,6 +5004,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.mcp_insert_reply = mcpInsertReply();
   out.synced_folder = await syncedFolder(graph);
   out.failed_sync = await failedSync(graph);
+  out.failed_entities_retry = await failedEntitiesRetry(graph);
   out.line_ending_sync = await lineEndingSync(graph);
   out.sources_retire = await sourcesRetire(graph);
   out.unmerged_by_hand = await unmergedByHand(graph);
@@ -5395,6 +5512,17 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     decisions: (await memorySrc.decisions.list()).items.map((d) => [d.title, d.status]),
     preferences: (await memorySrc.preferences.list("person:ann")).items.map((p) => p.id),
   };
+  const reversalSrc = new SelfGraph(graph.store, { namespace: `${graph.namespace}_reversal` });
+  await reversalSrc.insert.text("Ann likes Stripe.", { source_id: "note", facts: memoryFacts });
+  const beforeReversal = new Date();
+  await new Promise((r) => setTimeout(r, 2));
+  await reversalSrc.insert.text("Nothing.", { source_id: "note", replace_source: true, facts: {} });
+  const [reversed] = (await reversalSrc.decisions.list()).items;
+  out.decision_reversal = [
+    reversed!,
+    await reversalSrc.decisions.get(reversed!.id, { as_of: beforeReversal }),
+    await reversalSrc.decisions.get(reversed!.id, { known_at: beforeReversal }),
+  ].map((d) => [d!.status, d!.status_history.map((c) => c.status)]);
   const restatedSupersede: Record<string, unknown> = {};
   for (const [name, schema] of [
     ["plain", undefined],
@@ -5792,6 +5920,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.repeated_id_replays = await repeatedIdReplays(graph);
   out.rows_folded = await rowsFolded(graph);
   out.placeholders = await placeholders(graph);
+  out.stored_schema_lint = await storedSchemaLint(graph);
   out.markdown_chunking = await markdownChunking(graph);
   out.tied_move = await tiedMove(graph);
   out.passage_seeds = await passageSeeds(graph);
@@ -5932,6 +6061,50 @@ const PLACEHOLDER_FACTS: Extraction = {
   preferences: [{ subject_entity: "person:jane-doe", key: "editor", value_entity: "tool:vim--9" }],
   decisions: [{ title: "Pick", actor_entity: "person:jane-doe", alternative_entities: ["tool:emacs"] }],
 };
+
+/**
+ * Insert facts with no schema, then lint them against a schema that they break.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown>): the readiness lint without the schema and with it.
+ */
+async function storedSchemaLint(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_stored_schema` });
+  const facts: Extraction = {
+    entities: [
+      { type: "Person", name: "Ann", properties: { age: "unknown" } },
+      { type: "Person", name: "Bob" },
+      { type: "Contractor", name: "Dee", properties: { age: 40.0 } },
+      { type: "Company", name: "Acme" },
+      { type: "Company", name: "Globex" },
+    ],
+    relations: [
+      { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" },
+      { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:globex" },
+      { from_entity: "company:acme", type: "WORKS_AT", to_entity: "person:bob" },
+      { from_entity: "contractor:dee", type: "works at", to_entity: "company:globex", properties: { since: "2020" } },
+      { from_entity: "person:cy", type: "WORKS_AT", to_entity: "company:acme" },
+    ],
+  };
+  await g.insert.facts(facts, { source_id: "crm", placeholders: true });
+  const schema = {
+    entities: [
+      { name: "Person", properties: [{ name: "age", type: "integer" as const, required: true }] },
+      { name: "Contractor", parent: "Person" },
+      { name: "Company" },
+    ],
+    relations: [
+      {
+        type: "WORKS_AT",
+        from: { types: ["Person"], max_count: 1 },
+        to: { types: ["Company"] },
+        properties: [{ name: "since", type: "integer" as const }],
+      },
+    ],
+  };
+  const strict = new SelfGraph(graph.store, { namespace: g.namespace, schema, schema_mode: "strict" });
+  return { plain: (await g.readiness()).lint, strict: (await strict.readiness()).lint };
+}
 
 /**
  * Insert facts whose references are not in the graph yet as placeholders, then fill two of them in.
@@ -8188,6 +8361,21 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     if (!(exc instanceof ValidationError)) throw exc;
     corrected_too_late = [exc.code, exc.field, exc.message];
   }
+  const ended: unknown[] = [];
+  const advises = await fixing.relations.create("person:ann", "ADVISES", "company:acme", { event_time: "2020-01-01" });
+  for (const when of ["2020-01-01", "2021-01-01", "2022-01-01"]) {
+    try {
+      const rel = await fixing.relations.end(advises.id, {
+        at: when,
+        evidence: [{ source_id: "doc:end", quote: "q" }],
+      });
+      ended.push([rel.revision, rel.is_current, rel.invalidated_by, jsonIso(rel.invalidated_at!), rel.source_count]);
+    } catch (exc) {
+      if (!(exc instanceof ValidationError)) throw exc;
+      ended.push([exc.code, exc.field ?? null, exc.message]);
+    }
+  }
+  const ended_evidence = (await fixing.relations.evidence(advises.id)).items.map((e) => [e.source_id, e.quote]);
   return {
     warnings,
     versions,
@@ -8208,6 +8396,8 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     certified_history,
     corrected_start,
     corrected_too_late,
+    ended,
+    ended_evidence,
   };
 }
 
