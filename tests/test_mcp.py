@@ -645,6 +645,13 @@ def test_1317_insert_facts_schema_is_typed_and_takes_endpoints_by_type_and_name(
 
 
 @needs_mcp
+def test_1777_insert_text_facts_schema_is_the_insert_facts_schema(server):
+    tools = {t.name: t.input_schema["properties"] for t in run(server.list_tools())}
+    typed, null = tools["insert_text"]["facts"]["anyOf"]
+    assert ({**typed, "title": "Facts"}, null) == (tools["insert_facts"]["facts"], {"type": "null"})
+
+
+@needs_mcp
 def test_937_graph_diff_timeline_returns_json_through_the_server(server):
     run(server.call_tool("create_entity", {"name": "A", "type": "Person"}))
     result = run(server.call_tool("graph_diff", {"since": "1d", "timeline": True}))

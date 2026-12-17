@@ -261,6 +261,7 @@ export const FACTS_SCHEMA: JsonSchema = {
   },
   additionalProperties: false,
 };
+const factsInput = z.record(z.string(), z.any()).meta(FACTS_SCHEMA);
 const SCHEMA_ARGS =
   " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call." +
   " Below the admin tool profile, schema_mode cannot be looser than the server's, schema is refused when the server" +
@@ -634,7 +635,7 @@ export const TOOLS: Tool[] = [
       prompts: optObj,
       replace_source: z.boolean().default(false),
       chunking: z.enum(CHUNKINGS).default("tokens"),
-      facts: optObj,
+      facts: factsInput.nullish(),
       force: z.boolean().default(false),
       restate: z.boolean().default(true),
       full_result: z.boolean().default(false),
@@ -687,7 +688,7 @@ export const TOOLS: Tool[] = [
       "citations, pass it with these facts to insert_text." +
       INSERT_REPLY,
     input: {
-      facts: z.record(z.string(), z.any()).meta(FACTS_SCHEMA),
+      facts: factsInput,
       source_id: optStr,
       event_time: optStr,
       resolver,

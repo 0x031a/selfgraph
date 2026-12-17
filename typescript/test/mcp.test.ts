@@ -624,6 +624,24 @@ describe("MCP tools over Kuzu", () => {
     );
   });
 
+  it("1777 gives insert_text the insert_facts schema for facts", async () => {
+    await configure({ namespace: "mcp_1777" });
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const [server, client] = [await buildServer(), new Client({ name: "test", version: "0" })];
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverSide);
+    await client.connect(clientSide);
+    try {
+      const tools = Object.fromEntries(
+        (await client.listTools()).tools.map((t) => [t.name, t.inputSchema.properties as { facts: unknown }]),
+      );
+      expect(tools.insert_text!.facts).toEqual({ anyOf: [tools.insert_facts!.facts, { type: "null" }] });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("ranks entities with search", async () => {
     await configure({ namespace: "mcp_search" });
     const entities = [
