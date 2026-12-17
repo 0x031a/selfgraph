@@ -115,6 +115,14 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
           mask(roundFloats(bySource(pyReadsPy))),
         );
         expect(mask(tsOps), `both libraries return the same results ${where}`).toEqual(mask(pyOps));
+        for (const ops of [pyOps, tsOps]) {
+          expect((ops as { backfilled_relations: unknown }).backfilled_relations).toEqual([
+            ["thing:paris"],
+            ["thing:rome"],
+            ["thing:berlin"],
+            ["thing:berlin"],
+          ]);
+        }
         const dec = ids.decisionId("person:jane-doe", "Pick HydraDB");
         const step = ids.stepId(dec, 0);
         for (const ops of [pyOps, tsOps]) {

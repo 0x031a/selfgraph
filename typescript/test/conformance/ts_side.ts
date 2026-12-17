@@ -5714,6 +5714,12 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   ) {
     throw new Error(`backfilled source quoted wrongly: ${JSON.stringify(backfilledSource)}`);
   }
+  const backfilledRelations = [];
+  for (const date of ["2001-01-01T00:00:00Z", "2002-01-01T00:00:00Z", "2004-01-01T00:00:00Z", null]) {
+    const result = await backfill.retrieve("Ann lives", { as_of: date });
+    backfilledRelations.push(result.subgraph.relations.map((r) => r.to_entity).sort(comparePy));
+  }
+  out.backfilled_relations = backfilledRelations;
   out.source_restore_boundaries = await sourceRestoreBoundaries(graph);
   const synced = new SelfGraph(graph.store, { namespace: `${graph.namespace}_sync`, extraction: "regex" });
   const folder = { "a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin." };
