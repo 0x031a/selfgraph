@@ -3163,7 +3163,8 @@ def mcp_insert_reply():
 async def insert_with_facts():
     """Insert text with caller facts whose evidence partly names no source, and read them back.
 
-    @return (dict): the inserted ids and types, the tiers, the relation's evidence, the context, and the guard error.
+    @return (dict): the inserted ids and types, the tiers, the relation's evidence, the context, the guard error, and
+        the extraction fingerprint of insert.extract.
     """
     text = "Ann Lee leads the Payments team at Acme."
     quote = "Ann Lee leads the Payments team"
@@ -3187,6 +3188,7 @@ async def insert_with_facts():
             guard = None
         except ValidationError as exc:
             guard = [exc.code, exc.field, str(exc)]
+        extracted = await graph.insert.extract(text, source_id="doc1", chunk_size=32)
     return {
         "entities": [[entity.id, entity.type] for entity in inserted.entities],
         "relations": [[relation.id, relation.type] for relation in inserted.relations],
@@ -3194,6 +3196,7 @@ async def insert_with_facts():
         "evidence": [[ev.source_id, ev.source_version, ev.quote] for ev in page.items],
         "context": context,
         "guard": guard,
+        "fingerprint": extracted.extraction_fingerprint,
     }
 
 
