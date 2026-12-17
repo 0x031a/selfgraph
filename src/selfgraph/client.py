@@ -1910,7 +1910,7 @@ class SelfGraph:
                         source_version in had,
                     )
                 )
-                found.extend(notes)
+                found[:] = [*await _ops.recheck_value_changes(tx, ns, preferences, found), *notes]
                 if conflicts == "supersede" and caps:
                     relations = await _ops.restore_stated(tx, ns, source_id, retired, relations, caps, created_at)
                 if replace_source:

@@ -486,7 +486,10 @@ changed mind is a new preference. When a preference is created or upserted:
   write still states it (see [replacing a source](inserting.md#replacing-a-source)).
 - Current preferences with the same stance and key but another value stay
   current, and the new one carries a `preference_value_changed` warning naming
-  them. Delete the older one if the new value replaces it.
+  them. `retrieve` marks them as a [conflict](retrieval.md#conflicting-facts).
+  Delete the older one if the new value replaces it. A [replaced
+  source](inserting.md#replacing-a-source) that retires the older value in the
+  same write gives no such warning.
 
 The warnings are on the returned preference (or the insert result) and the
 `selfgraph` logger.

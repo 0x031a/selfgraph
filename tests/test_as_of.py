@@ -142,7 +142,7 @@ def test_backdated_decisions_make_named_entities_visible_as_of_their_event_time(
     )
 
     historical = run(g.retrieve("Ana Postgres", as_of=utc(2026, 11, 15)))
-    assert {e.id for e in historical.subgraph.entities} == {"person:ana", "tool:postgres"}
+    assert {e.id for e in historical.subgraph.entities} == {"person:ana", "tool:mysql", "tool:postgres"}
     assert run(g.entities.get("tool:mysql", as_of=utc(2026, 11, 15))) is not None
     assert [d.title for d in historical.subgraph.decisions] == ["Use Postgres for billing"]
     assert "GRAPH [unsourced] | Decision: Use Postgres for billing" in historical.context

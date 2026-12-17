@@ -212,7 +212,7 @@ function suite(spec: StoreSpec): void {
     });
 
     const historical = await g.retrieve("Ana Postgres", { as_of: new Date(Date.UTC(2026, 10, 15)) });
-    expect(historical.subgraph.entities.map((e) => e.id).sort()).toEqual(["person:ana", "tool:postgres"]);
+    expect(historical.subgraph.entities.map((e) => e.id).sort()).toEqual(["person:ana", "tool:mysql", "tool:postgres"]);
     expect(await g.entities.get("tool:mysql", { as_of: new Date(Date.UTC(2026, 10, 15)) })).not.toBeNull();
     expect(
       await g.entities.get("tool:mysql", { as_of: new Date(Date.UTC(2026, 10, 15)), known_at: learned }),

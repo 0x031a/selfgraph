@@ -742,7 +742,7 @@ export class Insert {
           caps,
         });
         if (source.replace_source) diff = restatedDiff;
-        found.push(...notes);
+        found.splice(0, found.length, ...(await ops.recheckValueChanges(tx, ns, preferences, found)), ...notes);
       }
       if (source.source_id !== null && sourceVersion !== null) {
         await linkVersion(tx, ns, source.source_id, sourceVersion, source.fingerprint ?? null, incomplete);

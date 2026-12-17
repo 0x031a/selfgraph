@@ -7849,13 +7849,7 @@ export async function preferenceExists(runner: Runner, ns: string, pid: string):
  * @return ([Preference, InsertWarning[]]): the written version, retired when an opposite stance that took effect later stays current, with a "preference_superseded" warning per retired preference, and one "preference_value_changed" warning when the subject and key hold other values with the same stance.
  */
 async function settlePreference(runner: Runner, ns: string, pref: Preference): Promise<[Preference, InsertWarning[]]> {
-  const rows = await allEdges(runner, ns, {
-    from_label: L_PROFILE,
-    to_label: null,
-    current_only: true,
-    equals: { subject_entity: pref.subject_entity, key: pref.key },
-  });
-  const rivals = rows.filter((e) => isPreferenceType(e.type)).map(preferenceOf);
+  const rivals = await keyRivals(runner, ns, pref);
   const warnings: InsertWarning[] = [];
   for (const old of rivals) {
     if (old.value_entity !== pref.value_entity || old.stance === pref.stance || !pref.is_current) continue;
@@ -7872,14 +7866,70 @@ async function settlePreference(runner: Runner, ns: string, pref: Preference): P
     const message = `preference ${older.id} was superseded by ${newer.id}, its opposite stance on the same value`;
     warnings.push(insertWarning("preference_superseded", message));
   }
+  const changed = valueChanged(pref, rivals);
+  return [pref, changed === null ? warnings : [...warnings, changed]];
+}
+
+/**
+ * Read the current preferences of a preference's subject and key.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param pref (Preference): the preference.
+ * @return (Preference[]): the current preferences of its subject and key, by id, itself included.
+ */
+async function keyRivals(runner: Runner, ns: string, pref: Preference): Promise<Preference[]> {
+  const rows = await allEdges(runner, ns, {
+    from_label: L_PROFILE,
+    to_label: null,
+    current_only: true,
+    equals: { subject_entity: pref.subject_entity, key: pref.key },
+  });
+  return rows.filter((e) => isPreferenceType(e.type)).map(preferenceOf);
+}
+
+/**
+ * Build the "preference_value_changed" warning for a current preference whose key holds other current values.
+ *
+ * @param pref (Preference): the preference just written.
+ * @param rivals (readonly Preference[]): the current preferences of its subject and key.
+ * @return (InsertWarning | null): the warning, or null when no other value with its stance is current.
+ */
+function valueChanged(pref: Preference, rivals: readonly Preference[]): InsertWarning | null {
   const others = rivals.filter((o) => o.stance === pref.stance && o.value_entity !== pref.value_entity);
-  if (others.length && pref.is_current) {
-    const message =
-      `preference ${pref.id} gives ${pref.subject_entity} a new ${pyRepr(pref.key)} value ${pref.value_entity}; ` +
-      `current preference(s) ${others.map((o) => o.id).join(", ")} with another value stay current`;
-    warnings.push(insertWarning("preference_value_changed", message));
+  if (!others.length || !pref.is_current) return null;
+  const message =
+    `preference ${pref.id} gives ${pref.subject_entity} a new ${pyRepr(pref.key)} value ${pref.value_entity}; ` +
+    `current preference(s) ${others.map((o) => o.id).join(", ")} with another value stay current`;
+  return insertWarning("preference_value_changed", message);
+}
+
+/**
+ * Build each "preference_value_changed" warning again from the values still current, after a source replacement.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param preferences (readonly Preference[]): the preferences the insert wrote.
+ * @param warnings (readonly InsertWarning[]): the insert's warnings.
+ * @return (InsertWarning[]): the warnings, each such warning naming only the other values still current, and dropped when none is.
+ */
+export async function recheckValueChanges(
+  runner: Runner,
+  ns: string,
+  preferences: readonly Preference[],
+  warnings: readonly InsertWarning[],
+): Promise<InsertWarning[]> {
+  const out: InsertWarning[] = [];
+  for (const w of warnings) {
+    const pref = preferences.find((p) => w.message.startsWith(`preference ${p.id} gives `));
+    if (w.code !== "preference_value_changed" || pref === undefined) {
+      out.push(w);
+      continue;
+    }
+    const changed = valueChanged(pref, await keyRivals(runner, ns, pref));
+    if (changed !== null) out.push(changed);
   }
-  return [pref, warnings];
+  return out;
 }
 
 /**

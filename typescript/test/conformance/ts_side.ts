@@ -6378,10 +6378,30 @@ async function contextConflicts(graph: SelfGraph): Promise<unknown> {
     entities: [{ type: "Person", name: "Ann" }, ...names.map((name) => ({ type: "Tool", name }))],
   });
   for (const name of names) await g.relations.create("person:ann", "USES", `tool:${name}`);
+  for (const [name, day] of [
+    ["a", "2026-11-01"],
+    ["b", "2026-12-01"],
+  ])
+    await g.preferences.create("person:ann", "editor", `tool:${name}`, { event_time: day });
   const out: Record<string, unknown> = {};
   for (const format of ["prompt", "compact", "markdown", "json"] as const) {
     const result = await g.retrieve("Ann", { numbered: true, context_format: format });
     out[format] = [result.context, result.context_records, result.conflicts];
+  }
+  const note = { subject_entity: "person:ann", key: "shell", value_entity: "tool:a" };
+  await g.insert.text("note one", { source_id: "note:ann", facts: { preferences: [note] } });
+  const changed = await g.insert.text("note two", {
+    source_id: "note:ann",
+    facts: { preferences: [{ ...note, value_entity: "tool:b" }] },
+    replace_source: true,
+  });
+  out.replaced_value = changed.warnings.map((w) => w.code);
+  const decision = { title: "Use c for billing", rationale: "The billing team runs it.", outcome_entity: "tool:c" };
+  await g.insert.facts({ decisions: [decision] });
+  for (const question of ["what did we decide for billing", "which editor"]) {
+    const result = await g.retrieve(question);
+    const report = await g.checkAnswerable(question);
+    out[question] = [result.seeds.map((s) => [s.id, s.score]), result.context, report.verdict, report.terms];
   }
   return out;
 }

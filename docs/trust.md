@@ -136,10 +136,12 @@ holds every word of it as a whole word, ignoring a plain plural ending, and ever
 number in it with `.` or `,` between digits whole (`$2.1 billion` is not covered by
 `$1.2 billion`). A number's sign, currency mark, and percent mark count as they do
 in [`check_citations`](retrieval.md#citing-the-context), so `-1.2 million`,
-`$1.2 million`, and `5%` are not covered by `1.2 million` and `5`. A term split
-from the question keeps such a number as one word too, so "Did Acme have 250,1
-employees?" is not covered by "1,250 employees" when `terms` is left out, and
-"Was revenue €1.2 million?" lists `€1.2` as missing against `$1.2 million`. So after
+`$1.2 million`, and `5%` are not covered by `1.2 million` and `5`. The title,
+summary, and rationale of each decision `retrieve` can show count as one such passage, with the
+decision id as its match. A term split from the question keeps such a number as one
+word too, so "Did Acme have 250,1 employees?" is not covered by "1,250 employees"
+when `terms` is left out, and "Was revenue €1.2 million?" lists `€1.2` as missing
+against `$1.2 million`. So after
 inserting "Backups run nightly at 02:00 UTC." the question "When do backups
 run?" is `answerable` with both terms covered by that passage. When some term
 matches an entity, only a passage that names a matched entity in the words of
