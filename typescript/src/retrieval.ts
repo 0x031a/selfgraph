@@ -219,6 +219,7 @@ const CASE_BREAK = /(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z]
 export const KINDS = ["entity", "passage"] as const;
 export const HUB_DEGREE = 50;
 const MAX_MATCHES = 10;
+const DECISION_TERMS = new Set(["decide", "decided", "decision"]);
 
 export const STRATEGIES = ["bfs", "dfs", "ppr"] as const;
 
@@ -4710,6 +4711,7 @@ function termLinks(
  * @param depth (number): the most hops between matched entities.
  * @param passages (Map<string, string>): quotable passage texts and their chunk ids; a term no graph record covers is covered when one passage holds all its words, and the terms so covered connect when one passage covers them all.
  * @param types ([Iterable<string>, Iterable<string>] | null): every stored entity type, placeholders left out, and every current relation type, or null to take them from given and relations; given them, given need only hold every entity a term can match, and relations every one within depth - 1 hops of those.
+ * @param hasDecisions (boolean): whether the namespace has a decision visible at the requested time.
  * @return (AnswerabilityReport): the coverage of each term, the connectivity, and the verdict.
  */
 export function answerability(
@@ -4722,6 +4724,7 @@ export function answerability(
   depth: number,
   passages: Map<string, string> = new Map(),
   types: [Iterable<string>, Iterable<string>] | null = null,
+  hasDecisions = false,
 ): AnswerabilityReport {
   const entities = given.filter((e) => !e.placeholder);
   const definitions = definitionIndex(schema);
@@ -4800,6 +4803,11 @@ export function answerability(
             ? covers(words, form, true, figs, groups, wanted) && (kind !== "relation" || says(form, phrases, heard))
             : covers(words, form, false, figs, groups, wanted) && spells(form, stems, tokens);
       for (const [kind, named] of kinds) {
+        if (kind === "passage" && hasDecisions && words.length === 1 && DECISION_TERMS.has(stem(words[0]!))) {
+          status = "type";
+          matched = ["Decision"];
+          break;
+        }
         const covered = words.length ? [...named.keys()].filter((form) => names(kind, form)) : [];
         const hits = covered.flatMap((form) => named.get(form)!);
         let live: Array<readonly [string, boolean]> = [];
@@ -5041,7 +5049,18 @@ export async function checkAnswerable(
     let decisions = await decisionsAt(store, ns, asOf);
     if (asked !== null) decisions = await visibleDecisions(store, ns, new Map(), decisions, asked, preferences);
     for (const d of decisions) passages.set(decisionText(d), d.id);
-    report = answerability(question, terms, entities, relations, keys, graph.schema, depth, passages, types);
+    report = answerability(
+      question,
+      terms,
+      entities,
+      relations,
+      keys,
+      graph.schema,
+      depth,
+      passages,
+      types,
+      decisions.length > 0,
+    );
   }
   if (seeded) report.truncated = true;
   return report;

@@ -2375,6 +2375,8 @@ async def answerable_passages():
         reports.append(await g.check_answerable("x", terms=["backup run", "back"]))
         await g.insert.text("Restores are tested weekly.", source_id="ops", facts=none, replace_source=True)
         reports.append(await g.check_answerable("When do backups run?"))
+        await g.decisions.create("Use Postgres for billing")
+        reports.append(await g.check_answerable("What did we decide about billing?"))
     return to_jsonable(reports)
 
 
