@@ -898,6 +898,19 @@ def _probe_ok(monkeypatch):
     monkeypatch.setattr(HydraDBStore, "_exec", healthy)
 
 
+def test_a_recorded_port_counts_only_as_an_integer_from_21000_to_29999(tmp_path):
+    folder = str(tmp_path / "p.hydradb")
+    os.makedirs(folder)
+    hashed = node_port(folder)
+    written = ["21000", "29999", "21000.0", "21000.5", "2.1e4", "true", '"21000"', "null", "20999", "30000", "70000"]
+    ports = []
+    for port in written:
+        with open(os.path.join(folder, "node.json"), "w") as out:
+            out.write(f'{{"port":{port},"pid":null,"container":null,"started_at":null}}')
+        ports.append(node_port(folder))
+    assert ports == [21000, 29999] + [hashed] * 9
+
+
 def test_the_next_free_port_skips_a_port_another_server_holds(project):
     folder = runtime._default_store_path("hydradb")
     port = node_port(folder)
@@ -1036,10 +1049,18 @@ def test_the_rejected_token_error_names_the_node_selfgraph_started(project, monk
         f"another Bolt service holds port {port}; stop it (a node SelfGraph started for this project is the "
         f"graph-node process with pid 4242), then start this project's node with: {_start_command(folder, port)}"
     )
-    _local._write_node(folder, port + 1, pid=4242)
-    with pytest.raises(StoreError) as raised:
-        run(store.initialize())
-    assert str(raised.value).count("a node SelfGraph started with docker is the container ") == 1
+    for record in (
+        {"port": port + 1, "pid": 4242},
+        {"port": float(port), "pid": 4242},
+        {"port": port, "pid": 4242.0},
+        {"port": port, "pid": True},
+        {"port": port, "pid": "4242"},
+    ):
+        with open(os.path.join(folder, "node.json"), "w") as out:
+            json.dump(record, out)
+        with pytest.raises(StoreError) as raised:
+            run(store.initialize())
+        assert str(raised.value).count("a node SelfGraph started with docker is the container ") == 1, record
     server.close()
     run(store.close())
 

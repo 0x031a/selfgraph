@@ -104,14 +104,25 @@ def _write_node(folder: str, port: int, pid: int | None = None, container: str |
     os.replace(draft, path)
 
 
-def _recorded_port(folder: str) -> int | None:
-    """The port the project's node.json records.
+def _recorded_int(folder: str, key: str) -> int | None:
+    """A whole-number field of the project's node.json.
 
     @param folder (str): the project's HydraDB folder.
-    @return (int | None): the port, or None when node.json holds none.
+    @param key (str): the field, port or pid.
+    @return (int | None): the field, or None when node.json holds no integer there.
     """
-    saved = _node_record(folder).get("port")
-    return saved if isinstance(saved, int) else None
+    saved = _node_record(folder).get(key)
+    return saved if isinstance(saved, int) and not isinstance(saved, bool) else None
+
+
+def _recorded_port(folder: str) -> int | None:
+    """The port the project's node.json records, when it is one a project's node can use.
+
+    @param folder (str): the project's HydraDB folder.
+    @return (int | None): the port from 21000 to 29999, or None when node.json holds none.
+    """
+    saved = _recorded_int(folder, "port")
+    return saved if saved is not None and _PORT_MIN <= saved < _PORT_MIN + _PORT_COUNT else None
 
 
 def node_port(folder: str) -> int:
@@ -759,8 +770,7 @@ class LocalHydraDBStore(HydraDBStore):
         @param exc (BaseException): the store_auth_failed error the node raised.
         @return (StoreError): the store_not_started error to raise in its place.
         """
-        saved = _node_record(self.folder)
-        pid = saved.get("pid") if saved.get("port") == self.port else None
+        pid = _recorded_int(self.folder, "pid") if _recorded_int(self.folder, "port") == self.port else None
         node = (
             f"a node SelfGraph started for this project is the graph-node process with pid {pid}"
             if pid

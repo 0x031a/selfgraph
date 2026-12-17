@@ -82,18 +82,26 @@ function containerName(port: number): string {
 }
 
 /**
- * The record of the node this project started, empty when it has none.
+ * A whole-number field of the project's node.json, written as an integer as Python's json reads one, so 21000.0 or
+ * true is no port in either SDK.
  *
  * @param folder (string): the project's HydraDB folder.
- * @return (Record<string, unknown>): the port, the pid or container, and started_at it holds, or nothing.
+ * @param key ("port" | "pid"): the field.
+ * @return (number | null): the field, or null when node.json holds no integer there.
  */
-function nodeRecord(folder: string): Record<string, unknown> {
+function recordedInt(folder: string, key: "port" | "pid"): number | null {
+  let text: string;
+  let record: unknown;
   try {
-    const record: unknown = JSON.parse(readFileSync(join(folder, "node.json"), "utf8"));
-    return typeof record === "object" && record !== null ? (record as Record<string, unknown>) : {};
+    text = readFileSync(join(folder, "node.json"), "utf8");
+    record = JSON.parse(text);
   } catch {
-    return {};
+    return null;
   }
+  if (typeof record !== "object" || record === null || Array.isArray(record)) return null;
+  const saved = (record as Record<string, unknown>)[key];
+  const written = [...text.matchAll(new RegExp(`"${key}"\\s*:\\s*(-?\\d+)\\s*[,}]`, "g"))].at(-1)?.[1];
+  return typeof saved === "number" && Number.isSafeInteger(saved) && Number(written) === saved ? saved : null;
 }
 
 /**
@@ -120,14 +128,14 @@ export function writeNode(
 }
 
 /**
- * The port the project's node.json records.
+ * The port the project's node.json records, when it is one a project's node can use.
  *
  * @param folder (string): the project's HydraDB folder.
- * @return (number | null): the port, or null when node.json holds none.
+ * @return (number | null): the port from 21000 to 29999, or null when node.json holds none.
  */
 function recordedPort(folder: string): number | null {
-  const saved = nodeRecord(folder).port;
-  return typeof saved === "number" ? saved : null;
+  const saved = recordedInt(folder, "port");
+  return saved !== null && saved >= PORT_MIN && saved < PORT_MIN + PORT_COUNT ? saved : null;
 }
 
 /**
@@ -1023,8 +1031,7 @@ export class LocalHydraDBStore extends HydraDBStore {
    * @return (StoreError): the store_not_started error to throw in its place.
    */
   private rejected(exc: unknown): StoreError {
-    const saved = nodeRecord(this.folder);
-    const pid = saved.port === this.port && typeof saved.pid === "number" ? saved.pid : null;
+    const pid = recordedInt(this.folder, "port") === this.port ? recordedInt(this.folder, "pid") : null;
     const node = pid
       ? `a node SelfGraph started for this project is the graph-node process with pid ${pid}`
       : `a node SelfGraph started with docker is the container ${containerName(this.port)}`;

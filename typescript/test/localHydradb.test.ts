@@ -915,6 +915,29 @@ function probeOk(): void {
   ).mockResolvedValue([]);
 }
 
+it("counts a recorded port only as an integer from 21000 to 29999", () => {
+  const folder = tempDir("selfgraph-port-");
+  const hashed = nodePort(folder);
+  const written = [
+    "21000",
+    "29999",
+    "21000.0",
+    "21000.5",
+    "2.1e4",
+    "true",
+    '"21000"',
+    "null",
+    "20999",
+    "30000",
+    "70000",
+  ];
+  const ports = written.map((port) => {
+    writeFileSync(join(folder, "node.json"), `{"port":${port},"pid":null,"container":null,"started_at":null}`);
+    return nodePort(folder);
+  });
+  expect(ports).toEqual([21000, 29999, ...Array(9).fill(hashed)]);
+});
+
 it("skips a port another server holds when it moves a project", async () => {
   const folder = defaultStorePath("hydradb");
   const port = nodePort(folder);
@@ -1052,9 +1075,20 @@ it.skipIf(!openssl)("names the started node in the error for a node that rejects
       `another Bolt service holds port ${port}; stop it (a node SelfGraph started for this project is the ` +
       `graph-node process with pid 4242), then start this project's node with: ${startCommand(store.folder, port)}`,
   );
-  writeNode(store.folder, port + 1, 4242);
-  const again = await store.initialize().catch((exc: unknown) => exc);
-  expect((again as StoreError).message).toContain("a node SelfGraph started with docker is the container ");
+  for (const record of [
+    `{"port":${port + 1},"pid":4242}`,
+    `{"port":${port}.0,"pid":4242}`,
+    `{"port":${port},"pid":4242.0}`,
+    `{"port":${port},"pid":true}`,
+    `{"port":${port},"pid":"4242"}`,
+  ]) {
+    writeFileSync(join(store.folder, "node.json"), record);
+    const again = await store.initialize().catch((exc: unknown) => exc);
+    expect([
+      record,
+      (again as StoreError).message.split("a node SelfGraph started with docker is the container ").length,
+    ]).toEqual([record, 2]);
+  }
   server.close();
   await store.close();
 });
