@@ -759,6 +759,8 @@ def test_mcp_warning_hints_name_only_what_the_served_profile_has():
         assert core[code] != WARNING_HINTS[code] and "--tools write" in core[code]
     assert "supersede" not in core["contradiction"]
     assert "delete_preference" not in core["preference_value_changed"]
+    for tools in ("core", "write", "admin", "all"):
+        assert "retrieve marks them as a conflict" in mcp_warning_hints(tools)["preference_value_changed"]
     assert "unmerge_entity" not in core["entity_merged"]
     assert "unmerge_entity" not in core["merge_self_loop"]
     assert "merge_entities" not in core["duplicate_name"] and "entities.merge" not in core["duplicate_name"]

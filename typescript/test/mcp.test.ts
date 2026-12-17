@@ -495,6 +495,9 @@ describe("MCP hints per session", () => {
     }
     expect(core.contradiction).not.toContain("supersede");
     expect(core.preference_value_changed).not.toContain("delete_preference");
+    for (const tools of ["core", "write", "admin", "all"]) {
+      expect(mcpWarningHints(tools).preference_value_changed).toContain("retrieve marks them as a conflict");
+    }
     expect(core.entity_merged).not.toContain("unmerge_entity");
     expect(core.merge_self_loop).not.toContain("unmerge_entity");
     expect(core.duplicate_name).not.toContain("merge_entities");

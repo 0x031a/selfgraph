@@ -55,7 +55,7 @@ under Unreleased here.
 - `SourceCountWitness` is a reserved label, so it cannot be used as an entity type (#1707).
 - On Neo4j, Memgraph, and FalkorDB, entity resolution seeks indexed `EntityKey` nodes instead of scanning every entity of the namespace. The first writable open of an existing graph writes them once; an older version writing to it afterwards leaves them out of date. `EntityKey` is a reserved label, so it cannot be used as an entity type (#1517).
 - A stored field holding JSON (a name ending in `_json`) that is present but malformed raises `invalid_stored_data` naming that field, where it was decoded as empty or reported as another error (#1677).
-- `retrieve` marks the current values of a changed preference as `[conflict]` with a `since` date, newest first, and lists them in `conflicts`; the `preference_value_changed` hint says so (#1704).
+- `retrieve` marks the current values of a changed preference as `[conflict]` with a `since` date, newest first, and lists them in `conflicts`; the `preference_value_changed` hint says so in every MCP profile. A decision record shows its summary after its title (#1704).
 
 ### Deprecated
 

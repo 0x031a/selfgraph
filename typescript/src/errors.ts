@@ -219,7 +219,7 @@ const CORE_WARNING_HINTS: Readonly<Record<string, string>> = {
   contradiction:
     "A relation breaks `max_count` against the graph, and both relations stay current. Decide which fact holds; the older fact stays current, and the user can restart the server with `--tools write` to retire it.",
   preference_value_changed:
-    "A preference gave a subject's key a new value, and the preferences with other values stay current. Decide which holds; the older preference stays current, and the user can restart the server with `--tools write` to delete it.",
+    "A preference gave a subject's key a new value, and the preferences with other values stay current; retrieve marks them as a conflict, newest first. Decide which holds; the older preference stays current, and the user can restart the server with `--tools write` to delete it.",
   entity_merged:
     "Entity resolution folded an entity into another. Use the survivor's id. Unmerging needs the write tool profile: the user can restart the server with `--tools write` if the two are different things.",
   duplicate_name:
