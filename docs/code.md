@@ -684,7 +684,8 @@ and `as_of` still show the old code. Pass `remove_missing=False` to index part o
 a codebase, such as one folder, without retiring the rest.
 
 From the command line, `selfgraph code index DIR --watch` indexes again each time
-a file changes ([CLI](cli.md#code-index)), and `selfgraph code hook install`
+a file changes, including an ignore file above the root
+([CLI](cli.md#code-index)), and `selfgraph code hook install`
 writes git hooks that index again after each commit, merge, and checkout
 ([CLI](cli.md#code-hook-install)). The MCP `index_code` tool runs the same
 index on local directories inside the server's working directory or, when the server is started with
@@ -716,7 +717,14 @@ before every other rule, so a `!` pattern such as `!src/build/` keeps a source
 folder that has one of these names. Paths matched by a `.gitignore` or
 `.selfgraphignore` file in a root or below it, or by the `ignore` option, are not
 read either: the last matching pattern wins, `!` keeps a path again, and a file
-under an ignored directory cannot be kept again. Patterns are matched without backtracking, so
+under an ignored directory cannot be kept again. When a root sits inside a git
+repository, the ignore files in each directory from the repository root down to
+the root's parent apply too, anchored where they sit, along with the repository's
+`.git/info/exclude` and the global excludes file (`core.excludesFile`, else
+`$XDG_CONFIG_HOME/git/ignore`, which defaults to `~/.config/git/ignore`), so
+indexing a subfolder skips what indexing the repository root would skip. A root
+that an ignore rule above it excludes indexes nothing and raises an
+`ignored_root` notice. Patterns are matched without backtracking, so
 a long line of `*` wildcards costs time linear in the path length.
 
 ## Grammars
