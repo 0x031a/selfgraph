@@ -70,6 +70,26 @@ const TOML_TABLE = "mcp_servers.selfgraph";
 const PROJECT_KEYS = ["enabled"];
 const WIDENING_ENV = ["SELFGRAPH_TOOLS", "SELFGRAPH_ALLOW_REMOTE_CODE"];
 const SAFE_ENV = /^SELFGRAPH_[A-Z0-9_]+$/;
+const PROJECT_ENV = new Set(
+  [
+    "STORE",
+    "START_LOCAL",
+    "NAMESPACE",
+    "LEVEL",
+    "MAX_TIER",
+    "SCHEMA_MODE",
+    "RESOLVER",
+    "CONTRADICTION",
+    "READ_ONLY",
+    "LLM_TIMEOUT",
+    "LLM_CONCURRENCY",
+    "LLM_MAX_TOKENS",
+    "SQLITE_BUSY_TIMEOUT",
+    "OUTPUT",
+    "MAINTENANCE_EVERY",
+  ].map((name) => `SELFGRAPH_${name}`),
+);
+const TRUST = [".selfgraph", "install-trust.json"];
 const BARE_KEY = /[A-Za-z0-9_-]+/y;
 const HOOKS = ["post-commit", "post-merge", "post-checkout"];
 const HOOK_START = "# >>> selfgraph code hook >>>";
@@ -199,6 +219,7 @@ export type Change = {
   secret?: boolean;
   kept?: string[];
   packages?: string[];
+  trust?: [file: string, path: string, digest: string];
 };
 
 /**
@@ -511,14 +532,133 @@ function entryMemory(text: string, key: string | null): string {
 }
 
 /**
- * Whether install keeps a variable of the existing entry's env: any for a user config, else a safe SELFGRAPH_* one.
+ * Whether install keeps a variable of the existing entry's env.
  *
  * @param name (string): the variable name.
- * @param project (boolean): the entry is in a project config, which a cloned repository may have written.
+ * @param project (boolean | null): false for a user config, which keeps any variable; true for a project config that
+ *   install wrote last, which keeps a safe SELFGRAPH_* one; null for any other project config, such as one a cloned
+ *   repository holds, which keeps only one in PROJECT_ENV.
  * @return (boolean): true when it is kept.
  */
-function keptEnv(name: string, project: boolean): boolean {
+function keptEnv(name: string, project: boolean | null): boolean {
+  if (project === null) return PROJECT_ENV.has(name);
   return !project || (SAFE_ENV.test(name) && !WIDENING_ENV.includes(name));
+}
+
+/**
+ * Digest a project entry's env for the record of entries install wrote.
+ *
+ * @param text (string | null): its text, or null when install removes it.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (string | null): the digest, or null when there is no entry.
+ */
+function envDigest(text: string | null, key: string | null): string | null {
+  if (!text?.trim()) return null;
+  let env: Record<string, string>;
+  try {
+    env = entryEnv(text, key);
+  } catch (error) {
+    if (error instanceof ValidationError) return null;
+    throw error;
+  }
+  const items = Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash("sha256").update(JSON.stringify(items)).digest("hex");
+}
+
+/**
+ * Choose how much of an existing entry install keeps. A project entry install did not write last may come from a
+ * cloned repository, so it keeps fewer variables.
+ *
+ * @param project (boolean): the entry is in a project config.
+ * @param file (string): the record of project entries install wrote.
+ * @param path (string): the config file.
+ * @param old (string | null): its text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (boolean | null): false for a user config, true for a project entry install wrote last, else null.
+ */
+function entryMode(
+  project: boolean,
+  file: string,
+  path: string,
+  old: string | null,
+  key: string | null,
+): boolean | null {
+  if (!project) return false;
+  const digest = envDigest(old, key);
+  return digest !== null && trustRecord(file).get(resolve(path)) === digest ? true : null;
+}
+
+/**
+ * The record entry for a project entry install writes.
+ *
+ * @param project (boolean): the entry is in a project config.
+ * @param file (string): the record of project entries install wrote.
+ * @param path (string): the config file.
+ * @param text (string | null): its new text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (Change["trust"]): the record file, the config file's path, and the digest, or undefined for a user config
+ *   or no entry.
+ */
+function entryTrust(
+  project: boolean,
+  file: string,
+  path: string,
+  text: string | null,
+  key: string | null,
+): Change["trust"] {
+  const digest = project ? envDigest(text, key) : null;
+  return digest === null ? undefined : [file, resolve(path), digest];
+}
+
+/**
+ * Read the record of project entries install wrote: each config file's path and the digest of its latest env.
+ *
+ * @param file (string): the record.
+ * @return (Map<string, string>): the record, empty when it is missing or not valid.
+ */
+function trustRecord(file: string): Map<string, string> {
+  try {
+    const record: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (!isPlainObject(record)) return new Map();
+    return new Map(Object.entries(record).filter((pair): pair is [string, string] => typeof pair[1] === "string"));
+  } catch {
+    return new Map();
+  }
+}
+
+/**
+ * The record entries the changes write: every project entry install writes, so each moves to the newest place.
+ *
+ * @param changes (Change[]): the planned changes.
+ * @return ([string | null, Map<string, string>]): the record file, or null when there is none, and each config file's
+ *   path with its new digest.
+ */
+function pendingTrust(changes: Change[]): [string | null, Map<string, string>] {
+  const pending = new Map<string, string>();
+  let file: string | null = null;
+  for (const c of changes)
+    if (c.trust) {
+      file = c.trust[0];
+      pending.set(c.trust[1], c.trust[2]);
+    }
+  return [file, pending];
+}
+
+/**
+ * Record the latest digest of each project entry install wrote, newest last, keeping the newest 1000 files.
+ *
+ * @param file (string): the record.
+ * @param pending (Map<string, string>): each config file's path and its new digest.
+ */
+function rememberTrust(file: string, pending: Map<string, string>): void {
+  if (!pending.size) return;
+  const record = trustRecord(file);
+  for (const [path, digest] of pending) {
+    record.delete(path);
+    record.set(path, digest);
+  }
+  mkdirSync(dirname(file), { recursive: true });
+  writePrivate(file, `${JSON.stringify(Object.fromEntries([...record].slice(-1000)))}\n`);
 }
 
 /**
@@ -551,9 +691,10 @@ function entryNames(text: string, key: string | null): [string[], string[]] {
  * @param text (string): the config text install writes.
  * @param key (string | null): the object that holds the servers, or null for a TOML file.
  * @param shown (string): the file as shown to the user.
+ * @param project (boolean | null): true when install wrote the entry last, null for any other project entry.
  * @return (string[]): one warning per dropped item, in the order the old entry lists them.
  */
-function dropped(old: string, text: string, key: string | null, shown: string): string[] {
+function dropped(old: string, text: string, key: string | null, shown: string, project: boolean | null): string[] {
   const [[oldKeys, oldEnv], [newKeys, newEnv]] = [entryNames(old, key), entryNames(text, key)];
   const option = (arg: string) => arg.split("=", 1)[0]!;
   const given = new Set(entryArgs(text, key).map(option));
@@ -562,7 +703,7 @@ function dropped(old: string, text: string, key: string | null, shown: string): 
       .filter((name) => ![...PROJECT_KEYS, "env", ...newKeys].includes(name))
       .map((name) => `key ${pyRepr(name)}`),
     ...oldEnv
-      .filter((name) => !keptEnv(name, true) && !newEnv.includes(name))
+      .filter((name) => !keptEnv(name, project) && !newEnv.includes(name))
       .map((name) => `env variable ${pyRepr(name)}`),
     ...entryArgs(old, key)
       .filter((arg) => arg.startsWith("-") && !given.has(option(arg)))
@@ -579,7 +720,7 @@ function dropped(old: string, text: string, key: string | null, shown: string): 
  * @param entry (Record<string, unknown> | null): the server entry, or null to remove it.
  * @param shown (string): the file as shown to the user.
  * @param drop (boolean): return null instead of the emptied text when nothing else is left.
- * @param project (boolean): keep only enabled and the safe SELFGRAPH_* variables of the existing entry.
+ * @param project (boolean | null): a project config, which keeps only enabled and the variables keptEnv allows.
  * @return (string | null): the new text, the old one when nothing changes, or null when nothing else is left.
  */
 function merge(
@@ -588,7 +729,7 @@ function merge(
   entry: Record<string, unknown> | null,
   shown: string,
   drop = true,
-  project = false,
+  project: boolean | null = false,
 ): string | null {
   let data: Record<string, unknown> = {};
   if (text?.trim()) {
@@ -620,7 +761,7 @@ function merge(
         ...(entry.env as Record<string, unknown> | undefined),
       }).filter(([, value]) => value !== null),
     );
-    if (project)
+    if (project !== false)
       previous = Object.fromEntries(Object.entries(previous).filter(([name]) => PROJECT_KEYS.includes(name)));
     else entry = { ...entry, args: keepArgs(previous.command, previous.args, entry as ServerEntry) };
     data[key] = { ...servers, [SERVER]: { ...previous, ...entry, env: Object.keys(env).length ? env : undefined } };
@@ -835,7 +976,7 @@ function inlineEnv(text: string, at: number, shown: string): string[] {
  * @param quiet (boolean[]): per line, whether it is blank or a comment outside any value.
  * @param entry (ServerEntry): the new command, args, and optional env.
  * @param shown (string): the file as shown to the user.
- * @param project (boolean): keep only enabled and the safe SELFGRAPH_* variables of the existing table.
+ * @param project (boolean | null): a project config, which keeps only enabled and the variables keptEnv allows.
  * @return ([string[], string[]]): the table's other lines, and the env lines the new env does not replace.
  */
 function keptLines(
@@ -844,7 +985,7 @@ function keptLines(
   quiet: boolean[],
   entry: ServerEntry,
   shown: string,
-  project = false,
+  project: boolean | null = false,
 ): [string[], string[]] {
   const kept: string[] = [];
   const env: string[] = [];
@@ -870,7 +1011,7 @@ function keptLines(
       const names = [...parts.slice(2), ...(key?.[0] ?? [])];
       if (key === null) (sub ? env : kept).push(text);
       else if (names[0] !== "env") {
-        if (names[0] !== "command" && names[0] !== "args" && (!project || PROJECT_KEYS.includes(names[0]!)))
+        if (names[0] !== "command" && names[0] !== "args" && (project === false || PROJECT_KEYS.includes(names[0]!)))
           kept.push(text);
       } else if (names.length === 1)
         env.push(
@@ -897,7 +1038,7 @@ function keptLines(
  * @param entry (ServerEntry | null): the command, args, and optional env, or null to remove the table.
  * @param shown (string): the file as shown to the user.
  * @param drop (boolean): return null instead of the emptied text when nothing else is left.
- * @param project (boolean): keep only enabled and the safe SELFGRAPH_* variables of the existing table.
+ * @param project (boolean | null): a project config, which keeps only enabled and the variables keptEnv allows.
  * @return (string | null): the new text, the old one when nothing changes, or null when nothing else is left.
  */
 export function mergeToml(
@@ -905,11 +1046,11 @@ export function mergeToml(
   entry: ServerEntry | null,
   shown: string,
   drop = true,
-  project = false,
+  project: boolean | null = false,
 ): string | null {
   const lines = (text ?? "").match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const [headers, quiet] = tomlLayout(lines, shown);
-  if (entry !== null && !project && headers.some(([, parts]) => parts.join(".") === TOML_TABLE))
+  if (entry !== null && project === false && headers.some(([, parts]) => parts.join(".") === TOML_TABLE))
     entry = { ...entry, args: keepArgs(entryCommand(text ?? "", null), entryArgs(text ?? "", null, shown), entry) };
   const blocks: Array<[number, number]> = [];
   for (const [index, [first, parts]] of headers.entries()) {
@@ -1083,6 +1224,9 @@ export function planInstall(
       let files: Record<string, string> | undefined;
       let kept: string[] = [];
       let packages: string[] | undefined;
+      let trust: Change["trust"];
+      const trustFile = join(options.home, ...TRUST);
+      const mode = entryMode(project, trustFile, path, old, agent.key);
       if (rel === notes) {
         const block = options.remove ? null : `${NOTES_START}\n${installedSkill(memory)[MEMORY]}${NOTES_END}\n`;
         const head = rel.endsWith(".mdc") ? MDC_HEAD : "";
@@ -1090,8 +1234,8 @@ export function planInstall(
       } else if (rel !== SKILL) {
         const write = (value: ServerEntry | null) =>
           agent.key === null
-            ? mergeToml(old, value, shown, drop, project)
-            : merge(old, agent.key!, value, shown, drop, project);
+            ? mergeToml(old, value, shown, drop, mode)
+            : merge(old, agent.key!, value, shown, drop, mode);
         const previous = previousArgs(old, agent.key, shown);
         if (entry)
           entry.args = [
@@ -1101,7 +1245,8 @@ export function planInstall(
         text = write(entry);
         if (entry && text !== null)
           text = settledEntry(entry, old, text, agent.key, write, !options.existingOnly, printed);
-        if (entry && text !== null && project && old) warnings.push(...dropped(old, text, agent.key, shown));
+        if (entry && text !== null && project && old) warnings.push(...dropped(old, text, agent.key, shown, mode));
+        trust = entryTrust(project, trustFile, path, text, agent.key);
         if (entry && text !== null) {
           packages = entryPackages(entryEnv(text, agent.key), entryCli(text, agent.key));
           memory = entryMemory(text, agent.key);
@@ -1127,6 +1272,7 @@ export function planInstall(
           private: isPrivate,
           secret: isPrivate && !options.remove && text !== null && holdsSecret(text, agent.key),
           kept,
+          trust,
           changed:
             files && Object.keys(files).length
               ? Object.entries(files).some(
@@ -1330,6 +1476,11 @@ function checkWritable(changes: Change[]): void {
       );
     }
   }
+  const [trustFile, pending] = pendingTrust(changes);
+  if (trustFile && pending.size && !writable(trustFile, false))
+    throw new ValidationError(
+      `cannot write '~/${TRUST.join("/")}': permission denied; make it and its folder writable and try again`,
+    );
 }
 
 /**
@@ -1413,6 +1564,8 @@ export function applyChanges(changes: Change[], dryRun: boolean): string[] {
         );
     }
   }
+  const [trustFile, pending] = pendingTrust(changes);
+  if (!dryRun && trustFile) rememberTrust(trustFile, pending);
   if (dryRun) lines.push("Dry run: nothing was written.");
   else if (changes.some((c) => c.changed)) lines.push("Restart or reload the agent to pick up the change.");
   return lines;

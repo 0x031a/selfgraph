@@ -110,12 +110,29 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
 - A user config (`--global`) keeps the existing entry's other keys, such as
   `cwd` and `enabled`, and its whole `env`. A project config may come from a
   cloned repository, so there install rebuilds `command` and `args` and keeps
-  only `enabled` and the `SELFGRAPH_*` variables other than `SELFGRAPH_TOOLS`
-  and `SELFGRAPH_ALLOW_REMOTE_CODE`, written with only capital letters, digits,
-  and underscores (a TOML key with an escape such as `\u0054` is dropped). It
-  drops the rest, such as `cwd`, `disabled`, `envFile`, `NODE_OPTIONS`, npx
-  options, `--prefix`, `--tools`, and `--read-only`, and prints one warning on
-  stderr for each, such as
+  only `enabled` and some `SELFGRAPH_*` variables, written with only capital
+  letters, digits, and underscores (a TOML key with an escape such as `\u0054`
+  is dropped). Which variables it keeps depends on who wrote the entry last:
+  - An entry install wrote last keeps every such variable other than
+    `SELFGRAPH_TOOLS` and `SELFGRAPH_ALLOW_REMOTE_CODE`. For each project
+    config file, install records a digest of the env it wrote last in
+    `~/.selfgraph/install-trust.json`, which a repository cannot change. An env
+    that a later install replaced is unknown again. When that file is not
+    writable, a project install stops before it writes anything.
+  - Any other entry, such as one a cloned repository holds or one changed after
+    install wrote it, keeps only variables that cannot send data or keys to
+    another server: `SELFGRAPH_STORE`, `SELFGRAPH_START_LOCAL`,
+    `SELFGRAPH_NAMESPACE`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`,
+    `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`,
+    `SELFGRAPH_READ_ONLY`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`,
+    `SELFGRAPH_LLM_MAX_TOKENS`, `SELFGRAPH_SQLITE_BUSY_TIMEOUT`,
+    `SELFGRAPH_OUTPUT`, and `SELFGRAPH_MAINTENANCE_EVERY`. To keep a connection
+    or LLM setting, such as `SELFGRAPH_URI` or `SELFGRAPH_LLM_BASE_URL`, pass it
+    again as a flag, such as `--uri` or `--llm-base-url`.
+
+  Install drops the rest, such as `cwd`, `disabled`, `envFile`, `NODE_OPTIONS`,
+  npx options, `--prefix`, `--tools`, and `--read-only`, and prints one warning
+  on stderr for each, such as
   `warning: install drops key 'cwd' from the selfgraph entry in '.mcp.json'`.
 - `--tools PROFILE` (`core`, `write`, `admin`, or `all`) and `--read-only` go
   into the entry's `args` as the same `mcp` flags. A rerun without them keeps
