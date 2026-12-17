@@ -35,10 +35,10 @@ from ._serde import (
     from_iso,
     preference_edge_type,
 )
-from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern, casefold
+from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern
 from .errors import ValidationError
 from .extraction.chunking import count_tokens
-from .ids import _FORMAT, _word_runs, content_hash, embedding_key, normalize_text, profile_id
+from .ids import _FORMAT, _TRADE_MARKS, _fold_name, _word_runs, content_hash, embedding_key, normalize_text, profile_id
 from .models import (
     AnswerabilityReport,
     ContextData,
@@ -296,19 +296,19 @@ def _flags_partial(fn):
 
 
 def _fold(text: str) -> str:
-    """Normalize text to NFC and casefold it, so query and stored text compare in one form.
+    """Fold text as entity ids fold names, without trademark marks, so query and stored text compare in one form.
 
     @param text (str): the text to fold.
-    @return (str): the NFC-normalized, casefolded text.
+    @return (str): the NFKC-normalized, casefolded text.
     """
-    return normalize_text(casefold(normalize_text(text)))
+    return _fold_name(_TRADE_MARKS.sub("", text))
 
 
 def _plain(text: str) -> str:
     """Fold text like _fold and drop the accents U+0300 to U+036F on Latin letters, so cafe and café compare equal.
 
     @param text (str): the text to fold.
-    @return (str): the NFC-normalized, casefolded text without accents on its Latin letters.
+    @return (str): the folded text without accents on its Latin letters.
     """
     return normalize_text(_ACCENT.sub(r"\1", unicodedata.normalize("NFD", _fold(text))))
 

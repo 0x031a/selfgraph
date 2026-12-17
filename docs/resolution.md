@@ -88,7 +88,7 @@ the first signal that fires:
 |--------|------------|--------|
 | The candidate's id equals the entity's id. | 1.0 | `id` |
 | The candidate and the entity share an external id key with the same value. Keys and values are never blank: inserts, `create`, and `update` reject them. | 1.0 | `external_id` |
-| The candidate's name or an eligible alias matches the entity's name or an eligible alias, after NFC normalization and case folding. | 0.95 | `alias` |
+| The candidate's name or an eligible alias matches the entity's name or an eligible alias, after NFKC normalization and case folding. | 0.95 | `alias` |
 | Same type, and the lexical similarity of a candidate name or eligible alias and an entity name or eligible alias reaches `threshold`. Only with `fuzzy=True`. | the best score | `similarity` |
 
 An alias that starts with `the`, `a`, `an`, `this`, `that`, `these`, or
@@ -371,7 +371,7 @@ Each match is `{entity, score, matched}`:
 
 | `matched` | When | `score` |
 |-----------|------|---------|
-| `name` | The name equals the entity's name after NFC normalization and case folding, or derives the entity's id under its type, as an insert that merges into it would: `Acme Incorporated` and `Acme` find `company:acme`. | 1.0 |
+| `name` | The name equals the entity's name after NFKC normalization and case folding, or derives the entity's id under its type, as an insert that merges into it would: `Acme Incorporated` and `Acme` find `company:acme`. | 1.0 |
 | `alias` | It equals one of the entity's aliases the same way. | 1.0 |
 | `name` or `alias` | They are equal only once accents on Latin letters are dropped: `Jose Muller` finds `José Müller`. | 0.95 |
 | `similarity` | Only with `fuzzy`: the lexical similarity of the names reaches 0.92 and `distinct_names` keeps them together. | the similarity |

@@ -495,7 +495,8 @@ found.hits[0].id  # "function:billing.chargecard"
   once. Its `id` is the chunk id, and `passage` holds `source_id`,
   `source_version`, and `text`.
 - Matching ignores letter case and accents on Latin letters, so `cafe` finds
-  `Café`; other scripts keep their marks, so Cyrillic `мой` and `мои` differ. Chinese,
+  `Café`, and folds text with NFKC like entity ids, so `Hydra` finds
+  full-width `Ｈｙｄｒａ`; other scripts keep their marks, so Cyrillic `мой` and `мои` differ. Chinese,
   Japanese, Korean, Thai, Lao, Khmer, and Burmese text is matched by overlapping
   character pairs, combining marks counted as characters, so `火箭` and `ธนาคาร`
   find a passage that holds them inside a longer run. Tokens are computed when a

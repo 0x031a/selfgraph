@@ -57,7 +57,7 @@ const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
 export const FORMAT = new RegExp(`[${FORMAT_CLASS}]`, "gu");
 const PUNCT = new RegExp(`[^${WORD_CLASS}${PY_WS_CLASS}${MARK_CLASS}${SYMBOL_CLASS}]+`, "gu");
 const SYMBOL = new RegExp(`[${SYMBOL_CLASS}]+`, "gu");
-const TRADE_MARKS = /[\u00a9\u00ae\u2120\u2122]/gu;
+export const TRADE_MARKS = /[\u00a9\u00ae\u2120\u2122]/gu;
 const NON_IDENT = new RegExp(`[^${WORD_CLASS}${MARK_CLASS}]+`, "gu");
 const DOTTED = new RegExp(
   `(?:(?<![${WORD_CLASS}${MARK_CLASS}])(?<![a-z]\\.)|(?<=[${WORD_CLASS}${MARK_CLASS}][a-z]\\.))(?:[a-z]\\.)+[a-z]\\.?$`,
@@ -183,7 +183,7 @@ export function normalizeSourceText(text: string): string {
  * @param value (string): the text to fold.
  * @return (string): the NFKC-normalized, casefolded text.
  */
-function foldName(value: string): string {
+export function foldName(value: string): string {
   return casefold(value.normalize("NFKC").replaceAll("\u0130", "i")).normalize("NFKC");
 }
 

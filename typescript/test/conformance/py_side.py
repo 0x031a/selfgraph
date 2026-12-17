@@ -2258,10 +2258,11 @@ TERM_FOLDING_TEXTS = [
     "アクメ社のロケット iPhone手机 2025年 회사에서 일한다",
     "王\U00020001\U00031350 火 Đà Nẵng ǰ İstanbul Ёлка Ελλάδα",
     "Мой дом, мои книги. Thé à la menthe.",
+    "Ｈｙｄｒａ Ｌａｂｓ™",
 ]
 TERM_FOLDING_QUERIES = [
     *("cafe", "Café", "jose", "zurich", "resume", "naive", "火箭", "安妮", "阿克米公司", "Bob Cafe"),
-    *("thé", "мои", "мой"),
+    *("thé", "мои", "мой", "hydra", "Ｈｙｄｒａ"),
 ]
 TERM_FOLDING_QUESTIONS = [
     "Where does Ann Lee work in 2025?",

@@ -324,6 +324,9 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       expect(result.hits[0]!.map((hit) => hit[0])).toEqual(["entity", "passage"]);
       expect(result.hits[10]!.map((hit) => hit[1])).toEqual(["drink:thé", expect.any(String)]);
       expect(result.tokens[4]).toEqual(["мой", "дом", "мои", "книги", "the", "a", "la", "menthe"]);
+      expect(result.tokens[5]).toEqual(["hydra", "labs"]);
+      expect(result.hits[13]).toEqual(result.hits[14]);
+      expect(result.hits[13]!.map((hit) => hit[0])).toEqual(["passage"]);
       expect((result.answerable as Array<{ missing: string[] }>).map((r) => r.missing)).toEqual([
         [],
         [],
@@ -358,7 +361,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       expect(reports.map((r) => [r.verdict, ...r.terms.map((t) => `${t.term}:${t.status}`)])).toEqual([
         ["answerable", "张伟:entity", "工作:passage"],
         ["answerable", "田中太郎:entity", "働:passage"],
-        ["answerable", "สมชาย:entity", "ทำงาน:passage"],
+        ["answerable", "สมชาย:entity", `${"ทำงาน".normalize("NFKC")}:passage`],
         ["answerable", "ສົມພອນ:entity", "ເຮັດວຽກ:passage"],
         ["partial", "ann lee:entity", "work:missing"],
         ["not_answerable", "ผ้าไหมราคา:missing"],
@@ -368,7 +371,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         ["partial", "张伟:entity", "喜欢几何:missing"],
         ["answerable", "张伟:entity", "住:passage"],
         ["answerable", "田中太郎:entity", "東京:passage", "働:passage"],
-        ["answerable", "สมชาย:entity", "ทำงาน:passage"],
+        ["answerable", "สมชาย:entity", `${"ทำงาน".normalize("NFKC")}:passage`],
         ["partial", "민수는:passage", "어느:missing", "회사에:passage", "다녀요:missing"],
         ["partial", "田中太郎:entity", "行:missing"],
         ["partial", "田中太郎:entity", "父:missing"],
