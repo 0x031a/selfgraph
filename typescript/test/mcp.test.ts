@@ -6,6 +6,9 @@ import {
   DEFAULT_SETTINGS,
   type GraphSettings,
   KuzuStore,
+  type NeighborsResult,
+  neighborsMermaid,
+  type PathResult,
   SelfGraph,
   toNeo4jOntology,
 } from "../src/index.js";
@@ -262,6 +265,26 @@ it("retrieve sends context and seed ids, and the subgraph only on request", asyn
   const { subgraph: _subgraph, context_records: _records, ...rest } = full;
   expect(lean).toEqual({ ...rest, seeds: full.seeds.map(({ id, score }) => ({ id, score })) });
   expect(full.subgraph.relations.map((r) => r.id)).toEqual(["relation:ab"]);
+  const mermaid = await mcpOk<Record<string, unknown>>("retrieve", { ...args, format: "mermaid" });
+  expect(mermaid.diagram).toContain("flowchart LR");
+  expect(mermaid.subgraph).toBeUndefined();
+  const fullMermaid = await mcpOk<Record<string, unknown>>("retrieve", {
+    ...args,
+    format: "mermaid",
+    include_subgraph: true,
+  });
+  expect(fullMermaid.diagram).toContain("flowchart LR");
+  expect(fullMermaid.subgraph).toBeDefined();
+  const near = await mcpOk<Record<string, unknown>>("neighbors", { entity_id: "t:a", format: "mermaid" });
+  const walk = await mcpOk<NeighborsResult>("neighbors", { entity_id: "t:a" });
+  expect(near).toEqual({ diagram: neighborsMermaid(walk), truncated: false });
+  const path = await mcpOk<Record<string, unknown>>("find_path", {
+    from_id: "t:a",
+    to_id: "t:b",
+    format: "mermaid",
+  });
+  const steps = await mcpOk<PathResult>("find_path", { from_id: "t:a", to_id: "t:b" });
+  expect(path).toEqual({ diagram: neighborsMermaid(steps), truncated: false });
 });
 
 it("graph_diff pages by default", async () => {

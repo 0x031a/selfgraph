@@ -7,6 +7,83 @@ import { bySource, live, mask, py, roundFloats, specs, ts } from "./conformance/
 import { dump, write } from "./conformance/ts_side.js";
 import { uniqueNs } from "./helpers.js";
 
+/**
+ * Check the results both SDKs must return for the shared write operations.
+ * @param ops (unknown): one SDK's write results.
+ * @param store (string): the store under test.
+ */
+function expectSharedResults(ops: unknown, store: string): void {
+  expect((ops as { backfilled_relations: unknown }).backfilled_relations).toEqual([
+    ["thing:paris"],
+    ["thing:rome"],
+    ["thing:berlin"],
+    ["thing:berlin"],
+  ]);
+  const dec = ids.decisionId("person:jane-doe", "Pick HydraDB");
+  const step = ids.stepId(dec, 0);
+  expect((ops as { dec_retry: unknown }).dec_retry).toEqual({
+    links: [
+      ["CONSIDERED", dec, "database:postgres"],
+      ["FROM", step, "company:acme"],
+      ["MADE_DECISION", "person:jane-doe", dec],
+      ["RESULTED_IN", dec, "database:hydradb"],
+      ["TO", step, "database:hydradb"],
+    ],
+    unchanged: true,
+  });
+  if (store === "hydradb") {
+    expect((ops as { extra_label: unknown }).extra_label).toEqual({
+      primary: "extra:batch-1",
+      batch_extra: "extra:batch-2",
+      single_extra: "extra:single",
+    });
+  }
+  expect((ops as { large_document: unknown }).large_document).toEqual({ entity: 40_000, relation: 40_000 });
+  expect((ops as { namespaces: unknown }).namespaces).toEqual({
+    active: "<ns>:listed:a",
+    namespaces: [
+      { namespace: "<ns>:listed:a", entities: 2, relations: 1 },
+      { namespace: "<ns>:listed:b", entities: 0, relations: 0 },
+    ],
+    similar: {
+      lint: [{ code: "similar_namespace", count: 1, sample: ["<ns>:listed:a"] }],
+      retrieve: ["empty_graph", ["<ns>:listed:a"]],
+    },
+  });
+  const folded = (ops as { rows_folded: Record<string, string[][]> }).rows_folded;
+  expect(Object.fromEntries(Object.entries(folded).map(([name, ws]) => [name, ws.length]))).toEqual({
+    bool_int: 1,
+    nested: 1,
+    evidence_only: 0,
+    explicit_id: 0,
+  });
+  const located = (ops as { quotes_located: Record<string, { warnings: unknown[]; evidence: unknown[] }> })
+    .quotes_located;
+  expect(
+    Object.fromEntries(
+      Object.entries(located).map(([name, row]) => [
+        name,
+        [row.warnings.length, row.evidence[0], row.evidence[2], row.evidence[3]],
+      ]),
+    ),
+  ).toEqual({
+    invented: [1, null, null, null],
+    folded: [0, "Ann Lee works at Acme", 0, 21],
+    repeated: [0, "Ann Lee works at Acme", 30, 51],
+    end_only: [0, "Ann Lee works at Acme", 30, 51],
+    emoji_strasse: [0, "Acme on Hauptstraße", 19, 38],
+    nel_space: [0, "Ann\x85Lee works", 0, 13],
+    bom_not_space: [1, null, null, null],
+  });
+  const exported = (ops as { export_facts: { first: unknown; second: unknown } }).export_facts;
+  expect(exported.second, "an export inserts back to the same facts").toEqual(exported.first);
+  const plural = (ops as { retrieval_plural_seeds: Record<string, { seeds: string[]; verdict: string }> })
+    .retrieval_plural_seeds;
+  expect(Object.values(plural).map((row) => [row.seeds.length > 0, row.verdict])).toEqual(
+    Object.keys(plural).map(() => [true, "answerable"]),
+  );
+}
+
 describe.skipIf(!specs.length)("cross-language conformance with the Python SDK", () => {
   for (const { name: store } of specs) {
     it.skipIf(!live.get(store))(
@@ -117,93 +194,7 @@ describe.skipIf(!specs.length)("cross-language conformance with the Python SDK",
           mask(roundFloats(bySource(pyReadsPy))),
         );
         expect(mask(tsOps), `both libraries return the same results ${where}`).toEqual(mask(pyOps));
-        for (const ops of [pyOps, tsOps]) {
-          expect((ops as { backfilled_relations: unknown }).backfilled_relations).toEqual([
-            ["thing:paris"],
-            ["thing:rome"],
-            ["thing:berlin"],
-            ["thing:berlin"],
-          ]);
-        }
-        const dec = ids.decisionId("person:jane-doe", "Pick HydraDB");
-        const step = ids.stepId(dec, 0);
-        for (const ops of [pyOps, tsOps]) {
-          expect((ops as { dec_retry: unknown }).dec_retry).toEqual({
-            links: [
-              ["CONSIDERED", dec, "database:postgres"],
-              ["FROM", step, "company:acme"],
-              ["MADE_DECISION", "person:jane-doe", dec],
-              ["RESULTED_IN", dec, "database:hydradb"],
-              ["TO", step, "database:hydradb"],
-            ],
-            unchanged: true,
-          });
-        }
-        if (store === "hydradb") {
-          for (const ops of [pyOps, tsOps]) {
-            expect((ops as { extra_label: unknown }).extra_label).toEqual({
-              primary: "extra:batch-1",
-              batch_extra: "extra:batch-2",
-              single_extra: "extra:single",
-            });
-          }
-        }
-        for (const ops of [pyOps, tsOps]) {
-          expect((ops as { large_document: unknown }).large_document).toEqual({ entity: 40_000, relation: 40_000 });
-        }
-        for (const ops of [pyOps, tsOps]) {
-          expect((ops as { namespaces: unknown }).namespaces).toEqual({
-            active: "<ns>:listed:a",
-            namespaces: [
-              { namespace: "<ns>:listed:a", entities: 2, relations: 1 },
-              { namespace: "<ns>:listed:b", entities: 0, relations: 0 },
-            ],
-            similar: {
-              lint: [{ code: "similar_namespace", count: 1, sample: ["<ns>:listed:a"] }],
-              retrieve: ["empty_graph", ["<ns>:listed:a"]],
-            },
-          });
-        }
-        for (const ops of [pyOps, tsOps]) {
-          const folded = (ops as { rows_folded: Record<string, string[][]> }).rows_folded;
-          expect(Object.fromEntries(Object.entries(folded).map(([name, ws]) => [name, ws.length]))).toEqual({
-            bool_int: 1,
-            nested: 1,
-            evidence_only: 0,
-            explicit_id: 0,
-          });
-        }
-        for (const ops of [pyOps, tsOps]) {
-          const located = (ops as { quotes_located: Record<string, { warnings: unknown[]; evidence: unknown[] }> })
-            .quotes_located;
-          expect(
-            Object.fromEntries(
-              Object.entries(located).map(([name, row]) => [
-                name,
-                [row.warnings.length, row.evidence[0], row.evidence[2], row.evidence[3]],
-              ]),
-            ),
-          ).toEqual({
-            invented: [1, null, null, null],
-            folded: [0, "Ann Lee works at Acme", 0, 21],
-            repeated: [0, "Ann Lee works at Acme", 30, 51],
-            end_only: [0, "Ann Lee works at Acme", 30, 51],
-            emoji_strasse: [0, "Acme on Hauptstraße", 19, 38],
-            nel_space: [0, "Ann\x85Lee works", 0, 13],
-            bom_not_space: [1, null, null, null],
-          });
-        }
-        for (const ops of [pyOps, tsOps]) {
-          const exported = (ops as { export_facts: { first: unknown; second: unknown } }).export_facts;
-          expect(exported.second, "an export inserts back to the same facts").toEqual(exported.first);
-        }
-        for (const ops of [pyOps, tsOps]) {
-          const plural = (ops as { retrieval_plural_seeds: Record<string, { seeds: string[]; verdict: string }> })
-            .retrieval_plural_seeds;
-          expect(Object.values(plural).map((row) => [row.seeds.length > 0, row.verdict])).toEqual(
-            Object.keys(plural).map(() => [true, "answerable"]),
-          );
-        }
+        for (const ops of [pyOps, tsOps]) expectSharedResults(ops, store);
         rmSync(evidence, { recursive: true, force: true });
       },
       300_000,
