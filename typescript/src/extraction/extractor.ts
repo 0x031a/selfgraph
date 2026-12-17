@@ -3,7 +3,7 @@ import { type Chunking, chunkBy, loadTokenizer } from "../chunking.js";
 import { ExtractionError, ValidationError } from "../errors.js";
 import * as ids from "../ids.js";
 import { log } from "../internal/log.js";
-import { comparePy, deepEqual, pyRepr, pySplit, pyStrip, utf8 } from "../internal/py.js";
+import { comparePy, deepEqual, pyRepr, pySplit, pyStrip } from "../internal/py.js";
 import { epochMicros, parseIso, toIso } from "../internal/time.js";
 import { traced } from "../internal/tracing.js";
 import { LETTER_CLASS, lower } from "../internal/unicode.js";
@@ -727,6 +727,7 @@ export interface LLMExtractorOptions {
   schema?: ParsedSchema | null;
   source_id?: string | null;
   chunking?: Chunking;
+  sizes?: [number, number] | null;
   stored?: ((names: string[]) => Promise<string[]>) | null;
 }
 
@@ -739,6 +740,7 @@ const OPTION_KEYS = keysOf<LLMExtractorOptions>({
   schema: true,
   source_id: true,
   chunking: true,
+  sizes: true,
   stored: true,
 });
 
@@ -759,6 +761,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
   private readonly options: LLMExtractorOptions;
   private readonly sourceId: string | null;
   private readonly chunking: Chunking;
+  private readonly sizes: [number, number] | null;
   private readonly schema: ParsedSchema | null;
   private readonly stored: ((names: string[]) => Promise<string[]>) | null;
   held: Set<string> | null = null;
@@ -787,6 +790,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
     this.catalogs = { entities, relations };
     this.sourceId = options.source_id ?? null;
     this.chunking = options.chunking ?? "tokens";
+    this.sizes = options.sizes ?? null;
     this.schema = options.schema ?? null;
     this.stored = options.stored ?? null;
   }
@@ -848,7 +852,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
   async extract(document: ParsedDocument): Promise<ParsedExtraction> {
     this.warnings = [];
     await loadTokenizer();
-    const chunks = chunkBy(document.text, this.chunking);
+    const chunks = chunkBy(document.text, this.chunking, this.sizes);
     if (!chunks.length) return Extraction.parse({});
 
     const rawEntities: RawEntity[] = [];
@@ -951,8 +955,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
     await Promise.all(Array.from({ length: Math.min(chunksAtOnce * steps.length, calls.length) }, worker));
     if (fatal !== null) throw fatal;
 
-    const version =
-      this.sourceId === null ? null : ids.sourceVersionId(this.sourceId, ids.contentHash(utf8(document.text)));
+    const version = this.sourceId === null ? null : ids.textVersionId(this.sourceId, document.text, this.sizes);
     calls.forEach(({ chunk, kind, model }, i) => {
       const baseUrl = (model as { base_url?: string | null }).base_url ?? null;
       const outcome = outcomes[i]!;

@@ -447,6 +447,22 @@ export function sourceVersionId(sourceId: string, contentHashHex: string): strin
 }
 
 /**
+ * The version id of a source text, the one helper every text insert, check, and extractor builds it with. Text
+ * chunked at the default sizes keeps the id of its text alone; other sizes add the size and overlap to the digest,
+ * so the same text chunked another way is a version of its own.
+ *
+ * @param sourceId (string): the source id.
+ * @param text (string): the source text.
+ * @param sizes ([number, number] | null): the chunk size and overlap from chunkSizes, or null for the defaults.
+ * @return (string): the source version id.
+ */
+export function textVersionId(sourceId: string, text: string, sizes: [number, number] | null = null): string {
+  let digest = contentHash(utf8(text));
+  if (sizes !== null) digest = contentHash(utf8(`${digest}:${sizes[0]}:${sizes[1]}`));
+  return sourceVersionId(sourceId, digest);
+}
+
+/**
  * A stable digest of raw source content.
  *
  * @param content (Uint8Array): the raw source content.

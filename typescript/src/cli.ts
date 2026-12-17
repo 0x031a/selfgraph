@@ -1031,6 +1031,8 @@ type SyncFlags = {
   resolver?: string;
   contradiction?: string;
   chunking?: Chunking;
+  chunkSize?: number;
+  chunkOverlap?: number;
 };
 
 /**
@@ -1086,6 +1088,8 @@ async function syncCliFiles(
       resolver: (o.resolver as ResolverMode | undefined) ?? null,
       contradiction: o.contradiction as ContradictionMode | undefined,
       chunking: o.chunking,
+      chunk_size: o.chunkSize ?? null,
+      chunk_overlap: o.chunkOverlap ?? null,
       force: o.force === true,
     });
   } finally {
@@ -2665,6 +2669,16 @@ export function buildParser(): Command<[], GlobalOptions> {
       "extract the text again, even when --source-id already holds it with the same event time, metadata, and extraction settings",
     )
     .addOption(chunkingOption())
+    .option(
+      "--chunk-size <n>",
+      "most tokens per chunk (default 512); another size stores the text as a version of its own",
+      intArg("--chunk-size"),
+    )
+    .option(
+      "--chunk-overlap <n>",
+      "tokens consecutive chunks share (default min(64, chunk size / 4))",
+      intArg("--chunk-overlap"),
+    )
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((text, o, cmd) =>
@@ -2678,6 +2692,8 @@ export function buildParser(): Command<[], GlobalOptions> {
             contradiction: o.contradiction as ContradictionMode | undefined,
             replace_source: o.replaceSource === true,
             chunking: o.chunking,
+            chunk_size: o.chunkSize ?? null,
+            chunk_overlap: o.chunkOverlap ?? null,
             facts: o.facts === undefined ? undefined : (readJson(o.facts, "facts") as FactsInput),
             force: o.force === true,
             restate: o.restate !== false,
@@ -2735,6 +2751,16 @@ export function buildParser(): Command<[], GlobalOptions> {
       "print each insert result in full instead of the first 50 ids of each list and their counts",
     )
     .addOption(chunkingOption())
+    .option(
+      "--chunk-size <n>",
+      "most tokens per chunk (default 512); another size stores the text as a version of its own",
+      intArg("--chunk-size"),
+    )
+    .option(
+      "--chunk-overlap <n>",
+      "tokens consecutive chunks share (default min(64, chunk size / 4))",
+      intArg("--chunk-overlap"),
+    )
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((directory, o, cmd) => syncCommand(cmd, directory, o));

@@ -12,6 +12,7 @@ under Unreleased here.
 
 ### Added
 
+- `insert.text` and `insert.sync` take `chunk_size` and `chunk_overlap`, with `--chunk-size` and `--chunk-overlap` on `insert text` and `sync`; a size other than the default makes the text a version of its own (#1599).
 - `selfgraph migrate` copies a Kuzu or SQLite graph into the project's local HydraDB node, history included; `--to-store ladybug` copies into LadybugDB (#1188, #1197).
 - Stores: `SQLiteStore` (#905, #914, #917), `LadybugStore` (#1197), and a local HydraDB node per project for `store="hydradb"` with no URI (#1187).
 - `export_snapshot` and `import_snapshot`, with CLI commands (#901); `-` writes snapshots and facts to stdout (#1247).

@@ -25,6 +25,7 @@ __all__ = [
     "profile_id",
     "source_node_id",
     "source_version_id",
+    "text_version_id",
     "chunk_id",
     "evidence_id",
     "quote_label",
@@ -656,6 +657,23 @@ def source_version_id(source_id: str, content_hash: str) -> str:
     """
     _require_str("source_id", source_id)
     return f"sv:{_hash(source_id, content_hash)}"
+
+
+def text_version_id(source_id: str, text: str, sizes: tuple[int, int] | None = None) -> str:
+    """The version id of a source text, the one helper every text insert, check, and extractor builds it with.
+
+    Text chunked at the default sizes keeps the id of its text alone; other sizes add the size and overlap to the
+    digest, so the same text chunked another way is a version of its own.
+
+    @param source_id (str): the source id.
+    @param text (str): the source text.
+    @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
+    @return (str): the derived source version id.
+    """
+    digest = content_hash(text.encode("utf-8"))
+    if sizes is not None:
+        digest = content_hash(f"{digest}:{sizes[0]}:{sizes[1]}".encode())
+    return source_version_id(source_id, digest)
 
 
 def content_hash(content: bytes) -> str:
