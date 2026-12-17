@@ -4578,6 +4578,8 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
       await errorOf(() => graph.insert.extract(123 as never, { redact: "bad" as never })),
       await errorOf(() => graph.insert.extract("x\0", { chunking: "bad" as never })),
       await errorOf(() => graph.insert.extract(" ", { chunking: "bad" as never })),
+      await errorOf(() => graph.insert.extract(" ", { chunk_size: 0 })),
+      await errorOf(() => graph.insert.extract(" ", { chunk_size: 8, chunk_overlap: 8 })),
     ],
     dec_create_status: await errorOf(() => graph.decisions.create("Bad status", { status: "weird" as never })),
     dec_list_status: await errorOf(() => graph.decisions.list({ status: "weird" as never })),
