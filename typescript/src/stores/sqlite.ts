@@ -265,6 +265,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       if (this.path !== ":memory:" && !readOnly) {
         whileLocked(() => this.db.exec("PRAGMA journal_mode = WAL"), this.busyMs);
         this.db.exec("PRAGMA synchronous = NORMAL");
+        this.db.exec("PRAGMA secure_delete = ON");
       }
       this.db.exec("PRAGMA busy_timeout = 0");
     } catch (exc) {

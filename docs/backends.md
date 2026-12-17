@@ -167,6 +167,10 @@ same ids and records as every other store.
   process that crashes or is killed loses no committed write. A power loss or
   an operating system crash can lose the last commits, but the file is never
   corrupted.
+- A write connection also sets `secure_delete = ON`, so SQLite overwrites the
+  pages a delete frees. After `sources.erase` and `close()`, the erased text is
+  no longer in the database file. Other stores may keep freed data on disk
+  until their own compaction.
 - `transaction()` is a SQLite transaction, so a failed insert rolls back as one
   unit. Write groups in one process run one at a time.
 - In Python, a store runs its SQLite calls on one worker thread, so a long write

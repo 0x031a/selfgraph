@@ -42,6 +42,19 @@ def test_sqlite_store_writes_a_file_with_synchronous_normal_in_wal_mode(tmp_path
     run(g.close())
 
 
+def test_sqlite_erase_leaves_no_erased_text_in_the_closed_files(tmp_path):
+    path = tmp_path / "graph.sqlite"
+    secret = "PATIENT-HIV-POSITIVE-7731"
+    g = SelfGraph(store=SQLiteStore(str(path)), namespace="sq")
+    run(g.initialize())
+    run(g.insert.text(f"Medical note: {secret}. Keep private. " * 200, source_id="note-1"))
+    for i in range(50):
+        run(g.insert.text(f"Public doc {i} about Paris. " * 40, source_id=f"p{i}"))
+    run(g.sources.erase("note-1"))
+    run(g.close())
+    assert not [f.name for f in tmp_path.iterdir() if secret.encode() in f.read_bytes()]
+
+
 def test_sqlite_store_rolls_back_a_failed_transaction_and_refuses_cypher():
     store = SQLiteStore(":memory:")
     run(store.initialize())
