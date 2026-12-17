@@ -2161,19 +2161,22 @@ function quotable(version: Props | undefined, asOf: ops.AsOf | null): boolean {
  * @param store (GraphPrimitives): the graph store.
  * @param ns (string): the namespace.
  * @param versions (string[]): the source version ids.
+ * @param held (Map<string, Array<[string, string, string]>>): chunk texts already read by version, not read again.
  * @return (Map<string, Array<[string, string, string]>>): each source version's chunk sections, texts, and chunk ids, in chunk order.
  */
 async function chunkTexts(
   store: GraphPrimitives,
   ns: string,
   versions: string[],
+  held: Map<string, Array<[string, string, string]>> = new Map(),
 ): Promise<Map<string, Array<[string, string, string]>>> {
+  const unread = versions.filter((sv) => !held.has(sv));
   const edges = await ops.edgesAt(
     store,
     ns,
     { from_label: L_SOURCE_VERSION, to_label: L_CHUNK, type: R_HAS_CHUNK },
     "from_in",
-    versions,
+    unread,
   );
   const chunks = await ops.nodesById(
     store,
@@ -2181,7 +2184,7 @@ async function chunkTexts(
     L_CHUNK,
     edges.map((edge) => edge.to_id),
   );
-  const ordered = new Map<string, Array<[number, string, string, string]>>(versions.map((sv) => [sv, []]));
+  const ordered = new Map<string, Array<[number, string, string, string]>>(unread.map((sv) => [sv, []]));
   for (const edge of edges) {
     const chunk = chunks.get(edge.to_id)!;
     const text = typeof chunk.text === "string" ? pyStrip(chunk.text) : "";
@@ -2190,7 +2193,7 @@ async function chunkTexts(
   }
   const triples = (found: Array<[number, string, string, string]>) =>
     found.sort((a, b) => a[0] - b[0]).map(([, ...p]) => p);
-  return new Map([...ordered].map(([sv, found]) => [sv, triples(found)]));
+  return new Map(versions.map((sv) => [sv, held.get(sv) ?? triples(ordered.get(sv)!)]));
 }
 
 /** The evidence records by target and the source versions by id (null for one not stored) that one retrieve read. */
@@ -2235,6 +2238,7 @@ function heldVersions(read: EvidenceRead, wanted: string[]): Map<string, Props> 
  * @param asOf (ops.AsOf | null): skip source versions that took effect after its valid time or were written after its known time.
  * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs, for the phrase bonus.
  * @param read (EvidenceRead): filled with the evidence records read by target and the source versions read by id (null for one not stored), so evidenceSources and attachSources read them once.
+ * @param textsRead (Map<string, Array<[string, string, string]>>): filled with the chunk texts read by source version, so passageHits reads them once.
  * @return (Map<string, string>): passage texts and their chunk ids, most query-relevant first; a version replaced by a newer one of its source (insert.text with replace_source) by then is skipped.
  */
 async function collectPassages(
@@ -2246,6 +2250,7 @@ async function collectPassages(
   asOf: ops.AsOf | null = null,
   pairs: Array<[string, string]> = [],
   read: EvidenceRead = newEvidenceRead(),
+  textsRead: Map<string, Array<[string, string, string]>> = new Map(),
 ): Promise<Map<string, string>> {
   const distOf = distanceIn(dist);
   const terms = stemSet(queryTokens);
@@ -2291,6 +2296,7 @@ async function collectPassages(
   for (const batch of ops.batches([...svDist.keys()])) {
     const textsByVersion = await chunkTexts(store, ns, batch);
     retained.push(textsByVersion);
+    for (const [sv, texts] of textsByVersion) textsRead.set(sv, texts);
     const docs: PassageDoc[] = [];
     for (const texts of textsByVersion.values()) {
       for (const [section, text] of texts) {
@@ -2965,9 +2971,10 @@ async function run(
   const shown = new Map(entities.map((e) => [e.id, e]));
   const pairs = query !== null ? queryPairs(query, stemSet(queryTokens)) : [];
   const read = newEvidenceRead();
-  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf, pairs, read);
+  const textsRead = new Map<string, Array<[string, string, string]>>();
+  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf, pairs, read, textsRead);
   if (query !== null) {
-    const namespaceHits = await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf, false, pairs);
+    const namespaceHits = await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf, false, pairs, textsRead);
     passages = fusePassages(passages, namespaceHits);
   }
   const names = new Map(entities.map((e) => [e.id, displayName(e)]));
@@ -3083,6 +3090,7 @@ function matched(found: Set<string>, folded: string, stems: Set<string> | Map<st
  * @param asOf (AsOf | null): read only the source versions quotable at this time, as retrieve does.
  * @param lone (boolean): also keep a chunk when it holds a lone unspaced-script query character.
  * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs, for the phrase bonus.
+ * @param held (Map<string, Array<[string, string, string]>>): chunk texts already read by version, not read again.
  * @return (SearchHit[]): the best k passage hits, ties by chunk id.
  */
 async function passageHits(
@@ -3093,6 +3101,7 @@ async function passageHits(
   asOf: ops.AsOf | null,
   lone = false,
   pairs: Array<[string, string]> = [],
+  held: Map<string, Array<[string, string, string]>> = new Map(),
 ): Promise<SearchHit[]> {
   const terms = stemSet(queryTokens);
   let stats: CorpusStats | null = null;
@@ -3101,7 +3110,7 @@ async function passageHits(
   for await (const page of ops.scanNodes(store, ns, L_SOURCE_VERSION)) {
     const versions = new Map(page.filter((v) => quotable(v, asOf)).map((v) => [v.id as string, v]));
     const docs: PassageDoc[] = [];
-    for (const [sv, chunks] of await chunkTexts(store, ns, [...versions.keys()])) {
+    for (const [sv, chunks] of await chunkTexts(store, ns, [...versions.keys()], held)) {
       for (const [section, text, cid] of chunks) {
         const doc = passageDoc(section, text);
         const identity = `${section}\n${text}`;

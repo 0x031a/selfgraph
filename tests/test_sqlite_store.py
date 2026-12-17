@@ -756,6 +756,25 @@ def test_sqlite_search_and_retrieve_read_each_new_evidence_record_of_a_named_ent
     run(g.close())
 
 
+def test_sqlite_retrieve_reads_each_chunk_behind_a_named_entity_once(tmp_path):
+    g = SelfGraph(store=SQLiteStore(str(tmp_path / "chunks.sqlite")), namespace="chunks")
+    for i in range(40):
+        run(g.insert.text(f"Person {i} Lee works at Acme. Person {i} Lee likes topic {i}.", source_id=f"note-{i}"))
+    real, seen = g.store.match_nodes, []
+
+    async def counted(ns, label, *args, **kwargs):
+        found = await real(ns, label, *args, **kwargs)
+        if label == "Chunk":
+            seen.extend(row["id"] for row in found)
+        return found
+
+    g.store.match_nodes = counted
+    result = run(g.retrieve("Who works at Acme?"))
+    assert "works at Acme" in result.context
+    assert len(seen) == len(set(seen)) >= 40
+    run(g.close())
+
+
 def test_sqlite_retired_check_reads_each_evidence_record_once_and_stops_at_a_live_record(tmp_path):
     from selfgraph import _ops
 
