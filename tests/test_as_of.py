@@ -795,6 +795,26 @@ def _employers(g, when, **at):
     return [r.to_entity for r in run(g.neighbors("person:ann", as_of=when, **at)).relations]
 
 
+def test_a_backfilled_source_version_keeps_its_relations_in_event_time_order():
+    g = fresh_graph("asof")
+
+    def note(company, year):
+        facts = {"entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": company}]}
+        facts["relations"] = [works_at(company.lower())]
+        text = f"Ann works at {company}."
+        return run(g.insert.text(text, source_id="hr", event_time=utc(year), replace_source=True, facts=facts))
+
+    note("Initech", 1990)
+    note("Globex", 2004)
+    assert note("Acme", 2000).warnings == []
+    assert [_employers(g, w) for w in (utc(1995), utc(2001), utc(2005), None)] == [
+        ["company:initech"],
+        ["company:acme"],
+        ["company:globex"],
+        ["company:globex"],
+    ]
+
+
 def test_correct_moves_a_start_and_retires_the_rival_from_the_new_time():
     g = employment_graph("correct", contradiction="supersede")
     acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))

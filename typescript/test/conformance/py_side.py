@@ -4758,6 +4758,10 @@ async def write(graph):
         result = await backfill.search("Ann lives", kinds=["passage"], as_of=date)
         out["backfilled_source"].append([hit.passage.text for hit in result.hits])
     assert out["backfilled_source"] == [[versions[0]], [versions[1]], [versions[2]], [versions[2]]]
+    out["backfilled_relations"] = []
+    for date in ("2001-01-01T00:00:00Z", "2002-01-01T00:00:00Z", "2004-01-01T00:00:00Z", None):
+        result = await backfill.retrieve("Ann lives", as_of=date)
+        out["backfilled_relations"].append(sorted(r.to_entity for r in result.subgraph.relations))
     out["source_restore_boundaries"] = await _source_restore_boundaries(graph)
     synced = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_sync", extraction="regex")
     folder = {"a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin."}

@@ -872,6 +872,28 @@ function suite(spec: StoreSpec): void {
     expect(await quoted()).toEqual([versions[2]]);
   });
 
+  it("a backfilled source version keeps its relations in event-time order", async () => {
+    const g = open();
+    const insert = (company: string, year: number) =>
+      g.insert.text(`Ann works at ${company}.`, {
+        source_id: "hr",
+        event_time: at(year),
+        replace_source: true,
+        facts: { entities: PEOPLE, relations: [annAt(company.toLowerCase())] },
+      });
+    await insert("Initech", 1990);
+    await insert("Globex", 2004);
+    expect((await insert("Acme", 2000)).warnings).toEqual([]);
+    const employers = async (as_of?: Date) =>
+      (await g.neighbors("person:ann", as_of ? { as_of } : {})).relations.map((r) => r.to_entity);
+    expect([
+      await employers(at(1995)),
+      await employers(at(2001)),
+      await employers(at(2005)),
+      await employers(),
+    ]).toEqual([["company:initech"], ["company:acme"], ["company:globex"], ["company:globex"]]);
+  });
+
   it("restoring an older source version keeps the newer version visible", async () => {
     const g = open();
     const acme = "Ann works at Acme.";
@@ -1859,15 +1881,15 @@ function suite(spec: StoreSpec): void {
       await note(g, "globex", 1, new Date(Date.UTC(2020, 5, 1)));
       const res = await note(g, "acme", 2, new Date(Date.UTC(2019, 0, 1)));
       expect(res.relations.map((r) => [r.id, r.is_current])).toEqual([[ACME, false]]);
-      expect(await currentIds(g)).toEqual([]);
+      expect(await currentIds(g)).toEqual([GLOBEX]);
     });
 
   it("a replaced source brings back only the displaced relations it states", async () => {
     let g = open({ contradiction: "supersede", schema: SPEC });
     await note(g, "acme", 0, new Date(Date.UTC(2020, 2, 1)));
     const res = await note(g, "globex", 1, at(2020));
-    expect(res.relations.map((r) => [r.id, r.is_current])).toEqual([[GLOBEX, true]]);
-    expect(await currentIds(g)).toEqual([GLOBEX]);
+    expect(res.relations.map((r) => [r.id, r.is_current])).toEqual([[GLOBEX, false]]);
+    expect(await currentIds(g)).toEqual([ACME]);
 
     g = open({ contradiction: "supersede", schema: SPEC });
     await note(g, "acme", 0);

@@ -7530,6 +7530,94 @@ function sourceVersionStart(row: Props, history: Array<Record<string, string | n
 }
 
 /**
+ * Find the version of a source that takes effect first after a time, other than the one being written.
+ *
+ * @param rows (Props[]): every stored version of the source.
+ * @param keep (string): the version being added or restored.
+ * @param at (Date): when that version takes effect.
+ * @param histories (Map<string, Array<Record<string, string | null>>>): each version's decoded replacements_json, by id.
+ * @return ({ id: string; start: Date } | undefined): the next version's id and start, or undefined when none starts later.
+ */
+function nextVersion(
+  rows: Props[],
+  keep: string,
+  at: Date,
+  histories: Map<string, Array<Record<string, string | null>>>,
+): { id: string; start: Date } | undefined {
+  const atMicros = epochMicros(at);
+  return rows
+    .map((row) => ({ id: idOf(row), start: sourceVersionStart(row, histories.get(idOf(row))!) }))
+    .filter(({ id, start }) => id !== keep && epochMicros(start) > atMicros)
+    .sort((a, b) => epochMicros(a.start) - epochMicros(b.start) || comparePy(a.id, b.id))[0];
+}
+
+/**
+ * List the ids one version of a source has evidence on.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param version (string): the source version.
+ * @return (string[]): the target ids, sorted.
+ */
+async function versionTargets(runner: Runner, ns: string, sourceId: string, version: string): Promise<string[]> {
+  const equals = { source_id: sourceId, source_version: version };
+  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), Infinity, BATCH);
+  return [...new Set(rows.map((row) => row.target_id as string))].sort(comparePy);
+}
+
+/**
+ * End the relations of a backfilled source version, and of the version it cuts short, where their windows end.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param keep (string): the backfilled version.
+ * @param head (string | null): the version that stays current, or null when none does.
+ * @param rows (Props[]): every stored version of the source, as read before the backfill's marks.
+ * @param histories (Map<string, Array<Record<string, string | null>>>): each version's decoded replacements_json, by id.
+ * @param at (Date): when the backfilled version takes effect.
+ * @param known (Date): the timestamp of the write.
+ */
+async function endBackfill(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  keep: string,
+  head: string | null,
+  rows: Props[],
+  histories: Map<string, Array<Record<string, string | null>>>,
+  at: Date,
+  known: Date,
+): Promise<void> {
+  const later = nextVersion(rows, keep, at, histories);
+  if (later === undefined) return;
+  const stated = await versionTargets(runner, ns, sourceId, keep);
+  const [support, active] = await sourceSupport(runner, ns, sourceId, head, stated);
+  const retirements: Array<readonly [EdgeRow, string, Date]> = [];
+  for (const rid of stated) {
+    if ((support.get(rid) ?? []).some(active)) continue;
+    const edge = await runner.getCurrentEdge(ns, rid);
+    if (edge !== null && isRelationType(edge.type) && (edge.props.certified_at ?? null) === null) {
+      retirements.push([edge, later.id, later.start]);
+    }
+  }
+  const atMicros = epochMicros(at);
+  const backfilled = new Set(stated);
+  for (const row of rows) {
+    const start = epochMicros(sourceVersionStart(row, histories.get(idOf(row))!));
+    const end = fromIso(row.replaced_at);
+    if (idOf(row) === keep || start > atMicros || end === null || epochMicros(end) <= atMicros) continue;
+    for (const rid of await versionTargets(runner, ns, sourceId, idOf(row))) {
+      if (backfilled.has(rid)) continue;
+      const edge = newestEdge(await typedEdgeVersions(runner, ns, rid, isRelationType));
+      if (edge !== null && edge.props.invalidated_by === row.replaced_by) retirements.push([edge, keep, at]);
+    }
+  }
+  await retireRelations(runner, ns, retirements, known);
+}
+
+/**
  * Close a backfilled source version at the next version's effective start.
  * @param rows (Props[]): every stored version of the source.
  * @param keep (string): the version being added or restored.
@@ -7546,15 +7634,13 @@ function sourceBackfillMarks(
   histories: Map<string, Array<Record<string, string | null>>>,
 ): NodeRow[] | null {
   const atMicros = epochMicros(at);
+  const later = nextVersion(rows, keep, at, histories);
+  if (later === undefined) return null;
   const starts = rows.map((row) => ({
     row,
     id: idOf(row),
     start: sourceVersionStart(row, histories.get(idOf(row))!),
   }));
-  const later = starts
-    .filter(({ id, start }) => id !== keep && epochMicros(start) > atMicros)
-    .sort((a, b) => epochMicros(a.start) - epochMicros(b.start) || comparePy(a.id, b.id))[0];
-  if (later === undefined) return null;
   const knownAt = toIso(known);
   const marks: NodeRow[] = [];
   for (const { row, id, start } of starts) {
@@ -7617,9 +7703,11 @@ async function supersedeSource(
   );
   const knownAt = toIso(known);
   const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known, histories);
+  const unreplaced = rows.find((row) => idOf(row) !== keep && (row.replaced_by ?? null) === null);
+  const head = historicalMarks === null ? keep : unreplaced === undefined ? null : idOf(unreplaced);
   const candidates = [...new Set(stale)].sort(comparePy);
   await dropWitnesses(runner, ns, candidates);
-  const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
+  const [support, active] = await sourceSupport(runner, ns, sourceId, head, candidates, restated);
   const reason =
     keep === null
       ? `source ${sourceId} was removed`
@@ -7690,11 +7778,14 @@ async function supersedeSource(
     warnings.push(insertWarning("fact_retired_by_source", `relation ${rid} was retired: ${reason}`));
   }
   await retireRelations(runner, ns, retirements, known);
+  if (keep !== null && historicalMarks !== null) {
+    await endBackfill(runner, ns, sourceId, keep, head, rows, histories, at, known);
+  }
   await restoreStances(
     runner,
     ns,
     stances,
-    (ids) => sourceSupport(runner, ns, sourceId, keep, ids, restated),
+    (ids) => sourceSupport(runner, ns, sourceId, head, ids, restated),
     at,
     known,
   );
@@ -7715,14 +7806,12 @@ async function supersedeSource(
       marks.push([row.id as string, { ...row, ...mark }]);
     }
   }
-  const held = restated ? (await sourceSupport(runner, ns, sourceId, keep, candidates))[1] : active;
+  const held = restated ? (await sourceSupport(runner, ns, sourceId, head, candidates))[1] : active;
   const counts = new Map(
     candidates.map((rid) => [rid, new Set((support.get(rid) ?? []).filter(held).map((r) => r.source_id)).size]),
   );
-  if (rows.some((row) => row.id === keep && (row.replaced_by ?? null) !== null)) {
-    const equals = { source_id: sourceId, source_version: keep };
-    const kept = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), Infinity, BATCH);
-    const revived = [...new Set(kept.map((row) => row.target_id as string))].sort(comparePy);
+  if (keep !== null && rows.some((row) => row.id === keep && (row.replaced_by ?? null) !== null)) {
+    const revived = await versionTargets(runner, ns, sourceId, keep);
     await dropWitnesses(runner, ns, revived);
     const restored = revived.filter((t) => !counts.has(t));
     const live = await liveSources(
