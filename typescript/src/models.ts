@@ -889,7 +889,7 @@ const DIRECT_PROVIDERS = [
   "cohere",
   "perplexity",
 ];
-const KNOWN_PROVIDERS = [
+export const KNOWN_PROVIDERS = [
   ...DIRECT_PROVIDERS,
   "azure",
   "bedrock",
